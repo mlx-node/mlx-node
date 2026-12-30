@@ -39,10 +39,10 @@ export const firstModels: FirstModel[] = [
     notes: 'Experts are read from the SSD',
   },
   {
-    model: 'Hy4-flash',
+    model: 'Hy4.1-flash',
     download: '169.4 GB (macOS build)',
     offeredOn: '96 GiB of RAM or more',
-    notes: 'Experts are read from the SSD. A 6.24 GB draft model comes with it on macOS',
+    notes: 'Experts are read from the SSD. Inline MTP head built in',
   },
 ];
 
@@ -98,7 +98,7 @@ export const families: FamilyRow[] = [
   { id: 'k2', model: 'K2-Horizon', maker: 'ifm' },
   { id: 'inkling2', model: 'Inkling-2-Mini', maker: 'thinkingmachines' },
   { id: 'deepseek', model: 'DeepSeek V4.1 Flash', maker: 'deepseek' },
-  { id: 'hy4', model: 'Hy4-flash', maker: 'tencent' },
+  { id: 'hy4', model: 'Hy4.1-flash', maker: 'tencent' },
 ];
 
 const WORDS = [

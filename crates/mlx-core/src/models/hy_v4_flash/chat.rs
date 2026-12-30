@@ -807,8 +807,10 @@ impl Inner {
             DraftRequest::Auto {
                 auto_draft_model_path,
             } => {
-                let candidates =
-                    dfly2::discover_hy4_dfly2_candidates(path, auto_draft_model_path.as_deref());
+                let candidates = dfly2::discover_hy4_dfly2_candidates(
+                    &paths[0],
+                    auto_draft_model_path.as_deref(),
+                );
                 let mut loaded: Option<(Store, SpecDrafter)> = None;
                 let mut scan_opt = Some(scan);
                 for cand in candidates {

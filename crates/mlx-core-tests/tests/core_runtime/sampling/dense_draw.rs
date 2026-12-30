@@ -4,8 +4,8 @@ use mlx_core::compiled_graph::{erase_compiled_graphs_matching, invoke_compiled_g
 use mlx_core::nn::Activations;
 use mlx_core::sampling::dense_draw::{
     explicit_key_array, explicit_keys_batch, materialize_draft_tokens, sample_dense_distribution,
-    sample_dense_distribution_array, sample_host_probs, sample_logits_array,
-    sample_logits_with_key, sample_talker_logits,
+    sample_dense_distribution_array, sample_dense_distribution_batch_array, sample_host_probs,
+    sample_logits_array, sample_logits_with_key, sample_talker_logits,
 };
 use mlx_core::sampling::{SamplingConfig, accept_with_residual, apply_top_k, apply_top_p};
 use napi::bindgen_prelude::Result;
@@ -677,4 +677,169 @@ fn sample_talker_logits_near_tie_top_p_matches_unfused_on_cuda() {
             "near-tie top_p=0.9 draw diverged on seed={seed}: got={got} want={want}"
         );
     }
+}
+
+#[test]
+fn sample_dense_distribution_batch_matches_single_row_bit_for_bit() {
+    // 1. Mixed normal, peaked, sparse, uniform-tie, and degenerate (zero/neg/NaN/Inf) rows.
+    let vocab = 64usize;
+    let mut rows_data: Vec<Vec<f32>> = Vec::new();
+    // Row 0: normal smooth distribution with zeros
+    rows_data.push(
+        (0..vocab)
+            .map(|i| if i % 5 == 0 { 0.0 } else { (i + 1) as f32 })
+            .collect(),
+    );
+    // Row 1: sharp peak + finite noise + negative/NaN/Inf entries
+    rows_data.push(
+        (0..vocab)
+            .map(|i| match i {
+                0 => f32::NAN,
+                1 => -0.5,
+                2 => f32::INFINITY,
+                17 => 50.0,
+                _ => 0.25,
+            })
+            .collect(),
+    );
+    // Row 2: exact uniform ties across all tokens
+    rows_data.push(vec![1.0 / vocab as f32; vocab]);
+    // Row 3: degenerate all-zero row -> must return -1
+    rows_data.push(vec![0.0; vocab]);
+    // Row 4: degenerate mixed NaN / -1 / +Inf / -0.0 -> must return -1
+    rows_data.push(
+        (0..vocab)
+            .map(|i| match i % 4 {
+                0 => 0.0,
+                1 => -1.0,
+                2 => f32::NAN,
+                _ => f32::INFINITY,
+            })
+            .collect(),
+    );
+    // Row 5: single valid mass at last index
+    let mut last_only = vec![0.0f32; vocab];
+    last_only[vocab - 1] = 1.0;
+    rows_data.push(last_only);
+
+    let m = rows_data.len();
+    let flat: Vec<f32> = rows_data.iter().flatten().copied().collect();
+    let probs = MxArray::from_float32(&flat, &[m as i64, vocab as i64]).unwrap();
+
+    // Also build a non-contiguous [M, V] view via transpose + slice from a wider buffer,
+    // and a non-contiguous [M, 2] keys slice to verify stride handling.
+    let padded_vocab = vocab * 2 + 3;
+    let mut padded = vec![99.0f32; m * padded_vocab];
+    for r in 0..m {
+        for c in 0..vocab {
+            padded[r * padded_vocab + (c * 2 + 1)] = rows_data[r][c];
+        }
+    }
+    let padded_mat = MxArray::from_float32(&padded, &[m as i64, padded_vocab as i64]).unwrap();
+    let non_contig_probs = padded_mat
+        .slice(&[0, 1], &[m as i64, (vocab * 2 + 1) as i64])
+        .unwrap()
+        .reshape(&[m as i64, vocab as i64, 2])
+        .unwrap()
+        .slice(&[0, 0, 0], &[m as i64, vocab as i64, 1])
+        .unwrap()
+        .squeeze(Some(&[2]))
+        .unwrap();
+
+    // Reference helper: invoke single-row `mlx_array_sample_probabilities` with an exact seed.
+    let single_row_ref = |row_vals: &[f32], seed: u64| -> i32 {
+        let row_arr = MxArray::from_float32(row_vals, &[row_vals.len() as i64]).unwrap();
+        let h = unsafe { mlx_sys::mlx_array_sample_probabilities(row_arr.as_raw_ptr(), seed) };
+        MxArray::from_handle(h, "ref_single_row")
+            .unwrap()
+            .item_at_int32(0)
+            .unwrap()
+    };
+
+    // 2. Compile-replay with fresh keys across multiple rounds: must match single-row
+    // bit-for-bit on EVERY round AND produce diverse draws on the uniform row.
+    let mut uniform_draws = std::collections::HashSet::new();
+    for round in 0u64..16 {
+        let seeds: Vec<u64> = (0..m)
+            .map(|i| 0xA5A5_0000_0000_0001u64.wrapping_add(round * 1009 + i as u64 * 17))
+            .collect();
+        let keys = explicit_keys_batch(&seeds).unwrap();
+
+        // Build a non-contiguous keys view by slicing from a 2x-padded `[M, 4]` buffer.
+        let mut padded_key_words = Vec::with_capacity(m * 4);
+        for &seed in &seeds {
+            padded_key_words.push(0xDEAD_BEEFu32);
+            padded_key_words.push((seed >> 32) as u32);
+            padded_key_words.push(seed as u32);
+            padded_key_words.push(0xCAFE_BABEu32);
+        }
+        let non_contig_keys = MxArray::from_uint32(&padded_key_words, &[m as i64, 4])
+            .unwrap()
+            .slice(&[0, 1], &[m as i64, 3])
+            .unwrap();
+
+        for (label, p_arr, k_arr) in [
+            ("contiguous", &probs, &keys),
+            ("non_contiguous", &non_contig_probs, &non_contig_keys),
+        ] {
+            let out = sample_dense_distribution_batch_array(p_arr, k_arr).unwrap();
+            assert_eq!(out.shape().unwrap().as_ref(), &[m as i64]);
+            assert_eq!(out.dtype().unwrap(), DType::Int32);
+            out.eval();
+            let got = out.to_int32().unwrap();
+            for (i, &seed) in seeds.iter().enumerate() {
+                let want = single_row_ref(&rows_data[i], seed);
+                assert_eq!(
+                    got[i], want,
+                    "batch vs single-row mismatch ({label}) round={round} row={i} seed={seed}"
+                );
+            }
+            assert_eq!(got[3], -1, "all-zero row must return -1");
+            assert_eq!(got[4], -1, "NaN/neg/Inf row must return -1");
+            assert_eq!(
+                got[5],
+                (vocab - 1) as i32,
+                "single-mass row must return V-1"
+            );
+            if label == "contiguous" {
+                uniform_draws.insert(got[2]);
+            }
+        }
+    }
+    assert!(
+        uniform_draws.len() >= 6,
+        "compiled batch draw must not freeze keys across replays (got {uniform_draws:?})"
+    );
+
+    // 3. Larger vocab + M=1 edge case parity.
+    let wide_v = 4096usize;
+    let wide_row: Vec<f32> = (0..wide_v)
+        .map(|i| {
+            if i % 13 == 0 {
+                0.0
+            } else {
+                ((i * 37) % 101 + 1) as f32
+            }
+        })
+        .collect();
+    let wide_p = MxArray::from_float32(&wide_row, &[1, wide_v as i64]).unwrap();
+    let wide_seed = 0x1234_5678_9ABC_DEF0u64;
+    let wide_k = explicit_keys_batch(&[wide_seed]).unwrap();
+    let wide_got = sample_dense_distribution_batch_array(&wide_p, &wide_k)
+        .unwrap()
+        .item_at_int32(0)
+        .unwrap();
+    assert_eq!(wide_got, single_row_ref(&wide_row, wide_seed));
+
+    // 4. Input validation errors.
+    let flat_1d = MxArray::from_float32(&[0.5, 0.5], &[2]).unwrap();
+    let good_2d = MxArray::from_float32(&[0.5, 0.5, 0.25, 0.75], &[2, 2]).unwrap();
+    let keys_2 = explicit_keys_batch(&[1, 2]).unwrap();
+    let keys_1 = explicit_keys_batch(&[1]).unwrap();
+    let keys_i32 = MxArray::from_int32(&[1, 2, 3, 4], &[2, 2]).unwrap();
+    let probs_bf16 = good_2d.astype(DType::BFloat16).unwrap();
+    assert!(sample_dense_distribution_batch_array(&flat_1d, &keys_2).is_err());
+    assert!(sample_dense_distribution_batch_array(&good_2d, &keys_1).is_err());
+    assert!(sample_dense_distribution_batch_array(&good_2d, &keys_i32).is_err());
+    assert!(sample_dense_distribution_batch_array(&probs_bf16, &keys_2).is_err());
 }

@@ -23,7 +23,8 @@ pub mod dense_draw;
 #[allow(unused_imports)]
 pub(crate) use dense_draw::{
     explicit_key_array, explicit_keys_batch, materialize_draft_tokens, sample_dense_distribution,
-    sample_dense_distribution_array, sample_logits_with_key, sample_talker_logits,
+    sample_dense_distribution_array, sample_dense_distribution_batch_array, sample_logits_with_key,
+    sample_talker_logits,
 };
 
 /// Configuration for sampling strategies

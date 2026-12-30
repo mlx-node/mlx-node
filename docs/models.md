@@ -23,9 +23,9 @@ All language wrappers share a uniform `ChatSession<M>` surface (`send` / `sendSt
 | **LFM2.5**                 |     yes      |     yes     |     —      | Hybrid conv + attention                                                            |
 | **Nemotron 3.5 Lightning** |     yes      |     yes     |     —      | Hybrid Mamba-2 + MoE + attention; native MTP; inference-only                       |
 | **DeepSeek V4.1 Flash**    |      —       |     yes     |     —      | Split GGUF; routed experts stream from the SSD; text only; 16,384-token context    |
-| **Hy4-flash**              |      —       |     yes     |     —      | Split GGUF; experts stream from the SSD; images; 256K context; MTP; scheduling     |
+| **Hy4.1-flash**            |      —       |     yes     |     —      | Split GGUF; experts stream from the SSD; images; 256K context; MTP; scheduling     |
 
-`Qwen3Model | Qwen35Model | Qwen35MoeModel` is the public `TrainableModel` union in `@mlx-node/lm` — Qwen3.8-Flash-Next, Gemma4, Muse-Glimmer, LFM2.5, Nemotron 3.5 Lightning, DeepSeek V4.1 Flash, and Hy4-flash are inference-only.
+`Qwen3Model | Qwen35Model | Qwen35MoeModel` is the public `TrainableModel` union in `@mlx-node/lm` — Qwen3.8-Flash-Next, Gemma4, Muse-Glimmer, LFM2.5, Nemotron 3.5 Lightning, DeepSeek V4.1 Flash, and Hy4.1-flash are inference-only.
 
 **Freeing a model.** `Qwen35Model`, `Qwen35MoeModel` and `Qwen4ExpModel` have
 `dispose()`: the model thread drops the weights, caches and state and exits,
@@ -37,7 +37,7 @@ residency set, both requested every 500 ms until `setResidencyKeepAlive(seconds)
 server's idle release (`--idle-release`, `POST /v1/memory/release`) unloads the
 resident chat model through `dispose()` and loads it again on the next request;
 see [cli.md](cli.md). `HyV4FlashModel` has `dispose()` too, but it holds its
-wired lease only while turns run (see [Hy4-flash](#hy4-flash)).
+wired lease only while turns run (see [Hy4.1-flash](#hy4-flash)).
 
 See [Qwen3.8-Flash-Next](qwen38-flash-next.md) for SSD loading, memory budgets,
 the first-split GGUF path, auxiliary MTP/vision weights, and supported media.
@@ -180,7 +180,7 @@ and `task: "text-to-image"`, on Apple silicon and NVIDIA CUDA. Every route takes
 Every role-aware turn sends the full structured history to native code. The checkpoint-provided chat template renders that history, and native KV reuse is allowed only when the rendered token sequence exactly extends the committed cache. A template mismatch safely falls back to full prefill; Rust never manufactures user/tool wire-format strings.
 
 All generative wrappers (Qwen3, Qwen3.5 Dense, Qwen3.5 MoE, Qwen3.8-Flash-Next, Gemma4,
-Muse-Glimmer, LFM2.5, Nemotron 3.5 Lightning, DeepSeek V4.1 Flash, Hy4-flash, and the VLM
+Muse-Glimmer, LFM2.5, Nemotron 3.5 Lightning, DeepSeek V4.1 Flash, Hy4.1-flash, and the VLM
 `QianfanOCRModel`) structurally satisfy `SessionCapableModel` — any of
 them can be passed to `new ChatSession(model)`.
 
@@ -298,10 +298,13 @@ it measured 2.6-3.0 tok/s. Every miss costs one expert read at ~12.6 GB/s, so
 the SSD read rate sets the decode floor. See [perf.md](perf.md#deepseek-v41-flash-ssd-streaming)
 for the full row set.
 
-## Hy4-flash
+<a id="hy4-flash"></a>
 
-The `hy_v4_flash` runtime (`HyV4FlashModel`) runs tencent/Hy4-flash from its
-split GGUF ([`AngelSlim/Hy4-flash-GGUF`](https://huggingface.co/AngelSlim/Hy4-flash-GGUF),
+## Hy4.1-flash
+
+The `hy_v4_flash` runtime (`HyV4FlashModel`) runs `tencent/Hy4.1-flash` (and
+`tencent/Hy4-flash`) from its split GGUF
+([`AngelSlim/Hy4.1-flash-GGUF`](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF),
 `Q4_K_M`, two files, about 157 GiB). Pass either shard, their directory, or a
 single-file GGUF. The tokenizer and chat template come from the GGUF header.
 The weights may be larger than RAM: the routed experts and the Engram rows
@@ -310,7 +313,7 @@ are read from the SSD.
 ```typescript
 import { loadSession } from '@mlx-node/lm';
 
-const session = await loadSession('/models/Hy4-flash-GGUF/Hy4-flash-Q4_K_M-00001-of-00002.gguf');
+const session = await loadSession('/models/Hy4.1-flash-GGUF/Hy4.1-flash-Q4_K_M-00001-of-00002.gguf');
 const reply = await session.send('Explain in one sentence why the sky is blue.', {
   config: { maxNewTokens: 64, reasoningEffort: 'none' },
 });
@@ -393,8 +396,8 @@ numbers have been measured yet.
 Images: the load pairs a companion `mmproj-*.gguf` vision tower (SigLIP2 ViT
 plus projector, `clip.projector_type = "hy_v4_flash"`) from the model's folder,
 then its parent folder; it takes the BF16 file before F16 and F32. Every catalog
-build (Q4_K_M, SPARK-4Bit, SPARK-4Bit-Fast) downloads
-`mmproj-Hy4-flash-bf16.gguf`. Without that file the model takes text only. A
+build (Q4_K_M, SPARK-4Bit-Fast, SPARK-4Bit) downloads
+`mmproj-hy4.1-flash-bf16.gguf`. Without that file the model takes text only. A
 conversation holds up to 64 images; audio is rejected. An image turn runs as
 one whole turn without the MTP draft. The vision weights load on the first image
 that misses the prefix cache and the feature cache.

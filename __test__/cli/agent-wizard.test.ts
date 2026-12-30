@@ -30,7 +30,7 @@ function shellSplit(renderedArgs: string): string[] {
 const MODELS_DIR = '/custom/models';
 
 const GIB = 2 ** 30;
-/** RAM at which all six chat models are offered (Flash Next and Hy4-flash need 96 GiB). */
+/** RAM at which all six chat models are offered (Flash Next and Hy4.1-flash need 96 GiB). */
 const LARGE_MAC = 128 * GIB;
 /** RAM at which Qwen4-35B-A3B (UD-Q6_K + UD-Q4_K_XL), Inkling-2-Mini, Qwen3.8-27B, and Muse-Glimmer-1.5-30B are offered. */
 const SMALL_MAC = 64 * GIB;
@@ -126,7 +126,7 @@ describe('runFirstRunWizard', () => {
       'Qwen3.8-27B',
       'Muse-Glimmer-1.5-30B',
       'Qwen3.8-Flash-Next',
-      'Hy4-flash',
+      'Hy4.1-flash',
     ]);
     expect(question.choices.map((c) => c.name)).toEqual([
       'Qwen4-35B-A3B (~51.9 GB) — 35B MoE (3B active) with vision and DFlash2 draft, reads 780K words — recommended default',
@@ -134,7 +134,7 @@ describe('runFirstRunWizard', () => {
       'Qwen3.8-27B (~18.6 GB) — Dense 27B with vision and DFlash2 draft',
       'Muse-Glimmer-1.5-30B (~17.6 GB) — Dense 30B with DFlash2 speculative decoding',
       'Qwen3.8-Flash-Next (~112.2 GB) — 125B MoE, 512 experts streamed from SSD',
-      'Hy4-flash (~169.4 GB) — 512-expert MoE streamed from SSD, reads 190K words',
+      'Hy4.1-flash (~169.4 GB) — 512-expert MoE streamed from SSD, reads 190K words',
     ]);
 
     // Hidden entries are never offered (the catalog must actually carry one
@@ -211,7 +211,7 @@ describe('runFirstRunWizard', () => {
         'Qwen3.8-27B',
         'Muse-Glimmer-1.5-30B',
         'Qwen3.8-Flash-Next',
-        'Hy4-flash',
+        'Hy4.1-flash',
       ]);
       expect(sparkCalls[0]!.choices[0]!.name, `${platform} spark`).toContain('Qwen4-35B-A3B (~45.1 GB)');
       expect(sparkCalls[0]!.choices[3]!.name, `${platform} spark`).toContain('Muse-Glimmer-1.5-30B (~17.4 GB)');
@@ -438,7 +438,7 @@ describe('runFirstRunWizard', () => {
   });
 
   it('asks a one-build model one question', async () => {
-    const { io, selectCalls } = makeIO({ answers: ['Hy4-flash'] });
+    const { io, selectCalls } = makeIO({ answers: ['Hy4.1-flash'] });
     const { download, calls } = makeDownload();
 
     const folder = await runFirstRunWizard({
@@ -450,22 +450,21 @@ describe('runFirstRunWizard', () => {
     });
 
     expect(selectCalls.map((call) => call.message)).toEqual(['Model to download']);
-    expect(folder).toBe('hy4-flash-gguf');
+    expect(folder).toBe('hy4.1-flash-gguf');
     expect(calls).toEqual([
       [
         '-m',
-        'AngelSlim/Hy4-flash-GGUF',
+        'AngelSlim/Hy4.1-flash-GGUF',
         '-g',
-        'Hy4-flash-Q4_K_M-*',
+        'Hy4.1-flash-Q4_K_M-*',
         '-g',
-        'mmproj-Hy4-flash-bf16.gguf',
+        'mmproj-hy4.1-flash-bf16.gguf',
         '--assets-repo',
-        'tencent/Hy4-flash',
+        'tencent/Hy4.1-flash',
         '--complete',
         '-o',
-        '/other/models/hy4-flash-gguf',
+        '/other/models/hy4.1-flash-gguf',
       ],
-      ['-m', 'AngelSlim/Hy4-flash-DFly2-B6', '--complete', '-o', '/other/models/hy4-flash-dfly2-b6'],
     ]);
   });
 

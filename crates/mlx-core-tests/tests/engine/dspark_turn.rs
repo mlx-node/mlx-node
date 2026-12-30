@@ -3654,9 +3654,10 @@ mod tree_verify_tests {
         ThinkEndResolution, ThinkingSetup, TurnSetup,
     };
     use mlx_core::engine::dspark_turn::{
-        DsparkTurnArgs, TEST_SAMPLED_ROWS_BATCHED_DISPATCHES, accept_dspark_proposal,
-        active_tree_verify_context, record_active_tree_trailing_empty_row_error, run_dspark_turn,
-        submit_dense_sampled_lane, submit_sampled_rows, submit_sampled_rows_batched,
+        DsparkTurnArgs, TEST_DENSE_SAMPLED_BATCHED_DISPATCHES,
+        TEST_SAMPLED_ROWS_BATCHED_DISPATCHES, accept_dspark_proposal, active_tree_verify_context,
+        record_active_tree_trailing_empty_row_error, run_dspark_turn, submit_dense_sampled_lane,
+        submit_dense_sampled_lanes_batched, submit_sampled_rows, submit_sampled_rows_batched,
     };
     use mlx_core::engine::params::ChatParams;
     use mlx_core::engine::penalties::{ReasoningClose, ReasoningTracker, ThinkingCut};
@@ -6719,6 +6720,566 @@ mod tree_verify_tests {
                     rngs_batched[i].random::<u64>(),
                     rngs_single[i].random::<u64>(),
                     "{label} lane {i}: RNG state diverged"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn batched_dense_sampled_lanes_matches_per_lane_bit_for_bit() {
+        use rand::{RngExt, SeedableRng};
+
+        let make_logits = |total_rows: usize, vocab: usize, seed_init: u64| -> MxArray {
+            let mut raw = vec![0.0f32; total_rows * vocab];
+            let mut s = seed_init;
+            let mut next = || -> f32 {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                ((s >> 40) as f32 / (1u32 << 24) as f32) * 6.0 - 3.0
+            };
+            for r in 0..total_rows {
+                for v in 0..vocab {
+                    raw[r * vocab + v] = next();
+                }
+                raw[r * vocab + (r * 19 + 3) % vocab] = 5.5;
+                raw[r * vocab + (r * 19 + 7) % vocab] = 4.75;
+            }
+            MxArray::from_float32(&raw, &[total_rows as i64, 1, vocab as i64]).unwrap()
+        };
+
+        let make_dense_proposal =
+            |base_row: usize, draft_len: usize, vocab: usize, device_ids: bool| -> DsparkProposal {
+                if draft_len == 0 {
+                    return DsparkProposal {
+                        draft_ids: Vec::new(),
+                        device_draft_ids: None,
+                        device_draft_sparse: None,
+                        draft_dists: Vec::new(),
+                        draft_sparse_dists: Vec::new(),
+                        keep_probabilities: None,
+                    };
+                }
+                let draft_ids: Vec<i32> = (0..draft_len)
+                    .map(|i| (((base_row + i) * 19 + 3) % vocab) as i32)
+                    .collect();
+                let draft_dists: Vec<MxArray> = (0..draft_len)
+                    .map(|i| {
+                        let mut probs = vec![0.0f32; vocab];
+                        let mut sum = 0.0f32;
+                        for (v, slot) in probs.iter_mut().enumerate() {
+                            let w = if v == draft_ids[i] as usize {
+                                4.0
+                            } else {
+                                (((base_row + i) * 7 + v * 11) % 13) as f32 * 0.05 + 0.01
+                            };
+                            *slot = w;
+                            sum += w;
+                        }
+                        for slot in &mut probs {
+                            *slot /= sum;
+                        }
+                        MxArray::from_float32(&probs, &[vocab as i64]).unwrap()
+                    })
+                    .collect();
+                if device_ids {
+                    DsparkProposal {
+                        draft_ids: Vec::new(),
+                        device_draft_ids: Some(
+                            MxArray::from_int32(&draft_ids, &[draft_len as i64]).unwrap(),
+                        ),
+                        device_draft_sparse: None,
+                        draft_dists,
+                        draft_sparse_dists: Vec::new(),
+                        keep_probabilities: None,
+                    }
+                } else {
+                    DsparkProposal {
+                        draft_ids,
+                        device_draft_ids: None,
+                        device_draft_sparse: None,
+                        draft_dists,
+                        draft_sparse_dists: Vec::new(),
+                        keep_probabilities: None,
+                    }
+                }
+            };
+
+        let make_device_sparse_proposal =
+            |base_row: usize, draft_len: usize, width: usize, vocab: usize| -> DsparkProposal {
+                if draft_len == 0 {
+                    return DsparkProposal {
+                        draft_ids: Vec::new(),
+                        device_draft_ids: None,
+                        device_draft_sparse: None,
+                        draft_dists: Vec::new(),
+                        draft_sparse_dists: Vec::new(),
+                        keep_probabilities: None,
+                    };
+                }
+                let draft_ids: Vec<i32> = (0..draft_len)
+                    .map(|i| (((base_row + i) * 19 + 3) % vocab) as i32)
+                    .collect();
+                let mut cids = vec![0i32; draft_len * width];
+                let mut cprobs = vec![0.0f32; draft_len * width];
+                for i in 0..draft_len {
+                    let mut sum = 0.0f32;
+                    for c in 0..width {
+                        cids[i * width + c] = (((base_row + i) * 19 + 3 + c * 3) % vocab) as i32;
+                        let w = if c == 0 { 0.45 } else { 0.05 + 0.01 * c as f32 };
+                        cprobs[i * width + c] = w;
+                        sum += w;
+                    }
+                    for c in 0..width {
+                        cprobs[i * width + c] /= sum;
+                    }
+                }
+                DsparkProposal {
+                    draft_ids: Vec::new(),
+                    device_draft_ids: Some(
+                        MxArray::from_int32(&draft_ids, &[draft_len as i64]).unwrap(),
+                    ),
+                    device_draft_sparse: Some(mlx_core::engine::backend::DeviceSparseRows {
+                        ids: MxArray::from_int32(&cids, &[draft_len as i64, width as i64]).unwrap(),
+                        probs: MxArray::from_float32(&cprobs, &[draft_len as i64, width as i64])
+                            .unwrap(),
+                        vocab_size: vocab,
+                    }),
+                    draft_dists: Vec::new(),
+                    draft_sparse_dists: Vec::new(),
+                    keep_probabilities: None,
+                }
+            };
+
+        let check_wave_parity = |label: &str,
+                                 logits: &MxArray,
+                                 mut props_batched: Vec<DsparkProposal>,
+                                 mut props_single: Vec<DsparkProposal>,
+                                 expected_rows: &[usize],
+                                 params: &ChatParams,
+                                 seed_base: u64| {
+            let lanes = props_batched.len();
+            let mut rngs_batched: Vec<rand::rngs::StdRng> = (0..lanes)
+                .map(|i| rand::rngs::StdRng::seed_from_u64(seed_base + i as u64 * 97))
+                .collect();
+            let mut rngs_single: Vec<rand::rngs::StdRng> = (0..lanes)
+                .map(|i| rand::rngs::StdRng::seed_from_u64(seed_base + i as u64 * 97))
+                .collect();
+
+            let prop_refs: Vec<&DsparkProposal> = props_batched.iter().collect();
+            let dispatches_before =
+                TEST_DENSE_SAMPLED_BATCHED_DISPATCHES.with(std::cell::Cell::get);
+            let batched = submit_dense_sampled_lanes_batched(
+                logits,
+                &prop_refs,
+                expected_rows,
+                params,
+                |idx, draft_len| {
+                    let rng = &mut rngs_batched[idx];
+                    let coins: Vec<f32> = (0..draft_len).map(|_| rng.random::<f32>()).collect();
+                    let seeds: Vec<u64> = (0..=draft_len).map(|_| rng.random::<u64>()).collect();
+                    Ok((coins, seeds))
+                },
+            )
+            .unwrap()
+            .unwrap_or_else(|| {
+                panic!("{label}: expected submit_dense_sampled_lanes_batched to accept")
+            });
+            let dispatches_after = TEST_DENSE_SAMPLED_BATCHED_DISPATCHES.with(std::cell::Cell::get);
+            assert_eq!(
+                dispatches_after,
+                dispatches_before + 1,
+                "{label}: TEST_DENSE_SAMPLED_BATCHED_DISPATCHES must increment by 1"
+            );
+
+            let mut offset = 0i64;
+            let mut single_lanes = Vec::with_capacity(lanes);
+            for (i, &rows) in expected_rows.iter().enumerate() {
+                let slice_1bv = logits
+                    .slice_axis(0, offset, offset + rows as i64)
+                    .unwrap()
+                    .transpose(Some(&[1, 0, 2]))
+                    .unwrap();
+                offset += rows as i64;
+                single_lanes.push(
+                    submit_dense_sampled_lane(
+                        &slice_1bv,
+                        &props_single[i],
+                        &[],
+                        params,
+                        &mut rngs_single[i],
+                        None,
+                    )
+                    .unwrap(),
+                );
+            }
+
+            let mut eval_roots: Vec<&MxArray> = vec![batched.results()];
+            for lane in &single_lanes {
+                lane.push_eval_arrays(&mut eval_roots);
+            }
+            MxArray::eval_arrays_with_context(&eval_roots, "test_batched_dense_sampled").unwrap();
+            let host = batched.read_host().unwrap();
+
+            for (i, ((b_prop, s_prop), s_lane)) in props_batched
+                .iter_mut()
+                .zip(props_single.iter_mut())
+                .zip(single_lanes)
+                .enumerate()
+            {
+                let got = host.accept_lane(i, b_prop).unwrap();
+                let want = s_lane.accept(s_prop).unwrap();
+                assert_eq!(
+                    got, want,
+                    "{label} lane {i}: batched vs per-lane (k, boundary) diverged"
+                );
+                assert_eq!(
+                    b_prop.draft_ids, s_prop.draft_ids,
+                    "{label} lane {i}: materialized draft_ids diverged"
+                );
+                assert!(b_prop.device_draft_sparse.is_none());
+                assert_eq!(
+                    rngs_batched[i].random::<u64>(),
+                    rngs_single[i].random::<u64>(),
+                    "{label} lane {i}: RNG state diverged"
+                );
+            }
+        };
+
+        // 1. B=4, L=3 dense proposals (top_k=0 unfiltered AND filtered top_k/top_p/min_p).
+        let vocab = 128usize;
+        for (label, temp, top_k, top_p, min_p) in [
+            ("dense_b4_l3_unfiltered", 0.85, 0, 1.0, 0.0),
+            ("dense_b4_l3_filtered", 0.75, 16, 0.92, 0.04),
+        ] {
+            let params = mlx_core::engine::params::extract_chat_params(
+                &mlx_core::engine::types::ChatConfig {
+                    temperature: Some(temp),
+                    top_k: Some(top_k),
+                    top_p: Some(top_p),
+                    min_p: Some(min_p),
+                    ..mlx_core::engine::types::ChatConfig::default()
+                },
+            );
+            let expected_rows = [4usize, 4, 4, 4];
+            let logits = make_logits(16, vocab, 0xD3A5_0001 ^ top_k as u64);
+            let mk = || {
+                (0..4)
+                    .map(|l| make_dense_proposal(l * 4, 3, vocab, l % 2 == 0))
+                    .collect()
+            };
+            check_wave_parity(label, &logits, mk(), mk(), &expected_rows, &params, 0x1000);
+        }
+
+        // 2. Mixed lengths (L = 3, 0, 2, 1) including bonus-only lane, and all-bonus (total_drafts == 0).
+        let params_default =
+            mlx_core::engine::params::extract_chat_params(&mlx_core::engine::types::ChatConfig {
+                temperature: Some(0.9),
+                top_k: Some(24),
+                top_p: Some(0.95),
+                min_p: Some(0.02),
+                ..mlx_core::engine::types::ChatConfig::default()
+            });
+        {
+            let draft_lens = [3usize, 0, 2, 1];
+            let expected_rows: Vec<usize> = draft_lens.iter().map(|&d| d + 1).collect();
+            let total_rows: usize = expected_rows.iter().sum();
+            let logits = make_logits(total_rows, vocab, 0xABCD_1234);
+            let mk = || {
+                let mut base = 0usize;
+                draft_lens
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &d)| {
+                        let p = make_dense_proposal(base, d, vocab, i == 0);
+                        base += d + 1;
+                        p
+                    })
+                    .collect()
+            };
+            check_wave_parity(
+                "mixed_lengths_3_0_2_1",
+                &logits,
+                mk(),
+                mk(),
+                &expected_rows,
+                &params_default,
+                0x2000,
+            );
+        }
+        {
+            let expected_rows = [1usize, 1, 1];
+            let logits = make_logits(3, vocab, 0xB0A0_5000);
+            let mk = || {
+                (0..3)
+                    .map(|i| make_dense_proposal(i, 0, vocab, false))
+                    .collect()
+            };
+            check_wave_parity(
+                "all_bonus_total_drafts_zero",
+                &logits,
+                mk(),
+                mk(),
+                &expected_rows,
+                &params_default,
+                0x3000,
+            );
+        }
+
+        // 3. device_draft_sparse: uniform candidate width AND mixed widths + dense.
+        {
+            let draft_lens = [3usize, 2, 0, 4];
+            let expected_rows: Vec<usize> = draft_lens.iter().map(|&d| d + 1).collect();
+            let total_rows: usize = expected_rows.iter().sum();
+            let logits = make_logits(total_rows, vocab, 0x5A5A_7777);
+            let mk_same_w = || {
+                let mut base = 0usize;
+                draft_lens
+                    .iter()
+                    .map(|&d| {
+                        let p = make_device_sparse_proposal(base, d, 8, vocab);
+                        base += d + 1;
+                        p
+                    })
+                    .collect()
+            };
+            check_wave_parity(
+                "device_sparse_uniform_width",
+                &logits,
+                mk_same_w(),
+                mk_same_w(),
+                &expected_rows,
+                &params_default,
+                0x4000,
+            );
+
+            let mk_mixed = || {
+                let p0 = make_device_sparse_proposal(0, 3, 6, vocab);
+                let p1 = make_dense_proposal(4, 2, vocab, true);
+                let p2 = make_dense_proposal(7, 0, vocab, false);
+                let p3 = make_device_sparse_proposal(8, 4, 10, vocab);
+                vec![p0, p1, p2, p3]
+            };
+            check_wave_parity(
+                "mixed_device_sparse_and_dense",
+                &logits,
+                mk_mixed(),
+                mk_mixed(),
+                &expected_rows,
+                &params_default,
+                0x4500,
+            );
+        }
+
+        // 4. Degenerate residual (p == q -> residual == 0 -> argmax fallback on refusal).
+        {
+            let small_v = 16usize;
+            let params_t1 = mlx_core::engine::params::extract_chat_params(
+                &mlx_core::engine::types::ChatConfig {
+                    temperature: Some(1.0),
+                    top_k: Some(0),
+                    top_p: Some(1.0),
+                    min_p: Some(0.0),
+                    ..mlx_core::engine::types::ChatConfig::default()
+                },
+            );
+            // 2 lanes, each with draft_len = 2 (total_rows = 6).
+            let logits = make_logits(6, small_v, 0x7777_8888);
+            let target_probs = mlx_core::sampling::sampling_distribution(
+                &logits.reshape(&[6, small_v as i64]).unwrap(),
+                params_t1.sampling_config,
+            )
+            .unwrap()
+            .astype(DType::Float32)
+            .unwrap();
+            target_probs.eval();
+
+            // Set q == p exactly so residual = clip(p - q, 0) == 0 everywhere,
+            // and pick a draft token with tiny prob so a coin ~0.99 forces refusal!
+            let mk_zero_res = || {
+                let mut out = Vec::new();
+                for lane in 0..2usize {
+                    let base = (lane * 3) as i64;
+                    let d0 = target_probs
+                        .slice_axis(0, base, base + 1)
+                        .unwrap()
+                        .reshape(&[small_v as i64])
+                        .unwrap();
+                    let d1 = target_probs
+                        .slice_axis(0, base + 1, base + 2)
+                        .unwrap()
+                        .reshape(&[small_v as i64])
+                        .unwrap();
+                    // Note: with q == p, p(d)/q(d) == 1.0, so coin < 1.0 accepts;
+                    // scale q by 2.0 (unnormalized, still positive) so q > p everywhere:
+                    // residual clip(p - q, 0) == 0 AND p/q == 0.5 so coin > 0.5 refuses
+                    // and MUST hit the argmax(target) fallback!
+                    let q0 = d0.mul_scalar(2.0).unwrap();
+                    let q1 = d1.mul_scalar(2.0).unwrap();
+                    out.push(DsparkProposal {
+                        draft_ids: vec![0, 1],
+                        device_draft_ids: None,
+                        device_draft_sparse: None,
+                        draft_dists: vec![q0, q1],
+                        draft_sparse_dists: Vec::new(),
+                        keep_probabilities: None,
+                    });
+                }
+                out
+            };
+            check_wave_parity(
+                "degenerate_zero_residual_argmax_fallback",
+                &logits,
+                mk_zero_res(),
+                mk_zero_res(),
+                &[3, 3],
+                &params_t1,
+                0x5555,
+            );
+        }
+
+        // 5. Invalid bonus mass (all -inf logits on lane 1 bonus row -> -1 -> Err in accept_lane),
+        // tested for both `total_drafts == 0` and `total_drafts > 0` (verifying bonus rows never
+        // inherit the residual argmax fallback).
+        {
+            let small_v = 8usize;
+            let params_t1 = mlx_core::engine::params::extract_chat_params(
+                &mlx_core::engine::types::ChatConfig {
+                    temperature: Some(1.0),
+                    top_k: Some(0),
+                    top_p: Some(1.0),
+                    min_p: Some(0.0),
+                    ..mlx_core::engine::types::ChatConfig::default()
+                },
+            );
+            // 5a: total_drafts == 0 (L=0, L=0).
+            let mut raw0 = vec![0.0f32; 2 * small_v];
+            raw0[3] = 5.0;
+            for v in 0..small_v {
+                raw0[small_v + v] = f32::NEG_INFINITY;
+            }
+            let logits0 = MxArray::from_float32(&raw0, &[2, 1, small_v as i64]).unwrap();
+            let mut props0 = vec![
+                make_dense_proposal(0, 0, small_v, false),
+                make_dense_proposal(1, 0, small_v, false),
+            ];
+            let prop_refs0: Vec<&DsparkProposal> = props0.iter().collect();
+            let mut rng = rand::rngs::StdRng::seed_from_u64(0x6666);
+            let batched0 = submit_dense_sampled_lanes_batched(
+                &logits0,
+                &prop_refs0,
+                &[1, 1],
+                &params_t1,
+                |_idx, draft_len| {
+                    assert_eq!(draft_len, 0);
+                    Ok((Vec::new(), vec![rng.random::<u64>()]))
+                },
+            )
+            .unwrap()
+            .expect("batched dense sampled must accept bonus-only invalid-mass test");
+            let host0 = batched0.read_host().unwrap();
+            assert!(host0.accept_lane(0, &mut props0[0]).is_ok());
+            let err0 = host0
+                .accept_lane(1, &mut props0[1])
+                .expect_err("all -inf bonus row (total_drafts=0) must error");
+            assert!(
+                err0.reason.contains("no positive probability mass"),
+                "unexpected error: {}",
+                err0.reason
+            );
+
+            // 5b: total_drafts > 0 (lane 0: L=1 valid, lane 1: L=0 all -inf bonus).
+            let mut raw1 = vec![0.0f32; 3 * small_v];
+            raw1[2] = 5.0;
+            raw1[small_v + 4] = 5.0;
+            for v in 0..small_v {
+                raw1[2 * small_v + v] = f32::NEG_INFINITY;
+            }
+            let logits1 = MxArray::from_float32(&raw1, &[3, 1, small_v as i64]).unwrap();
+            let mut props1 = vec![
+                make_dense_proposal(0, 1, small_v, false),
+                make_dense_proposal(2, 0, small_v, false),
+            ];
+            let prop_refs1: Vec<&DsparkProposal> = props1.iter().collect();
+            let batched1 = submit_dense_sampled_lanes_batched(
+                &logits1,
+                &prop_refs1,
+                &[2, 1],
+                &params_t1,
+                |_idx, draft_len| {
+                    let coins: Vec<f32> = (0..draft_len).map(|_| rng.random::<f32>()).collect();
+                    let seeds: Vec<u64> = (0..=draft_len).map(|_| rng.random::<u64>()).collect();
+                    Ok((coins, seeds))
+                },
+            )
+            .unwrap()
+            .expect("batched dense sampled must accept mixed invalid-mass test");
+            let host1 = batched1.read_host().unwrap();
+            assert!(host1.accept_lane(0, &mut props1[0]).is_ok());
+            let err1 = host1
+                .accept_lane(1, &mut props1[1])
+                .expect_err("all -inf bonus row (total_drafts>0) must error without fallback");
+            assert!(
+                err1.reason.contains("no positive probability mass"),
+                "unexpected error: {}",
+                err1.reason
+            );
+        }
+
+        // 6. Untouched RNG on Ok(None) across rejected preconditions.
+        {
+            let logits = make_logits(4, vocab, 0x9999);
+            let p0 = make_dense_proposal(0, 1, vocab, false);
+            let p1 = make_dense_proposal(2, 1, vocab, false);
+            let mut greedy = params_default.clone();
+            greedy.sampling_config = Some(SamplingConfig {
+                temperature: Some(0.0),
+                top_k: Some(0),
+                top_p: Some(1.0),
+                min_p: Some(0.0),
+            });
+            let mut penalized = params_default.clone();
+            penalized.repetition_penalty = 1.15;
+
+            let cases: Vec<(&str, Vec<&DsparkProposal>, Vec<usize>, &ChatParams)> = vec![
+                ("single_lane", vec![&p0], vec![2], &params_default),
+                ("greedy", vec![&p0, &p1], vec![2, 2], &greedy),
+                ("penalized", vec![&p0, &p1], vec![2, 2], &penalized),
+                (
+                    "mismatched_rows",
+                    vec![&p0, &p1],
+                    vec![3, 2],
+                    &params_default,
+                ),
+            ];
+            for (case_label, prop_refs, exp_rows, params) in cases {
+                let mut rng = rand::rngs::StdRng::seed_from_u64(0xCAFE_BEEF);
+                let mut expected_rng = rand::rngs::StdRng::seed_from_u64(0xCAFE_BEEF);
+                let mut called = false;
+                let res = submit_dense_sampled_lanes_batched(
+                    &logits,
+                    &prop_refs,
+                    &exp_rows,
+                    params,
+                    |_idx, _draft_len| {
+                        called = true;
+                        let _ = rng.random::<u64>();
+                        Ok((Vec::new(), Vec::new()))
+                    },
+                )
+                .unwrap();
+                assert!(
+                    res.is_none(),
+                    "{case_label}: expected Ok(None) for ineligible wave"
+                );
+                assert!(
+                    !called,
+                    "{case_label}: draw_lane_rng must not be called when returning Ok(None)"
+                );
+                assert_eq!(
+                    rng.random::<u64>(),
+                    expected_rng.random::<u64>(),
+                    "{case_label}: RNG must remain completely untouched"
                 );
             }
         }

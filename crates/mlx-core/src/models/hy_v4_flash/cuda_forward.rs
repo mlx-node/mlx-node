@@ -1333,7 +1333,24 @@ fn forward_trunk_cuda_inner(
     } else {
         false
     };
-    if !matched_lookahead && n_engram > 0 {
+    let matched_decode_prefetch =
+        if all_keep && !matched_lookahead && kind == RowKind::Decode && n_engram > 0 {
+            if let Some((pre_rows, mut pre_handles)) =
+                model.take_decode_engram_cuda(&[start], &[ids], &[sess.tokens()])
+            {
+                for e in 0..n_engram {
+                    engram_layer_ids.push(hasher.layer_ids(&pre_rows, e)?);
+                    let h = pre_handles.get_mut(e).and_then(Option::take);
+                    engram_handles.push(h);
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+    if !matched_lookahead && !matched_decode_prefetch && n_engram > 0 {
         if !any_keep {
             engram_layer_ids.resize_with(n_engram, Vec::new);
             engram_handles.resize_with(n_engram, || None);
@@ -1423,13 +1440,16 @@ fn forward_trunk_cuda_inner(
                 let tp = prof_start();
                 let raw_f32 = match engram_handles.get_mut(ei).and_then(Option::take) {
                     Some(h) => {
-                        // On cold NVMe misses (ei > 0), workers may still be faulting
+                        // On cold NVMe misses (il > 0), workers may still be faulting
                         // pages while the CPU builds layers 0..il lazily. Kick off GPU
                         // work for preceding layers asynchronously ONLY when this layer's
-                        // prefetch is not yet ready: zero graph split on OS page-cache
-                        // hits, full GPU/NVMe overlap (~12 ms/block) on cold misses.
-                        if ei > 0 && !h.is_ready() && !super::stats::profiling() {
-                            MxArray::eval_arrays_with_context(&[&x], "hy_v4_flash engram overlap")?;
+                        // prefetch is not yet ready: zero graph split on cache hits,
+                        // full GPU/NVMe overlap (~12 ms/block) on cold misses.
+                        if il > 0 && !h.is_ready() && !super::stats::profiling() {
+                            MxArray::flush_single_stream_gpu_barrier_with_context(
+                                &[&x],
+                                "hy_v4_flash engram overlap",
+                            )?;
                         }
                         table.take_prefetched(h)?
                     }
@@ -1947,7 +1967,7 @@ fn forward_trunk_cuda_inner(
         // layer `il + 1` allocates.
         let prefill_flush = kind == RowKind::Prefill
             && !super::stats::profiling()
-            && (m > 1024 || (m > 16 && il >= 2 && (il - 2).is_multiple_of(3)));
+            && (m > 1024 || (m > 16 && il >= 2 && (il - 2).is_multiple_of(6)));
         let can_fuse_next = !prefill_flush
             && il + 1 < cfg.n_layers
             && !(blocks[il + 1].engram().is_some() && layers_w[il + 1].engram.is_some());
@@ -2796,8 +2816,11 @@ fn forward_paged_wave_cuda_inner(
                 let tp = prof_start();
                 let raw_f32 = match engram_handles.get_mut(ei).and_then(Option::take) {
                     Some(h) => {
-                        if ei > 0 && !h.is_ready() && !super::stats::profiling() {
-                            MxArray::eval_arrays_with_context(&[&x], "hy_v4_flash engram overlap")?;
+                        if il > 0 && !h.is_ready() && !super::stats::profiling() {
+                            MxArray::flush_single_stream_gpu_barrier_with_context(
+                                &[&x],
+                                "hy_v4_flash engram overlap",
+                            )?;
                         }
                         table.take_prefetched(h)?
                     }
@@ -3791,7 +3814,7 @@ fn forward_paged_wave_cuda_inner(
         // 4f. HC Post + Post FFW Norm + prefill memory flush.
         let prefill_flush = wave.kind() == RowKind::Prefill
             && !super::stats::profiling()
-            && (m > 1024 || (m > 16 && il >= 2 && (il - 2).is_multiple_of(3)));
+            && (m > 16 && il >= 2 && (il - 2).is_multiple_of(6));
         let can_fuse_next = !prefill_flush
             && il + 1 < cfg.n_layers
             && !(blocks[il + 1].engram().is_some() && layers_w[il + 1].engram.is_some());
@@ -3850,6 +3873,7 @@ fn forward_paged_wave_cuda_inner(
             super::stats::eval(&live, "hy_v4_flash paged head")?;
         }
         prof_end(Phase::Head, tp_head, &[])?;
+        maybe_clear_cuda_cache_after_prefill(wave.kind());
         return Ok(outs);
     }
 
@@ -4111,6 +4135,181 @@ pub(crate) fn mtp_commit_cuda_with_flush(
             index.reset_empty()?;
         } else {
             index.rollback_push(at, prev_held)?;
+        }
+        return Err(e);
+    }
+    prof_end(Phase::Mtp, tp_mtp_commit, &[])?;
+    Ok(())
+}
+
+/// Batched CUDA fast path for committing MTP lag rows across multiple active
+/// lanes: concatenates `ids` and `h` across all `B` lanes (`total_m = sum(m_i)`),
+/// runs `token_embd -> mtp_eh_norm_concat -> eh_proj -> rms_norm -> kv_a` and
+/// `iw.attn_k -> k_norm` ONCE for all `total_m` tokens, then slices per lane
+/// for `mla_prep_kv_store` and `indexer.cuda_update` with transactional
+/// rollback on error.
+///
+/// When `flush` is false (used by `Run::step` inside an active `DeferScope`),
+/// leaves deferred KV/indexer updates in the caller's scope so they flush once
+/// via `stats::async_flush` / `stats::flush`.
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) fn mtp_commit_batch_cuda_with_flush(
+    mtp: &MtpLayer,
+    model: &Model,
+    drafts: &mut [&mut Draft],
+    hs: &[MxArray],
+    ids_per_lane: &[&[u32]],
+    flush: bool,
+) -> Result<()> {
+    mtp_commit_batch_cuda_with_flush_inner(mtp, model, drafts, hs, ids_per_lane, flush)
+}
+
+/// Batched CUDA fast path for committing MTP lag rows across multiple active
+/// lanes (exposed under `test-hooks` for direct parity testing).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn mtp_commit_batch_cuda_with_flush(
+    mtp: &MtpLayer,
+    model: &Model,
+    drafts: &mut [&mut Draft],
+    hs: &[MxArray],
+    ids_per_lane: &[&[u32]],
+    flush: bool,
+) -> Result<()> {
+    mtp_commit_batch_cuda_with_flush_inner(mtp, model, drafts, hs, ids_per_lane, flush)
+}
+
+fn mtp_commit_batch_cuda_with_flush_inner(
+    mtp: &MtpLayer,
+    model: &Model,
+    drafts: &mut [&mut Draft],
+    hs: &[MxArray],
+    ids_per_lane: &[&[u32]],
+    flush: bool,
+) -> Result<()> {
+    let b = drafts.len();
+    if b == 0 {
+        return Ok(());
+    }
+    if hs.len() != b || ids_per_lane.len() != b {
+        return Err(bad(format!(
+            "MTP batch commit got {} hiddens and {} id slices for {b} lanes",
+            hs.len(),
+            ids_per_lane.len()
+        )));
+    }
+    if b == 1 {
+        return mtp_commit_cuda_with_flush(mtp, model, drafts[0], &hs[0], ids_per_lane[0], flush);
+    }
+
+    let mut ats = Vec::with_capacity(b);
+    let mut ms = Vec::with_capacity(b);
+    let total_cap: usize = ids_per_lane.iter().map(|ids| ids.len()).sum();
+    let mut all_ids = Vec::with_capacity(total_cap);
+    for (i, ((d, h), &ids)) in drafts.iter().zip(hs).zip(ids_per_lane).enumerate() {
+        let at = d.len();
+        let m = ids.len();
+        if m == 0 || h.shape_at(0)? as usize != m {
+            return Err(bad(format!(
+                "MTP batch commit lane {i} of {m} ids with {:?} hiddens",
+                h.shape()?.as_ref()
+            )));
+        }
+        if at + m > d.cap() {
+            return Err(bad(format!(
+                "MTP batch commit lane {i} to {} past the {} rows a draft holds",
+                at + m,
+                d.cap()
+            )));
+        }
+        ats.push(at);
+        ms.push(m);
+        all_ids.extend_from_slice(ids);
+    }
+
+    let total_m = all_ids.len();
+    let mtp_cache = mtp
+        .cuda_cache()
+        .ok_or_else(|| bad("MtpLayer has no MtpCudaCache"))?;
+    let tp_mtp_commit = prof_start();
+    let _graphs_guard = (total_m > 16).then(CudaGraphsGuard::disable_for_prefill);
+
+    let prefill_mode = nvfp4_prefill_mode();
+    let w = mtp.weights();
+    let nextn = mtp.nextn_weights()?;
+    let iw = mtp.indexer_weights_ref()?;
+    let eps = mtp.eps();
+    let inv_freq = &mtp_cache.inv_freq;
+
+    let tok = MxArray::from_uint32(&all_ids, &[total_m as i64])?;
+    let e_bf16 = model
+        .weights()
+        .token_embd()
+        .rows(&tok)?
+        .astype(DType::BFloat16)?;
+    let h_parts: Vec<MxArray> = hs.iter().map(ensure_bf16).collect::<Result<_>>()?;
+    let h_bf16 = MxArray::concatenate_many(h_parts.iter().collect(), Some(0))?;
+    let eh_cat = hy4::mtp_eh_norm_concat(&e_bf16, &h_bf16, &nextn.enorm, &nextn.hnorm, eps)?
+        .ok_or_else(|| bad("MTP batch commit: hy4::mtp_eh_norm_concat declined"))?;
+    let x = cuda_linear_bf16(&eh_cat, &nextn.eh_proj, None, prefill_mode)?;
+    let x_norm = rms_norm_bf16(&x, &w.attn.norm, eps)?;
+    let kv_a_all = cuda_linear_bf16(&x_norm, &w.attn.kv_a, None, prefill_mode)?;
+    let tok_k_raw_all = cuda_linear_bf16(&x_norm, &iw.attn_k, None, prefill_mode)?;
+    let tok_k_all = rms_norm(&tok_k_raw_all.astype(DType::Float32)?, &iw.k_norm, eps)?;
+    let kv_row = kv_a_all.shape_at(1)?;
+    let ix_d = tok_k_all.shape_at(1)?;
+
+    let _scope = flush.then(DeferScope::enter);
+    let mut rollbacks: Vec<DraftRollback> = Vec::with_capacity(b);
+    for (d, &m) in drafts.iter().zip(&ms) {
+        rollbacks.push(DraftRollback::capture(d, m, true)?);
+    }
+
+    let commit_res: Result<()> = (|| {
+        let mut row_off = 0i64;
+        for (i, (d, (&at, &m))) in drafts.iter_mut().zip(ats.iter().zip(&ms)).enumerate() {
+            let lo = row_off;
+            let hi = row_off + m as i64;
+            row_off = hi;
+
+            let kv_a_i = kv_a_all.slice(&[lo, 0], &[hi, kv_row])?;
+            let tok_k_i = tok_k_all.slice(&[lo, 0], &[hi, ix_d])?;
+            let (kv, index) = d.kv_and_index_mut();
+            let kv_buf = kv.cuda_ensure_buf(at + m)?;
+            let (_, out_kv_buf) = hy4::mla_prep_kv_store(
+                None,
+                &kv_a_i,
+                None,
+                &w.attn.kv_a_norm,
+                inv_freq,
+                kv_buf,
+                at as i64,
+                (at + 1) as i64,
+                0,
+                eps,
+            )?
+            .ok_or_else(|| {
+                bad(format!(
+                    "MTP batch commit lane {i}: hy4::mla_prep_kv_store declined"
+                ))
+            })?;
+
+            mtp.indexer()
+                .cuda_update(iw, &tok_k_i, inv_freq, at, index)?;
+            kv.cuda_commit(out_kv_buf, at + m)?;
+        }
+        if flush || super::stats::profiling() {
+            // Evaluate deferred KV + indexer writes atomically before dropping
+            // pre-commit handles so any GPU failure rolls back every lane cleanly.
+            super::stats::flush("hy_v4_flash MTP batch commit")?;
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = commit_res {
+        crate::array::synchronize();
+        for (d, rb) in drafts.iter_mut().zip(rollbacks) {
+            rb.restore(d);
         }
         return Err(e);
     }

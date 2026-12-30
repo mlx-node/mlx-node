@@ -765,10 +765,14 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     // one must give it back, or each retry leaves another lease protecting
     // those assets from stale/debris cleanup until process exit.
     const leasedDir = pagedConfigOverrides.claimPreparedLease(resolvedPath);
+    const hy4UnpairedTarget =
+      entry.modelType === 'hy_v4_flash' &&
+      autoDraftModelPath === undefined &&
+      findHy4Dfly2Draft(path, modelsDir) === undefined;
     const options: LoadModelOptions = {
       ...(autoDraftModelPath !== undefined ? { autoDraftModelPath } : {}),
       ...(draftModelPath !== undefined ? { draftModelPath } : {}),
-      ...(nativeAutoDraftFamily && !autoDraftSupported ? { autoLoadDraft: false } : {}),
+      ...(nativeAutoDraftFamily && (!autoDraftSupported || hy4UnpairedTarget) ? { autoLoadDraft: false } : {}),
       ...filterFamilyLoadOptions(entry.modelType, opts),
     };
     try {

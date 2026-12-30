@@ -9,7 +9,6 @@
 import { totalmem } from 'node:os';
 
 import {
-  HY4_FLASH_DFLY2_B6,
   INKLING2_DFLASH2,
   MUSE_GLIMMER_15_NVFP4_ASSISTANT,
   QWEN38_DFLASH2,
@@ -448,11 +447,11 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
     ],
   },
   {
-    label: 'Hy4-flash',
+    label: 'Hy4.1-flash',
     description: '512-expert MoE streamed from SSD, reads 190K words',
     // The load admission accepts 39 GiB on Metal (its fixed bytes at smallest
     // settings are 26.52 GiB + 12 GiB reserve) and ~90 GiB on unified CUDA
-    // (SPARK-4Bit / SPARK-4Bit-Fast direct VRAM + SSD-streamed Q8_0 Engram).
+    // (SPARK-4Bit-Fast / SPARK-4Bit direct VRAM + SSD-streamed Q8_0 Engram).
     // The catalog offers it from 96 GiB.
     minMemoryGb: 96,
     platforms: ['darwin', 'win32', 'linux'],
@@ -462,55 +461,55 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
         // macOS Metal: Shard 2 is the F8_E4M3 Engram table, read by row from SSD;
         // the K-quant routed experts stream from SSD too, so the weights may exceed
         // RAM. The loader reads the embedded GGUF tokenizer, never the sidecar files.
-        // `*Q4_K_M*` would also take the two `Q4_K_M_MTP_Q8_0*` split sets, 306 GB of
-        // other builds. The vision tower is `mmproj-Hy4-flash-bf16.gguf`, paired from
-        // the repo root (BF16 before F16).
+        // The vision tower is `mmproj-hy4.1-flash-bf16.gguf`, paired from the repo
+        // root (BF16 before F16).
         id: 'Q4_K_M',
-        hfRepo: 'AngelSlim/Hy4-flash-GGUF',
-        globs: ['Hy4-flash-Q4_K_M-*', 'mmproj-Hy4-flash-bf16.gguf'],
-        assetsRepo: 'tencent/Hy4-flash',
+        hfRepo: 'AngelSlim/Hy4.1-flash-GGUF',
+        globs: ['Hy4.1-flash-Q4_K_M-*', 'mmproj-hy4.1-flash-bf16.gguf'],
+        assetsRepo: 'tencent/Hy4.1-flash',
         sizeGb: 169.4,
         source: 'AngelSlim GGUF',
         included: 'Vision included · streams from SSD',
         platforms: ['darwin'],
       },
       {
-        // Windows/Linux CUDA (RTX Spark / DGX Spark): single-file GGUF with NVFP4
-        // routed experts, Q8_0 dense projections, SSD-streamed Q8_0 Engram table,
-        // and the root `mmproj-Hy4-flash-bf16.gguf` vision tower.
-        id: 'SPARK-4Bit',
-        hfRepo: 'AngelSlim/Hy4-flash-GGUF',
-        globs: ['Hy4-flash-SPARK-4Bit.gguf', 'mmproj-Hy4-flash-bf16.gguf'],
-        assetsRepo: 'tencent/Hy4-flash',
-        sizeGb: 163.6,
-        source: 'AngelSlim GGUF',
-        note: 'NVFP4 experts · Q8_0 dense',
-        included: 'CUDA · Vision included · Engram streams from SSD',
-        folderSuffix: 'spark-4bit',
-        platforms: ['win32', 'linux'],
-        minGpuMemoryGb: 96,
-      },
-      {
-        // Windows/Linux CUDA fast build: NVFP4 dense projections + NVFP4 routed
-        // experts, Q8_0 attention/indexer, SSD-streamed Q8_0 Engram table, and
-        // the root `mmproj-Hy4-flash-bf16.gguf` vision tower.
+        // Windows/Linux CUDA (RTX Spark / DGX Spark) default build: single-file
+        // GGUF with NVFP4 dense projections + NVFP4 routed experts, Q8_0
+        // attention/indexer, SSD-streamed Q8_0 Engram table, and the root
+        // `mmproj-hy4.1-flash-bf16.gguf` vision tower.
         id: 'SPARK-4Bit-Fast',
-        hfRepo: 'AngelSlim/Hy4-flash-GGUF',
-        globs: ['Hy4-flash-SPARK-4Bit-Fast.gguf', 'mmproj-Hy4-flash-bf16.gguf'],
-        assetsRepo: 'tencent/Hy4-flash',
+        hfRepo: 'AngelSlim/Hy4.1-flash-GGUF',
+        globs: ['Hy4.1-flash-SPARK-4Bit-Fast.gguf', 'mmproj-hy4.1-flash-bf16.gguf'],
+        assetsRepo: 'tencent/Hy4.1-flash',
         sizeGb: 160.7,
         source: 'AngelSlim GGUF',
-        note: '2.9 GB smaller · NVFP4 dense + experts',
+        note: 'NVFP4 dense + experts',
         included: 'CUDA · Vision included · Engram streams from SSD',
         folderSuffix: 'spark-4bit-fast',
         platforms: ['win32', 'linux'],
         minGpuMemoryGb: 96,
       },
+      {
+        // Windows/Linux CUDA (RTX Spark / DGX Spark): single-file GGUF with NVFP4
+        // routed experts, Q8_0 dense projections, SSD-streamed Q8_0 Engram table,
+        // and the root `mmproj-hy4.1-flash-bf16.gguf` vision tower.
+        id: 'SPARK-4Bit',
+        hfRepo: 'AngelSlim/Hy4.1-flash-GGUF',
+        globs: ['Hy4.1-flash-SPARK-4Bit.gguf', 'mmproj-hy4.1-flash-bf16.gguf'],
+        assetsRepo: 'tencent/Hy4.1-flash',
+        sizeGb: 163.6,
+        source: 'AngelSlim GGUF',
+        note: '2.9 GB larger · NVFP4 experts · Q8_0 dense',
+        included: 'CUDA · Vision included · Engram streams from SSD',
+        folderSuffix: 'spark-4bit',
+        platforms: ['win32', 'linux'],
+        minGpuMemoryGb: 96,
+      },
     ],
-    // Shared AngelSlim DFly2-B6 draft pairs with Hy4-flash on macOS Metal and
-    // Windows/Linux CUDA (SPARK) builds and takes precedence over the inline MTP
-    // head; downloaded alongside any Hy4-flash build install.
-    draft: { ...HY4_FLASH_DFLY2_B6, autoInstall: true },
+    // Hy4.1-flash ships its own trained inline MTP head (`blk.42`) built into
+    // the GGUF weights, so no external DFly2 companion is paired or downloaded
+    // (AngelSlim has not released a Hy4.1-flash-DFly2 model, and the Hy4.0
+    // `Hy4-flash-DFly2-B6` companion is not paired with Hy4.1-flash).
   },
   {
     label: 'Gemma-4-12B',

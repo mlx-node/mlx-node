@@ -7311,7 +7311,7 @@ impl PagedKVCacheAdapter {
             ));
         }
         let refs: Vec<&MxArray> = arrays.iter().collect();
-        MxArray::flush_graph_barrier_with_context(&refs, "paged_kv_async_pool_writes")
+        MxArray::flush_single_stream_gpu_barrier_with_context(&refs, "paged_kv_async_pool_writes")
             .map_err(|e| e.reason)?;
         for state in self.native_pool_arrays.iter_mut().flatten() {
             state.dirty = false;

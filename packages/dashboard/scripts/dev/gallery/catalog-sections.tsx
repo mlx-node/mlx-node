@@ -107,11 +107,11 @@ const INKLING_ORIGINAL = build({
 });
 const HY4 = build({
   id: 'Q4_K_M',
-  hfRepo: 'AngelSlim/Hy4-flash-GGUF',
-  sizeGb: 168.3,
+  hfRepo: 'AngelSlim/Hy4.1-flash-GGUF',
+  sizeGb: 169.4,
   source: 'AngelSlim GGUF',
   included: 'Streams from SSD',
-  slug: 'hy4-flash-gguf',
+  slug: 'hy4.1-flash-gguf',
 });
 const FLASH_NEXT = build({
   id: 'UD-Q4_K_XL',
@@ -144,7 +144,7 @@ function inkling(builds: [CatalogBuildItem, CatalogBuildItem, CatalogBuildItem])
 }
 function hy4(only: CatalogBuildItem): CatalogItem {
   return {
-    label: 'Hy4-flash',
+    label: 'Hy4.1-flash',
     description: '512-expert MoE streamed from SSD, 256K context',
     minMemoryGb: 96,
     builds: [only],
@@ -566,13 +566,13 @@ const CASES: readonly Case[] = [
     entry: hy4({
       ...HY4,
       ...INSTALLED,
-      located: { ...LOCATED_LINKED, from: '/Volumes/Models/AngelSlim/Hy4-flash-GGUF' },
+      located: { ...LOCATED_LINKED, from: '/Volumes/Models/AngelSlim/Hy4.1-flash-GGUF' },
       listed: true,
     }),
     chosen: HY4.slug,
     downloads: [
       download(
-        { ...HY4, ...INSTALLED, located: { ...LOCATED_LINKED, from: '/Volumes/Models/AngelSlim/Hy4-flash-GGUF' } },
+        { ...HY4, ...INSTALLED, located: { ...LOCATED_LINKED, from: '/Volumes/Models/AngelSlim/Hy4.1-flash-GGUF' } },
         { updateAvailable: true },
       ),
     ],

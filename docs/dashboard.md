@@ -531,7 +531,7 @@ of its heartbeat: On, Off, or Unknown for an engine started before the field), t
 write (`coldCapture`: up to N prefix blocks, or "the whole prompt" from 63,125 blocks, and the walk's time cap; a
 walk the time cap ends early is picked up by the next turn; nothing for an older engine), and how many turns of the
 last 30 days ran with the tier on (`scope.enabledTurns`) and off (`scope.disabledTurns`). The turn counts cover every
-cache folder, not only the one the page shows. A Qwen3.5 dense or MoE, Flash Next or Hy4-flash turn counts by its own disk
+cache folder, not only the one the page shows. A Qwen3.5 dense or MoE, Flash Next or Hy4.1-flash turn counts by its own disk
 cache, the SSD state tier its trace row carries as `stateTier`: on when `persistent`, off when `temp` or `off`. When more than one
 engine runs, the line names the one it reads.
 Every trace number on the page (this line, the hit / miss trend, the excluded buckets and the health counters) covers
@@ -540,7 +540,7 @@ the last 30 local days, today included: `CACHE_TREND_WINDOW_DAYS` in `src/api/ha
 Neither the switch nor the turn counts prove a write: a turn with the tier on may write nothing. The written side is
 the rest of the page (bytes and blocks on disk, restores).
 
-Below that line, "Model caches" lists the stored-state caches of Qwen3.5, Flash Next and Hy4-flash: one folder per model
+Below that line, "Model caches" lists the stored-state caches of Qwen3.5, Flash Next and Hy4.1-flash: one folder per model
 identity under `~/.cache/mlx-node/prefix-cache/`, named by 32 hex digits, plus the folder of each running engine
 started with `--cache-dir` (its heartbeat names it), one panel per folder. A row is a folder the engine itself counts
 (a real directory of this user, not a link) that holds a regular `lock` file: every engine open makes one, so a folder
@@ -553,7 +553,7 @@ it has. An unchanged folder is not read again. A root it cannot read says "could
 answer, not "No model cache yet". A cache whose namespace a running engine
 reports (`models[].stateNamespace` of its heartbeat) shows that model's name; any other shows its hash only. The tiles
 add the rows; "Size on disk" names the smallest limit a running engine reports for that folder, and none when no
-engine reports one (an engine with two or more Qwen3.5 models, or Flash Next or Hy4-flash alone). "Free on volume" is `statfs` of
+engine reports one (an engine with two or more Qwen3.5 models, or Flash Next or Hy4.1-flash alone). "Free on volume" is `statfs` of
 the folder.
 
 Delete removes one idle cache after a confirm at its row. It holds the folder open, takes the cache's existing lock
@@ -611,11 +611,11 @@ models and one Delete. The chat builds:
 | Inkling-2-Mini     | UD-Q4_K_XL | `inkling-2-mini-gguf`           | 18.7 GB  |
 | Inkling-2-Mini     | Original   | `inkling-2-mini`                | 20.2 GB  |
 | Qwen3.8-Flash-Next | UD-Q4_K_XL | `qwen3.8-flash-next-gguf`       | 112.2 GB |
-| Hy4-flash          | Q4_K_M     | `hy4-flash-gguf`                | 169.4 GB |
+| Hy4.1-flash        | Q4_K_M     | `hy4.1-flash-gguf`              | 169.4 GB |
 
 Repos, globs and assets repos are in [cli.md](cli.md#model-selection-and-first-run-wizard). A GGUF build takes one
 variant out of its repo plus the base-model tokenizer sidecars of its `assetsRepo`, and the Qwen3.8-27B and
-Inkling-2-Mini GGUF builds and Qwen3.8-Flash-Next take `mmproj-BF16.gguf` and the Hy4-flash builds `mmproj-Hy4-flash-bf16.gguf`, the vision
+Inkling-2-Mini GGUF builds and Qwen3.8-Flash-Next take `mmproj-BF16.gguf` and the Hy4.1-flash builds `mmproj-hy4.1-flash-bf16.gguf`, the vision
 projector their loader pairs (a catalog test checks
 each projector against the loader's pick on the real repo listing); the download runner glob-filters
 the manifest and stages the sidecars before publishing. Inkling-2-Mini Original is the safetensors release of
@@ -790,7 +790,7 @@ scores are Meta's own for the full-size models, and the row of the selected mode
 the default choice.
 
 An entry with `minMemoryGb` is offered on Models and on Onboarding only once the host reading is in and the Mac's
-physical RAM reaches it (`offeredOnHost`); Qwen3.8-Flash-Next and Hy4-flash need 96 GiB, which a 96 GB Mac reports.
+physical RAM reaches it (`offeredOnHost`); Qwen3.8-Flash-Next and Hy4.1-flash need 96 GiB, which a 96 GB Mac reports.
 The reading is `GET /api/host` (`{ totalMemBytes, diskFreeBytes, engineControl }`, `useHost`), a transport-thread
 route, so it never waits behind the worker's walk of the model folders that `/api/models` does; the Models page asks
 for `/catalog` before `/models` for the same reason. Until `/api/host` settles, the Recommended and System One sections keep their
@@ -799,7 +799,7 @@ fails, the entries with a floor stay hidden. Onboarding and the System One drawe
 One drawer shows one placeholder per System One entry once `/api/catalog` has answered, and two before.
 The setup wizard filters the same way (`visibleCatalog`). Below the floor the page hides the card, its palette
 commands and its share of the "N of M installed" count. An installed copy on a smaller Mac stays in the local list,
-and loads where its load admission accepts the RAM (Hy4-flash from 39 GiB).
+and loads where its load admission accepts the RAM (Hy4.1-flash from 39 GiB).
 
 The local-model table's **Quant** column reads the weights. For a folder whose
 weights are GGUF (at the root, else in a variant folder one level down, by the
@@ -3047,7 +3047,7 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   (the conversation's level on the conversation's base, else the model's default); on a narrow row that level goes
   before the name shortens. A row with a next column (a `›` at its end) never picks: a click, `Enter`, `Space` or `→`
   opens that column and moves focus there. Only leaf rows pick: a level, a base with one quantization and no levels, a
-  quantization with no levels (Qwen3.8-27B → UD-Q4_K_XL → High is three clicks, Hy4-flash → Max two). A base opens
+  quantization with no levels (Qwen3.8-27B → UD-Q4_K_XL → High is three clicks, Hy4.1-flash → Max two). A base opens
   never on hover; in the middle list the active row (pointer or keys) shows its levels on the right without moving
   focus. A pick of a level sets the model, the quantization and the level together and closes the menu. Keys: `↑` `↓` `Home` `End` and letters move, `←` goes
   back a column, `Esc` closes; each list is one tab stop with `aria-activedescendant`. The panel keeps 16 px from the
@@ -4364,19 +4364,19 @@ page ── clip ──▶ POST /api/dictation/transcribe ── /v1/audio/trans
 
 All state lives on disk; SQLite is only an index.
 
-| Source                                         | Location                                                                                            | Written by                      | Kept                                       |
-| ---------------------------------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------- | ------------------------------------------ |
-| Trace records (v2)                             | `~/.mlx-node/metrics/traces/<date>-<pid>.jsonl`                                                     | inference process, one per turn | not pruned (about 120 MB, 80k rows a year) |
-| Runtime series                                 | `~/.mlx-node/metrics/runtime/<date>-<pid>.jsonl`                                                    | inference process sampler       | 14 days                                    |
-| Heartbeat                                      | `~/.mlx-node/metrics/runtime/live-<pid>.json`                                                       | inference process sampler       | while the process runs                     |
-| Supervisor state                               | `~/.mlx-node/desktop/supervisor.json`                                                               | desktop MAIN process            | latest only                                |
-| What's new, last seen version                  | `~/.mlx-node/desktop/whats-new.json`                                                                | Control Panel                   | latest only                                |
-| Disposable SQLite index                        | `~/.mlx-node/dashboard.db`                                                                          | Control Panel database worker   | rebuilt when needed                        |
-| Local models                                   | `--models-dir` → `MLX_MODELS_DIR` → `modelsDir` in `~/.mlx-node/config.json` → `~/.mlx-node/models` | downloads, `mlx convert`        | —                                          |
-| Cold tier (paged prefix blocks)                | `~/.cache/mlx-node/paged/v1/` (`MLX_COLD_CACHE_DIR` override)                                       | inference process               | quota, LRU                                 |
-| Stored states (Qwen3.5, Flash Next, Hy4-flash) | `~/.cache/mlx-node/prefix-cache/<namespace>/` (`--cache-dir` override)                              | inference process               | 14 days unused, root limit                 |
-| NVRTC CUDA headers (Windows app)               | `~/.cache/mlx-node/nvrtc-headers/<version>-<files>-<bytes>/` (`MLX_NVRTC_HEADERS_DIR`)              | INFERENCE and the `mlx` command | kept across upgrades and uninstall         |
-| `mlx agent` sessions                           | `<agentHome>/sessions/<encoded cwd>/<id>/` (`agentHome` = `MLX_AGENT_HOME` or `~/.mlx-agent`)       | `mlx agent`                     | —                                          |
+| Source                                           | Location                                                                                            | Written by                      | Kept                                       |
+| ------------------------------------------------ | --------------------------------------------------------------------------------------------------- | ------------------------------- | ------------------------------------------ |
+| Trace records (v2)                               | `~/.mlx-node/metrics/traces/<date>-<pid>.jsonl`                                                     | inference process, one per turn | not pruned (about 120 MB, 80k rows a year) |
+| Runtime series                                   | `~/.mlx-node/metrics/runtime/<date>-<pid>.jsonl`                                                    | inference process sampler       | 14 days                                    |
+| Heartbeat                                        | `~/.mlx-node/metrics/runtime/live-<pid>.json`                                                       | inference process sampler       | while the process runs                     |
+| Supervisor state                                 | `~/.mlx-node/desktop/supervisor.json`                                                               | desktop MAIN process            | latest only                                |
+| What's new, last seen version                    | `~/.mlx-node/desktop/whats-new.json`                                                                | Control Panel                   | latest only                                |
+| Disposable SQLite index                          | `~/.mlx-node/dashboard.db`                                                                          | Control Panel database worker   | rebuilt when needed                        |
+| Local models                                     | `--models-dir` → `MLX_MODELS_DIR` → `modelsDir` in `~/.mlx-node/config.json` → `~/.mlx-node/models` | downloads, `mlx convert`        | —                                          |
+| Cold tier (paged prefix blocks)                  | `~/.cache/mlx-node/paged/v1/` (`MLX_COLD_CACHE_DIR` override)                                       | inference process               | quota, LRU                                 |
+| Stored states (Qwen3.5, Flash Next, Hy4.1-flash) | `~/.cache/mlx-node/prefix-cache/<namespace>/` (`--cache-dir` override)                              | inference process               | 14 days unused, root limit                 |
+| NVRTC CUDA headers (Windows app)                 | `~/.cache/mlx-node/nvrtc-headers/<version>-<files>-<bytes>/` (`MLX_NVRTC_HEADERS_DIR`)              | INFERENCE and the `mlx` command | kept across upgrades and uninstall         |
+| `mlx agent` sessions                             | `<agentHome>/sessions/<encoded cwd>/<id>/` (`agentHome` = `MLX_AGENT_HOME` or `~/.mlx-agent`)       | `mlx agent`                     | —                                          |
 
 Chat and Work add, under `~/.mlx-node/chat` (0700):
 
@@ -4998,10 +4998,10 @@ the Cache page lists it under Model caches (above).
   `null` when the cache is off). The dashboard live snapshot reads both per
   process; both are `null` from an engine that predates them. Whether a turn of a
   restore-allowlisted family used the cold tier is the trace row's `coldEnabled`;
-  the Cache page shows both. A Qwen3.5, Flash Next or Hy4-flash turn's state tier is not in
+  the Cache page shows both. A Qwen3.5, Flash Next or Hy4.1-flash turn's state tier is not in
   `coldEnabled`: its row carries `stateTier` (Qwen3.5: `persistent`, `temp` or
   `off`, the most lasting mode over the engine's loaded models, with its numbers
-  in `/health` `memory_governor.dflash2_states`; Flash Next and Hy4-flash: the model's own
+  in `/health` `memory_governor.dflash2_states`; Flash Next and Hy4.1-flash: the model's own
   `stateTierMode()`, `persistent`, `temp` or `off`, with its numbers in
   `residencyInfo()`'s `prefixDisk*` counters; `prefixDiskAdopted` is what a
   restarted load took back from the SSD before any turn).

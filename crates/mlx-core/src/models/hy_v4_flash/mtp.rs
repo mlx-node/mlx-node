@@ -453,6 +453,39 @@ fn round_up(n: usize) -> usize {
     n.div_ceil(BLOCK_ROWS) * BLOCK_ROWS
 }
 
+/// Minimum rows for a CUDA-pinned MTP K/V slab.
+const CUDA_SLAB_MIN_ROWS: usize = 4096;
+/// Upper bound up to which CUDA-pinned MTP K/V slabs double by powers of two.
+const CUDA_SLAB_DOUBLE_CAP: usize = 32_768;
+/// Linear row increment once a CUDA-pinned MTP K/V slab exceeds
+/// [`CUDA_SLAB_DOUBLE_CAP`], avoiding +72 MiB per-owner jumps at 65,537 rows.
+const CUDA_SLAB_STEP_ROWS: usize = 16_384;
+
+/// Next CUDA-pinned MTP K/V slab row count holding at least `want_rows`
+/// (clamped to `cap`): power-of-two doubling from `4,096` up to `32,768`, then
+/// smooth `16,384`-row increments above `32,768`.
+pub(crate) fn cuda_kv_slab_rows(held: usize, want_rows: usize, cap: usize) -> usize {
+    let min_need = round_up(want_rows.max(1)).max(CUDA_SLAB_MIN_ROWS);
+    let target = if held == 0 {
+        min_need
+    } else {
+        let grown = if held < CUDA_SLAB_DOUBLE_CAP {
+            held.saturating_mul(2).max(CUDA_SLAB_MIN_ROWS)
+        } else {
+            held.saturating_add(CUDA_SLAB_STEP_ROWS)
+        };
+        min_need.max(grown)
+    };
+    let rows = if target <= CUDA_SLAB_DOUBLE_CAP {
+        target.checked_next_power_of_two().unwrap_or(cap)
+    } else {
+        target
+            .div_ceil(CUDA_SLAB_STEP_ROWS)
+            .saturating_mul(CUDA_SLAB_STEP_ROWS)
+    };
+    rows.min(cap)
+}
+
 fn rows_of(x: &MxArray, width: i64) -> Result<usize> {
     match x.shape()?.as_ref() {
         &[n, w] if w == width && n > 0 => Ok(n as usize),
@@ -585,8 +618,8 @@ impl KvRows {
 
     /// Ensures a growable GPU-resident `device == 0` f16 slab holding at least
     /// `need_len` rows (`initial = min(cap, max(4096, round_up(need)))`, doubling
-    /// up to `cap`), keeping the buffer pointer stable across speculative rollbacks
-    /// for CUDA Graph capture.
+    /// up to `32,768` and then stepping by `16,384` up to `cap`), keeping the
+    /// buffer pointer stable across speculative rollbacks for CUDA Graph capture.
     pub(crate) fn cuda_ensure_buf(&mut self, need_len: usize) -> Result<&MxArray> {
         if need_len > self.cap {
             return Err(bad(format!(
@@ -599,18 +632,7 @@ impl KvRows {
         }
         let want_rows = need_len.max(1);
         if self.buf.is_none() || want_rows > self.held {
-            let new_rows = if self.held == 0 {
-                round_up(want_rows)
-                    .checked_next_power_of_two()
-                    .unwrap_or(self.cap)
-                    .max(4096)
-                    .min(self.cap)
-            } else {
-                round_up(want_rows)
-                    .max(self.held.saturating_mul(2))
-                    .max(4096)
-                    .min(self.cap)
-            };
+            let new_rows = cuda_kv_slab_rows(self.held, want_rows, self.cap);
             let r = i64::try_from(new_rows).map_err(|_| bad("K/V rows exceed i64"))?;
             let mut new_buf = match MxArray::alloc_gpu_uninit(&[r, self.width], ROW_DTYPE)? {
                 Some(b) => b,
@@ -2219,5 +2241,39 @@ impl Runner<Lagged> for LagRunner<'_> {
 
     fn end_prefill(&self) {
         self.model.clear_prefill_engram();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cuda_kv_slab_rows_doubles_to_32k_then_steps_by_16k() {
+        let cap = 262_144;
+        // Initial allocation from 0.
+        assert_eq!(cuda_kv_slab_rows(0, 1, cap), 4096);
+        assert_eq!(cuda_kv_slab_rows(0, 4096, cap), 4096);
+        assert_eq!(cuda_kv_slab_rows(0, 4097, cap), 8192);
+        assert_eq!(cuda_kv_slab_rows(0, 16_385, cap), 32_768);
+        assert_eq!(cuda_kv_slab_rows(0, 32_768, cap), 32_768);
+        assert_eq!(cuda_kv_slab_rows(0, 32_769, cap), 49_152);
+        assert_eq!(cuda_kv_slab_rows(0, 65_537, cap), 81_920);
+        assert_eq!(cuda_kv_slab_rows(0, 95_000, cap), 98_304);
+
+        // Incremental growth ladder.
+        let mut held = 0;
+        let expected = [
+            4096, 8192, 16_384, 32_768, 49_152, 65_536, 81_920, 98_304, 114_688, 131_072,
+        ];
+        for &want_held in &expected {
+            held = cuda_kv_slab_rows(held, held + 1, cap);
+            assert_eq!(held, want_held);
+        }
+
+        // Clamps to cap cleanly.
+        assert_eq!(cuda_kv_slab_rows(0, 1, 1024), 1024);
+        assert_eq!(cuda_kv_slab_rows(65_536, 65_537, 70_000), 70_000);
+        assert_eq!(cuda_kv_slab_rows(245_760, 260_000, cap), cap);
     }
 }

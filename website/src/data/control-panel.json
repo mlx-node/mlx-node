@@ -18283,7 +18283,7 @@
         ]
       },
       {
-        "label": "Hy4-flash",
+        "label": "Hy4.1-flash",
         "description": "512-expert MoE streamed from SSD, reads 190K words",
         "category": "chat",
         "minMemoryGb": 96,
@@ -18291,12 +18291,12 @@
         "builds": [
           {
             "id": "Q4_K_M",
-            "hfRepo": "AngelSlim/Hy4-flash-GGUF",
+            "hfRepo": "AngelSlim/Hy4.1-flash-GGUF",
             "sizeGb": 169.4,
             "source": "AngelSlim GGUF",
             "included": "Vision included · streams from SSD",
-            "assetsRepo": "tencent/Hy4-flash",
-            "slug": "hy4-flash-gguf",
+            "assetsRepo": "tencent/Hy4.1-flash",
+            "slug": "hy4.1-flash-gguf",
             "installed": false,
             "present": false,
             "heldBy": null,
@@ -18308,19 +18308,7 @@
             "located": null,
             "listed": false
           }
-        ],
-        "draft": {
-          "label": "Hy4-flash DFly2-B6",
-          "hfRepo": "AngelSlim/Hy4-flash-DFly2-B6",
-          "sizeGb": 6.24,
-          "autoInstall": true,
-          "slug": "hy4-flash-dfly2-b6",
-          "present": false,
-          "installed": false,
-          "blockedByForeignDir": false,
-          "blocker": null,
-          "localRevision": null
-        }
+        ]
       },
       {
         "label": "Gemma-4-12B",

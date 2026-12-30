@@ -45,7 +45,7 @@ describe('classifyModel', () => {
       'Muse-Glimmer-1.5-30B': 'meta',
       'Qwen4-35B-A3B': 'qwen',
       'Qwen3.8-Flash-Next': 'qwen',
-      'Hy4-flash': 'hy',
+      'Hy4.1-flash': 'hy',
       'Gemma-4-12B': 'gemma',
       'Nemotron-3.5-Lightning-30B-A3B': 'generic',
       'Clairic Flash (9B)': 'cloudflare',
@@ -81,11 +81,16 @@ describe('classifyModel', () => {
 
   it.each([
     'Hy4-flash',
+    'Hy4.1-flash',
     'hy4-flash-gguf',
+    'hy4.1-flash-gguf',
     'AngelSlim/Hy4-flash-GGUF',
+    'AngelSlim/Hy4.1-flash-GGUF',
     'tencent/Hy4-flash',
+    'tencent/Hy4.1-flash',
     'hy_v4_flash',
     'Hy4-flash-Q4_K_M',
+    'Hy4.1-flash-Q4_K_M',
     'tencent/Hy3',
     'tencent/Hunyuan-A13B-Instruct',
     'Hy-MT1.5-1.8B',
@@ -145,8 +150,8 @@ describe('the Tencent Hy mark', () => {
     expect(svg!.querySelector('[id], mask, use')).toBeNull();
   }
 
-  it('shows on the Hy4-flash catalog card tile, not the monogram', () => {
-    const container = mount(createElement(ModelLogo, { model: 'Hy4-flash', className: 'size-[18px] shrink-0' }));
+  it('shows on the Hy4.1-flash catalog card tile, not the monogram', () => {
+    const container = mount(createElement(ModelLogo, { model: 'Hy4.1-flash', className: 'size-[18px] shrink-0' }));
     expectHyMark(container.querySelector('svg'));
     expect(container.querySelector('svg')!.getAttribute('class')).toBe('size-[18px] shrink-0');
     expect(container.textContent).toBe('');
@@ -295,6 +300,10 @@ describe('the Mistral mark', () => {
     });
     expect(parseModelDisplay('Hy4-flash')).toEqual({
       name: 'Hy4-flash',
+      preview: false,
+    });
+    expect(parseModelDisplay('Hy4.1-flash')).toEqual({
+      name: 'Hy4.1-flash',
       preview: false,
     });
   });

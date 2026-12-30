@@ -26,7 +26,7 @@ use super::owner::draft_state_at;
 use super::paged::{PAGE_DTYPE, PageGeometry};
 use super::persist_codec::{
     DraftShape, StateShape, block_layout, decode_segment, decode_state, encode_segment,
-    encode_state_into, split_block, try_decode_segment, try_decode_state_at,
+    encode_segments_batch, encode_state_into, split_block, try_decode_segment, try_decode_state_at,
 };
 use super::persist_writer::{Closer, Telemetry};
 use super::prefill::{BLOCK_ROWS, StateRow, turn_row};
@@ -397,6 +397,22 @@ impl PrefixCodec for Hy4Codec {
         encode_segment(segment)
     }
 
+    fn encode_segments_batch(
+        &self,
+        _stride: usize,
+        segments: &[Arc<Segment>],
+    ) -> Result<Option<Vec<Vec<u8>>>> {
+        let refs: Vec<&Segment> = segments.iter().map(Arc::as_ref).collect();
+        encode_segments_batch(&refs)
+    }
+
+    fn segment_bytes_hint(&self) -> Option<u64> {
+        self.shape
+            .draft
+            .as_ref()
+            .map(DraftShape::segment_encoded_bytes)
+    }
+
     fn decode_segment(&self, bytes: &[u8]) -> Option<Arc<Segment>> {
         Some(Arc::new(decode_segment(bytes, self.shape.draft.as_ref()?)?))
     }
@@ -650,6 +666,19 @@ impl Disk {
 
     pub(crate) fn step(&mut self, store: &mut Store, source: &mut dyn Blocks) -> bool {
         self.0.step(store, source)
+    }
+
+    pub(crate) fn step_closed_bounded(
+        &mut self,
+        store: &mut Store,
+        source: &mut dyn Blocks,
+        max_blocks: usize,
+    ) -> bool {
+        self.0.step_closed_bounded(store, source, max_blocks)
+    }
+
+    pub(crate) fn closed_step_due(&self) -> bool {
+        self.0.closed_step_due()
     }
 
     pub fn step_now(&mut self, store: &mut Store, source: &mut dyn Blocks) {

@@ -76,7 +76,7 @@ For a GGUF that takes images, the download also fetches the matching vision file
 | Inkling-2-Mini              | 18.7 GB, 17.7 GB or 20.2 GB by build, plus a 1.0 GB draft model                            | Every supported machine                                                             |
 | Qwen3.8-27B                 | 18.6 GB (UD-Q4_K_XL) or 17.5 GB (UD-Q4_K_M), plus a 3.85 GB draft model                    | Every supported machine                                                             |
 | Qwen3.8-Flash-Next          | 112.2 GB                                                                                   | 96 GiB of RAM or more                                                               |
-| Hy4-flash                   | 169.4 GB on macOS, plus a 6.24 GB draft model                                              | 96 GiB of RAM or more                                                               |
+| Hy4.1-flash                 | 169.4 GB on macOS                                                                          | 96 GiB of RAM or more                                                               |
 
 Where Qwen4-35B-A3B is not offered, Inkling-2-Mini is the default. On Windows and Linux, Qwen4-35B-A3B also has a 46.9 GB NVFP4 build, and on a DGX Spark the picker puts that build first.
 
@@ -104,13 +104,13 @@ Each of these is a library too: [@mlx-node/tts](/docs/tts), [@mlx-node/rerank](/
 
 ## Where files live
 
-| What                                                                                           | Where                                                                 |
-| ---------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| Models                                                                                         | `~/.mlx-node/models` (`MLX_MODELS_DIR` changes it)                    |
-| The agent                                                                                      | `~/.mlx-node/bin`                                                     |
-| The disk state cache of Qwen3.5-family models, Qwen3.8-Flash-Next, Qwen4-35B-A3B and Hy4-flash | `~/.cache/mlx-node/prefix-cache` (`mlx serve --cache-dir` changes it) |
-| The disk KV cache of Qwen3, Gemma 4, Muse-Glimmer and LFM2                                     | `~/.cache/mlx-node/paged`                                             |
-| Server logs with `--verbose`                                                                   | `~/.mlx-node/logs/<time>`                                             |
+| What                                                                                             | Where                                                                 |
+| ------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
+| Models                                                                                           | `~/.mlx-node/models` (`MLX_MODELS_DIR` changes it)                    |
+| The agent                                                                                        | `~/.mlx-node/bin`                                                     |
+| The disk state cache of Qwen3.5-family models, Qwen3.8-Flash-Next, Qwen4-35B-A3B and Hy4.1-flash | `~/.cache/mlx-node/prefix-cache` (`mlx serve --cache-dir` changes it) |
+| The disk KV cache of Qwen3, Gemma 4, Muse-Glimmer and LFM2                                       | `~/.cache/mlx-node/paged`                                             |
+| Server logs with `--verbose`                                                                     | `~/.mlx-node/logs/<time>`                                             |
 
 ## Go deeper
 

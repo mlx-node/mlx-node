@@ -336,26 +336,28 @@ pub fn flush(what: &str) -> napi::Result<()> {
     eval(&[], what)
 }
 
-/// Submits what [`defer`] holds via [`MxArray::flush_graph_barrier_with_context`]
-/// without blocking the host on Metal.
+/// Submits what [`defer`] holds via
+/// [`MxArray::flush_single_stream_gpu_barrier_with_context`] without blocking
+/// the host on Metal or single-stream CUDA.
 pub fn async_flush(what: &str) -> napi::Result<()> {
     let held = DEFERRED.with(|d| std::mem::take(&mut *d.borrow_mut()));
     if held.is_empty() {
         return Ok(());
     }
     let refs: Vec<&MxArray> = held.iter().collect();
-    MxArray::flush_graph_barrier_with_context(&refs, what)
+    MxArray::flush_single_stream_gpu_barrier_with_context(&refs, what)
 }
 
 /// Submits `outs` and every array [`defer`] holds via
-/// [`MxArray::flush_graph_barrier_with_context`] without blocking the host on Metal.
+/// [`MxArray::flush_single_stream_gpu_barrier_with_context`] without blocking
+/// the host on Metal or single-stream CUDA.
 pub fn async_eval(outs: &[&MxArray], what: &str) -> napi::Result<()> {
     let held = DEFERRED.with(|d| std::mem::take(&mut *d.borrow_mut()));
     if held.is_empty() {
-        return MxArray::flush_graph_barrier_with_context(outs, what);
+        return MxArray::flush_single_stream_gpu_barrier_with_context(outs, what);
     }
     let all: Vec<&MxArray> = outs.iter().copied().chain(held.iter()).collect();
-    MxArray::flush_graph_barrier_with_context(&all, what)
+    MxArray::flush_single_stream_gpu_barrier_with_context(&all, what)
 }
 
 /// Arrays [`defer`] holds on this thread.

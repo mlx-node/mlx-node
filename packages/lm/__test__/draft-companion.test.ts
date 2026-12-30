@@ -622,16 +622,44 @@ describe('Hy4-flash DFly2-B6 companion discovery and precedence', () => {
 
     expect(draftCompanionForModel(targetDir, 'hy_v4_flash')).toBe(HY4_FLASH_DFLY2_B6);
     expect(draftCompanionForModel(targetGguf, 'hy_v4_flash')).toBe(HY4_FLASH_DFLY2_B6);
+    expect(draftCompanionForModel(join(modelsStore, 'Hy4.0-flash-Q4_K_M.gguf'), 'hy_v4_flash')).toBe(
+      HY4_FLASH_DFLY2_B6,
+    );
+    expect(draftCompanionForModel(join(modelsStore, 'hy4_0-flash-gguf'), 'hy_v4_flash')).toBe(HY4_FLASH_DFLY2_B6);
+    expect(
+      draftCompanionForModel(join(modelsStore, 'hy4_0-flash-gguf', 'Hy4.0-flash-Q4_K_M.gguf'), 'hy_v4_flash'),
+    ).toBe(HY4_FLASH_DFLY2_B6);
+    expect(draftCompanionForModel(join(modelsStore, 'hy_v4.0-flash'), 'hy_v4_flash')).toBe(HY4_FLASH_DFLY2_B6);
     expect(draftCompanionForModel(join(modelsStore, 'hy_v4_flash'), 'hy_v4_flash')).toBe(HY4_FLASH_DFLY2_B6);
     expect(draftCompanionForModel(join(modelsStore, 'hyv4-flash-q4_k_m'), 'hy_v4_flash')).toBe(HY4_FLASH_DFLY2_B6);
     expect(draftCompanionForModel(join(modelsStore, 'hy4flash-gguf'), 'hy_v4_flash')).toBe(HY4_FLASH_DFLY2_B6);
+
+    // Hy4.1+ uses its own inline MTP head and must NOT auto-pair with the Hy4.0 DFly2-B6 companion.
+    expect(draftCompanionForModel(join(modelsStore, 'hy4.1-flash-gguf'), 'hy_v4_flash')).toBeUndefined();
+    expect(draftCompanionForModel(join(modelsStore, 'hy4_1-flash-gguf'), 'hy_v4_flash')).toBeUndefined();
+    expect(draftCompanionForModel(join(modelsStore, 'hy4.01-flash-gguf'), 'hy_v4_flash')).toBeUndefined();
+    expect(
+      draftCompanionForModel(
+        join(modelsStore, 'hy4.1-flash-gguf-spark-4bit-fast', 'Hy4.1-flash-SPARK-4Bit-Fast.gguf'),
+        'hy_v4_flash',
+      ),
+    ).toBeUndefined();
+    expect(
+      draftCompanionForModel(join(modelsStore, 'Hy4.1-flash-Q4_K_M-00001-of-00002.gguf'), 'hy_v4_flash'),
+    ).toBeUndefined();
+    // Checkpoint filename takes precedence over a legacy parent directory name.
+    expect(draftCompanionForModel(join(targetDir, 'Hy4.1-flash-SPARK-4Bit-Fast.gguf'), 'hy_v4_flash')).toBeUndefined();
+    expect(draftCompanionForModel(join(targetDir, 'model.gguf'), 'hy_v4_flash')).toBe(HY4_FLASH_DFLY2_B6);
 
     // Must never pair non-Hy4-flash names or wrong families.
     expect(draftCompanionForModel(targetDir, 'qwen3_5')).toBeUndefined();
     expect(draftCompanionForModel(targetDir, 'inkling2')).toBeUndefined();
     expect(draftCompanionForModel(join(modelsStore, 'hy4-large'), 'hy_v4_flash')).toBeUndefined();
+    expect(draftCompanionForModel(join(modelsStore, 'hy4.1-large'), 'hy_v4_flash')).toBeUndefined();
     expect(draftCompanionForModel(join(modelsStore, 'hy3-flash'), 'hy_v4_flash')).toBeUndefined();
     expect(draftCompanionForModel(join(modelsStore, 'hy4-flash2'), 'hy_v4_flash')).toBeUndefined();
+    expect(draftCompanionForModel(join(modelsStore, 'hy4.1-flash2'), 'hy_v4_flash')).toBeUndefined();
+    expect(draftCompanionForModel(join(modelsStore, 'hy4.-flash'), 'hy_v4_flash')).toBeUndefined();
     expect(draftCompanionForModel(join(modelsStore, 'other-model'), 'hy_v4_flash')).toBeUndefined();
   });
 
@@ -775,6 +803,63 @@ describe('Hy4-flash DFly2-B6 companion discovery and precedence', () => {
     expect(findExternalHy4Dfly2Draft(variantGguf, modelsStore)).toBe(siblingDfly2);
     // `findHy4Dfly2Draft` preserves colocated `<modelDir>/draft/` > `modelsDir` > sibling precedence.
     expect(findHy4Dfly2Draft(variantGguf, modelsStore)).toBe(colocatedDraft);
+  });
+
+  it('does not auto-pair sibling hy4-flash-dfly2-b6 with Hy4.1-flash, while explicit colocated draft/ still works', () => {
+    const hy41Dir = join(modelsStore, 'hy4.1-flash-gguf');
+    const hy41SparkDir = join(modelsStore, 'hy4.1-flash-gguf-spark-4bit-fast');
+    mkdirSync(hy41Dir, { recursive: true });
+    mkdirSync(hy41SparkDir, { recursive: true });
+    const hy41Q4 = join(hy41Dir, 'Hy4.1-flash-Q4_K_M-00001-of-00002.gguf');
+    const hy41Spark = join(hy41SparkDir, 'Hy4.1-flash-SPARK-4Bit-Fast.gguf');
+    writeFileSync(hy41Q4, ggufStringKv([['general.architecture', 'hy_v4_flash']]));
+    writeFileSync(hy41Spark, ggufStringKv([['general.architecture', 'hy_v4_flash']]));
+
+    writeHy4Dfly2(siblingDfly2);
+    expect(findHy4Dfly2Draft(hy41Dir)).toBeUndefined();
+    expect(findHy4Dfly2Draft(hy41Dir, modelsStore)).toBeUndefined();
+    expect(findHy4Dfly2Draft(hy41Q4)).toBeUndefined();
+    expect(findHy4Dfly2Draft(hy41Q4, modelsStore)).toBeUndefined();
+    expect(findHy4Dfly2Draft(hy41Spark)).toBeUndefined();
+    expect(findHy4Dfly2Draft(hy41Spark, modelsStore)).toBeUndefined();
+    expect(findDFlash2Draft(hy41Spark, 'hy_v4_flash', modelsStore)).toBeUndefined();
+    expect(findExternalHy4Dfly2Draft(hy41Spark, modelsStore)).toBeUndefined();
+
+    // Explicit Hy4.0 / hy4_0 spellings pair with legacy `hy4-flash-dfly2-b6/`.
+    const hy40ExplicitDir = join(modelsStore, 'hy4_0-flash-gguf');
+    mkdirSync(hy40ExplicitDir, { recursive: true });
+    const hy40ExplicitGguf = join(hy40ExplicitDir, 'Hy4.0-flash-Q4_K_M.gguf');
+    writeFileSync(hy40ExplicitGguf, ggufStringKv([['general.architecture', 'hy_v4_flash']]));
+    const hy40Standalone = join(modelsStore, 'Hy4.0-flash-Q4_K_M.gguf');
+    writeFileSync(hy40Standalone, ggufStringKv([['general.architecture', 'hy_v4_flash']]));
+    expect(findHy4Dfly2Draft(hy40ExplicitDir)).toBe(siblingDfly2);
+    expect(findHy4Dfly2Draft(hy40ExplicitDir, modelsStore)).toBe(siblingDfly2);
+    expect(findHy4Dfly2Draft(hy40ExplicitGguf)).toBe(siblingDfly2);
+    expect(findHy4Dfly2Draft(hy40ExplicitGguf, modelsStore)).toBe(siblingDfly2);
+    expect(findDFlash2Draft(hy40ExplicitGguf, 'hy_v4_flash', modelsStore)).toBe(siblingDfly2);
+    expect(findHy4Dfly2Draft(hy40Standalone)).toBe(siblingDfly2);
+    expect(findHy4Dfly2Draft(hy40Standalone, modelsStore)).toBe(siblingDfly2);
+
+    // Hy4.1 checkpoint placed inside a legacy `hy4-flash-gguf/` directory must NOT pair with legacy `hy4-flash-dfly2-b6/`.
+    const hy41InLegacyDir = join(targetDir, 'Hy4.1-flash-SPARK-4Bit-Fast.gguf');
+    writeFileSync(hy41InLegacyDir, ggufStringKv([['general.architecture', 'hy_v4_flash']]));
+    expect(findHy4Dfly2Draft(hy41InLegacyDir)).toBeUndefined();
+    expect(findHy4Dfly2Draft(hy41InLegacyDir, modelsStore)).toBeUndefined();
+    expect(findDFlash2Draft(hy41InLegacyDir, 'hy_v4_flash', modelsStore)).toBeUndefined();
+    expect(findExternalHy4Dfly2Draft(hy41InLegacyDir, modelsStore)).toBeUndefined();
+
+    // Unversioned filename inside `hy4-flash-gguf/` still falls back to the directory name.
+    const genericInLegacyDir = join(targetDir, 'model.gguf');
+    writeFileSync(genericInLegacyDir, ggufStringKv([['general.architecture', 'hy_v4_flash']]));
+    expect(findHy4Dfly2Draft(genericInLegacyDir)).toBe(siblingDfly2);
+    expect(findHy4Dfly2Draft(genericInLegacyDir, modelsStore)).toBe(siblingDfly2);
+
+    // Explicitly placed colocated `<modelDir>/draft/` still works.
+    const colocated = join(hy41Dir, 'draft');
+    writeHy4Dfly2(colocated);
+    expect(findHy4Dfly2Draft(hy41Dir)).toBe(colocated);
+    expect(findHy4Dfly2Draft(hy41Q4)).toBe(colocated);
+    expect(findDFlash2Draft(hy41Q4, 'hy_v4_flash', modelsStore)).toBe(colocated);
   });
 });
 

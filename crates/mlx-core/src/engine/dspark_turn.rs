@@ -570,6 +570,10 @@ thread_local! {
     #[doc(hidden)]
     pub static TEST_SAMPLED_ROWS_BATCHED_DISPATCHES: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    /// Batched multi-lane `submit_dense_sampled_lanes_batched` dispatches on this thread.
+    #[doc(hidden)]
+    pub static TEST_DENSE_SAMPLED_BATCHED_DISPATCHES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Whether the device rows take a turn with these parameters: sampled, no
@@ -1701,10 +1705,159 @@ fn submit_dense_sampled_lane_impl(
 
     if !any_forced_draft {
         // Common vectorized path: all draft rows are unforced.
+        if penalties_no_op {
+            // Unpenalized path: batch all `1 + L` (or `L` when bonus is forced)
+            // rows into ONE `sampling_distribution([rows, V])` and ONE
+            // `sample_dense_distribution_batch_array`, preserving exact RNG order.
+            let bonus_forced = forced_at(draft_len);
+            let num_draw_rows = if bonus_forced.is_some() {
+                draft_len
+            } else {
+                draft_len + 1
+            };
+            let rows_2d = if bonus_forced.is_some() {
+                logits
+                    .slice(&[0, 0, 0], &[1, len, vocab])?
+                    .squeeze(Some(&[0]))?
+            } else {
+                logits.squeeze(Some(&[0]))?
+            };
+            let all_targets = sampling::sampling_distribution(&rows_2d, p.sampling_config)?
+                .astype(DType::Float32)?;
+            let drafted = if bonus_forced.is_some() {
+                all_targets.clone()
+            } else {
+                all_targets.slice_axis(0, 0, len)?
+            };
+
+            // Preserve exact RNG draw order: `coins[0..L]` then `seeds[0..num_draw_rows]`.
+            let coins_host: Vec<f32> = (0..draft_len).map(|_| rng.random::<f32>()).collect();
+            let mut key_words: Vec<u32> = Vec::with_capacity(num_draw_rows * 2);
+            for _ in 0..num_draw_rows {
+                let seed = rng.random::<u64>();
+                key_words.push((seed >> 32) as u32);
+                key_words.push(seed as u32);
+            }
+            let est_words = ((draft_len + 3) & !3) + ((num_draw_rows * 2 + 3) & !3) + 4;
+            let mut pack = PackedU32Builder::with_capacity(est_words, 3);
+            pack.push_f32(&coins_host, &[len])?;
+            pack.push_u32(&key_words, &[num_draw_rows as i64, 2])?;
+            pack.push_i32(&[1i32], &[1])?;
+            let [coins_arr, keys_arr, sentinel_one]: [MxArray; 3] =
+                pack.finish()?.try_into().map_err(|_| {
+                    Error::from_reason("submit_dense_sampled_lane: packed view count mismatch")
+                })?;
+
+            let host_ids;
+            let ids_arr: &MxArray = match dist_source {
+                DraftDistSource::DeviceSparse(Some(ids), _)
+                | DraftDistSource::Dense(Some(ids), _) => ids,
+                DraftDistSource::DeviceSparse(None, _)
+                | DraftDistSource::Dense(None, _)
+                | DraftDistSource::HostSparse(_) => {
+                    host_ids = MxArray::from_int32(&proposal.draft_ids, &[len])?;
+                    &host_ids
+                }
+            };
+            let column = ids_arr.reshape(&[len, 1])?;
+            let p_draft = drafted.take_along_axis(&column, 1)?.reshape(&[len])?;
+            let (q_draft, residual) = match dist_source {
+                DraftDistSource::Dense(_, dists) => {
+                    let q_f32: Vec<MxArray> = dists
+                        .iter()
+                        .map(|d| {
+                            if d.dtype()? == DType::Float32 {
+                                Ok(d.clone())
+                            } else {
+                                d.astype(DType::Float32)
+                            }
+                        })
+                        .collect::<Result<_>>()?;
+                    let q_stacked = MxArray::stack(q_f32.iter().collect(), Some(0))?;
+                    let q_draft = q_stacked
+                        .take_along_axis(&column, 1)?
+                        .reshape(&[len])?
+                        .clip(Some(0.0), None)?;
+                    let residual = drafted.sub(&q_stacked)?.clip(Some(0.0), None)?;
+                    (q_draft, residual)
+                }
+                DraftDistSource::DeviceSparse(_, sparse) => {
+                    let sparse_ids = if sparse.ids.dtype()? == DType::Int32 {
+                        sparse.ids.clone()
+                    } else {
+                        sparse.ids.astype(DType::Int32)?
+                    };
+                    let sparse_probs = if sparse.probs.dtype()? == DType::Float32 {
+                        sparse.probs.clone()
+                    } else {
+                        sparse.probs.astype(DType::Float32)?
+                    };
+                    let q_draft = sparse_probs
+                        .mul(&sparse_ids.equal(&column)?.astype(DType::Float32)?)?
+                        .sum(Some(&[1]), None)?
+                        .clip(Some(0.0), None)?;
+                    let q_dense = MxArray::zeros(&[len, vocab], Some(DType::Float32))?
+                        .put_along_axis(&sparse_ids, &sparse_probs, 1)?;
+                    let residual = drafted.sub(&q_dense)?.clip(Some(0.0), None)?;
+                    (q_draft, residual)
+                }
+                DraftDistSource::HostSparse(sparse_rows) => {
+                    let q_host: Vec<f32> = sparse_rows
+                        .iter()
+                        .zip(&proposal.draft_ids)
+                        .map(|(s, &d)| s.as_row().probability(d).max(0.0) as f32)
+                        .collect();
+                    let q_draft = MxArray::from_float32(&q_host, &[len])?;
+                    let q_rows: Vec<MxArray> = sparse_rows
+                        .iter()
+                        .map(|s| scatter_sparse_row(s, vocab))
+                        .collect::<Result<_>>()?;
+                    let q_dense = MxArray::stack(q_rows.iter().collect(), Some(0))?;
+                    let residual = drafted.sub(&q_dense)?.clip(Some(0.0), None)?;
+                    (q_draft, residual)
+                }
+            };
+            let total_keep = residual.sum(Some(&[1]), Some(true))?;
+            let total_1d = total_keep.reshape(&[len])?;
+            let valid = total_1d
+                .isfinite()?
+                .logical_and(&total_1d.greater(&MxArray::scalar_float(0.0)?)?)?;
+            let norm_residual = residual.div(&total_keep)?;
+            let draw_probs = if bonus_forced.is_some() {
+                norm_residual
+            } else {
+                let bonus_target = all_targets.slice_axis(0, len, len + 1)?;
+                MxArray::concatenate(&norm_residual, &bonus_target, 0)?
+            };
+            let raw_draws =
+                sampling::sample_dense_distribution_batch_array(&draw_probs, &keys_arr)?;
+            let fallback = drafted.argmax(-1, None)?.astype(DType::Int32)?;
+            let all_draws = if let Some(tok) = bonus_forced {
+                let draft_draws = valid.where_(&raw_draws, &fallback)?;
+                let bonus_draw = MxArray::from_int32(&[tok as i32], &[1])?;
+                MxArray::concatenate(&draft_draws, &bonus_draw, 0)?
+            } else {
+                let raw_draft_draws = raw_draws.slice_axis(0, 0, len)?;
+                let draft_draws = valid.where_(&raw_draft_draws, &fallback)?;
+                let raw_bonus_draw = raw_draws.slice_axis(0, len, len + 1)?;
+                MxArray::concatenate(&draft_draws, &raw_bonus_draw, 0)?
+            };
+            let kept = coins_arr.mul(&q_draft)?.less(&p_draft)?;
+            let refused =
+                MxArray::concatenate(&kept.logical_not()?.astype(DType::Int32)?, &sentinel_one, 0)?;
+            let accepted = refused.argmax(0, None)?;
+            let boundary = all_draws.take(&accepted, 0)?;
+            return Ok(DenseSampledLane {
+                accepted,
+                boundary,
+                force_logits: None,
+            });
+        }
+
         let mut draft_targets: Vec<MxArray> = Vec::with_capacity(draft_len);
         for i in 0..draft_len {
             draft_targets.push(target_row_dist(i, &hist_extended)?);
-            if !penalties_no_op && let Some(&draft_id) = proposal.draft_ids.get(i) {
+            if let Some(&draft_id) = proposal.draft_ids.get(i) {
                 hist_extended.push(draft_id as u32);
             }
         }
@@ -1960,6 +2113,573 @@ impl DenseSampledLane {
         }
         Ok((k, boundary as u32))
     }
+}
+
+/// Multi-lane batched dense verify result from
+/// [`submit_dense_sampled_lanes_batched`]: packs `[refused_all, draft_draws,
+/// bonus_draws]` into ONE Int32 `[2 * total_drafts + L]` GPU tensor so the
+/// scheduler evaluates ONE root and reads back ONE D2H `to_int32()` transfer.
+mod batched_dense_sampled_vis {
+    use super::*;
+
+    pub struct BatchedDenseSampled {
+        pub(super) results: MxArray,
+        pub(super) lane_draft_lens: Vec<usize>,
+        pub(super) total_drafts: usize,
+    }
+
+    pub struct BatchedDenseSampledHost {
+        pub(super) data: Vec<i32>,
+        pub(super) lane_draft_offsets: Vec<(usize, usize)>,
+        pub(super) total_drafts: usize,
+    }
+}
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use batched_dense_sampled_vis::{BatchedDenseSampled, BatchedDenseSampledHost};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use batched_dense_sampled_vis::{BatchedDenseSampled, BatchedDenseSampledHost};
+
+impl BatchedDenseSampled {
+    /// The single packed Int32 GPU root `[refused_all, draft_draws, bonus_draws]`
+    /// to pass to a wave-level eval.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn results(&self) -> &MxArray {
+        &self.results
+    }
+
+    /// The single packed Int32 GPU root `[refused_all, draft_draws, bonus_draws]`
+    /// to pass to a wave-level eval.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn results(&self) -> &MxArray {
+        &self.results
+    }
+
+    /// Perform ONE batched D2H `to_int32()` transfer for all lanes in this wave
+    /// so per-lane acceptance runs purely on host memory.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn read_host(self) -> Result<BatchedDenseSampledHost> {
+        self.read_host_inner()
+    }
+
+    /// Perform ONE batched D2H `to_int32()` transfer for all lanes in this wave
+    /// so per-lane acceptance runs purely on host memory.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn read_host(self) -> Result<BatchedDenseSampledHost> {
+        self.read_host_inner()
+    }
+
+    fn read_host_inner(self) -> Result<BatchedDenseSampledHost> {
+        let data = self.results.to_int32()?.as_ref().to_vec();
+        let lanes = self.lane_draft_lens.len();
+        let expected_len = 2 * self.total_drafts + lanes;
+        if data.len() != expected_len {
+            return Err(Error::from_reason(
+                "batched dense sampled results length mismatch",
+            ));
+        }
+        let mut lane_draft_offsets = Vec::with_capacity(lanes);
+        let mut offset = 0usize;
+        for &d in &self.lane_draft_lens {
+            lane_draft_offsets.push((offset, d));
+            offset += d;
+        }
+        Ok(BatchedDenseSampledHost {
+            data,
+            lane_draft_offsets,
+            total_drafts: self.total_drafts,
+        })
+    }
+}
+
+impl BatchedDenseSampledHost {
+    /// Evaluate acceptance `(k, boundary)` for `lane_idx` from host-resident
+    /// packed results, bit-identical to [`DenseSampledLane::accept`].
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn accept_lane(
+        &self,
+        lane_idx: usize,
+        proposal: &mut DsparkProposal,
+    ) -> Result<(usize, u32)> {
+        self.accept_lane_inner(lane_idx, proposal)
+    }
+
+    /// Evaluate acceptance `(k, boundary)` for `lane_idx` from host-resident
+    /// packed results, bit-identical to [`DenseSampledLane::accept`].
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn accept_lane(
+        &self,
+        lane_idx: usize,
+        proposal: &mut DsparkProposal,
+    ) -> Result<(usize, u32)> {
+        self.accept_lane_inner(lane_idx, proposal)
+    }
+
+    fn accept_lane_inner(
+        &self,
+        lane_idx: usize,
+        proposal: &mut DsparkProposal,
+    ) -> Result<(usize, u32)> {
+        let &(draft_off, draft_len) = self
+            .lane_draft_offsets
+            .get(lane_idx)
+            .ok_or_else(|| Error::from_reason("batched dense sampled lane index out of bounds"))?;
+        let refused_slice = &self.data[draft_off..draft_off + draft_len];
+        let draft_draws_slice =
+            &self.data[self.total_drafts + draft_off..self.total_drafts + draft_off + draft_len];
+        let bonus_draw = self.data[2 * self.total_drafts + lane_idx];
+        let mut k = 0usize;
+        while k < draft_len && refused_slice[k] == 0 {
+            k += 1;
+        }
+        let boundary = if k < draft_len {
+            draft_draws_slice[k]
+        } else {
+            bonus_draw
+        };
+        if boundary < 0 {
+            return Err(Error::from_reason(
+                "speculative target distribution has no positive probability mass",
+            ));
+        }
+        proposal.device_draft_sparse = None;
+        proposal.materialize_draft_ids_only()?;
+        if k > proposal.draft_ids.len() {
+            return Err(Error::from_reason(
+                "dense sampled acceptance: count exceeds proposal width",
+            ));
+        }
+        Ok((k, boundary as u32))
+    }
+}
+
+/// Queue `L >= 2` homogeneous unpenalized, uncut dense-verify lanes into ONE
+/// batched GPU graph: ONE `sampling_distribution([total_rows, V])`, ONE batched
+/// residual + normalization, ONE `sample_dense_distribution_batch_array`, and
+/// ONE packed Int32 `[refused_all, draft_draws, bonus_draws]` eval root.
+///
+/// Validates ALL preconditions before invoking `draw_lane_rng(lane_idx, draft_len)`
+/// (which returns `(coins[0..draft_len], seeds[0..draft_len + 1])`), so returning
+/// `Ok(None)` leaves every lane's RNG untouched.
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) fn submit_dense_sampled_lanes_batched(
+    logits: &MxArray,
+    proposals: &[&DsparkProposal],
+    expected_rows: &[usize],
+    p: &ChatParams,
+    draw_lane_rng: impl FnMut(usize, usize) -> Result<(Vec<f32>, Vec<u64>)>,
+) -> Result<Option<BatchedDenseSampled>> {
+    submit_dense_sampled_lanes_batched_impl(logits, proposals, expected_rows, p, draw_lane_rng)
+}
+
+/// Queue `L >= 2` homogeneous unpenalized, uncut dense-verify lanes into ONE
+/// batched GPU graph.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn submit_dense_sampled_lanes_batched(
+    logits: &MxArray,
+    proposals: &[&DsparkProposal],
+    expected_rows: &[usize],
+    p: &ChatParams,
+    draw_lane_rng: impl FnMut(usize, usize) -> Result<(Vec<f32>, Vec<u64>)>,
+) -> Result<Option<BatchedDenseSampled>> {
+    submit_dense_sampled_lanes_batched_impl(logits, proposals, expected_rows, p, draw_lane_rng)
+}
+
+fn concat_axis0_or_single(mut parts: Vec<MxArray>) -> Result<MxArray> {
+    if parts.len() == 1 {
+        Ok(parts.remove(0))
+    } else {
+        MxArray::concatenate_many(parts.iter().collect(), Some(0))
+    }
+}
+
+fn submit_dense_sampled_lanes_batched_impl(
+    logits: &MxArray,
+    proposals: &[&DsparkProposal],
+    expected_rows: &[usize],
+    p: &ChatParams,
+    mut draw_lane_rng: impl FnMut(usize, usize) -> Result<(Vec<f32>, Vec<u64>)>,
+) -> Result<Option<BatchedDenseSampled>> {
+    if proposals.len() < 2 || proposals.len() != expected_rows.len() {
+        return Ok(None);
+    }
+    let temperature = p.sampling_config.and_then(|c| c.temperature).unwrap_or(1.0);
+    let penalties_no_op =
+        p.repetition_penalty == 1.0 && p.presence_penalty == 0.0 && p.frequency_penalty == 0.0;
+    if sampling::is_greedy_temperature(temperature) || !penalties_no_op {
+        return Ok(None);
+    }
+    let total_rows: usize = expected_rows.iter().sum();
+    let ndim = logits.ndim()?;
+    let vocab = if ndim == 0 {
+        0
+    } else {
+        logits.shape_at(ndim - 1)?
+    };
+    if vocab <= 0
+        || vocab > i64::from(i32::MAX)
+        || total_rows == 0
+        || logits.size()? != total_rows as u64 * vocab as u64
+    {
+        return Ok(None);
+    }
+
+    #[derive(Clone, Copy)]
+    enum LaneDraftSource<'a> {
+        Empty,
+        Dense(&'a [MxArray]),
+        DeviceSparse(&'a crate::engine::backend::DeviceSparseRows),
+        HostSparse(&'a [sampling::SparseDistribution]),
+    }
+
+    let validate_draft_ids = |proposal: &DsparkProposal, draft_len: usize| -> Result<bool> {
+        if let Some(dev_ids) = proposal.device_draft_ids.as_ref() {
+            Ok(dev_ids.ndim()? == 1 && dev_ids.shape_at(0)? == draft_len as i64)
+        } else {
+            Ok(proposal.draft_ids.len() == draft_len
+                && proposal
+                    .draft_ids
+                    .iter()
+                    .all(|&id| id >= 0 && i64::from(id) < vocab))
+        }
+    };
+
+    let mut lane_draft_lens = Vec::with_capacity(proposals.len());
+    let mut lane_sources = Vec::with_capacity(proposals.len());
+    let mut total_drafts = 0usize;
+    let mut all_dense = true;
+    let mut device_sparse_common_width: Option<i64> = None;
+    let mut all_device_sparse_same_width = true;
+
+    for (&proposal, &exp_rows) in proposals.iter().zip(expected_rows) {
+        let draft_len = proposal.draft_len()?;
+        if draft_len + 1 != exp_rows {
+            return Ok(None);
+        }
+        let source = if draft_len == 0 {
+            LaneDraftSource::Empty
+        } else if let Some(sparse) = proposal.device_draft_sparse.as_ref() {
+            let len = draft_len as i64;
+            if sparse.ids.ndim()? != 2
+                || sparse.probs.ndim()? != 2
+                || sparse.ids.shape_at(0)? != len
+                || sparse.probs.shape_at(0)? != len
+                || sparse.ids.shape_at(1)? <= 0
+                || sparse.ids.shape_at(1)? != sparse.probs.shape_at(1)?
+                || sparse.vocab_size != vocab as usize
+                || !validate_draft_ids(proposal, draft_len)?
+            {
+                return Ok(None);
+            }
+            let width = sparse.ids.shape_at(1)?;
+            all_dense = false;
+            match device_sparse_common_width {
+                None => device_sparse_common_width = Some(width),
+                Some(prev) if prev != width => all_device_sparse_same_width = false,
+                Some(_) => {}
+            }
+            LaneDraftSource::DeviceSparse(sparse)
+        } else if proposal.draft_dists.len() == draft_len && proposal.draft_sparse_dists.is_empty()
+        {
+            if !validate_draft_ids(proposal, draft_len)? {
+                return Ok(None);
+            }
+            for d in &proposal.draft_dists {
+                if d.ndim()? != 1 || d.shape_at(0)? != vocab {
+                    return Ok(None);
+                }
+            }
+            all_device_sparse_same_width = false;
+            LaneDraftSource::Dense(&proposal.draft_dists)
+        } else if proposal.draft_sparse_dists.len() == draft_len
+            && proposal.draft_dists.is_empty()
+            && proposal.device_draft_ids.is_none()
+        {
+            if !validate_draft_ids(proposal, draft_len)? {
+                return Ok(None);
+            }
+            for s in &proposal.draft_sparse_dists {
+                let (ids, probs) = s.candidates();
+                if ids.len() != probs.len()
+                    || ids.iter().any(|&id| id < 0 || i64::from(id) >= vocab)
+                {
+                    return Ok(None);
+                }
+            }
+            all_dense = false;
+            all_device_sparse_same_width = false;
+            LaneDraftSource::HostSparse(&proposal.draft_sparse_dists)
+        } else {
+            return Ok(None);
+        };
+        total_drafts += draft_len;
+        lane_draft_lens.push(draft_len);
+        lane_sources.push(source);
+    }
+
+    let logits_2d = logits.reshape(&[total_rows as i64, vocab])?;
+
+    // Draw per-lane RNG only after ALL validation succeeded so `Ok(None)` leaves
+    // every lane's RNG untouched. Preserves exact per-lane order:
+    // `coins[0..d_l]` then `seeds[0..d_l + 1]`.
+    let mut all_coins: Vec<f32> = Vec::with_capacity(total_drafts);
+    let mut all_draft_seeds: Vec<u64> = Vec::with_capacity(total_drafts);
+    let mut all_bonus_seeds: Vec<u64> = Vec::with_capacity(proposals.len());
+    for (idx, &draft_len) in lane_draft_lens.iter().enumerate() {
+        let (coins, seeds) = draw_lane_rng(idx, draft_len)?;
+        if coins.len() != draft_len || seeds.len() != draft_len + 1 {
+            return Err(Error::from_reason(
+                "batched dense sampled RNG callback returned unexpected draw count",
+            ));
+        }
+        all_coins.extend_from_slice(&coins);
+        all_draft_seeds.extend_from_slice(&seeds[..draft_len]);
+        all_bonus_seeds.push(seeds[draft_len]);
+    }
+
+    let all_targets =
+        sampling::sampling_distribution(&logits_2d, p.sampling_config)?.astype(DType::Float32)?;
+
+    if total_drafts == 0 {
+        let keys = sampling::explicit_keys_batch(&all_bonus_seeds)?;
+        let results = sampling::sample_dense_distribution_batch_array(&all_targets, &keys)?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            TEST_SAMPLED_ACCEPTS.with(|c| c.set((c.get().0 + proposals.len(), c.get().1)));
+            TEST_DENSE_SAMPLED_BATCHED_DISPATCHES.with(|c| c.set(c.get() + 1));
+        }
+        return Ok(Some(BatchedDenseSampled {
+            results,
+            lane_draft_lens,
+            total_drafts: 0,
+        }));
+    }
+
+    let mut draft_row_indices: Vec<i32> = Vec::with_capacity(total_drafts);
+    let mut bonus_row_indices: Vec<i32> = Vec::with_capacity(proposals.len());
+    let mut row_base = 0i32;
+    for &d in &lane_draft_lens {
+        for j in 0..d {
+            draft_row_indices.push(row_base + j as i32);
+        }
+        bonus_row_indices.push(row_base + d as i32);
+        row_base += (d + 1) as i32;
+    }
+
+    let mut key_words: Vec<u32> = Vec::with_capacity(total_rows * 2);
+    for &seed in all_draft_seeds.iter().chain(all_bonus_seeds.iter()) {
+        key_words.push((seed >> 32) as u32);
+        key_words.push(seed as u32);
+    }
+
+    let total_drafts_i64 = total_drafts as i64;
+    let lanes_i64 = proposals.len() as i64;
+    let est_words =
+        ((total_drafts + 3) & !3) * 2 + ((proposals.len() + 3) & !3) + ((total_rows * 2 + 3) & !3);
+    let mut pack = PackedU32Builder::with_capacity(est_words, 4);
+    pack.push_i32(&draft_row_indices, &[total_drafts_i64])?;
+    pack.push_i32(&bonus_row_indices, &[lanes_i64])?;
+    pack.push_f32(&all_coins, &[total_drafts_i64])?;
+    pack.push_u32(&key_words, &[total_rows as i64, 2])?;
+    let [draft_idx_arr, bonus_idx_arr, coins_arr, keys_arr]: [MxArray; 4] =
+        pack.finish()?.try_into().map_err(|_| {
+            Error::from_reason("submit_dense_sampled_lanes_batched: packed view count mismatch")
+        })?;
+
+    let draft_targets = all_targets.take(&draft_idx_arr, 0)?;
+    let bonus_targets = all_targets.take(&bonus_idx_arr, 0)?;
+
+    let lane_ids_i32 = |proposal: &DsparkProposal, draft_len: usize| -> Result<MxArray> {
+        match proposal.device_draft_ids.as_ref() {
+            Some(ids) => {
+                if ids.dtype()? == DType::Int32 {
+                    Ok(ids.clone())
+                } else {
+                    ids.astype(DType::Int32)
+                }
+            }
+            None => MxArray::from_int32(&proposal.draft_ids, &[draft_len as i64]),
+        }
+    };
+
+    let (all_draft_ids, q_draft, q_dense) =
+        if all_device_sparse_same_width && device_sparse_common_width.is_some() {
+            let mut id_parts = Vec::with_capacity(proposals.len());
+            let mut sp_id_parts = Vec::with_capacity(proposals.len());
+            let mut sp_prob_parts = Vec::with_capacity(proposals.len());
+            for ((&proposal, &draft_len), source) in
+                proposals.iter().zip(&lane_draft_lens).zip(&lane_sources)
+            {
+                if let LaneDraftSource::DeviceSparse(sparse) = *source {
+                    id_parts.push(lane_ids_i32(proposal, draft_len)?);
+                    sp_id_parts.push(if sparse.ids.dtype()? == DType::Int32 {
+                        sparse.ids.clone()
+                    } else {
+                        sparse.ids.astype(DType::Int32)?
+                    });
+                    sp_prob_parts.push(if sparse.probs.dtype()? == DType::Float32 {
+                        sparse.probs.clone()
+                    } else {
+                        sparse.probs.astype(DType::Float32)?
+                    });
+                }
+            }
+            let all_ids = concat_axis0_or_single(id_parts)?;
+            let all_sp_ids = concat_axis0_or_single(sp_id_parts)?;
+            let all_sp_probs = concat_axis0_or_single(sp_prob_parts)?;
+            let column = all_ids.reshape(&[total_drafts_i64, 1])?;
+            let q_draft = all_sp_probs
+                .mul(&all_sp_ids.equal(&column)?.astype(DType::Float32)?)?
+                .sum(Some(&[1]), None)?
+                .clip(Some(0.0), None)?;
+            let q_dense = MxArray::zeros(&[total_drafts_i64, vocab], Some(DType::Float32))?
+                .put_along_axis(&all_sp_ids, &all_sp_probs, 1)?;
+            (all_ids, q_draft, q_dense)
+        } else if all_dense {
+            let mut id_parts = Vec::with_capacity(proposals.len());
+            let mut all_dists = Vec::with_capacity(total_drafts);
+            for ((&proposal, &draft_len), source) in
+                proposals.iter().zip(&lane_draft_lens).zip(&lane_sources)
+            {
+                if let LaneDraftSource::Dense(dists) = *source {
+                    id_parts.push(lane_ids_i32(proposal, draft_len)?);
+                    for d in dists {
+                        all_dists.push(if d.dtype()? == DType::Float32 {
+                            d.clone()
+                        } else {
+                            d.astype(DType::Float32)?
+                        });
+                    }
+                }
+            }
+            let all_ids = concat_axis0_or_single(id_parts)?;
+            let q_dense = MxArray::stack(all_dists.iter().collect(), Some(0))?;
+            let column = all_ids.reshape(&[total_drafts_i64, 1])?;
+            let q_draft = q_dense
+                .take_along_axis(&column, 1)?
+                .reshape(&[total_drafts_i64])?
+                .clip(Some(0.0), None)?;
+            (all_ids, q_draft, q_dense)
+        } else {
+            let mut id_parts = Vec::with_capacity(proposals.len());
+            let mut q_draft_parts = Vec::with_capacity(proposals.len());
+            let mut q_dense_parts = Vec::with_capacity(proposals.len());
+            for ((&proposal, &draft_len), source) in
+                proposals.iter().zip(&lane_draft_lens).zip(&lane_sources)
+            {
+                let len = draft_len as i64;
+                match *source {
+                    LaneDraftSource::Empty => {}
+                    LaneDraftSource::Dense(dists) => {
+                        let ids = lane_ids_i32(proposal, draft_len)?;
+                        let column = ids.reshape(&[len, 1])?;
+                        let q_f32: Vec<MxArray> = dists
+                            .iter()
+                            .map(|d| {
+                                if d.dtype()? == DType::Float32 {
+                                    Ok(d.clone())
+                                } else {
+                                    d.astype(DType::Float32)
+                                }
+                            })
+                            .collect::<Result<_>>()?;
+                        let q_lane = MxArray::stack(q_f32.iter().collect(), Some(0))?;
+                        let q_draft_lane = q_lane
+                            .take_along_axis(&column, 1)?
+                            .reshape(&[len])?
+                            .clip(Some(0.0), None)?;
+                        id_parts.push(ids);
+                        q_draft_parts.push(q_draft_lane);
+                        q_dense_parts.push(q_lane);
+                    }
+                    LaneDraftSource::DeviceSparse(sparse) => {
+                        let ids = lane_ids_i32(proposal, draft_len)?;
+                        let column = ids.reshape(&[len, 1])?;
+                        let sp_ids = if sparse.ids.dtype()? == DType::Int32 {
+                            sparse.ids.clone()
+                        } else {
+                            sparse.ids.astype(DType::Int32)?
+                        };
+                        let sp_probs = if sparse.probs.dtype()? == DType::Float32 {
+                            sparse.probs.clone()
+                        } else {
+                            sparse.probs.astype(DType::Float32)?
+                        };
+                        let q_draft_lane = sp_probs
+                            .mul(&sp_ids.equal(&column)?.astype(DType::Float32)?)?
+                            .sum(Some(&[1]), None)?
+                            .clip(Some(0.0), None)?;
+                        let q_lane = MxArray::zeros(&[len, vocab], Some(DType::Float32))?
+                            .put_along_axis(&sp_ids, &sp_probs, 1)?;
+                        id_parts.push(ids);
+                        q_draft_parts.push(q_draft_lane);
+                        q_dense_parts.push(q_lane);
+                    }
+                    LaneDraftSource::HostSparse(sparse_rows) => {
+                        let ids = MxArray::from_int32(&proposal.draft_ids, &[len])?;
+                        let q_host: Vec<f32> = sparse_rows
+                            .iter()
+                            .zip(&proposal.draft_ids)
+                            .map(|(s, &d)| s.as_row().probability(d).max(0.0) as f32)
+                            .collect();
+                        let q_draft_lane = MxArray::from_float32(&q_host, &[len])?;
+                        let q_rows: Vec<MxArray> = sparse_rows
+                            .iter()
+                            .map(|s| scatter_sparse_row(s, vocab))
+                            .collect::<Result<_>>()?;
+                        let q_lane = MxArray::stack(q_rows.iter().collect(), Some(0))?;
+                        id_parts.push(ids);
+                        q_draft_parts.push(q_draft_lane);
+                        q_dense_parts.push(q_lane);
+                    }
+                }
+            }
+            (
+                concat_axis0_or_single(id_parts)?,
+                concat_axis0_or_single(q_draft_parts)?,
+                concat_axis0_or_single(q_dense_parts)?,
+            )
+        };
+
+    let column = all_draft_ids.reshape(&[total_drafts_i64, 1])?;
+    let p_draft = draft_targets
+        .take_along_axis(&column, 1)?
+        .reshape(&[total_drafts_i64])?;
+    let kept = coins_arr.mul(&q_draft)?.less(&p_draft)?;
+    let refused_all = kept.logical_not()?.astype(DType::Int32)?;
+
+    let residual = draft_targets.sub(&q_dense)?.clip(Some(0.0), None)?;
+    let total_keep = residual.sum(Some(&[1]), Some(true))?;
+    let total_1d = total_keep.reshape(&[total_drafts_i64])?;
+    let valid = total_1d
+        .isfinite()?
+        .logical_and(&total_1d.greater(&MxArray::scalar_float(0.0)?)?)?;
+    let norm_residual = residual.div(&total_keep)?;
+
+    let draw_probs = MxArray::concatenate(&norm_residual, &bonus_targets, 0)?;
+    let raw_draws = sampling::sample_dense_distribution_batch_array(&draw_probs, &keys_arr)?;
+    let raw_draft_draws = raw_draws.slice_axis(0, 0, total_drafts_i64)?;
+    let raw_bonus_draws = raw_draws.slice_axis(0, total_drafts_i64, total_rows as i64)?;
+    let fallback = draft_targets.argmax(-1, None)?.astype(DType::Int32)?;
+    let draft_draws = valid.where_(&raw_draft_draws, &fallback)?;
+
+    let results =
+        MxArray::concatenate_many(vec![&refused_all, &draft_draws, &raw_bonus_draws], Some(0))?;
+    #[cfg(any(test, feature = "test-hooks"))]
+    {
+        TEST_SAMPLED_ACCEPTS.with(|c| c.set((c.get().0 + proposals.len(), c.get().1)));
+        TEST_DENSE_SAMPLED_BATCHED_DISPATCHES.with(|c| c.set(c.get() + 1));
+    }
+    Ok(Some(BatchedDenseSampled {
+        results,
+        lane_draft_lens,
+        total_drafts,
+    }))
 }
 
 /// Provisional thinking-budget cap for one already-accepted speculative wave.

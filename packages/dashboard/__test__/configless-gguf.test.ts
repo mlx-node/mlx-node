@@ -239,11 +239,16 @@ describe('a GGUF with no config.json that is not the model of its catalog folder
   const ORIGINAL = catalogBuildSlug(catalogBuildOf('Inkling-2-Mini', 'Original'));
 
   it.each<[string, string, string, string]>([
-    ['a Hy4-flash folder holds a DeepSeek GGUF', HY4.slug, 'DeepSeek-V4.1-Flash-Q4_K_M.gguf', 'deepseek41'],
-    ['a Hy4-flash folder holds a Qwen3.8-27B GGUF', HY4.slug, 'Qwen3.8-27B-UD-Q4_K_XL.gguf', 'qwen35'],
-    ['a Hy4-flash folder holds a Hy4-flash GGUF of another build', HY4.slug, 'Hy4-flash-Q8_0.gguf', 'hy_v4_flash'],
+    ['a Hy4.1-flash folder holds a DeepSeek GGUF', HY4.slug, 'DeepSeek-V4.1-Flash-Q4_K_M.gguf', 'deepseek41'],
+    ['a Hy4.1-flash folder holds a Qwen3.8-27B GGUF', HY4.slug, 'Qwen3.8-27B-UD-Q4_K_XL.gguf', 'qwen35'],
     [
-      'the Qwen3.8-27B XL folder holds a Hy4-flash header under the XL name',
+      'a Hy4.1-flash folder holds a Hy4.1-flash GGUF of another build',
+      HY4.slug,
+      'Hy4.1-flash-Q8_0.gguf',
+      'hy_v4_flash',
+    ],
+    [
+      'the Qwen3.8-27B XL folder holds a Hy4.1-flash header under the XL name',
       XL,
       'Qwen3.8-27B-UD-Q4_K_XL.gguf',
       'hy_v4_flash',
@@ -280,7 +285,7 @@ describe('a GGUF with no config.json that is not the model of its catalog folder
     writeFileSync(
       join(dir, DOWNLOAD_COMPLETE_MARKER),
       JSON.stringify({
-        repo: 'AngelSlim/Hy4-flash-GGUF',
+        repo: 'AngelSlim/Hy4.1-flash-GGUF',
         revision: '6'.repeat(40),
         files: ['DeepSeek-V4.1-Flash-Q4_K_M.gguf'],
         scope: 'full',
@@ -291,14 +296,14 @@ describe('a GGUF with no config.json that is not the model of its catalog folder
     expect(buildItem(HY4.slug)).toMatchObject({ present: false, installed: false, localRevision: null });
   });
 
-  it('a renamed folder with the Hy4-flash record and DeepSeek weights does not make the Hy4-flash card present', () => {
+  it('a renamed folder with the Hy4.1-flash record and DeepSeek weights does not make the Hy4.1-flash card present', () => {
     const dir = join(modelsDir, 'my-folder');
     mkdirSync(dir);
     writeFileSync(join(dir, 'DeepSeek-V4.1-Flash-Q4_K_M.gguf'), ggufHeader('deepseek41'));
     writeFileSync(
       join(dir, DOWNLOAD_COMPLETE_MARKER),
       JSON.stringify({
-        repo: 'AngelSlim/Hy4-flash-GGUF',
+        repo: 'AngelSlim/Hy4.1-flash-GGUF',
         revision: '6'.repeat(40),
         files: [],
         scope: 'partial',
@@ -306,10 +311,10 @@ describe('a GGUF with no config.json that is not the model of its catalog folder
       }),
     );
     expect(buildItem(HY4.slug)).toMatchObject({ present: false, installed: false, blocker: null });
-    // The same record beside the Hy4-flash weights still finds the renamed folder.
+    // The same record beside the Hy4.1-flash weights still finds the renamed folder.
     rmSync(join(dir, 'DeepSeek-V4.1-Flash-Q4_K_M.gguf'));
     writeFileSync(join(dir, HY4.firstPart), ggufHeader('hy_v4_flash'));
-    writeFileSync(join(dir, 'Hy4-flash-Q4_K_M-00002-of-00002.gguf'), 'engram rows');
+    writeFileSync(join(dir, 'Hy4.1-flash-Q4_K_M-00002-of-00002.gguf'), 'engram rows');
     expect(buildItem(HY4.slug)).toMatchObject({ present: true, installed: false, blocker: null });
   });
 });
@@ -320,10 +325,10 @@ describe('the file rules of a GGUF with no config.json, as the engine reads them
     ['a missing part', () => undefined, true],
     [
       'a part that is a dead link',
-      (dir) => symlinkSync(join(dir, 'gone.gguf'), join(dir, 'Hy4-flash-Q4_K_M-00002-of-00002.gguf')),
+      (dir) => symlinkSync(join(dir, 'gone.gguf'), join(dir, 'Hy4.1-flash-Q4_K_M-00002-of-00002.gguf')),
       false,
     ],
-    ['a part that is a folder', (dir) => mkdirSync(join(dir, 'Hy4-flash-Q4_K_M-00002-of-00002.gguf')), true],
+    ['a part that is a folder', (dir) => mkdirSync(join(dir, 'Hy4.1-flash-Q4_K_M-00002-of-00002.gguf')), true],
   ])('a split set with %s does not count', async (_name, plantPart, discoveryLists) => {
     const dir = join(modelsDir, HY4.slug);
     mkdirSync(dir);
@@ -333,8 +338,8 @@ describe('the file rules of a GGUF with no config.json, as the engine reads them
     expect(isModelPresent(dir)).toBe(false);
     expect(discoverLocalModels(modelsDir).models).toEqual([]);
     expect(buildItem(HY4.slug)).toMatchObject({ present: false, listed: false });
-    rmSync(join(dir, 'Hy4-flash-Q4_K_M-00002-of-00002.gguf'), { recursive: true, force: true });
-    writeFileSync(join(dir, 'Hy4-flash-Q4_K_M-00002-of-00002.gguf'), 'engram rows');
+    rmSync(join(dir, 'Hy4.1-flash-Q4_K_M-00002-of-00002.gguf'), { recursive: true, force: true });
+    writeFileSync(join(dir, 'Hy4.1-flash-Q4_K_M-00002-of-00002.gguf'), 'engram rows');
     expect(isModelPresent(dir)).toBe(true);
   });
 
@@ -345,11 +350,11 @@ describe('the file rules of a GGUF with no config.json, as the engine reads them
       const real = join(home, 'real');
       mkdirSync(real);
       writeFileSync(join(real, 'config.json'), JSON.stringify({ model_type: 'llama' }));
-      writeFileSync(join(real, 'Hy4-flash-Q4_K_M.gguf'), ggufHeader('hy_v4_flash'));
+      writeFileSync(join(real, 'Hy4.1-flash-Q4_K_M.gguf'), ggufHeader('hy_v4_flash'));
       const dir = join(modelsDir, HY4.slug);
       const at = where === 'root' ? dir : join(dir, 'Q4_K_M');
       mkdirSync(at, { recursive: true });
-      symlinkSync(join(real, 'Hy4-flash-Q4_K_M.gguf'), join(at, 'Hy4-flash-Q4_K_M.gguf'));
+      symlinkSync(join(real, 'Hy4.1-flash-Q4_K_M.gguf'), join(at, 'Hy4.1-flash-Q4_K_M.gguf'));
       expect(await discoverLocalChatModels(modelsDir)).toEqual([]);
       expect(isModelPresent(dir)).toBe(false);
       expect(discoverLocalModels(modelsDir).models).toEqual([]);

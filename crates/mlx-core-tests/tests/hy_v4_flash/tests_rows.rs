@@ -442,6 +442,9 @@ fn coalesce_spans_merges_across_16k_straddling_and_splits_at_max_bytes() {
     let (_tmp, codes, path, _) = open_tmp(31);
     let (t, _) = make_f8_table(&path, &table_loc(), &cfg(), 4, 0);
     assert_eq_rows(&t.read_rows(&[0, 1, 2]).unwrap(), &codes, &[0, 1, 2]);
+    #[cfg(windows)]
+    assert_eq!(t.read_stats().0, 2 * 4096);
+    #[cfg(not(windows))]
     assert_eq!(t.read_stats().0, 2 * P);
 }
 
@@ -569,8 +572,12 @@ fn prefetch_take_matches_rows_cancel_drop_and_4_layer_fifo() {
     shards_c.delay_ms.store(0, Ordering::Relaxed);
     let id0 = [cfg_4.head_offsets[0] as u32];
     assert_eq_rows(&t_c.read_rows(&id0).unwrap(), &codes_4, &id0);
+    #[cfg(windows)]
+    const CANCEL_SPAN_ALIGN: u64 = 4096;
+    #[cfg(not(windows))]
+    const CANCEL_SPAN_ALIGN: u64 = PAGE;
     assert!(
-        t_c.read_stats().0 < 16 * PAGE,
+        t_c.read_stats().0 < 16 * CANCEL_SPAN_ALIGN,
         "cancelled spans must skip pread"
     );
 

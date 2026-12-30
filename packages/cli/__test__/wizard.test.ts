@@ -90,14 +90,14 @@ describe('runFirstRunWizard', () => {
     expect(logs.some((line) => line.includes('DFlash2'))).toBe(true);
   });
 
-  it('downloads both the chosen Hy4-flash build and its autoInstall DFly2-B6 companion on darwin', async () => {
+  it('downloads only the chosen Hy4.1-flash build without a companion draft on darwin', async () => {
     const downloads: string[][] = [];
     const logs: string[] = [];
     const select = vi
       .fn<
         ({ message, choices }: { message: string; choices: Array<{ name: string; value: string }> }) => Promise<string>
       >()
-      .mockResolvedValueOnce('Hy4-flash');
+      .mockResolvedValueOnce('Hy4.1-flash');
 
     const slug = await runFirstRunWizard({
       io: { select, isTTY: true, log: (line) => logs.push(line) },
@@ -109,24 +109,23 @@ describe('runFirstRunWizard', () => {
       platform: 'darwin',
     });
 
-    expect(slug).toBe('hy4-flash-gguf');
+    expect(slug).toBe('hy4.1-flash-gguf');
     expect(downloads).toEqual([
       [
         '-m',
-        'AngelSlim/Hy4-flash-GGUF',
+        'AngelSlim/Hy4.1-flash-GGUF',
         '-g',
-        'Hy4-flash-Q4_K_M-*',
+        'Hy4.1-flash-Q4_K_M-*',
         '-g',
-        'mmproj-Hy4-flash-bf16.gguf',
+        'mmproj-hy4.1-flash-bf16.gguf',
         '--assets-repo',
-        'tencent/Hy4-flash',
+        'tencent/Hy4.1-flash',
         '--complete',
         '-o',
-        join(MODELS_DIR, 'hy4-flash-gguf'),
+        join(MODELS_DIR, 'hy4.1-flash-gguf'),
       ],
-      ['-m', 'AngelSlim/Hy4-flash-DFly2-B6', '--complete', '-o', join(MODELS_DIR, 'hy4-flash-dfly2-b6')],
     ]);
-    expect(logs.some((line) => line.includes('Hy4-flash DFly2-B6'))).toBe(true);
+    expect(logs.some((line) => line.includes('Hy4-flash DFly2-B6'))).toBe(false);
   });
 
   it('downloads only the chosen build for models without a companion draft', async () => {
@@ -198,13 +197,11 @@ describe('runFirstRunWizard', () => {
     expect(err.message).toContain(
       `&& mlx download model -m RadixArk/Qwen4-35B-A3B-Dflash2 --complete -o ${quotedOut('qwen4-35b-a3b-dflash2')}`,
     );
-    expect(err.message).toContain(
-      `&& mlx download model -m AngelSlim/Hy4-flash-DFly2-B6 --complete -o ${quotedOut('hy4-flash-dfly2-b6')}`,
-    );
+    expect(err.message).not.toContain('AngelSlim/Hy4-flash-DFly2-B6');
     const lines = err.message.split('\n');
     const qwen4Line = lines.find((line) => line.includes('unsloth/Qwen4-35B-A3B-GGUF'));
     const flashNextLine = lines.find((line) => line.includes('unsloth/Qwen3.8-Flash-Next-GGUF'));
-    const hy4Line = lines.find((line) => line.includes('AngelSlim/Hy4-flash-GGUF'));
+    const hy4Line = lines.find((line) => line.includes('AngelSlim/Hy4.1-flash-GGUF'));
     expect(qwen4Line).toBeDefined();
     expect(qwen4Line).toContain('qwen4-35b-a3b-gguf-ud-q6_k');
     expect(qwen4Line).toContain('*UD-Q6_K-*.gguf');
@@ -213,11 +210,11 @@ describe('runFirstRunWizard', () => {
     expect(flashNextLine).toBeDefined();
     expect(flashNextLine).not.toContain(' && ');
     expect(hy4Line).toBeDefined();
-    expect(hy4Line).toContain(' && ');
-    expect(hy4Line).toContain('AngelSlim/Hy4-flash-DFly2-B6');
+    expect(hy4Line).not.toContain(' && ');
+    expect(hy4Line).not.toContain('AngelSlim/Hy4-flash-DFly2-B6');
   });
 
-  it('offers Hy4-flash SPARK-4Bit builds (and omits darwin Q4_K_M) on win32 and linux Spark hosts', async () => {
+  it('offers Hy4.1-flash SPARK-4Bit builds (and omits darwin Q4_K_M) on win32 and linux Spark hosts', async () => {
     const cases: Array<
       readonly [NodeJS.Platform, { backend: string; totalMemoryBytes: number; isUnifiedMemory: boolean }]
     > = [
@@ -240,11 +237,11 @@ describe('runFirstRunWizard', () => {
         >()
         .mockImplementationOnce(async ({ choices }) => {
           seenChoices.push(...choices.map((c) => c.value));
-          return 'Hy4-flash';
+          return 'Hy4.1-flash';
         })
         .mockImplementationOnce(async ({ choices }) => {
           seenBuilds.push(...choices.map((c) => c.value));
-          return 'SPARK-4Bit';
+          return 'SPARK-4Bit-Fast';
         });
 
       const slug = await runFirstRunWizard({
@@ -257,31 +254,30 @@ describe('runFirstRunWizard', () => {
         platform,
         gpu,
       });
-      expect(slug, platform).toBe('hy4-flash-gguf-spark-4bit');
+      expect(slug, platform).toBe('hy4.1-flash-gguf-spark-4bit-fast');
       expect(seenChoices, platform).toEqual([
         'Qwen4-35B-A3B',
         'Inkling-2-Mini',
         'Qwen3.8-27B',
         'Muse-Glimmer-1.5-30B',
         'Qwen3.8-Flash-Next',
-        'Hy4-flash',
+        'Hy4.1-flash',
       ]);
-      expect(seenBuilds, platform).toEqual(['SPARK-4Bit', 'SPARK-4Bit-Fast']);
+      expect(seenBuilds, platform).toEqual(['SPARK-4Bit-Fast', 'SPARK-4Bit']);
       expect(downloads, platform).toEqual([
         [
           '-m',
-          'AngelSlim/Hy4-flash-GGUF',
+          'AngelSlim/Hy4.1-flash-GGUF',
           '-g',
-          'Hy4-flash-SPARK-4Bit.gguf',
+          'Hy4.1-flash-SPARK-4Bit-Fast.gguf',
           '-g',
-          'mmproj-Hy4-flash-bf16.gguf',
+          'mmproj-hy4.1-flash-bf16.gguf',
           '--assets-repo',
-          'tencent/Hy4-flash',
+          'tencent/Hy4.1-flash',
           '--complete',
           '-o',
-          join(MODELS_DIR, 'hy4-flash-gguf-spark-4bit'),
+          join(MODELS_DIR, 'hy4.1-flash-gguf-spark-4bit-fast'),
         ],
-        ['-m', 'AngelSlim/Hy4-flash-DFly2-B6', '--complete', '-o', join(MODELS_DIR, 'hy4-flash-dfly2-b6')],
       ]);
 
       const err = await runFirstRunWizard({
@@ -294,16 +290,16 @@ describe('runFirstRunWizard', () => {
       }).catch((e: unknown) => e as Error);
       expect(err).toBeInstanceOf(Error);
       if (!(err instanceof Error)) return;
-      expect(err.message).toContain('Hy4-flash-SPARK-4Bit.gguf');
+      expect(err.message).toContain('Hy4.1-flash-SPARK-4Bit-Fast.gguf');
       expect(err.message).not.toContain('*Q4_K_M*');
-      expect(err.message).toContain('AngelSlim/Hy4-flash-DFly2-B6');
+      expect(err.message).not.toContain('AngelSlim/Hy4-flash-DFly2-B6');
       expect(err.message).toContain('Brooooooklyn/Qwen4-35B-A3B-NVFP4-MXFP8');
       expect(err.message).toContain('RadixArk/Qwen4-35B-A3B-Dflash2');
       expect(err.message).toContain('unsloth/Qwen3.8-Flash-Next-GGUF');
     }
   });
 
-  it('omits Hy4-flash and Qwen4-35B-A3B on win32 and linux when GPU is a 24 GiB discrete CUDA card, CPU-only, or unknown', async () => {
+  it('omits Hy4.1-flash and Qwen4-35B-A3B on win32 and linux when GPU is a 24 GiB discrete CUDA card, CPU-only, or unknown', async () => {
     const unsupportedGpus = [
       ['24 GiB discrete CUDA', { backend: 'cuda', totalMemoryBytes: 24 * GIB }],
       ['CPU-only 128 GiB', { backend: 'cpu', totalMemoryBytes: 128 * GIB }],
@@ -351,7 +347,7 @@ describe('runFirstRunWizard', () => {
         }).catch((e: unknown) => e as Error);
         expect(err).toBeInstanceOf(Error);
         if (!(err instanceof Error)) return;
-        expect(err.message, `${platform} ${label}`).not.toContain('AngelSlim/Hy4-flash-GGUF');
+        expect(err.message, `${platform} ${label}`).not.toContain('AngelSlim/Hy4.1-flash-GGUF');
         expect(err.message, `${platform} ${label}`).not.toContain('unsloth/Qwen4-35B-A3B-GGUF');
         expect(err.message, `${platform} ${label}`).not.toContain('RadixArk/Qwen4-35B-A3B-Dflash2');
         expect(err.message, `${platform} ${label}`).not.toContain('Brooooooklyn/Qwen4-35B-A3B-NVFP4-MXFP8');
