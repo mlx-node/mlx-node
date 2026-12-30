@@ -3497,6 +3497,15 @@ impl Store {
         self.cache_bytes
     }
 
+    /// Whether [`Self::lower_store_cap`] would actually reduce a streamed
+    /// store's expert cap by `bytes` (false when whole/direct, slots are
+    /// already allocated, or `expert_cap_bytes < bytes`).
+    pub fn can_lower_store_cap(&self, bytes: u64) -> bool {
+        self.store_plan.is_some_and(|store| {
+            !self.plan.direct && self.slots.is_empty() && store.expert_cap_bytes >= bytes
+        })
+    }
+
     /// Give `bytes` of a streamed store's cap back before any slot exists;
     /// false when the experts are whole or a slot was allocated.
     pub fn lower_store_cap(&mut self, bytes: u64) -> Result<bool> {

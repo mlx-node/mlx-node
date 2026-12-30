@@ -3705,3 +3705,1335 @@ fn fit_initial_pool_plan_clamps_to_runway_blocks_when_zero_copy_cuda_vmm_active(
     assert_eq!(vmm.runway_blocks, pool.runway_blocks);
     assert_eq!(vmm.max_blocks, pool.max_blocks);
 }
+
+const QWEN4_35B_UD_Q6_K_PLE_Q8_0_BYTES: u64 = 21_760_487_424; // 20.266 GiB
+
+/// Real `Qwen4-35B-A3B UD-Q6_K` inventory on macOS:
+/// - `25_417_482_240` B (`23.672 GiB`) routed experts across 40 layers x 256 experts
+/// - `3_118_789_120` B (`2.905 GiB`) fixed weights without MTP (includes resident
+///   `Q6_K` `token_embd` + `Q8_0` `output.weight` + trunk dense)
+/// - Inline `blk.40` MTP (`905_969_664` B `Q8_0` experts + `62_746_624` B dense)
+///   when `with_inline_mtp == true`
+/// - `mmproj-BF16` vision weights (`902_822_144` B) when `with_mmproj == true`
+/// - Inline `PlePool` + resident `token_embd` row cache = exact `DirectFill`
+///   staging ring (`2 * (64 MiB + 16 KiB)`).
+fn qwen4_35b_ud_q6_k_inventory(
+    c: &Config,
+    with_inline_mtp: bool,
+    with_mmproj: bool,
+) -> LoadInventory {
+    const ROUTED_EXPERTS: u64 = 25_417_482_240; // 23.672 GiB
+    const FIXED_NO_MTP: u64 = 3_118_789_120; // 2.905 GiB
+    const INLINE_MTP_EXPS: u64 = 905_969_664; // 864 MiB (Q8_0)
+    const INLINE_MTP_FIXED: u64 = 62_746_624; // 59.84 MiB
+    const MMPROJ: u64 = 902_822_144;
+    let largest = ROUTED_EXPERTS / 40;
+    let minimum = 8 * (ROUTED_EXPERTS + largest) / 256;
+    let staging =
+        mlx_core::models::qwen4_exp::weights::expert_slots::direct_staging_reserve_bytes();
+    LoadInventory {
+        store_fixed_bytes: FIXED_NO_MTP
+            + if with_inline_mtp {
+                INLINE_MTP_EXPS + INLINE_MTP_FIXED
+            } else {
+                0
+            },
+        vision_bytes: if with_mmproj { MMPROJ } else { 0 },
+        experts: StreamedPart {
+            all: ROUTED_EXPERTS,
+            minimum,
+        },
+        rows: row_cache_share_with_options(c, staging, true, true),
+    }
+}
+
+/// 48 GiB Mac (`ws = 36 GiB`, `Margin::Ledger`) with real `Qwen4-35B-A3B UD-Q6_K`
+/// target-only (`DraftPrice::default()`):
+/// - Keeping inline `blk.40` MTP achieves `store.whole == true`, yet traps
+///   `physical_window < 262_144` (~122K-139K) while `SsdKvPlan::resolve` returns
+///   `None` (native MTP disables SSD KV).
+/// - `plan_store_with_inline_mtp_policy` soft-skips inline MTP for both
+///   `disk = true` and `disk = false` so `store.whole == true` and
+///   `plan_engine_with_margin` achieves `physical_window >= 262_144`.
+/// - Explicit `auxiliaryModelPath` (`is_inline_mtp = false`), explicit small
+///   `max_context = Some(65_536)`, and a 64 GiB Mac (`ws = 48 GiB`) all keep
+///   `effective_has_mtp == true`.
+#[test]
+fn qwen4_35b_ud_q6_k_48gb_target_only_soft_skips_inline_mtp_instead_of_123k_trap() {
+    if !mlx_core::accelerator::host_has_metal() || mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    let margin = mlx_core::engine::memory_plan::Margin::Ledger;
+    let c = qwen4_35b_ud_q4_k_xl_config();
+    let base_inv = qwen4_35b_ud_q6_k_inventory(&c, true, true);
+    let cand_inv = qwen4_35b_ud_q6_k_inventory(&c, false, true);
+    let _ignore = memory::scoped_ignore_other_apps_host_memory(true);
+    let _ssd_on = scoped_ssd_kv_override(Some(true));
+
+    memory::with_tiled_metal_prefill_scratch(true, || {
+        // 48 GiB Mac (`ws = 36 GiB`).
+        {
+            let _host_48g = memory::scoped_test_host(memory::HostMemory {
+                physical: 48 * GIB,
+                free: 4 * GIB,
+                ..Default::default()
+            });
+            let live_48g = LiveMemory {
+                working_set_bytes: 36 * GIB,
+                active_bytes: 0,
+                registered_pool_bytes: 0,
+            };
+
+            for disk in [true, false] {
+                // 1. Raw plan with inline MTP fits whole store yet traps physical
+                //    context < 262,144 with SSD KV disabled.
+                let raw_dec = plan_store_with_margin(
+                    "Qwen4Exp",
+                    &c,
+                    &base_inv,
+                    live_48g,
+                    None,
+                    None,
+                    true,
+                    disk,
+                    DraftPrice::default(),
+                    margin,
+                )
+                .expect("48 GiB UD-Q6_K raw store plan with inline MTP must succeed");
+                assert!(
+                    raw_dec.store.whole,
+                    "48 GiB UD-Q6_K with inline MTP must fit whole store (disk={disk})"
+                );
+                let raw_loaded = LiveMemory {
+                    active_bytes: base_inv.store_fixed_bytes,
+                    ..live_48g
+                };
+                let raw_held_back = raw_dec
+                    .store
+                    .expert_cap_bytes
+                    .saturating_add(raw_dec.store.row_cache_bytes)
+                    .saturating_add(vision_reserve_bytes(&c, &base_inv));
+                let raw_plan = plan_engine_with_margin(
+                    "Qwen4Exp",
+                    &c,
+                    raw_loaded,
+                    raw_held_back,
+                    None,
+                    true,
+                    disk,
+                    DraftPrice::default(),
+                    raw_dec.states,
+                    margin,
+                )
+                .expect("48 GiB UD-Q6_K raw engine plan with inline MTP must succeed");
+                let raw_pool = raw_plan.pool.as_ref().expect("raw pool plan");
+                let raw_window = raw_pool.lane.window.maximum();
+                assert!(
+                    (65_536..262_144).contains(&raw_window),
+                    "48 GiB UD-Q6_K with inline MTP expected trapped physical_window in 65536..262144 (disk={disk}), got {raw_window}"
+                );
+                assert_eq!(
+                    SsdKvPlan::resolve(&c, raw_pool, true, disk, None, true),
+                    None,
+                    "SsdKvPlan::resolve must return None while has_mtp == true (disk={disk})"
+                );
+
+                // 2. Policy soft-skips inline MTP -> `store.whole == true` and
+                //    physical window reaches >= 262,144.
+                let (decision, effective_has_mtp) = plan_store_with_inline_mtp_policy(
+                    "Qwen4Exp",
+                    &c,
+                    &base_inv,
+                    &cand_inv,
+                    live_48g,
+                    None,
+                    None,
+                    true,
+                    true,
+                    disk,
+                    DraftPrice::default(),
+                    margin,
+                )
+                .expect("48 GiB UD-Q6_K inline MTP policy plan must succeed");
+                assert!(
+                    !effective_has_mtp,
+                    "48 GiB UD-Q6_K target-only must soft-skip inline MTP (disk={disk})"
+                );
+                assert!(
+                    decision.store.whole,
+                    "48 GiB UD-Q6_K after soft-skipping inline MTP must keep store.whole (disk={disk})"
+                );
+                assert_eq!(decision.store.expert_cap_bytes, cand_inv.experts.all);
+
+                let loaded = LiveMemory {
+                    active_bytes: cand_inv.store_fixed_bytes,
+                    ..live_48g
+                };
+                let held_back = decision
+                    .store
+                    .expert_cap_bytes
+                    .saturating_add(decision.store.row_cache_bytes)
+                    .saturating_add(vision_reserve_bytes(&c, &cand_inv));
+                let plan = plan_engine_with_margin(
+                    "Qwen4Exp",
+                    &c,
+                    loaded,
+                    held_back,
+                    None,
+                    false,
+                    disk,
+                    DraftPrice::default(),
+                    decision.states,
+                    margin,
+                )
+                .expect("48 GiB UD-Q6_K engine plan without inline MTP must succeed");
+                let pool = plan.pool.as_ref().expect("pool plan");
+                assert!(
+                    pool.lane.window.maximum() >= 262_144,
+                    "48 GiB UD-Q6_K after soft-skipping inline MTP expected physical_window >= 262,144 (disk={disk}), got {}",
+                    pool.lane.window.maximum()
+                );
+
+                // 3. Explicit `auxiliaryModelPath` (`is_inline_mtp = false`) keeps MTP.
+                let (explicit_dec, explicit_mtp) = plan_store_with_inline_mtp_policy(
+                    "Qwen4Exp",
+                    &c,
+                    &base_inv,
+                    &cand_inv,
+                    live_48g,
+                    None,
+                    None,
+                    true,
+                    false,
+                    disk,
+                    DraftPrice::default(),
+                    margin,
+                )
+                .expect("48 GiB UD-Q6_K explicit auxiliary MTP plan must succeed");
+                assert!(
+                    explicit_mtp,
+                    "explicit auxiliaryModelPath must keep effective_has_mtp == true (disk={disk})"
+                );
+                assert!(explicit_dec.store.whole);
+
+                // 4. Explicit small `max_context = Some(65_536)` keeps inline MTP
+                //    since the trapped physical window already covers 65,536.
+                let (small_dec, small_mtp) = plan_store_with_inline_mtp_policy(
+                    "Qwen4Exp",
+                    &c,
+                    &base_inv,
+                    &cand_inv,
+                    live_48g,
+                    None,
+                    Some(65_536),
+                    true,
+                    true,
+                    disk,
+                    DraftPrice::default(),
+                    margin,
+                )
+                .expect("48 GiB UD-Q6_K small max_context inline MTP plan must succeed");
+                assert!(
+                    small_mtp,
+                    "explicit max_context=65536 must keep inline MTP enabled (disk={disk})"
+                );
+                assert!(small_dec.store.whole);
+            }
+        }
+
+        // 5. 64 GiB Mac (`ws = 48 GiB`) `UD-Q6_K` target-only keeps inline MTP
+        //    since `mtp_window >= 262_144`.
+        {
+            let _host_64g = memory::scoped_test_host(memory::HostMemory {
+                physical: 64 * GIB,
+                free: 8 * GIB,
+                ..Default::default()
+            });
+            let live_64g = LiveMemory {
+                working_set_bytes: 48 * GIB,
+                active_bytes: 0,
+                registered_pool_bytes: 0,
+            };
+            for disk in [true, false] {
+                let (dec_64g, mtp_64g) = plan_store_with_inline_mtp_policy(
+                    "Qwen4Exp",
+                    &c,
+                    &base_inv,
+                    &cand_inv,
+                    live_64g,
+                    None,
+                    None,
+                    true,
+                    true,
+                    disk,
+                    DraftPrice::default(),
+                    margin,
+                )
+                .expect("64 GiB UD-Q6_K target-only inline MTP plan must succeed");
+                assert!(
+                    mtp_64g,
+                    "64 GiB Mac UD-Q6_K target-only must keep inline MTP enabled (disk={disk})"
+                );
+                assert!(dec_64g.store.whole);
+                let loaded_64g = LiveMemory {
+                    active_bytes: base_inv.store_fixed_bytes,
+                    ..live_64g
+                };
+                let held_back_64g = dec_64g
+                    .store
+                    .expert_cap_bytes
+                    .saturating_add(dec_64g.store.row_cache_bytes)
+                    .saturating_add(vision_reserve_bytes(&c, &base_inv));
+                let plan_64g = plan_engine_with_margin(
+                    "Qwen4Exp",
+                    &c,
+                    loaded_64g,
+                    held_back_64g,
+                    None,
+                    true,
+                    disk,
+                    DraftPrice::default(),
+                    dec_64g.states,
+                    margin,
+                )
+                .expect("64 GiB UD-Q6_K engine plan with inline MTP must succeed");
+                let pool_64g = plan_64g.pool.as_ref().expect("64 GiB pool plan");
+                assert!(
+                    pool_64g.lane.window.maximum() >= 262_144,
+                    "64 GiB UD-Q6_K with inline MTP expected physical_window >= 262,144 (disk={disk}), got {}",
+                    pool_64g.lane.window.maximum()
+                );
+            }
+        }
+    });
+}
+
+/// `Qwen4-35B-A3B UD-Q6_K` SSD-KV sizing on 36 GiB unified memory and on a
+/// 128 GiB host capped with `--max-memory`:
+/// - 36 GiB (`ws = 28.125 GiB`) `UD-Q6_K` + DFlash2 (with and without `mmproj`):
+///   demotes to partial expert slots (`!store.whole`) with `SsdKvPlan::resolve`
+///   active and `hot_slots_per_layer >= 2052` (keeping `PREFETCH=auto` ON).
+/// - 128 GiB (`ws = 96 GiB`) capped into the whole-store + SSD-KV band
+///   (`--max-memory = 32 GiB`, plus `33 GiB` at the 128 GiB 4096-token prefill
+///   chunk): achieves `store.whole == true`, `ssd_kv.is_some()`,
+///   `hot_slots_per_layer >= 2052`, and `virtual_window_tokens == 262_144`.
+#[test]
+fn qwen4_35b_ud_q6_k_36gb_and_capped_memory_ssd_kv_sizing() {
+    if !mlx_core::accelerator::host_has_metal() || mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    use mlx_core::models::qwen4_exp::ssd_kv::{
+        SSD_KV_MAX_CONTEXT_TOKENS, SSD_KV_RECORD_BYTES, SSD_KV_WRITE_STAGING_BUDGET_BYTES,
+    };
+
+    const M3_PRO_36G_WS: u64 = 30_198_988_800; // 28.125 GiB
+    const MIN_16H_TILE_HOT_SLOTS: u32 = 2_052; // 4 * (512 + 1)
+
+    let _ignore = memory::scoped_ignore_other_apps_host_memory(true);
+    let _ssd_on = scoped_ssd_kv_override(Some(true));
+
+    let c = qwen4_35b_ud_q4_k_xl_config();
+    let margin = mlx_core::engine::memory_plan::Margin::Ledger;
+
+    let dir = TempDir::new("mlx-qwen4-35b-ud-q6k-ssd-kv");
+    let draft_cfg = qwen4_35b_draft_config();
+    let fake_file = std::fs::File::create(dir.join("model.safetensors")).unwrap();
+    fake_file.set_len(800 * MIB).unwrap();
+    let resident_draft =
+        mlx_core::models::qwen3_5::dflash2::dflash2_resident_bytes(&dir, &draft_cfg)
+            .expect("dflash2_resident_bytes");
+
+    memory::with_tiled_metal_prefill_scratch(true, || {
+        // 1. 36 GiB (`ws = 28.125 GiB`) `UD-Q6_K` + DFlash2 (with & without mmproj).
+        {
+            let _host_36g = memory::scoped_test_host(memory::HostMemory {
+                physical: 36 * GIB,
+                free: 4 * GIB,
+                ..Default::default()
+            });
+            let draft_price = DraftPrice::of(&c, &draft_cfg, resident_draft);
+            let live_36g = LiveMemory {
+                working_set_bytes: M3_PRO_36G_WS,
+                active_bytes: draft_price.weights,
+                registered_pool_bytes: 0,
+            };
+
+            for with_mmproj in [true, false] {
+                let inv = qwen4_35b_ud_q6_k_inventory(&c, false, with_mmproj);
+                for max_ctx in [None, Some(SSD_KV_MAX_CONTEXT_TOKENS)] {
+                    let decision = plan_store_with_ssd_kv_policy(
+                        "Qwen4Exp",
+                        &c,
+                        &inv,
+                        live_36g,
+                        None,
+                        max_ctx,
+                        false,
+                        true,
+                        draft_price,
+                        margin,
+                    )
+                    .expect("36 GiB UD-Q6_K + DFlash2 store plan must succeed");
+                    assert!(
+                        !decision.store.whole,
+                        "36 GiB UD-Q6_K + DFlash2 must demote to partial slots (mmproj={with_mmproj}, max_ctx={max_ctx:?})"
+                    );
+                    assert!(decision.store.expert_cap_bytes < inv.experts.all);
+
+                    let loaded = LiveMemory {
+                        active_bytes: live_36g.active_bytes.saturating_add(inv.store_fixed_bytes),
+                        ..live_36g
+                    };
+                    let held_back = decision
+                        .store
+                        .expert_cap_bytes
+                        .saturating_add(decision.store.row_cache_bytes)
+                        .saturating_add(vision_reserve_bytes(&c, &inv));
+                    let plan = plan_engine_with_margin(
+                        "Qwen4Exp",
+                        &c,
+                        loaded,
+                        held_back,
+                        None,
+                        false,
+                        true,
+                        draft_price,
+                        decision.states,
+                        margin,
+                    )
+                    .expect("36 GiB UD-Q6_K + DFlash2 engine plan must succeed");
+                    let pool = plan.pool.as_ref().expect("36 GiB pool plan");
+                    let ssd_kv = SsdKvPlan::resolve(&c, pool, false, true, max_ctx, true)
+                        .expect("SsdKvPlan must activate on 36 GiB UD-Q6_K + DFlash2");
+                    assert_eq!(ssd_kv.virtual_window_tokens, SSD_KV_MAX_CONTEXT_TOKENS);
+                    assert!(
+                        ssd_kv.hot_slots_per_layer >= MIN_16H_TILE_HOT_SLOTS,
+                        "36 GiB UD-Q6_K + DFlash2 expected hot_slots_per_layer >= {MIN_16H_TILE_HOT_SLOTS} (mmproj={with_mmproj}), got {}",
+                        ssd_kv.hot_slots_per_layer
+                    );
+                    assert!(
+                        ssd_kv.index_bytes
+                            + SSD_KV_WRITE_STAGING_BUDGET_BYTES
+                            + u64::from(ssd_kv.hot_slots_per_layer)
+                                * ssd_kv.num_layers as u64
+                                * SSD_KV_RECORD_BYTES as u64
+                            <= ssd_kv.budget_bytes,
+                        "SSD KV allocations must stay within pool budget"
+                    );
+                    check_context_with_ssd_kv("Qwen4Exp", &plan, max_ctx, Some(ssd_kv))
+                        .expect("check_context_with_ssd_kv must admit 36 GiB UD-Q6_K");
+                }
+            }
+        }
+
+        // 2. 128 GiB host (`ws = 96 GiB`) capped with `--max-memory` into the
+        //    `store.whole == true` + `SsdKvPlan` ON band (`32 GiB` universally,
+        //    and `33 GiB` at the 128 GiB 4096-token prefill chunk).
+        {
+            let _host_128g = memory::scoped_test_host(memory::HostMemory {
+                physical: 128 * GIB,
+                free: 16 * GIB,
+                ..Default::default()
+            });
+            let draft_price = DraftPrice::of(&c, &draft_cfg, resident_draft);
+            let inv = qwen4_35b_ud_q6_k_inventory(&c, false, true);
+            let live_128g = LiveMemory {
+                working_set_bytes: 96 * GIB,
+                active_bytes: draft_price.weights,
+                registered_pool_bytes: 0,
+            };
+
+            let mut caps = vec![32 * GIB];
+            if mlx_core::models::qwen4_exp::prefill_chunk_for(&c) >= 2048 {
+                caps.push(33 * GIB);
+            }
+
+            for cap in caps {
+                for max_ctx in [None, Some(SSD_KV_MAX_CONTEXT_TOKENS)] {
+                    let decision = plan_store_with_ssd_kv_policy(
+                        "Qwen4Exp",
+                        &c,
+                        &inv,
+                        live_128g,
+                        Some(cap),
+                        max_ctx,
+                        false,
+                        true,
+                        draft_price,
+                        margin,
+                    )
+                    .expect("128 GiB capped UD-Q6_K + DFlash2 + mmproj store plan must succeed");
+                    assert!(
+                        decision.store.whole,
+                        "128 GiB capped ({} GiB) UD-Q6_K + DFlash2 + mmproj must keep store.whole (max_ctx={max_ctx:?})",
+                        cap / GIB
+                    );
+                    assert_eq!(decision.store.expert_cap_bytes, inv.experts.all);
+
+                    let loaded = LiveMemory {
+                        active_bytes: live_128g.active_bytes.saturating_add(inv.store_fixed_bytes),
+                        ..live_128g
+                    };
+                    let held_back = decision
+                        .store
+                        .expert_cap_bytes
+                        .saturating_add(decision.store.row_cache_bytes)
+                        .saturating_add(vision_reserve_bytes(&c, &inv));
+                    let plan = plan_engine_with_margin(
+                        "Qwen4Exp",
+                        &c,
+                        loaded,
+                        held_back,
+                        Some(cap),
+                        false,
+                        true,
+                        draft_price,
+                        decision.states,
+                        margin,
+                    )
+                    .expect("128 GiB capped UD-Q6_K engine plan must succeed");
+                    let pool = plan.pool.as_ref().expect("128 GiB capped pool plan");
+                    let ssd_kv = SsdKvPlan::resolve(&c, pool, false, true, max_ctx, true)
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "SsdKvPlan must activate on 128 GiB host capped at {} GiB (physical_window={})",
+                                cap / GIB,
+                                pool.lane.window.maximum()
+                            )
+                        });
+                    assert_eq!(ssd_kv.virtual_window_tokens, SSD_KV_MAX_CONTEXT_TOKENS);
+                    assert!(
+                        ssd_kv.hot_slots_per_layer >= MIN_16H_TILE_HOT_SLOTS,
+                        "128 GiB capped ({} GiB) expected hot_slots_per_layer >= {MIN_16H_TILE_HOT_SLOTS}, got {}",
+                        cap / GIB,
+                        ssd_kv.hot_slots_per_layer
+                    );
+                    assert!(
+                        ssd_kv.index_bytes
+                            + SSD_KV_WRITE_STAGING_BUDGET_BYTES
+                            + u64::from(ssd_kv.hot_slots_per_layer)
+                                * ssd_kv.num_layers as u64
+                                * SSD_KV_RECORD_BYTES as u64
+                            <= ssd_kv.budget_bytes,
+                        "SSD KV allocations must stay within pool budget"
+                    );
+                    check_context_with_ssd_kv("Qwen4Exp", &plan, max_ctx, Some(ssd_kv))
+                        .expect("check_context_with_ssd_kv must admit capped 128 GiB UD-Q6_K");
+
+                    let est = estimate_with_margin(
+                        "Qwen4Exp",
+                        &c,
+                        &inv,
+                        LiveMemory {
+                            active_bytes: 0,
+                            ..live_128g
+                        },
+                        Some(cap),
+                        max_ctx,
+                        false,
+                        true,
+                        draft_price,
+                        margin,
+                    )
+                    .expect("128 GiB capped UD-Q6_K estimate must succeed");
+                    assert_eq!(est.window_tokens, SSD_KV_MAX_CONTEXT_TOKENS);
+                    assert_eq!(est.bound, "model");
+                }
+            }
+        }
+    });
+}
+
+/// `ple_pin_fits_engine_plan` guards unified-memory GGUF PLE pinning against
+/// starving KV cache or streamed expert slots:
+/// - 64 GiB (`ws = 48 GiB`) `UD-Q6_K` with resident weights + `20.266 GiB`
+///   unified `Q8_0` PLE -> `false` (both with and without `mmproj`).
+/// - 128 GiB (`ws = 96 GiB`) `UD-Q6_K` + `20.266 GiB` unified `Q8_0` PLE -> `true`.
+/// - Discrete GPU (`candidate_ple_unified == 0`) -> `true`.
+/// - Streamed store (`store_whole = false`) where `candidate_ple_unified`
+///   shrinks `dynamic_budget_bytes < allowance` -> `false` (while `store_whole = true`
+///   on the same footprint returns `true`).
+#[test]
+fn ple_pin_fits_engine_plan_rejects_64gb_ud_q6_k_and_allows_128gb_or_discrete() {
+    let c = qwen4_35b_ud_q4_k_xl_config();
+    let inv = qwen4_35b_ud_q6_k_inventory(&c, false, true);
+    let inv_text = qwen4_35b_ud_q6_k_inventory(&c, false, false);
+    let margin = mlx_core::engine::memory_plan::Margin::Ledger;
+    let states = states_reserve(&c, false, 65_536);
+    let resident_active = inv.store_fixed_bytes.saturating_add(inv.experts.all);
+    let _ignore = memory::scoped_ignore_other_apps_host_memory(true);
+
+    memory::with_tiled_metal_prefill_scratch(true, || {
+        // 1. 64 GiB (`ws = 48 GiB`) `UD-Q6_K` + 20.266 GiB unified `Q8_0` PLE -> false.
+        let live_64g = LiveMemory {
+            working_set_bytes: 48 * GIB,
+            active_bytes: resident_active,
+            registered_pool_bytes: 0,
+        };
+        {
+            let _host_64g = memory::scoped_test_host(memory::HostMemory {
+                physical: 64 * GIB,
+                free: 8 * GIB,
+                ..Default::default()
+            });
+            for candidate_inv in [&inv, &inv_text] {
+                assert!(
+                    !ple_pin_fits_engine_plan(
+                        "Qwen4Exp",
+                        &c,
+                        live_64g,
+                        candidate_inv.rows.all,
+                        vision_reserve_bytes(&c, candidate_inv),
+                        QWEN4_35B_UD_Q6_K_PLE_Q8_0_BYTES,
+                        None,
+                        None,
+                        false,
+                        true,
+                        DraftPrice::default(),
+                        states,
+                        margin,
+                        true,
+                        true,
+                        0,
+                    ),
+                    "64 GiB UD-Q6_K must reject pinning 20.266 GiB unified Q8_0 PLE (vision_bytes={})",
+                    candidate_inv.vision_bytes
+                );
+            }
+
+            // 3. Discrete GPU (`candidate_ple_unified == 0`) -> true even on 64 GiB.
+            assert!(
+                ple_pin_fits_engine_plan(
+                    "Qwen4Exp",
+                    &c,
+                    live_64g,
+                    inv.rows.all,
+                    vision_reserve_bytes(&c, &inv),
+                    0,
+                    None,
+                    None,
+                    false,
+                    true,
+                    DraftPrice::default(),
+                    states,
+                    margin,
+                    true,
+                    true,
+                    0,
+                ),
+                "discrete GPU (candidate_ple_unified == 0) must allow host-RAM PLE pin"
+            );
+        }
+
+        // 2. 128 GiB (`ws = 96 GiB`) `UD-Q6_K` + 20.266 GiB unified `Q8_0` PLE -> true.
+        {
+            let _host_128g = memory::scoped_test_host(memory::HostMemory {
+                physical: 128 * GIB,
+                free: 16 * GIB,
+                ..Default::default()
+            });
+            let live_128g = LiveMemory {
+                working_set_bytes: 96 * GIB,
+                active_bytes: resident_active,
+                registered_pool_bytes: 0,
+            };
+            assert!(
+                ple_pin_fits_engine_plan(
+                    "Qwen4Exp",
+                    &c,
+                    live_128g,
+                    inv.rows.all,
+                    vision_reserve_bytes(&c, &inv),
+                    QWEN4_35B_UD_Q6_K_PLE_Q8_0_BYTES,
+                    None,
+                    Some(262_144),
+                    false,
+                    true,
+                    DraftPrice::default(),
+                    states,
+                    margin,
+                    true,
+                    true,
+                    0,
+                ),
+                "128 GiB UD-Q6_K must allow pinning 20.266 GiB unified Q8_0 PLE at 262,144 context"
+            );
+        }
+
+        // 4. Streamed store (`store_whole = false`) where `candidate_ple_unified`
+        //    still fits `plan_engine_with_margin` yet shrinks
+        //    `dynamic_budget_bytes < allowance` -> false.
+        {
+            const M3_PRO_36G_WS: u64 = 30_198_988_800; // 28.125 GiB
+            let _host_36g = memory::scoped_test_host(memory::HostMemory {
+                physical: 36 * GIB,
+                free: 4 * GIB,
+                ..Default::default()
+            });
+            let live_36g = LiveMemory {
+                working_set_bytes: M3_PRO_36G_WS,
+                active_bytes: 0,
+                registered_pool_bytes: 0,
+            };
+            let streamed_dec = plan_store_with_margin(
+                "Qwen4Exp",
+                &c,
+                &inv,
+                live_36g,
+                None,
+                None,
+                false,
+                true,
+                DraftPrice::default(),
+                margin,
+            )
+            .expect("36 GiB UD-Q6_K streamed store plan must succeed");
+            assert!(
+                !streamed_dec.store.whole,
+                "36 GiB UD-Q6_K fixture must exercise a streamed store (!store.whole)"
+            );
+            let streamed_live = LiveMemory {
+                active_bytes: inv.store_fixed_bytes,
+                ..live_36g
+            };
+            let streamed_held_back = streamed_dec
+                .store
+                .expert_cap_bytes
+                .saturating_add(streamed_dec.store.row_cache_bytes);
+            let small_unified_ple = 128 * MIB;
+            // Confirm `plan_engine_with_margin` still succeeds with `small_unified_ple`
+            // so the rejection below specifically proves the `dynamic_budget_bytes < allowance` guard.
+            assert!(
+                ple_pin_fits_engine_plan(
+                    "Qwen4Exp",
+                    &c,
+                    streamed_live,
+                    streamed_held_back,
+                    vision_reserve_bytes(&c, &inv),
+                    small_unified_ple,
+                    None,
+                    None,
+                    false,
+                    true,
+                    DraftPrice::default(),
+                    streamed_dec.states,
+                    margin,
+                    true,
+                    true,
+                    streamed_dec.allowance,
+                ),
+                "small unified PLE must still fit plan_engine_with_margin when store_whole == true"
+            );
+            assert!(
+                !ple_pin_fits_engine_plan(
+                    "Qwen4Exp",
+                    &c,
+                    streamed_live,
+                    streamed_held_back,
+                    vision_reserve_bytes(&c, &inv),
+                    small_unified_ple,
+                    None,
+                    None,
+                    false,
+                    true,
+                    DraftPrice::default(),
+                    streamed_dec.states,
+                    margin,
+                    true,
+                    false,
+                    streamed_dec.allowance,
+                ),
+                "streamed store (store_whole == false) must reject unified PLE when dynamic_budget_bytes < allowance"
+            );
+        }
+    });
+}
+
+/// Regression test for post-pin replanning when a sibling grows its KV pool
+/// while `pool_growth_lock` is dropped to read a pinned GGUF PLE table:
+/// - Pre-pin `ple_pin_fits_engine_plan` passes on a 36 GiB streamed store
+///   (`!store.whole`) when slack covers the candidate PLE.
+/// - Concurrent sibling growth pushes `live_after_pin` (`ple + sibling`) so
+///   `plan_engine_with_margin` still succeeds yet `dynamic_budget_bytes < allowance`:
+///   calling `settle` directly would invoke `lower(shortfall)` and permanently
+///   shrink the streamed expert cache before fallback.
+/// - `ple_pin_fits_current_live_plan(..., extra_ple_unified = 0, ...)` catches
+///   the post-pin shortfall, and `release_overbudget_pinned_ple_before_settle`
+///   unpins even a non-releasable (`MLX_QWEN4_PLE_PIN=1`) `Store` pin before
+///   `settle` runs so `settle` finishes with `lower_called == false` and
+///   unchanged `held_back`.
+#[test]
+fn ple_pin_post_read_sibling_growth_unpins_before_settle_preserves_expert_cap() {
+    use mlx_core::models::qwen4_exp::weights::Store;
+    use mlx_core::models::qwen4_exp::weights::ple_pool::{
+        scoped_ple_pin_override, total_pinned_ple_bytes,
+    };
+    use mlx_core::utils::gguf::GgufTensorType;
+
+    const M3_PRO_36G_WS: u64 = 30_198_988_800; // 28.125 GiB
+    const INITIAL_SIBLING_SLACK: u64 = 512 * MIB;
+    const PLE_BYTES: u64 = 256 * MIB;
+    const SIBLING_GROWTH: u64 = 384 * MIB;
+    const EXPECTED_SHORTFALL: u64 = (PLE_BYTES + SIBLING_GROWTH) - INITIAL_SIBLING_SLACK;
+
+    let _pin_lock = crate::support::PINNED_PLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _ple_pin_on = scoped_ple_pin_override(Some(true));
+    assert_eq!(total_pinned_ple_bytes(), 0);
+
+    let dir = TempDir::new("qwen4-ple-post-read-replan");
+    let gguf_path = dir.path().join("ple_q8_0.gguf");
+    const ROWS: usize = 64;
+    const WIDTH: usize = 128;
+    const Q8_0_ROW_BYTES: usize = (WIDTH / 32) * 34;
+    let raw_table = vec![0u8; ROWS * Q8_0_ROW_BYTES];
+    let gguf_bytes = crate::support::qwen4_gguf(
+        &[],
+        &[(
+            "per_layer_token_embd.weight",
+            &[WIDTH as u64, ROWS as u64],
+            GgufTensorType::Q8_0,
+            &raw_table,
+        )],
+    );
+    std::fs::write(&gguf_path, &gguf_bytes).unwrap();
+    let mut store = Store::open_fixture(&gguf_path, Some(dir.path())).unwrap();
+    assert!(store.pin_gguf_ple_with_releasable_for_test(false).unwrap());
+    let expected_pin_bytes = ROWS * Q8_0_ROW_BYTES;
+    assert_eq!(store.pinned_ple_bytes(), expected_pin_bytes);
+    assert!(!store.has_releasable_pinned_ple());
+
+    let c = qwen4_35b_ud_q4_k_xl_config();
+    let inv = qwen4_35b_ud_q6_k_inventory(&c, false, true);
+    let vision_reserve = vision_reserve_bytes(&c, &inv);
+    let margin = mlx_core::engine::memory_plan::Margin::Ledger;
+    let _ignore = memory::scoped_ignore_other_apps_host_memory(true);
+    let _host_36g = memory::scoped_test_host(memory::HostMemory {
+        physical: 36 * GIB,
+        free: 4 * GIB,
+        ..Default::default()
+    });
+
+    memory::with_tiled_metal_prefill_scratch(true, || {
+        // Plan the streamed store with `INITIAL_SIBLING_SLACK` occupied so that
+        // once that slack frees before PLE pinning, `PLE_BYTES` fits cleanly.
+        let live_store_plan = LiveMemory {
+            working_set_bytes: M3_PRO_36G_WS,
+            active_bytes: 0,
+            registered_pool_bytes: INITIAL_SIBLING_SLACK,
+        };
+        let streamed_dec = plan_store_with_margin(
+            "Qwen4Exp",
+            &c,
+            &inv,
+            live_store_plan,
+            None,
+            None,
+            false,
+            true,
+            DraftPrice::default(),
+            margin,
+        )
+        .expect("36 GiB UD-Q6_K streamed store plan must succeed");
+        assert!(
+            !streamed_dec.store.whole,
+            "fixture must exercise a streamed store (!store.whole)"
+        );
+        let streamed_held_back = streamed_dec
+            .store
+            .expert_cap_bytes
+            .saturating_add(streamed_dec.store.row_cache_bytes);
+        assert!(streamed_held_back > EXPECTED_SHORTFALL);
+
+        let live_pre_pin = LiveMemory {
+            working_set_bytes: M3_PRO_36G_WS,
+            active_bytes: inv.store_fixed_bytes,
+            registered_pool_bytes: 0,
+        };
+        // 1. Pre-pin dry run passes with unchanged held_back (256 MiB PLE < 512 MiB slack).
+        assert!(
+            ple_pin_fits_engine_plan(
+                "Qwen4Exp",
+                &c,
+                live_pre_pin,
+                streamed_held_back,
+                vision_reserve,
+                PLE_BYTES,
+                None,
+                None,
+                false,
+                true,
+                DraftPrice::default(),
+                streamed_dec.states,
+                margin,
+                true,
+                false,
+                streamed_dec.allowance,
+            ),
+            "pre-pin dry run must accept PLE when slack preserves dynamic_budget_bytes >= allowance"
+        );
+
+        // 2. Without sibling growth (`registered_pool_bytes = PLE_BYTES`), post-pin
+        //    revalidation keeps the pinned PLE intact.
+        let live_pinned_no_growth = LiveMemory {
+            registered_pool_bytes: PLE_BYTES,
+            ..live_pre_pin
+        };
+        assert!(ple_pin_fits_current_live_plan(
+            "Qwen4Exp",
+            &c,
+            live_pinned_no_growth,
+            streamed_held_back,
+            vision_reserve,
+            0,
+            None,
+            None,
+            false,
+            true,
+            DraftPrice::default(),
+            streamed_dec.states,
+            margin,
+            true,
+            false,
+            streamed_dec.allowance,
+        ));
+        assert!(
+            !release_overbudget_pinned_ple_before_settle(&mut store, |_| {
+                ple_pin_fits_current_live_plan(
+                    "Qwen4Exp",
+                    &c,
+                    live_pinned_no_growth,
+                    streamed_held_back,
+                    vision_reserve,
+                    0,
+                    None,
+                    None,
+                    false,
+                    true,
+                    DraftPrice::default(),
+                    streamed_dec.states,
+                    margin,
+                    true,
+                    false,
+                    streamed_dec.allowance,
+                )
+            }),
+            "post-pin revalidation must keep the pinned PLE when no overbudget growth occurred"
+        );
+        assert_eq!(store.pinned_ple_bytes(), expected_pin_bytes);
+
+        // 3. Simulate a sibling growing `registered_pool_bytes` by `SIBLING_GROWTH`
+        //    while the PLE read ran (`PLE_BYTES + SIBLING_GROWTH = 640 MiB > 512 MiB`).
+        let live_after_pin = LiveMemory {
+            registered_pool_bytes: PLE_BYTES + SIBLING_GROWTH,
+            ..live_pre_pin
+        };
+        // Prove calling `settle` directly on `live_after_pin` WOULD have lowered
+        // the streamed expert cache even though `plan_engine_with_margin` succeeds.
+        let mut direct_lowered = 0u64;
+        let engine_after_pin = |hb: u64| {
+            plan_engine_with_margin(
+                "Qwen4Exp",
+                &c,
+                live_after_pin,
+                hb.saturating_add(vision_reserve),
+                None,
+                false,
+                true,
+                DraftPrice::default(),
+                streamed_dec.states,
+                margin,
+            )
+        };
+        let _ = settle(
+            &engine_after_pin,
+            streamed_held_back,
+            streamed_dec.allowance,
+            &mut |shortfall| {
+                direct_lowered = shortfall;
+                Ok(true)
+            },
+        )
+        .expect("direct settle on live_after_pin succeeds only by shrinking expert cap");
+        assert_eq!(
+            direct_lowered, EXPECTED_SHORTFALL,
+            "without pre-settle revalidation, settle shrinks expert cap by the 128 MiB shortfall"
+        );
+
+        // 4. `ple_pin_fits_current_live_plan` (with `extra_ple_unified = 0`) rejects
+        //    `live_after_pin`, and `release_overbudget_pinned_ple_before_settle`
+        //    unpins the real `Store` pin before `settle` runs.
+        assert!(
+            !ple_pin_fits_current_live_plan(
+                "Qwen4Exp",
+                &c,
+                live_after_pin,
+                streamed_held_back,
+                vision_reserve,
+                0,
+                None,
+                None,
+                false,
+                true,
+                DraftPrice::default(),
+                streamed_dec.states,
+                margin,
+                true,
+                false,
+                streamed_dec.allowance,
+            ),
+            "post-pin live check must reject overbudget pinned PLE when extra_ple_unified == 0"
+        );
+        assert!(
+            release_overbudget_pinned_ple_before_settle(&mut store, |_| {
+                ple_pin_fits_current_live_plan(
+                    "Qwen4Exp",
+                    &c,
+                    live_after_pin,
+                    streamed_held_back,
+                    vision_reserve,
+                    0,
+                    None,
+                    None,
+                    false,
+                    true,
+                    DraftPrice::default(),
+                    streamed_dec.states,
+                    margin,
+                    true,
+                    false,
+                    streamed_dec.allowance,
+                )
+            }),
+            "release_overbudget_pinned_ple_before_settle must unpin overbudget PLE before settle"
+        );
+        assert_eq!(store.pinned_ple_bytes(), 0);
+        assert_eq!(total_pinned_ple_bytes(), 0);
+        assert!(
+            !release_overbudget_pinned_ple_before_settle(&mut store, |_| {
+                panic!("fits_unchanged must not be called when store has no pinned PLE");
+            }),
+            "unpinned store must short-circuit without invoking fits_unchanged"
+        );
+
+        // 5. After unpinning (`registered_pool_bytes = SIBLING_GROWTH`), `settle`
+        //    succeeds with `lower_called == false` and unchanged `streamed_held_back`.
+        let live_after_unpin = LiveMemory {
+            registered_pool_bytes: SIBLING_GROWTH,
+            ..live_pre_pin
+        };
+        let mut lower_called = false;
+        let engine_after_unpin = |hb: u64| {
+            plan_engine_with_margin(
+                "Qwen4Exp",
+                &c,
+                live_after_unpin,
+                hb.saturating_add(vision_reserve),
+                None,
+                false,
+                true,
+                DraftPrice::default(),
+                streamed_dec.states,
+                margin,
+            )
+        };
+        let settled_plan = settle(
+            &engine_after_unpin,
+            streamed_held_back,
+            streamed_dec.allowance,
+            &mut |_| {
+                lower_called = true;
+                Ok(true)
+            },
+        )
+        .expect("settle after releasing pinned PLE must succeed");
+        assert!(
+            !lower_called,
+            "settle must not lower streamed expert cap after releasing overbudget pinned PLE"
+        );
+        assert!(settled_plan.dynamic_budget_bytes >= streamed_dec.allowance);
+    });
+}
+
+/// Regression test for the TOCTOU window between post-pin pre-settle validation
+/// (`release_overbudget_pinned_ple_before_settle`) and `settle`:
+/// - Pre-settle validation samples `live_ok` (before a concurrent sibling
+///   inference increases MLX `active_bytes`) and keeps the non-releasable
+///   unified-memory PLE pin.
+/// - Between validation and `settle`, sibling inference increases `active_bytes`
+///   (`live_jumped`), creating a shortfall that WOULD invoke `lower_store_cap`
+///   and permanently shrink streamed expert residency if allowed.
+/// - `resolve_post_pin_plan_with_unpin_fallback` + `settle_preserving_unified_ple_pin`
+///   refuses the cap reduction while the unified PLE pin is held (returning
+///   `Err` without lowering `expert_cap_bytes`), unpins the PLE, and retries
+///   with `forbid_cap_reduction == false` — succeeding with `lower_calls == 0`
+///   and completely unchanged `expert_cap_bytes` and `held_back_bytes()`.
+#[test]
+fn ple_pin_active_memory_jump_between_validation_and_settle_unpins_before_cap_reduction() {
+    use mlx_core::models::qwen4_exp::weights::Store;
+    use mlx_core::models::qwen4_exp::weights::ple_pool::{
+        scoped_ple_pin_override, total_pinned_ple_bytes,
+    };
+    use mlx_core::utils::gguf::GgufTensorType;
+
+    const M3_PRO_36G_WS: u64 = 30_198_988_800; // 28.125 GiB
+    const INITIAL_SIBLING_SLACK: u64 = 512 * MIB;
+    const PLE_BYTES: u64 = 256 * MIB;
+    const ACTIVE_JUMP: u64 = 384 * MIB;
+    const EXPECTED_SHORTFALL: u64 = (PLE_BYTES + ACTIVE_JUMP) - INITIAL_SIBLING_SLACK;
+
+    let _pin_lock = crate::support::PINNED_PLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _ple_pin_on = scoped_ple_pin_override(Some(true));
+    assert_eq!(total_pinned_ple_bytes(), 0);
+
+    let dir = TempDir::new("qwen4-ple-settle-active-jump-race");
+    let gguf_path = dir.path().join("ple_q8_0.gguf");
+    const ROWS: usize = 64;
+    const WIDTH: usize = 128;
+    const Q8_0_ROW_BYTES: usize = (WIDTH / 32) * 34;
+    let raw_table = vec![0u8; ROWS * Q8_0_ROW_BYTES];
+    let gguf_bytes = crate::support::qwen4_gguf(
+        &[],
+        &[(
+            "per_layer_token_embd.weight",
+            &[WIDTH as u64, ROWS as u64],
+            GgufTensorType::Q8_0,
+            &raw_table,
+        )],
+    );
+    std::fs::write(&gguf_path, &gguf_bytes).unwrap();
+    let mut store = Store::open_fixture(&gguf_path, Some(dir.path())).unwrap();
+    assert!(!store.can_lower_store_cap(1));
+    assert!(store.pin_gguf_ple_with_releasable_for_test(false).unwrap());
+    let expected_pin_bytes = ROWS * Q8_0_ROW_BYTES;
+    assert_eq!(store.pinned_ple_bytes(), expected_pin_bytes);
+    assert!(!store.has_releasable_pinned_ple());
+
+    let c = qwen4_35b_ud_q4_k_xl_config();
+    let inv = qwen4_35b_ud_q6_k_inventory(&c, false, true);
+    let vision_reserve = vision_reserve_bytes(&c, &inv);
+    let margin = mlx_core::engine::memory_plan::Margin::Ledger;
+    let _ignore = memory::scoped_ignore_other_apps_host_memory(true);
+    let _host_36g = memory::scoped_test_host(memory::HostMemory {
+        physical: 36 * GIB,
+        free: 4 * GIB,
+        ..Default::default()
+    });
+
+    memory::with_tiled_metal_prefill_scratch(true, || {
+        let live_store_plan = LiveMemory {
+            working_set_bytes: M3_PRO_36G_WS,
+            active_bytes: 0,
+            registered_pool_bytes: INITIAL_SIBLING_SLACK,
+        };
+        let streamed_dec = plan_store_with_margin(
+            "Qwen4Exp",
+            &c,
+            &inv,
+            live_store_plan,
+            None,
+            None,
+            false,
+            true,
+            DraftPrice::default(),
+            margin,
+        )
+        .expect("36 GiB UD-Q6_K streamed store plan must succeed");
+        assert!(
+            !streamed_dec.store.whole,
+            "fixture must exercise a streamed store (!store.whole)"
+        );
+
+        store.set_store_plan(streamed_dec.store, 0);
+        assert!(!store.plan.direct);
+        let initial_expert_cap = store.store_plan.unwrap().expert_cap_bytes;
+        let initial_held_back = store.held_back_bytes();
+        assert!(initial_expert_cap > EXPECTED_SHORTFALL);
+        assert!(store.can_lower_store_cap(EXPECTED_SHORTFALL));
+        assert!(!store.can_lower_store_cap(initial_expert_cap + 1));
+
+        // 1. Pre-settle validation sees `live_ok` (pre-jump active bytes) and
+        //    keeps the non-releasable PLE pin.
+        let live_ok = LiveMemory {
+            working_set_bytes: M3_PRO_36G_WS,
+            active_bytes: inv.store_fixed_bytes,
+            registered_pool_bytes: PLE_BYTES,
+        };
+        assert!(
+            !release_overbudget_pinned_ple_before_settle(&mut store, |w| {
+                ple_pin_fits_current_live_plan(
+                    "Qwen4Exp",
+                    &c,
+                    live_ok,
+                    w.held_back_bytes(),
+                    vision_reserve,
+                    0,
+                    None,
+                    None,
+                    false,
+                    true,
+                    DraftPrice::default(),
+                    streamed_dec.states,
+                    margin,
+                    true,
+                    false,
+                    streamed_dec.allowance,
+                )
+            }),
+            "pre-settle validation must keep the PLE pin while live_ok fits"
+        );
+        assert_eq!(store.pinned_ple_bytes(), expected_pin_bytes);
+
+        // 2. Between validation and `settle`, sibling inference jumps
+        //    `active_bytes` by `ACTIVE_JUMP`, creating a 128 MiB shortfall.
+        let live_jumped = LiveMemory {
+            active_bytes: live_ok.active_bytes.saturating_add(ACTIVE_JUMP),
+            ..live_ok
+        };
+        let engine_jumped = |hb: u64| {
+            plan_engine_with_margin(
+                "Qwen4Exp",
+                &c,
+                live_jumped,
+                hb.saturating_add(vision_reserve),
+                None,
+                false,
+                true,
+                DraftPrice::default(),
+                streamed_dec.states,
+                margin,
+            )
+        };
+        // Prove unprotected `settle` on `live_jumped` WOULD shrink the streamed
+        // expert cap by `EXPECTED_SHORTFALL`.
+        let mut direct_lowered = 0u64;
+        let _ = settle(
+            &engine_jumped,
+            store.held_back_bytes(),
+            streamed_dec.allowance,
+            &mut |shortfall| {
+                direct_lowered = shortfall;
+                Ok(true)
+            },
+        )
+        .expect("unprotected settle on live_jumped succeeds only by shrinking expert cap");
+        assert_eq!(direct_lowered, EXPECTED_SHORTFALL);
+
+        // 3. `resolve_post_pin_plan_with_unpin_fallback` + `settle_preserving_unified_ple_pin`:
+        //    - Attempt 1 (`forbid_cap_reduction == true`): refuses cap reduction
+        //      and returns `Err` without calling `lower_store_cap`.
+        //    - Fallback unpins the PLE (`store.pinned_ple_bytes() == 0`) and
+        //      retries (`forbid_cap_reduction == false`) with `live_jumped`
+        //      minus the released PLE reservation -> succeeds with unchanged
+        //      `expert_cap_bytes` and `lower_calls == 0`.
+        let mut attempts = Vec::new();
+        let mut lower_calls = 0usize;
+        let resolved = resolve_post_pin_plan_with_unpin_fallback(
+            &mut store,
+            PLE_BYTES,
+            |w, forbid_cap_reduction| {
+                attempts.push((forbid_cap_reduction, w.pinned_ple_bytes()));
+                let cur_held_back = w.held_back_bytes();
+                let live_now = if w.pinned_ple_bytes() > 0 {
+                    live_jumped
+                } else {
+                    LiveMemory {
+                        registered_pool_bytes: 0,
+                        ..live_jumped
+                    }
+                };
+                let engine = |hb: u64| {
+                    plan_engine_with_margin(
+                        "Qwen4Exp",
+                        &c,
+                        live_now,
+                        hb.saturating_add(vision_reserve),
+                        None,
+                        false,
+                        true,
+                        DraftPrice::default(),
+                        streamed_dec.states,
+                        margin,
+                    )
+                };
+                let cap_before = w.store_plan.unwrap().expert_cap_bytes;
+                let res = settle_preserving_unified_ple_pin(
+                    &engine,
+                    cur_held_back,
+                    streamed_dec.allowance,
+                    forbid_cap_reduction,
+                    w,
+                );
+                if w.store_plan.unwrap().expert_cap_bytes < cap_before {
+                    lower_calls += 1;
+                }
+                res
+            },
+            |plan| plan.pool.is_none(),
+        )
+        .expect("resolve_post_pin_plan_with_unpin_fallback must unpin PLE and succeed");
+
+        assert_eq!(
+            attempts,
+            vec![(true, expected_pin_bytes), (false, 0)],
+            "must first forbid cap reduction while pinned, then retry after unpinning PLE"
+        );
+        assert_eq!(
+            lower_calls, 0,
+            "lower_store_cap must never be called while a unified PLE pin can be released"
+        );
+        assert_eq!(store.pinned_ple_bytes(), 0);
+        assert_eq!(total_pinned_ple_bytes(), 0);
+        assert_eq!(
+            store.store_plan.unwrap().expert_cap_bytes,
+            initial_expert_cap,
+            "streamed expert_cap_bytes must remain unchanged"
+        );
+        assert_eq!(
+            store.held_back_bytes(),
+            initial_held_back,
+            "streamed held_back_bytes must remain unchanged"
+        );
+        assert!(resolved.dynamic_budget_bytes >= streamed_dec.allowance);
+
+        // 4. Verify `forbid_cap_reduction == true` does NOT error when
+        //    `can_lower_store_cap` is false (direct store), and
+        //    `forbid_cap_reduction == false` lowers `expert_cap_bytes` normally.
+        store.plan.direct = true;
+        assert!(!store.can_lower_store_cap(EXPECTED_SHORTFALL));
+        let direct_plan = settle_preserving_unified_ple_pin(
+            &engine_jumped,
+            store.held_back_bytes(),
+            streamed_dec.allowance,
+            true,
+            &mut store,
+        )
+        .expect(
+            "direct store (can_lower_store_cap == false) must not error under forbid_cap_reduction",
+        );
+        assert!(direct_plan.dynamic_budget_bytes < streamed_dec.allowance);
+        assert_eq!(
+            store.store_plan.unwrap().expert_cap_bytes,
+            initial_expert_cap
+        );
+
+        store.plan.direct = false;
+        assert!(store.can_lower_store_cap(EXPECTED_SHORTFALL));
+        let lowered_plan = settle_preserving_unified_ple_pin(
+            &engine_jumped,
+            store.held_back_bytes(),
+            streamed_dec.allowance,
+            false,
+            &mut store,
+        )
+        .expect("forbid_cap_reduction == false must allow lower_store_cap");
+        assert_eq!(
+            store.store_plan.unwrap().expert_cap_bytes,
+            initial_expert_cap - EXPECTED_SHORTFALL
+        );
+        assert!(lowered_plan.dynamic_budget_bytes >= streamed_dec.allowance);
+    });
+}

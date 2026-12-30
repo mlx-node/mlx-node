@@ -16,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
 import {
   ALLOWLISTED_PERF_ENV_FLAGS,
+  collectAllowlistedEnvFlags,
   RuntimeTrace,
   type RuntimeGovernorRecord,
   type RuntimeLoadRecord,
@@ -1005,6 +1006,173 @@ describe('ingestRuntime', () => {
       MLX_QWEN4_PAGED: true,
       MLX_QWEN4_PREFILL_CHUNK: 2048,
     });
+  });
+
+  it('collects and ingests the 4 non-path Qwen4 SSD KV env flags while rejecting invalid values and dropping MLX_QWEN4_SSD_KV_DIR', async () => {
+    // Filesystem paths are strictly excluded from both server and dashboard allowlists.
+    expect(ALLOWLISTED_PERF_ENV_FLAGS).not.toContain('MLX_QWEN4_SSD_KV_DIR');
+    expect(Object.hasOwn(ALLOWLISTED_PERF_ENV_SCHEMA, 'MLX_QWEN4_SSD_KV_DIR')).toBe(false);
+
+    // collectAllowlistedEnvFlags parses zero_off, number, and case-insensitive enum flags and drops MLX_QWEN4_SSD_KV_DIR.
+    const collectedOff = collectAllowlistedEnvFlags({
+      MLX_QWEN4_SSD_KV_LAYER_PREFILL: '0',
+      MLX_QWEN4_SSD_KV_HOT_SLOTS: '256',
+      MLX_QWEN4_SSD_KV_EVICT: ' CLOCK ',
+      MLX_QWEN4_SSD_KV_PREFETCH: ' STEP_AHEAD ',
+      MLX_QWEN4_SSD_KV_DIR: '/Users/alice/private/ssd-kv-cache',
+    });
+    expect(collectedOff).toEqual({
+      MLX_QWEN4_SSD_KV_EVICT: 'clock',
+      MLX_QWEN4_SSD_KV_HOT_SLOTS: 256,
+      MLX_QWEN4_SSD_KV_LAYER_PREFILL: false,
+      MLX_QWEN4_SSD_KV_PREFETCH: 'step_ahead',
+    });
+
+    const collectedOn = collectAllowlistedEnvFlags({
+      MLX_QWEN4_SSD_KV_LAYER_PREFILL: '1',
+      MLX_QWEN4_SSD_KV_HOT_SLOTS: '512',
+      MLX_QWEN4_SSD_KV_EVICT: 'lru',
+      MLX_QWEN4_SSD_KV_PREFETCH: 'auto',
+      MLX_QWEN4_SSD_KV_DIR: '/tmp/ssd-kv',
+    });
+    expect(collectedOn).toEqual({
+      MLX_QWEN4_SSD_KV_EVICT: 'lru',
+      MLX_QWEN4_SSD_KV_HOT_SLOTS: 512,
+      MLX_QWEN4_SSD_KV_LAYER_PREFILL: true,
+      MLX_QWEN4_SSD_KV_PREFETCH: 'auto',
+    });
+
+    // Verify all valid MLX_QWEN4_SSD_KV_PREFETCH spellings matching Rust SsdKvPrefetchSetting::from_env.
+    for (const prefetch of ['auto', '1', 'true', 'yes', 'on', 'step_ahead', '0', 'false', 'no', 'off']) {
+      expect(collectAllowlistedEnvFlags({ MLX_QWEN4_SSD_KV_PREFETCH: prefetch.toUpperCase() })).toEqual({
+        MLX_QWEN4_SSD_KV_PREFETCH: prefetch,
+      });
+      expect(pickEnvFlags({ MLX_QWEN4_SSD_KV_PREFETCH: ` ${prefetch.toUpperCase()} ` })).toEqual({
+        MLX_QWEN4_SSD_KV_PREFETCH: prefetch,
+      });
+    }
+
+    // Invalid values and path env vars are rejected by collectAllowlistedEnvFlags.
+    expect(
+      collectAllowlistedEnvFlags({
+        MLX_QWEN4_SSD_KV_LAYER_PREFILL: '   ',
+        MLX_QWEN4_SSD_KV_HOT_SLOTS: 'not-a-number',
+        MLX_QWEN4_SSD_KV_EVICT: 'fifo',
+        MLX_QWEN4_SSD_KV_PREFETCH: 'always',
+        MLX_QWEN4_SSD_KV_DIR: '/var/tmp/ssd-kv',
+      }),
+    ).toBeUndefined();
+
+    // pickEnvFlags / envFlagsJsonOrNull / parseEnvFlags accept valid values and reject invalid types/values and paths.
+    expect(
+      pickEnvFlags({
+        MLX_QWEN4_SSD_KV_LAYER_PREFILL: true,
+        MLX_QWEN4_SSD_KV_HOT_SLOTS: 128,
+        MLX_QWEN4_SSD_KV_EVICT: 'LRU',
+        MLX_QWEN4_SSD_KV_PREFETCH: '0',
+        MLX_QWEN4_SSD_KV_DIR: '/Users/alice/private/ssd-kv-cache',
+      }),
+    ).toEqual({
+      MLX_QWEN4_SSD_KV_EVICT: 'lru',
+      MLX_QWEN4_SSD_KV_HOT_SLOTS: 128,
+      MLX_QWEN4_SSD_KV_LAYER_PREFILL: true,
+      MLX_QWEN4_SSD_KV_PREFETCH: '0',
+    });
+
+    const invalidSsdKv = {
+      MLX_QWEN4_SSD_KV_LAYER_PREFILL: '0',
+      MLX_QWEN4_SSD_KV_HOT_SLOTS: '256',
+      MLX_QWEN4_SSD_KV_EVICT: 'random',
+      MLX_QWEN4_SSD_KV_PREFETCH: '2',
+      MLX_QWEN4_SSD_KV_DIR: '/Users/alice/private/ssd-kv-cache',
+    };
+    expect(pickEnvFlags(invalidSsdKv)).toBeNull();
+    expect(envFlagsJsonOrNull(invalidSsdKv)).toBeNull();
+    expect(parseEnvFlags(JSON.stringify(invalidSsdKv))).toBeNull();
+
+    // End-to-end: collectAllowlistedEnvFlags -> RuntimeTrace -> ingestRuntime persists the 4 flags and drops DIR.
+    const saved = process.env.MLX_AGENT_METRICS;
+    process.env.MLX_AGENT_METRICS = '1';
+    let sink: RuntimeTrace;
+    try {
+      sink = new RuntimeTrace({
+        dir,
+        proc: {
+          ...PROC,
+          pid: 5001,
+          envFlags: collectedOff,
+        },
+      });
+    } finally {
+      if (saved === undefined) delete process.env.MLX_AGENT_METRICS;
+      else process.env.MLX_AGENT_METRICS = saved;
+    }
+    sink.append(sample(T0, { pid: 5001 }));
+    await sink.close();
+
+    // Append raw JSONL proc lines exercising direct dashboard ingest with valid flags + DIR, and invalid-only + DIR.
+    const [fileName] = readdirSync(dir);
+    appendFileSync(
+      join(dir, fileName),
+      `${[
+        {
+          ...PROC,
+          ts: T0 + 1000,
+          pid: 5002,
+          envFlags: {
+            MLX_QWEN4_SSD_KV_LAYER_PREFILL: true,
+            MLX_QWEN4_SSD_KV_HOT_SLOTS: 64,
+            MLX_QWEN4_SSD_KV_EVICT: 'lru',
+            MLX_QWEN4_SSD_KV_PREFETCH: '0',
+            MLX_QWEN4_SSD_KV_DIR: '/Users/alice/private/ssd-kv-cache',
+          },
+        },
+        {
+          ...PROC,
+          ts: T0 + 2000,
+          pid: 5003,
+          envFlags: {
+            MLX_QWEN4_SSD_KV_LAYER_PREFILL: '1',
+            MLX_QWEN4_SSD_KV_HOT_SLOTS: -Number.POSITIVE_INFINITY,
+            MLX_QWEN4_SSD_KV_EVICT: 'fifo',
+            MLX_QWEN4_SSD_KV_PREFETCH: 1,
+            MLX_QWEN4_SSD_KV_DIR: '/Users/alice/private/ssd-kv-cache',
+          },
+        },
+      ]
+        .map((rec) => JSON.stringify(rec))
+        .join('\n')}\n`,
+    );
+
+    const res = await ingestRuntime(dash, dir);
+    expect(res).toMatchObject({ files: 1, records: 4, pruned: 0, warnings: [] });
+
+    const procsByPid = new Map(
+      dash.db
+        .select()
+        .from(runtimeProcs)
+        .all()
+        .map((p) => [p.pid, p]),
+    );
+    expect(procsByPid.get(5001)?.envFlagsJson).toBe(
+      JSON.stringify({
+        MLX_QWEN4_SSD_KV_EVICT: 'clock',
+        MLX_QWEN4_SSD_KV_HOT_SLOTS: 256,
+        MLX_QWEN4_SSD_KV_LAYER_PREFILL: false,
+        MLX_QWEN4_SSD_KV_PREFETCH: 'step_ahead',
+      }),
+    );
+    expect(procsByPid.get(5002)?.envFlagsJson).toBe(
+      JSON.stringify({
+        MLX_QWEN4_SSD_KV_EVICT: 'lru',
+        MLX_QWEN4_SSD_KV_HOT_SLOTS: 64,
+        MLX_QWEN4_SSD_KV_LAYER_PREFILL: true,
+        MLX_QWEN4_SSD_KV_PREFETCH: '0',
+      }),
+    );
+    expect(procsByPid.get(5002)?.envFlagsJson).not.toContain('MLX_QWEN4_SSD_KV_DIR');
+    expect(procsByPid.get(5002)?.envFlagsJson).not.toContain('/Users/alice/private/ssd-kv-cache');
+    expect(procsByPid.get(5003)?.envFlagsJson).toBeNull();
   });
 
   it('ingests memKvPool into runtime_samples.mem_kv_pool and stores NULL when absent or invalid', async () => {

@@ -9798,3 +9798,2894 @@ fn cuda_ssd_kv_zero_all_failure_poisons_pool_and_triggers_recreate() {
     );
     assert!(new_pool.check_writer_health().is_ok());
 }
+
+/// Regression test for Fix A: cold exclusive SSD-KV DFlash2 turns must keep
+/// layer-grouped prefill hidden taps in `decoder` until `draft_stepper()`
+/// creates the lane and drains them, populating fused draft K/V rows rather
+/// than silently dropping prefill taps and leaving `kv_end == 0`.
+#[test]
+fn ssd_kv_cold_exclusive_dflash2_preserves_prefill_hidden_taps() {
+    use mlx_core::engine::plan::SpeculativeKind;
+
+    if !metal_ssd_kv_available()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let (dir, c) = metal_qsa_int8_fixture();
+    let draft = synthetic_ssd_kv_draft(c);
+    let expected_ring_rows = (draft.config.sliding_window - 1) as i64;
+    let physical_window = 185u32;
+    let virtual_window = 1024u32;
+    // hot_slots = 48 -> 192 hot tokens < 256 prompt tokens -> layer-grouped prefill
+    // (2 QSA layers * 48 = 96 total slots >= 64 prompt blocks -> 2 layer groups).
+    let ssd_plan = make_ssd_plan(c, virtual_window, physical_window, 48);
+    let prompt = varied_tokens(256, 0xA0A1_B0B1_C0C1_D0D1, c.vocab_size);
+    let salt = 4101u64;
+
+    // Part 1: Direct cold exclusive path (`prime_prefix_state` -> `paged_prefill`
+    // -> `draft_stepper` -> `propose_block`) with NO pre-existing draft lane.
+    let mut cand = build_inner(
+        dir,
+        c,
+        6,
+        6,
+        physical_window,
+        Some(ssd_plan),
+        virtual_window as usize,
+    );
+    cand.in_chat_barrier = true;
+    cand.decoder.weights.plan.direct = true;
+    cand.decoder.prefill_chunk_size = 128;
+    cand.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+    cand.set_draft(Some(Arc::clone(&draft))).unwrap();
+    cand.activate_paged_seq(1).unwrap();
+    cand.decoder.draft_taps_on(&draft).unwrap();
+    assert!(
+        cand.draft_lane_context(1).is_none(),
+        "cold exclusive turn must not pre-create draft lane before draft_stepper()"
+    );
+
+    let mut reference = build_inner(
+        dir,
+        c,
+        16,
+        16,
+        virtual_window,
+        None,
+        virtual_window as usize,
+    );
+    reference.in_chat_barrier = true;
+    reference.decoder.weights.plan.direct = true;
+    reference.decoder.prefill_chunk_size = 128;
+    reference.set_draft(Some(Arc::clone(&draft))).unwrap();
+    reference.activate_paged_seq(1).unwrap();
+    reference.decoder.draft_taps_on(&draft).unwrap();
+
+    let prefix_c = cand
+        .prime_prefix_state(&prompt, true, 32, &[], salt)
+        .unwrap();
+    let prefix_r = reference
+        .prime_prefix_state(&prompt, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(prefix_c.effective_cached_prefix_len(), 0);
+    assert_eq!(prefix_r.effective_cached_prefix_len(), 0);
+    assert!(
+        cand.decoder.paged.is_none() && cand.decoder.ssd_kv.is_some(),
+        "cold 256-token prompt (> physical_window=185) must activate SsdKvPool"
+    );
+
+    let cand_prefill = cand
+        .paged_prefill(&prompt, &prefix_c, gpu_stream())
+        .unwrap();
+    let ref_prefill = reference
+        .paged_prefill(&prompt, &prefix_r, gpu_stream())
+        .unwrap();
+    assert_logits_bit_exact(
+        &cand_prefill,
+        &ref_prefill,
+        "Fix A Part 1 cold exclusive SSD-KV prefill logits",
+    );
+    {
+        let stats = cand.decoder.ssd_kv.as_ref().unwrap().stats();
+        assert!(
+            stats.prefill_warm_read_blocks > 0,
+            "cold exclusive SSD-KV prompt must run layer-grouped prefill (got {stats:?})"
+        );
+        assert_eq!(
+            stats.prefill_sub_tiles, 0,
+            "layer-grouped prefill must perform 0 sub-tiles (got {stats:?})"
+        );
+    }
+    assert!(
+        cand.draft_lane_context(1).is_none(),
+        "lane 1 must still be absent right after cold paged_prefill"
+    );
+    assert!(
+        cand.draft_bytes_held() > 0,
+        "prefill hidden taps must stay buffered in decoder until draft_stepper() consumes them"
+    );
+
+    let anchor = greedy_token(&cand_prefill);
+    let greedy_params = mlx_core::engine::params::extract_chat_params(&ChatConfig {
+        temperature: Some(0.0),
+        ..Default::default()
+    });
+    let mut rng_c = rand::rng();
+    let mut rng_r = rand::rng();
+    let (cand_ids, ref_ids) = {
+        let mut cand_stepper = cand
+            .draft_stepper(decoder::DRAFT_VERIFY_ROWS)
+            .unwrap()
+            .expect("cand draft_stepper");
+        let mut ref_stepper = reference
+            .draft_stepper(decoder::DRAFT_VERIFY_ROWS)
+            .unwrap()
+            .expect("ref draft_stepper");
+        let c_prop = cand_stepper
+            .propose_block(anchor, &greedy_params, &mut rng_c, false)
+            .unwrap();
+        let r_prop = ref_stepper
+            .propose_block(anchor, &greedy_params, &mut rng_r, false)
+            .unwrap();
+        (c_prop.ids, r_prop.ids)
+    };
+    assert!(
+        !cand_ids.is_empty(),
+        "first cycle after cold SSD-KV prefill must produce draft proposals"
+    );
+    assert_eq!(
+        cand_ids, ref_ids,
+        "first cycle draft proposals after cold exclusive SSD-KV prefill must match reference"
+    );
+
+    let cand_ctx = cand
+        .draft_lane_context(1)
+        .expect("draft_stepper() must create lane 1 context");
+    let ref_ctx = reference
+        .draft_lane_context(1)
+        .expect("reference draft_stepper() must create lane 1 context");
+    assert_eq!(cand_ctx.logical_len(), prompt.len() as i32);
+    assert_eq!(
+        cand_ctx.kv_end,
+        prompt.len() as i32,
+        "cold exclusive SSD-KV prefill must populate draft context K/V rows (kv_end must not stay 0)"
+    );
+    assert_eq!(cand_ctx.token_history(), prompt.as_slice());
+
+    let cand_views = cand_ctx.window_views();
+    let ref_views = ref_ctx.window_views();
+    assert_eq!(cand_views.len(), ref_views.len());
+    assert!(!cand_views.is_empty());
+    for (layer_idx, (cv, rv)) in cand_views.iter().zip(ref_views.iter()).enumerate() {
+        let (ck, cv_arr) = cv.as_ref().unwrap_or_else(|| {
+            panic!("Fix A Part 1 layer {layer_idx}: draft context K/V view must be populated")
+        });
+        let (rk, rv_arr) = rv.as_ref().unwrap_or_else(|| {
+            panic!("Fix A Part 1 layer {layer_idx}: reference draft context K/V view missing")
+        });
+        assert_eq!(
+            ck.shape_at(2).unwrap(),
+            expected_ring_rows,
+            "Fix A Part 1 layer {layer_idx}: expected {expected_ring_rows} fused prefill K rows"
+        );
+        assert_eq!(
+            cv_arr.shape_at(2).unwrap(),
+            expected_ring_rows,
+            "Fix A Part 1 layer {layer_idx}: expected {expected_ring_rows} fused prefill V rows"
+        );
+        assert!(
+            ck.astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap()
+                .iter()
+                .any(|&v| v != 0.0),
+            "Fix A Part 1 layer {layer_idx}: fused draft K rows must be non-zero"
+        );
+        assert!(
+            cv_arr
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap()
+                .iter()
+                .any(|&v| v != 0.0),
+            "Fix A Part 1 layer {layer_idx}: fused draft V rows must be non-zero"
+        );
+        assert_logits_bit_exact(
+            ck,
+            rk,
+            &format!("Fix A Part 1 draft context K layer {layer_idx}"),
+        );
+        assert_logits_bit_exact(
+            cv_arr,
+            rv_arr,
+            &format!("Fix A Part 1 draft context V layer {layer_idx}"),
+        );
+    }
+
+    // Part 2: Full end-to-end `ChatBackend::run_paged_turn` on a cold exclusive
+    // SSD-KV speculative turn (`arm_exclusive_draft_turn` -> layer-grouped prefill
+    // -> `run_paged_speculative_decode` -> `draft_stepper`).
+    let mut cand_e2e = build_inner(
+        dir,
+        c,
+        6,
+        6,
+        physical_window,
+        Some(ssd_plan),
+        virtual_window as usize,
+    );
+    cand_e2e.in_chat_barrier = true;
+    cand_e2e.decoder.weights.plan.direct = true;
+    cand_e2e.decoder.prefill_chunk_size = 128;
+    cand_e2e.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+    cand_e2e.set_draft(Some(Arc::clone(&draft))).unwrap();
+    cand_e2e.activate_paged_seq(1).unwrap();
+
+    let mut ref_e2e = build_inner(
+        dir,
+        c,
+        16,
+        16,
+        virtual_window,
+        None,
+        virtual_window as usize,
+    );
+    ref_e2e.in_chat_barrier = true;
+    ref_e2e.decoder.weights.plan.direct = true;
+    ref_e2e.decoder.prefill_chunk_size = 128;
+    ref_e2e.set_draft(Some(Arc::clone(&draft))).unwrap();
+    ref_e2e.activate_paged_seq(1).unwrap();
+
+    let run_cold_spec_turn = |inner: &mut Inner| {
+        let tok = Arc::clone(&inner.tokenizer);
+        let chat_cfg = ChatConfig {
+            cache_owner_id: Some("cold-ssd-owner".to_string()),
+            max_new_tokens: Some(3),
+            temperature: Some(0.0),
+            reuse_cache: Some(true),
+            enable_mtp: Some(true),
+            report_performance: Some(true),
+            ..Default::default()
+        };
+        let mut params = inner.resolve_params(&chat_cfg);
+        params.cache_salt = salt + 1;
+        params.reuse_cache = true;
+        params.max_new_tokens = 3;
+        let thinking = inner.thinking_setup(&chat_cfg);
+        let plan = TurnPlan {
+            is_delta: false,
+            input_media: MediaCapabilities::NONE,
+            context_media: MediaCapabilities::NONE,
+            use_paged_attention: true,
+            decoder: DecoderPlan::Speculative(SpeculativeKind::DraftModel),
+        };
+        let mut whole_args = WholeTurnArgs {
+            tokens: &prompt,
+            tokenizer: &tok,
+            eos_id: 0,
+            config: &chat_cfg,
+            params: &params,
+            thinking,
+            plan,
+            sink: None,
+            cancelled: None,
+            media: MediaInputs {
+                images: &[],
+                audio: &[],
+            },
+        };
+        ChatBackend::run_paged_turn(inner, &mut whole_args)
+    };
+
+    let cand_out = run_cold_spec_turn(&mut cand_e2e)
+        .expect("cold exclusive SSD-KV speculative turn must succeed");
+    let ref_out =
+        run_cold_spec_turn(&mut ref_e2e).expect("in-RAM reference speculative turn must succeed");
+    let (TurnOutput::Complete(cand_res), TurnOutput::Complete(ref_res)) = (cand_out, ref_out)
+    else {
+        panic!("expected non-streaming TurnOutput::Complete");
+    };
+
+    assert!(
+        cand_e2e
+            .decoder
+            .ssd_kv
+            .as_ref()
+            .expect("cand_e2e must activate SsdKvPool")
+            .stats()
+            .prefill_warm_read_blocks
+            > 0,
+        "Part 2 cold exclusive turn must execute layer-grouped SSD-KV prefill"
+    );
+    assert!(
+        cand_res
+            .performance
+            .as_ref()
+            .and_then(|p| p.mtp_cycles)
+            .unwrap_or(0)
+            > 0,
+        "Part 2 cold exclusive turn must run DFlash2 speculative cycles"
+    );
+    assert!(cand_res.num_tokens > 0);
+    assert_eq!(cand_res.num_tokens, ref_res.num_tokens);
+    assert_eq!(cand_res.raw_text, ref_res.raw_text);
+    assert_eq!(cand_e2e.decoder.history, ref_e2e.decoder.history);
+
+    // With <= 3 decode tokens and a 7-row draft ring, the ring MUST still hold
+    // all 7 rows (including >= 4 retained prefill rows matching reference bit-exact).
+    let decoded_in_history = cand_e2e.decoder.history.len() - prompt.len();
+    assert!(decoded_in_history <= 3);
+    let prefill_rows_retained = expected_ring_rows - decoded_in_history as i64;
+    assert!(prefill_rows_retained > 0);
+
+    let cand_e2e_ctx = cand_e2e
+        .draft_lane_context(1)
+        .expect("Part 2 cand_e2e must have lane 1 draft context");
+    let ref_e2e_ctx = ref_e2e
+        .draft_lane_context(1)
+        .expect("Part 2 ref_e2e must have lane 1 draft context");
+    assert_eq!(
+        cand_e2e_ctx.logical_len(),
+        cand_e2e.decoder.history.len() as i32
+    );
+    assert_eq!(cand_e2e_ctx.kv_end, cand_e2e.decoder.history.len() as i32);
+    for (layer_idx, (cv, rv)) in cand_e2e_ctx
+        .window_views()
+        .iter()
+        .zip(ref_e2e_ctx.window_views().iter())
+        .enumerate()
+    {
+        let (ck, cv_arr) = cv.as_ref().expect("Part 2 cand draft context view missing");
+        let (rk, rv_arr) = rv.as_ref().expect("Part 2 ref draft context view missing");
+        assert_eq!(
+            ck.shape_at(2).unwrap(),
+            expected_ring_rows,
+            "Part 2 layer {layer_idx}: ring must retain all {expected_ring_rows} rows (prefill + decode), not only decode rows"
+        );
+        assert_logits_bit_exact(
+            &ck.slice_axis(2, 0, prefill_rows_retained).unwrap(),
+            &rk.slice_axis(2, 0, prefill_rows_retained).unwrap(),
+            &format!("Fix A Part 2 retained prefill K layer {layer_idx}"),
+        );
+        assert_logits_bit_exact(
+            &cv_arr.slice_axis(2, 0, prefill_rows_retained).unwrap(),
+            &rv_arr.slice_axis(2, 0, prefill_rows_retained).unwrap(),
+            &format!("Fix A Part 2 retained prefill V layer {layer_idx}"),
+        );
+    }
+}
+
+/// Regression test for Fix B: `confirm_submitted_gpu_completed_checked()` clears
+/// `gpu_busy` only after a checked active-stream sync succeeds, every submitted
+/// writer/reader is `is_available()`, and no abort-forced sync
+/// (`discard_pending_gpu_writes`) is pending, avoiding redundant multi-stream
+/// GPU syncs on `rollback_to_len` / `begin_async_prefetch_wave`; and
+/// `DraftStepper::commit` skips `rollback_to_len` entirely on full accept
+/// (`keep == total_written`).
+#[test]
+fn ssd_kv_submitted_gpu_completion_skips_redundant_syncs_and_full_accept_rollback() {
+    use mlx_core::engine::backend::DsparkStepper;
+    use mlx_core::models::qwen3_5::dflash2::DFlash2ContextCache;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+
+    // Part 1: Pool-level submitted GPU completion, zero-sync rollback & prefetch
+    // wave, and `discard_pending_gpu_writes()` abort-forced sync safety.
+    const NUM_LAYERS: usize = 2;
+    const HOT_SLOTS: u32 = 8;
+    const MAX_TOKENS: u32 = 64;
+
+    let mut pool = SsdKvPool::new(NUM_LAYERS, HOT_SLOTS, MAX_TOKENS).unwrap();
+    pool.set_evict_policy_lru_for_test(true);
+
+    // Fill 10 blocks (40 tokens) so blocks 0 and 1 spill to swap on both layers.
+    let init_tokens = vec![1u32; 10 * SSD_KV_PAGE_TOKENS];
+    pool.record_tokens(&init_tokens).unwrap();
+    for b in 0..10u32 {
+        let pos = (b as usize) * SSD_KV_PAGE_TOKENS;
+        for layer in 0..NUM_LAYERS {
+            let tok_slot = pool.prepare_write_single(layer, pos).unwrap();
+            let slot = (tok_slot / (SSD_KV_PAGE_TOKENS as i32)) as u32;
+            let rec = make_tagged_record(layer, b, 71);
+            // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+            unsafe {
+                pool.planes_for_test()
+                    .write_kv_slot(layer, slot, &rec)
+                    .unwrap();
+            }
+        }
+    }
+    pool.drain_writer_for_test().unwrap();
+
+    // Commit genuinely lazy (`!is_available()`) KV write handles on layer 0.
+    let seed = MxArray::from_float32(&[1.0, 2.0, 3.0, 4.0], &[4]).unwrap();
+    let lazy_k = seed.add(&seed).unwrap();
+    let lazy_v = lazy_k.add(&seed).unwrap();
+    let lazy_ks = lazy_v.add(&seed).unwrap();
+    let lazy_vs = lazy_ks.add(&seed).unwrap();
+    assert!(
+        !lazy_k.is_available()
+            && !lazy_v.is_available()
+            && !lazy_ks.is_available()
+            && !lazy_vs.is_available(),
+        "lazy write handles must not report available before evaluation"
+    );
+
+    pool.commit_kv_write(
+        0,
+        lazy_k.clone(),
+        lazy_v.clone(),
+        lazy_ks.clone(),
+        lazy_vs.clone(),
+    );
+    pool.mark_pending_gpu_writes_submitted();
+    assert!(
+        pool.layer_gpu_busy_for_test(0),
+        "layer 0 must be gpu_busy while lazy submitted writers are still unevaluated"
+    );
+
+    // While lazy writers remain unevaluated, `confirm_submitted_gpu_completed_checked`
+    // runs the counted active-stream sync (+1 `gpu_syncs`), returns `Ok(false)`,
+    // and MUST NOT clear `gpu_busy`.
+    let syncs_before_lazy = pool.stats().gpu_syncs;
+    assert!(
+        !pool
+            .confirm_submitted_gpu_completed_checked("test")
+            .unwrap(),
+        "confirm_submitted_gpu_completed_checked must return Ok(false) before lazy writers finish"
+    );
+    assert_eq!(
+        pool.stats().gpu_syncs,
+        syncs_before_lazy + 1,
+        "confirm_submitted_gpu_completed_checked must count the active-stream sync when eligible busy layers exist"
+    );
+    assert!(
+        pool.layer_gpu_busy_for_test(0),
+        "confirm_submitted_gpu_completed_checked must keep gpu_busy == true before lazy writers finish"
+    );
+
+    // Once the lazy arrays evaluate and the stream synchronizes,
+    // `confirm_submitted_gpu_completed_checked` must count its active-stream
+    // sync, return `Ok(true)`, and clear `gpu_busy`.
+    MxArray::eval_arrays(&[&lazy_k, &lazy_v, &lazy_ks, &lazy_vs]).unwrap();
+    mlx_core::array::synchronize();
+    assert!(
+        lazy_k.is_available()
+            && lazy_v.is_available()
+            && lazy_ks.is_available()
+            && lazy_vs.is_available()
+    );
+    let syncs_before_confirm = pool.stats().gpu_syncs;
+    assert!(
+        pool.confirm_submitted_gpu_completed_checked("test")
+            .unwrap(),
+        "confirm_submitted_gpu_completed_checked must return Ok(true) once all submitted writers are available"
+    );
+    assert_eq!(
+        pool.stats().gpu_syncs,
+        syncs_before_confirm + 1,
+        "confirm_submitted_gpu_completed_checked must count the active-stream sync that cleared gpu_busy"
+    );
+    assert!(
+        !pool.layer_gpu_busy_for_test(0),
+        "confirm_submitted_gpu_completed_checked must clear gpu_busy once all submitted writers are available"
+    );
+
+    // Re-calling `confirm_submitted_gpu_completed_checked` while already
+    // quiescent must return `Ok(true)` with 0 additional `gpu_syncs`.
+    let syncs_when_quiescent = pool.stats().gpu_syncs;
+    assert!(
+        pool.confirm_submitted_gpu_completed_checked("test")
+            .unwrap(),
+        "confirm_submitted_gpu_completed_checked must return Ok(true) when already quiescent"
+    );
+    assert_eq!(
+        pool.stats().gpu_syncs,
+        syncs_when_quiescent,
+        "confirm_submitted_gpu_completed_checked must add 0 gpu_syncs when no layer is busy"
+    );
+
+    // Faulting cold blocks 0 and 1 via `begin_async_prefetch_wave` (eviction +
+    // CPU plane write) must trigger 0 additional GPU syncs when `gpu_busy == false`.
+    let syncs_before_wave = pool.stats().gpu_syncs;
+    let reqs: [(usize, &[u32]); 1] = [(0, &[0, 1])];
+    let mut wave = pool
+        .begin_async_prefetch_wave(40, &reqs, 10, None, 0)
+        .unwrap();
+    assert_eq!(
+        pool.stats().gpu_syncs,
+        syncs_before_wave,
+        "begin_async_prefetch_wave must skip redundant GPU sync when layer 0 is already quiescent"
+    );
+    assert_eq!(
+        pool.finish_async_prefetch_wave_layer(&mut wave, 0).unwrap(),
+        Some(2)
+    );
+    pool.finish_async_prefetch_wave(wave).unwrap();
+
+    // Commit another lazy write, complete it via `confirm_submitted_gpu_completed_checked`,
+    // and verify `rollback_to_len` adds 0 additional GPU syncs.
+    let lazy_rb = seed.add(&seed).unwrap();
+    assert!(!lazy_rb.is_available());
+    pool.commit_kv_write(
+        0,
+        lazy_rb.clone(),
+        lazy_rb.clone(),
+        lazy_rb.clone(),
+        lazy_rb.clone(),
+    );
+    pool.mark_pending_gpu_writes_submitted();
+    assert!(pool.layer_gpu_busy_for_test(0));
+    lazy_rb.eval();
+    mlx_core::array::synchronize();
+    let syncs_before_rb_confirm = pool.stats().gpu_syncs;
+    assert!(
+        pool.confirm_submitted_gpu_completed_checked("test")
+            .unwrap(),
+        "confirm_submitted_gpu_completed_checked must return Ok(true) after lazy_rb evaluates"
+    );
+    assert_eq!(
+        pool.stats().gpu_syncs,
+        syncs_before_rb_confirm + 1,
+        "confirm_submitted_gpu_completed_checked must count its active-stream sync before rollback"
+    );
+    assert!(!pool.layer_gpu_busy_for_test(0) && !pool.layer_gpu_busy_for_test(1));
+
+    let syncs_before_rb = pool.stats().gpu_syncs;
+    pool.rollback_to_len(32).unwrap();
+    assert_eq!(
+        pool.stats().gpu_syncs,
+        syncs_before_rb,
+        "rollback_to_len must add 0 additional GPU syncs when all layers cleared gpu_busy"
+    );
+    assert_eq!(pool.request_tokens().len(), 32);
+
+    // Abort safety: `discard_pending_gpu_writes()` must arm `sync_forced`, preventing
+    // `confirm_submitted_gpu_completed_checked()` from clearing `gpu_busy` even after external
+    // evaluation until an explicit GPU sync completes.
+    let abort_w = seed.add(&seed).unwrap();
+    assert!(!abort_w.is_available());
+    pool.commit_kv_write(
+        0,
+        abort_w.clone(),
+        abort_w.clone(),
+        abort_w.clone(),
+        abort_w.clone(),
+    );
+    pool.discard_pending_gpu_writes();
+    assert!(
+        pool.layer_gpu_busy_for_test(0),
+        "discard_pending_gpu_writes must preserve gpu_busy == true"
+    );
+    abort_w.eval();
+    mlx_core::array::synchronize();
+    let syncs_before_abort_confirm = pool.stats().gpu_syncs;
+    assert!(
+        !pool
+            .confirm_submitted_gpu_completed_checked("test")
+            .unwrap(),
+        "sync_forced from discard_pending_gpu_writes must make confirm_submitted_gpu_completed_checked return Ok(false)"
+    );
+    assert_eq!(
+        pool.stats().gpu_syncs,
+        syncs_before_abort_confirm,
+        "ineligible sync_forced layer must not run or count an active-stream sync"
+    );
+    assert!(
+        pool.layer_gpu_busy_for_test(0),
+        "sync_forced from discard_pending_gpu_writes must prevent confirm_submitted_gpu_completed_checked from clearing gpu_busy"
+    );
+    let syncs_before_explicit = pool.stats().gpu_syncs;
+    pool.sync_layer_before_cpu_touch(0).unwrap();
+    assert_eq!(
+        pool.stats().gpu_syncs,
+        syncs_before_explicit + 1,
+        "explicit sync_layer_before_cpu_touch must perform the forced GPU sync"
+    );
+    assert!(
+        !pool.layer_gpu_busy_for_test(0),
+        "explicit GPU sync must clear sync_forced and gpu_busy"
+    );
+    drop(pool);
+
+    // Part 2: Speculative `DraftStepper` full-accept (`keep == total_written`) skips
+    // `rollback_to_len` with a single counted active-stream check (and 0 extra syncs
+    // on a subsequent `begin_async_prefetch_wave`), partial-accept does 1 counted
+    // active-stream check with 0 extra syncs inside `rollback_to_len`, and both match
+    // the in-RAM reference bit-exact through post-commit AR decode.
+    let (dir, c) = metal_qsa_int8_fixture();
+    let draft = synthetic_ssd_kv_draft(c);
+    let prompt = varied_tokens(192, 0xB1B2_C1C2_D1D2_E1E2, c.vocab_size);
+    let verify_full = varied_tokens(4, 0x1111_AAAA_2222_BBBB, c.vocab_size);
+    let verify_partial = varied_tokens(4, 0x3333_CCCC_4444_DDDD, c.vocab_size);
+    let ar_tokens = varied_tokens(4, 0x5555_EEEE_6666_FFFF, c.vocab_size);
+
+    let mut reference = new_in_ram_decoder(dir, c, 16);
+    let mut candidate = new_ssd_kv_decoder(dir, c, 36, 1024);
+    reference.draft_taps_on(&draft).unwrap();
+    candidate.draft_taps_on(&draft).unwrap();
+
+    for chunk in prompt.chunks(64) {
+        reference.prefill_chunk(chunk, None, false).unwrap();
+        candidate.prefill_chunk(chunk, None, false).unwrap();
+    }
+
+    let mut ref_ctx = DFlash2ContextCache::new(&draft.config);
+    let mut cand_ctx = DFlash2ContextCache::new(&draft.config);
+    let rollbacks_before = {
+        let mut ref_stepper =
+            decoder::DraftStepper::new(&mut reference, &draft, &mut ref_ctx, 4).unwrap();
+        let mut cand_stepper =
+            decoder::DraftStepper::new(&mut candidate, &draft, &mut cand_ctx, 4).unwrap();
+
+        // Cycle 1: full accept (`keep == total_written == 4`) -> 0 `rollback_calls`,
+        // exactly +1 counted active-stream `gpu_sync` inside
+        // `ensure_all_layers_gpu_quiescent_checked` (NOT 2!), and `gpu_busy == false`
+        // on every QSA layer.
+        let ref_out1 = ref_stepper.verify(&verify_full).unwrap();
+        let cand_out1 = cand_stepper.verify(&verify_full).unwrap();
+        cand_out1.logits.eval();
+        for row in 0..4i64 {
+            assert_logits_bit_exact(
+                &cand_out1.logits.slice_axis(1, row, row + 1).unwrap(),
+                &ref_out1.logits.slice_axis(1, row, row + 1).unwrap(),
+                &format!("Fix B full-accept verify row {row}"),
+            );
+        }
+
+        let rollbacks_before = cand_stepper
+            .decoder()
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .stats()
+            .rollback_calls;
+        let syncs_before_full = cand_stepper
+            .decoder()
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .stats()
+            .gpu_syncs;
+
+        ref_stepper.commit(4, 4).unwrap();
+        cand_stepper.commit(4, 4).unwrap();
+
+        let ssd_after_full = cand_stepper.decoder().ssd_kv.as_ref().unwrap();
+        assert_eq!(
+            ssd_after_full.stats().rollback_calls,
+            rollbacks_before,
+            "full-accept commit (keep == total_written) must not call rollback_to_len"
+        );
+        assert_eq!(
+            ssd_after_full.stats().gpu_syncs,
+            syncs_before_full + 1,
+            "full-accept commit must perform exactly 1 counted active-stream check (no fallback sync)"
+        );
+        assert!(
+            !ssd_after_full.layer_gpu_busy_for_test(0)
+                && !ssd_after_full.layer_gpu_busy_for_test(1),
+            "full-accept commit must clear gpu_busy on every QSA layer after verify eval"
+        );
+        assert_eq!(ssd_after_full.request_tokens().len(), prompt.len() + 4);
+        rollbacks_before
+    };
+
+    // Subsequent `begin_async_prefetch_wave` faulting a cold spilled block after
+    // full-accept commit must add 0 additional `gpu_syncs`.
+    {
+        let ssd = candidate.ssd_kv.as_mut().unwrap();
+        ssd.drain_writer_for_test().unwrap();
+        let total_tokens = ssd.request_tokens().len();
+        let total_blocks = total_tokens.div_ceil(SSD_KV_PAGE_TOKENS);
+        let cold_block = (0..total_blocks)
+            .find(|&b| {
+                ssd.layer_logical_to_slot_for_test(0)[b] < 0
+                    && ssd.layer_on_disk_for_test(0)[b] != 0
+            })
+            .expect(
+                "192+4 tokens with hot_slots=36 must leave at least one spilled cold block on layer 0",
+            ) as u32;
+        let syncs_before_wave = ssd.stats().gpu_syncs;
+        let reqs: [(usize, &[u32]); 1] = [(0, &[cold_block])];
+        let mut wave = ssd
+            .begin_async_prefetch_wave(total_tokens, &reqs, total_blocks, None, 0)
+            .unwrap();
+        assert_eq!(
+            ssd.stats().gpu_syncs,
+            syncs_before_wave,
+            "begin_async_prefetch_wave after full-accept commit must add 0 additional GPU syncs"
+        );
+        assert_eq!(
+            ssd.finish_async_prefetch_wave_layer(&mut wave, 0).unwrap(),
+            Some(1)
+        );
+        ssd.finish_async_prefetch_wave(wave).unwrap();
+        ssd.unpin_layer(0);
+    }
+
+    {
+        let mut ref_stepper =
+            decoder::DraftStepper::new(&mut reference, &draft, &mut ref_ctx, 4).unwrap();
+        let mut cand_stepper =
+            decoder::DraftStepper::new(&mut candidate, &draft, &mut cand_ctx, 4).unwrap();
+
+        // Cycle 2: partial accept (`keep = 2 < total_written = 4`) -> increments `rollback_calls`
+        // by 1 and `gpu_syncs` by 1 (single counted active-stream check; `rollback_to_len` adds
+        // 0 extra GPU syncs), leaving every QSA layer quiescent.
+        let ref_out2 = ref_stepper.verify(&verify_partial).unwrap();
+        let cand_out2 = cand_stepper.verify(&verify_partial).unwrap();
+        cand_out2.logits.eval();
+        for row in 0..4i64 {
+            assert_logits_bit_exact(
+                &cand_out2.logits.slice_axis(1, row, row + 1).unwrap(),
+                &ref_out2.logits.slice_axis(1, row, row + 1).unwrap(),
+                &format!("Fix B partial-accept verify row {row}"),
+            );
+        }
+
+        let syncs_before_partial = cand_stepper
+            .decoder()
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .stats()
+            .gpu_syncs;
+
+        ref_stepper.commit(2, 4).unwrap();
+        cand_stepper.commit(2, 4).unwrap();
+
+        let ssd_after_partial = cand_stepper.decoder().ssd_kv.as_ref().unwrap();
+        assert_eq!(
+            ssd_after_partial.stats().rollback_calls,
+            rollbacks_before + 1,
+            "partial-accept commit (keep < total_written) must call rollback_to_len"
+        );
+        assert_eq!(
+            ssd_after_partial.stats().gpu_syncs,
+            syncs_before_partial + 1,
+            "partial-accept commit must perform exactly 1 counted active-stream check (0 extra syncs in rollback_to_len)"
+        );
+        assert!(
+            !ssd_after_partial.layer_gpu_busy_for_test(0)
+                && !ssd_after_partial.layer_gpu_busy_for_test(1),
+            "partial-accept commit must clear gpu_busy on every QSA layer"
+        );
+        assert_eq!(ssd_after_partial.request_tokens().len(), prompt.len() + 6);
+    }
+
+    for (step_idx, &tok) in ar_tokens.iter().enumerate() {
+        let rl = reference.step(tok).unwrap();
+        let cl = candidate.step(tok).unwrap();
+        assert_logits_bit_exact(&cl, &rl, &format!("Fix B post-commit AR step {step_idx}"));
+    }
+}
+
+/// Regression test for Codex Round 1 Finding #1, Round 2 Finding #1, & Round 3 Finding #1:
+/// 1) A failed async Metal write (whose event still signals `is_available() == true`
+///    on `MTLCommandBufferStatusError`) must return `Err` from checked GPU completion
+///    without incrementing `gpu_syncs` or clearing `gpu_busy`, latch a pool-level
+///    `gpu_fault`, and fail closed on retries (even after Metal clears its stream
+///    error on a subsequent `synchronize()`) so dirty slots with stale/unwritten KV
+///    bytes are never evicted or spilled to swap until `pool.reset()` completes.
+/// 2) A write submitted on a different GPU stream (`Stream::generation()`) or across
+///    multiple GPU streams must return `Ok(false)` from single-stream
+///    `confirm_submitted_gpu_completed_checked` on `Stream::default(Gpu)`, leave
+///    `gpu_busy == true`, and fall back to full multi-stream `sync_all_layers_gpu`
+///    on both `rollback_to_len` and `ensure_all_layers_gpu_quiescent_checked`.
+/// 3) Full-accept `DraftStepper::commit(4, 4)` after a cross-stream verify on
+///    `Stream::generation()` must STILL execute the checked multi-stream barrier
+///    (via `ensure_all_layers_gpu_quiescent_checked`), skip `rollback_to_len`,
+///    and clear `gpu_busy` on every QSA layer.
+#[test]
+fn ssd_kv_failed_async_write_and_cross_stream_preserve_gpu_busy() {
+    use mlx_core::engine::backend::DsparkStepper;
+    use mlx_core::models::qwen3_5::dflash2::DFlash2ContextCache;
+    use mlx_core::stream::StreamContext;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+
+    const NUM_LAYERS: usize = 2;
+    const HOT_SLOTS: u32 = 8;
+    const MAX_TOKENS: u32 = 64;
+
+    // Sub-case 1: Failed asynchronous writer followed by eviction.
+    let mut pool = SsdKvPool::new(NUM_LAYERS, HOT_SLOTS, MAX_TOKENS).unwrap();
+    pool.set_evict_policy_lru_for_test(true);
+
+    // Fill 10 blocks (40 tokens) so all 8 hot slots are occupied (0 free slots)
+    // and blocks 0..2 have spilled cleanly to swap.
+    let init_tokens = vec![1u32; 10 * SSD_KV_PAGE_TOKENS];
+    pool.record_tokens(&init_tokens).unwrap();
+    for b in 0..10u32 {
+        let pos = (b as usize) * SSD_KV_PAGE_TOKENS;
+        for layer in 0..NUM_LAYERS {
+            let tok_slot = pool.prepare_write_single(layer, pos).unwrap();
+            let slot = (tok_slot / (SSD_KV_PAGE_TOKENS as i32)) as u32;
+            let rec = make_tagged_record(layer, b, 73);
+            // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+            unsafe {
+                pool.planes_for_test()
+                    .write_kv_slot(layer, slot, &rec)
+                    .unwrap();
+            }
+        }
+    }
+    pool.drain_writer_for_test().unwrap();
+    assert_eq!(pool.layer_free_slots_len_for_test(0), 0);
+    assert!(
+        pool.layer_dirty_for_test(0).iter().all(|&d| d == 1),
+        "all 8 occupied hot slots on layer 0 should be dirty before the injected GPU sync error"
+    );
+
+    // Commit an async KV write (`commit_kv_write` + `async_eval_arrays` +
+    // `mark_pending_gpu_writes_submitted`) and let Metal finish/signal so
+    // `is_available() == true`.
+    let seed = MxArray::from_float32(&[1.0, 2.0, 3.0, 4.0], &[4]).unwrap();
+    let async_k = seed.add(&seed).unwrap();
+    let async_v = async_k.add(&seed).unwrap();
+    let async_ks = async_v.add(&seed).unwrap();
+    let async_vs = async_ks.add(&seed).unwrap();
+    assert!(
+        !async_k.is_available()
+            && !async_v.is_available()
+            && !async_ks.is_available()
+            && !async_vs.is_available()
+    );
+    pool.commit_kv_write(
+        0,
+        async_k.clone(),
+        async_v.clone(),
+        async_ks.clone(),
+        async_vs.clone(),
+    );
+    MxArray::async_eval_arrays(&[&async_k, &async_v, &async_ks, &async_vs]);
+    pool.mark_pending_gpu_writes_submitted();
+    assert!(pool.layer_gpu_busy_for_test(0));
+
+    mlx_core::array::synchronize();
+    assert!(
+        async_k.is_available()
+            && async_v.is_available()
+            && async_ks.is_available()
+            && async_vs.is_available(),
+        "signaled async KV write handles must report is_available() == true"
+    );
+
+    // Inject a checked stream-sync failure (simulating `MTLCommandBufferStatusError`):
+    // must return `Err` without incrementing `gpu_syncs` or clearing `gpu_busy`.
+    let syncs_before_injected = pool.stats().gpu_syncs;
+    let err = pool
+        .confirm_submitted_gpu_completed_with_injected_sync_error_for_test(
+            "injected Metal CommandBufferStatusError",
+        )
+        .expect_err("injected checked stream sync error must fail completion check");
+    assert!(
+        err.to_string()
+            .contains("injected Metal CommandBufferStatusError"),
+        "unexpected error from injected sync failure: {err}"
+    );
+    assert_eq!(
+        pool.stats().gpu_syncs,
+        syncs_before_injected,
+        "failed active-stream sync must not increment gpu_syncs"
+    );
+    assert!(
+        pool.layer_gpu_busy_for_test(0),
+        "failed checked completion must keep gpu_busy == true even when handles report is_available()"
+    );
+    assert!(
+        pool.is_gpu_faulted_for_test(),
+        "failed checked stream sync must latch pool-level gpu_fault"
+    );
+
+    // Simulate Metal having cleared its stream error after throwing on the first sync.
+    mlx_core::array::synchronize();
+
+    let evictions_before = pool.stats().evictions;
+    let ssd_writes_before = pool.stats().ssd_writes;
+    let ssd_write_blocks_before = pool.stats().ssd_write_blocks;
+    let ssd_write_bytes_before = pool.stats().ssd_write_bytes;
+    let syncs_before_retries = pool.stats().gpu_syncs;
+
+    // Retrying completion, quiescence, write-prep/eviction, prefetch wave, or rollback
+    // without resetting the pool MUST fail closed without evicting or spilling any dirty slot.
+    let retry_confirm = pool
+        .confirm_submitted_gpu_completed_checked("retry_after_gpu_fault")
+        .expect_err(
+            "retrying confirm_submitted_gpu_completed_checked must fail closed while poisoned",
+        );
+    assert!(
+        retry_confirm
+            .to_string()
+            .contains("injected Metal CommandBufferStatusError"),
+        "retry error must report latched GPU fault reason: {retry_confirm}"
+    );
+    assert!(
+        pool.ensure_all_layers_gpu_quiescent_checked("retry_after_gpu_fault")
+            .is_err(),
+        "retrying ensure_all_layers_gpu_quiescent_checked must fail closed while poisoned"
+    );
+    assert!(
+        pool.prepare_write_blocks(0, 40, SSD_KV_PAGE_TOKENS)
+            .is_err(),
+        "retrying prepare_write_blocks (which would evict dirty slots) must fail closed while poisoned"
+    );
+    assert!(
+        pool.prepare_write_single(0, 40).is_err(),
+        "retrying prepare_write_single must fail closed while poisoned"
+    );
+    let wave_blocks = [0u32, 1u32];
+    let wave_reqs: [(usize, &[u32]); 1] = [(0, &wave_blocks)];
+    assert!(
+        pool.begin_async_prefetch_wave(40, &wave_reqs, 10, Some((40, SSD_KV_PAGE_TOKENS)), 0)
+            .is_err(),
+        "retrying begin_async_prefetch_wave must fail closed while poisoned"
+    );
+    assert!(
+        pool.rollback_to_len(2 * SSD_KV_PAGE_TOKENS).is_err(),
+        "retrying rollback_to_len must fail closed while poisoned"
+    );
+
+    assert_eq!(
+        pool.stats().gpu_syncs,
+        syncs_before_retries,
+        "poisoned retries must fail closed before running additional GPU syncs"
+    );
+    assert_eq!(
+        pool.stats().evictions,
+        evictions_before,
+        "poisoned retries must evict 0 dirty slots"
+    );
+    assert_eq!(
+        pool.stats().ssd_writes,
+        ssd_writes_before,
+        "poisoned retries must issue 0 swap writes"
+    );
+    assert_eq!(
+        pool.stats().ssd_write_blocks,
+        ssd_write_blocks_before,
+        "poisoned retries must spill 0 dirty blocks to swap"
+    );
+    assert_eq!(
+        pool.stats().ssd_write_bytes,
+        ssd_write_bytes_before,
+        "poisoned retries must write 0 bytes to swap"
+    );
+
+    // Even if `reset_cancellable` is cancelled AFTER `quiesce_for_reset()`, the
+    // pool was not zeroed/reset and must remain poisoned.
+    let cancel_checks = AtomicUsize::new(0);
+    let cancel_outcome = pool
+        .reset_cancellable(|| {
+            if cancel_checks.fetch_add(1, Ordering::Relaxed) >= 1 {
+                Err(Error::from_reason("cancel after quiesce"))
+            } else {
+                Ok(())
+            }
+        })
+        .expect("cancelled reset_cancellable must return Ok(Cancelled)");
+    assert!(
+        matches!(cancel_outcome, SsdKvResetOutcome::Cancelled(_)),
+        "expected SsdKvResetOutcome::Cancelled"
+    );
+    assert!(
+        pool.is_gpu_faulted_for_test(),
+        "cancelled reset_cancellable must keep gpu_fault latched"
+    );
+    assert!(
+        pool.prepare_write_blocks(0, 40, SSD_KV_PAGE_TOKENS)
+            .is_err(),
+        "prepare_write_blocks must still fail closed after a cancelled reset"
+    );
+    pool.drain_writer_for_test().unwrap();
+    assert_eq!(
+        pool.stats().evictions,
+        evictions_before,
+        "cancelled reset + retry must still evict 0 dirty slots"
+    );
+    assert_eq!(
+        pool.stats().ssd_write_blocks,
+        ssd_write_blocks_before,
+        "cancelled reset + retry must still spill 0 dirty blocks to swap"
+    );
+
+    // A full `reset()` quiesces, zeroes all Metal planes, resets slot metadata,
+    // clears the latched fault, and allows subsequent `prepare_write_blocks` to succeed.
+    pool.reset()
+        .expect("pool.reset() must recover a poisoned pool");
+    assert!(
+        !pool.is_gpu_faulted_for_test(),
+        "pool.reset() must clear the latched gpu_fault"
+    );
+    assert!(
+        !pool.layer_gpu_busy_for_test(0),
+        "pool.reset() must leave layer 0 GPU-quiescent"
+    );
+    assert_eq!(
+        pool.layer_free_slots_len_for_test(0),
+        HOT_SLOTS as usize,
+        "pool.reset() must restore all hot slots"
+    );
+    let (_bt, slots) = pool
+        .prepare_write_blocks(0, 0, SSD_KV_PAGE_TOKENS)
+        .expect("prepare_write_blocks must succeed cleanly after pool.reset()");
+    assert_eq!(slots.len(), SSD_KV_PAGE_TOKENS);
+    drop(pool);
+
+    // Sub-case 2: Pool-level cross-stream fallback (`rollback_to_len` AND
+    // `ensure_all_layers_gpu_quiescent_checked`).
+    let mut cross_pool = SsdKvPool::new(NUM_LAYERS, HOT_SLOTS, MAX_TOKENS).unwrap();
+    let cross_tokens = vec![2u32; 4 * SSD_KV_PAGE_TOKENS];
+    cross_pool.record_tokens(&cross_tokens).unwrap();
+
+    let default_gpu = Stream::default(DeviceType::Gpu);
+    let gen_stream = Stream::generation();
+    assert_ne!(
+        default_gpu.inner.index, gen_stream.inner.index,
+        "Metal host must provide a distinct Stream::generation() for cross-stream fallback test"
+    );
+
+    let gen_w = {
+        let _ctx = StreamContext::new(gen_stream);
+        let w = seed.add(&seed).unwrap();
+        assert!(!w.is_available());
+        cross_pool.commit_kv_write(0, w.clone(), w.clone(), w.clone(), w.clone());
+        cross_pool.mark_pending_gpu_writes_submitted();
+        w.eval();
+        gen_stream.synchronize();
+        w
+    };
+    assert!(gen_w.is_available());
+    assert_eq!(
+        Stream::default(DeviceType::Gpu).inner.index,
+        default_gpu.inner.index
+    );
+    assert!(cross_pool.layer_gpu_busy_for_test(0));
+
+    // Confirming on `Stream::default(Gpu)` when layer 0's submitted write ran on
+    // `Stream::generation()` must return `Ok(false)` with 0 syncs and leave `gpu_busy == true`.
+    let syncs_before_cross_confirm = cross_pool.stats().gpu_syncs;
+    assert!(
+        !cross_pool
+            .confirm_submitted_gpu_completed_checked("test_cross_stream")
+            .unwrap(),
+        "stream mismatch must return Ok(false) on Stream::default(Gpu)"
+    );
+    assert_eq!(
+        cross_pool.stats().gpu_syncs,
+        syncs_before_cross_confirm,
+        "ineligible cross-stream layer must skip active-stream sync"
+    );
+    assert!(
+        cross_pool.layer_gpu_busy_for_test(0),
+        "stream mismatch must refuse to clear gpu_busy on Stream::default(Gpu)"
+    );
+
+    // Subsequent `rollback_to_len` must fall back to full multi-stream `sync_all_layers_gpu`.
+    let syncs_before_rb = cross_pool.stats().gpu_syncs;
+    cross_pool.rollback_to_len(2 * SSD_KV_PAGE_TOKENS).unwrap();
+    assert_eq!(
+        cross_pool.stats().gpu_syncs,
+        syncs_before_rb + 1,
+        "rollback_to_len after cross-stream mismatch must run full multi-stream sync_all_layers_gpu"
+    );
+    assert!(
+        !cross_pool.layer_gpu_busy_for_test(0),
+        "full multi-stream sync_all_layers_gpu must clear gpu_busy"
+    );
+
+    // Multi-stream touch on the same layer (`default_gpu` then `gen_stream`) must
+    // arm `sync_forced`, so even back on `default_gpu` checked single-stream
+    // completion returns `Ok(false)`, leaves `gpu_busy == true`, and `rollback_to_len`
+    // runs full multi-stream sync.
+    let w_default = seed.add(&seed).unwrap();
+    cross_pool.commit_kv_write(
+        0,
+        w_default.clone(),
+        w_default.clone(),
+        w_default.clone(),
+        w_default.clone(),
+    );
+    let w_gen = {
+        let _ctx = StreamContext::new(gen_stream);
+        let w = seed.add(&seed).unwrap();
+        cross_pool.commit_kv_write(0, w.clone(), w.clone(), w.clone(), w.clone());
+        cross_pool.mark_pending_gpu_writes_submitted();
+        w.eval();
+        gen_stream.synchronize();
+        w
+    };
+    w_default.eval();
+    mlx_core::array::synchronize();
+    assert!(w_default.is_available() && w_gen.is_available());
+
+    let syncs_before_multi_confirm = cross_pool.stats().gpu_syncs;
+    assert!(
+        !cross_pool
+            .confirm_submitted_gpu_completed_checked("test_multi_stream")
+            .unwrap(),
+        "multi-stream layer touches must return Ok(false)"
+    );
+    assert_eq!(
+        cross_pool.stats().gpu_syncs,
+        syncs_before_multi_confirm,
+        "sync_forced multi-stream layer must skip active-stream sync"
+    );
+    assert!(
+        cross_pool.layer_gpu_busy_for_test(0),
+        "multi-stream layer touches must arm sync_forced and keep gpu_busy == true"
+    );
+    let syncs_before_multi_rb = cross_pool.stats().gpu_syncs;
+    cross_pool.rollback_to_len(SSD_KV_PAGE_TOKENS).unwrap();
+    assert_eq!(
+        cross_pool.stats().gpu_syncs,
+        syncs_before_multi_rb + 1,
+        "rollback_to_len after multi-stream layer touches must run full multi-stream sync_all_layers_gpu"
+    );
+    assert!(!cross_pool.layer_gpu_busy_for_test(0));
+
+    // Direct `ensure_all_layers_gpu_quiescent_checked` with cross-stream layer 0
+    // on `Stream::generation()` (plus mixed-stream layer 1 on `Stream::default(Gpu)`):
+    // single-stream check leaves layer 0 busy (`Ok(false)`), and
+    // `ensure_all_layers_gpu_quiescent_checked` falls back to full multi-stream
+    // `sync_all_layers_gpu` so EVERY layer ends quiescent.
+    let gen_only = {
+        let _ctx = StreamContext::new(gen_stream);
+        let w = seed.add(&seed).unwrap();
+        cross_pool.commit_kv_write(0, w.clone(), w.clone(), w.clone(), w.clone());
+        cross_pool.mark_pending_gpu_writes_submitted();
+        w.eval();
+        gen_stream.synchronize();
+        w
+    };
+    assert!(gen_only.is_available());
+    assert!(cross_pool.layer_gpu_busy_for_test(0));
+    assert!(
+        !cross_pool
+            .confirm_submitted_gpu_completed_checked("test_quiesce_precheck")
+            .unwrap(),
+        "cross-stream layer 0 must keep confirm_submitted_gpu_completed_checked == Ok(false)"
+    );
+    let syncs_before_quiesce = cross_pool.stats().gpu_syncs;
+    cross_pool
+        .ensure_all_layers_gpu_quiescent_checked("test_quiesce_cross_stream")
+        .unwrap();
+    assert_eq!(
+        cross_pool.stats().gpu_syncs,
+        syncs_before_quiesce + 1,
+        "ensure_all_layers_gpu_quiescent_checked must fall back to sync_all_layers_gpu on cross-stream layer"
+    );
+    assert!(!cross_pool.layer_gpu_busy_for_test(0));
+
+    // Mixed-stream layers: layer 0 on `Stream::generation()`, layer 1 on `Stream::default(Gpu)`.
+    let mixed_l0 = {
+        let _ctx = StreamContext::new(gen_stream);
+        let w = seed.add(&seed).unwrap();
+        cross_pool.commit_kv_write(0, w.clone(), w.clone(), w.clone(), w.clone());
+        cross_pool.mark_pending_gpu_writes_submitted();
+        w.eval();
+        gen_stream.synchronize();
+        w
+    };
+    let mixed_l1 = seed.add(&seed).unwrap();
+    cross_pool.commit_kv_write(
+        1,
+        mixed_l1.clone(),
+        mixed_l1.clone(),
+        mixed_l1.clone(),
+        mixed_l1.clone(),
+    );
+    cross_pool.mark_pending_gpu_writes_submitted();
+    mixed_l1.eval();
+    mlx_core::array::synchronize();
+    assert!(mixed_l0.is_available() && mixed_l1.is_available());
+    assert!(cross_pool.layer_gpu_busy_for_test(0) && cross_pool.layer_gpu_busy_for_test(1));
+    let syncs_before_mixed_quiesce = cross_pool.stats().gpu_syncs;
+    cross_pool
+        .ensure_all_layers_gpu_quiescent_checked("test_quiesce_mixed_streams")
+        .unwrap();
+    assert_eq!(
+        cross_pool.stats().gpu_syncs,
+        syncs_before_mixed_quiesce + 2,
+        "mixed-stream ensure_all_layers_gpu_quiescent_checked must run active-stream check for layer 1 then multi-stream fallback for layer 0"
+    );
+    assert!(
+        !cross_pool.layer_gpu_busy_for_test(0) && !cross_pool.layer_gpu_busy_for_test(1),
+        "mixed-stream ensure_all_layers_gpu_quiescent_checked must clear gpu_busy on every layer"
+    );
+    drop(cross_pool);
+
+    // Sub-case 3: Full-accept `DraftStepper::commit(4, 4)` cross-stream safety.
+    // Run `verify(&verify_full)` on `Stream::generation()` while committing full
+    // accept (`keep == total_written == 4`) on `Stream::default(Gpu)`.
+    // `commit_verified_states` must still run the checked multi-stream barrier via
+    // `ensure_all_layers_gpu_quiescent_checked` without calling `rollback_to_len`,
+    // clearing `gpu_busy` on every QSA layer and preserving bit-exact parity.
+    let (dir, c) = metal_qsa_int8_fixture();
+    let draft = synthetic_ssd_kv_draft(c);
+    let prompt = varied_tokens(192, 0xC1C2_D1D2_E1E2_F1F2, c.vocab_size);
+    let verify_full = varied_tokens(4, 0x2468_1357_AAAA_5555, c.vocab_size);
+    let ar_tokens = varied_tokens(2, 0x9988_7766_5544_3322, c.vocab_size);
+
+    let mut reference = new_in_ram_decoder(dir, c, 16);
+    // Keep all 196 tokens resident (`64 * 4 = 256`) so neither QSA layer triggers
+    // a mid-verify `eval_with_layer_sync` (which would clear earlier layers'
+    // `gpu_busy`), ensuring both QSA layers remain `gpu_busy` on `gen_stream`
+    // when entering full-accept `commit(4, 4)` on `default_gpu`.
+    let mut candidate = new_ssd_kv_decoder(dir, c, 64, 1024);
+    reference.draft_taps_on(&draft).unwrap();
+    candidate.draft_taps_on(&draft).unwrap();
+
+    for chunk in prompt.chunks(64) {
+        reference.prefill_chunk(chunk, None, false).unwrap();
+        candidate.prefill_chunk(chunk, None, false).unwrap();
+    }
+
+    let mut ref_ctx = DFlash2ContextCache::new(&draft.config);
+    let mut cand_ctx = DFlash2ContextCache::new(&draft.config);
+    {
+        let mut ref_stepper =
+            decoder::DraftStepper::new(&mut reference, &draft, &mut ref_ctx, 4).unwrap();
+        let mut cand_stepper =
+            decoder::DraftStepper::new(&mut candidate, &draft, &mut cand_ctx, 4).unwrap();
+
+        let ref_out = ref_stepper.verify(&verify_full).unwrap();
+        let cand_out = {
+            let _ctx = StreamContext::new(gen_stream);
+            let out = cand_stepper.verify(&verify_full).unwrap();
+            out.logits.eval();
+            gen_stream.synchronize();
+            out
+        };
+        assert_eq!(
+            Stream::default(DeviceType::Gpu).inner.index,
+            default_gpu.inner.index
+        );
+        for row in 0..4i64 {
+            assert_logits_bit_exact(
+                &cand_out.logits.slice_axis(1, row, row + 1).unwrap(),
+                &ref_out.logits.slice_axis(1, row, row + 1).unwrap(),
+                &format!("Round 2 Finding #1 cross-stream full-accept verify row {row}"),
+            );
+        }
+
+        let (rollbacks_before, syncs_before_commit) = {
+            let ssd = cand_stepper.decoder().ssd_kv.as_ref().unwrap();
+            assert!(
+                ssd.layer_gpu_busy_for_test(0) && ssd.layer_gpu_busy_for_test(1),
+                "cross-stream verify on Stream::generation() must leave QSA layers gpu_busy"
+            );
+            (ssd.stats().rollback_calls, ssd.stats().gpu_syncs)
+        };
+
+        ref_stepper.commit(4, 4).unwrap();
+        cand_stepper.commit(4, 4).unwrap();
+
+        let ssd_after = cand_stepper.decoder().ssd_kv.as_ref().unwrap();
+        assert_eq!(
+            ssd_after.stats().rollback_calls,
+            rollbacks_before,
+            "cross-stream full-accept commit(4, 4) must not call rollback_to_len"
+        );
+        assert_eq!(
+            ssd_after.stats().gpu_syncs,
+            syncs_before_commit + 1,
+            "cross-stream full-accept commit(4, 4) must fall back to full multi-stream sync_all_layers_gpu"
+        );
+        assert!(
+            !ssd_after.layer_gpu_busy_for_test(0) && !ssd_after.layer_gpu_busy_for_test(1),
+            "cross-stream full-accept commit(4, 4) must clear gpu_busy on every QSA layer"
+        );
+        assert_eq!(ssd_after.request_tokens().len(), prompt.len() + 4);
+    }
+
+    for (step_idx, &tok) in ar_tokens.iter().enumerate() {
+        let rl = reference.step(tok).unwrap();
+        let cl = candidate.step(tok).unwrap();
+        assert_logits_bit_exact(
+            &cl,
+            &rl,
+            &format!("Round 2 Finding #1 post-cross-stream-commit AR step {step_idx}"),
+        );
+    }
+}
+
+/// Regression test for Codex Round 2 Finding #2: hot-cache Solo AR decode steps
+/// via `PagedStepModel::paged_step`, `PagedStepModel::paged_step_greedy`, and
+/// `DecodeStep::forward_with_token` must perform 0 `ssd_kv.stats().gpu_syncs`
+/// (no blocking per-token Metal barrier on hot decode) while matching pure-RAM
+/// `LayerKVPool` logits and tokens bit-for-bit.
+#[test]
+fn ssd_kv_hot_solo_ar_paged_step_performs_zero_gpu_syncs() {
+    use mlx_core::engine::paged_stepper::PagedStepModel;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+
+    let (dir, c) = metal_qsa_int8_fixture();
+    let salt = 7701u64;
+    let physical_window = 128u32;
+    let virtual_window = 512u32;
+    // 64 hot slots = 256 hot tokens; 140 prompt tokens (> physical_window=128)
+    // activate `SsdKvPool` while fitting 100% in hot slots with ample headroom
+    // for all subsequent Solo AR decode steps (0 cold blocks, 0 evictions).
+    let ssd_plan = make_ssd_plan(c, virtual_window, physical_window, 64);
+    let prompt = varied_tokens(140, 0x7A7B_8A8B_9A9B_AAAB, c.vocab_size);
+
+    let mut cand = build_inner(
+        dir,
+        c,
+        4,
+        4,
+        physical_window,
+        Some(ssd_plan),
+        virtual_window as usize,
+    );
+    cand.in_chat_barrier = true;
+    cand.activate_paged_seq(1).unwrap();
+
+    let mut reference = build_inner(
+        dir,
+        c,
+        16,
+        16,
+        virtual_window,
+        None,
+        virtual_window as usize,
+    );
+    reference.in_chat_barrier = true;
+    reference.activate_paged_seq(1).unwrap();
+
+    let prefix_c = cand
+        .prime_prefix_state(&prompt, true, 32, &[], salt)
+        .unwrap();
+    let prefix_r = reference
+        .prime_prefix_state(&prompt, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(prefix_c.effective_cached_prefix_len(), 0);
+    assert_eq!(prefix_r.effective_cached_prefix_len(), 0);
+    assert!(
+        cand.decoder.paged.is_none() && cand.decoder.ssd_kv.is_some(),
+        "140-token prompt (> physical_window={physical_window}) must activate SsdKvPool"
+    );
+
+    let cand_prefill = cand
+        .paged_prefill(&prompt, &prefix_c, gpu_stream())
+        .unwrap();
+    let ref_prefill = reference
+        .paged_prefill(&prompt, &prefix_r, gpu_stream())
+        .unwrap();
+    assert_logits_bit_exact(
+        &cand_prefill,
+        &ref_prefill,
+        "hot Solo AR paged_prefill logits",
+    );
+
+    let syncs_after_prefill = {
+        let ssd = cand.decoder.ssd_kv.as_ref().unwrap();
+        assert_eq!(
+            ssd.stats().evictions,
+            0,
+            "140-token prompt must fit in 64 hot slots (256 tokens) with 0 evictions"
+        );
+        assert!(
+            !ssd.has_cold_blocks(0) && !ssd.has_cold_blocks(1),
+            "all prompt blocks must remain hot before Solo AR decode"
+        );
+        assert!(
+            ssd.layer_free_slots_len_for_test(0) >= 16
+                && ssd.layer_free_slots_len_for_test(1) >= 16,
+            "hot cache must retain ample free headroom before Solo AR decode"
+        );
+        ssd.stats().gpu_syncs
+    };
+
+    let mut next_tok = greedy_token(&cand_prefill);
+    assert_eq!(next_tok, greedy_token(&ref_prefill));
+    let mut cand_tokens = Vec::with_capacity(10);
+    let mut ref_tokens = Vec::with_capacity(10);
+
+    // Phase 1: 4 consecutive Solo AR steps via `PagedStepModel::paged_step`.
+    {
+        let mut cand_stepper = cand.begin_paged_decode().unwrap();
+        let mut ref_stepper = reference.begin_paged_decode().unwrap();
+        for step_idx in 0..4 {
+            let cand_logits = PagedStepModel::paged_step(&mut cand_stepper.0, next_tok).unwrap();
+            let ref_logits = PagedStepModel::paged_step(&mut ref_stepper.0, next_tok).unwrap();
+            assert_logits_bit_exact(
+                &cand_logits,
+                &ref_logits,
+                &format!("hot Solo AR paged_step {step_idx}"),
+            );
+            let cand_next = greedy_token(&cand_logits);
+            let ref_next = greedy_token(&ref_logits);
+            assert_eq!(cand_next, ref_next);
+            cand_tokens.push(cand_next);
+            ref_tokens.push(ref_next);
+            next_tok = cand_next;
+        }
+        cand_stepper.end_decode().unwrap();
+        ref_stepper.end_decode().unwrap();
+    }
+    {
+        let ssd = cand.decoder.ssd_kv.as_ref().unwrap();
+        assert_eq!(
+            ssd.stats().gpu_syncs,
+            syncs_after_prefill,
+            "hot Solo AR PagedStepModel::paged_step must perform 0 ssd_kv gpu_syncs"
+        );
+        assert!(
+            ssd.layer_gpu_busy_for_test(0) && ssd.layer_gpu_busy_for_test(1),
+            "hot Solo AR paged_step must leave layers busy without per-token GPU barrier"
+        );
+    }
+
+    // Phase 2: 4 consecutive Solo AR steps via `PagedStepModel::paged_step_greedy`
+    // (entering with `gpu_busy == true` on every QSA layer).
+    {
+        let mut cand_stepper = cand.begin_paged_decode().unwrap();
+        let mut ref_stepper = reference.begin_paged_decode().unwrap();
+        for step_idx in 0..4 {
+            let cand_id = PagedStepModel::paged_step_greedy(&mut cand_stepper.0, next_tok).unwrap();
+            let ref_id = PagedStepModel::paged_step_greedy(&mut ref_stepper.0, next_tok).unwrap();
+            let cand_next = cand_id
+                .astype(DType::Uint32)
+                .unwrap()
+                .item_at_uint32(0)
+                .unwrap();
+            let ref_next = ref_id
+                .astype(DType::Uint32)
+                .unwrap()
+                .item_at_uint32(0)
+                .unwrap();
+            assert_eq!(
+                cand_next, ref_next,
+                "hot Solo AR paged_step_greedy {step_idx} token mismatch"
+            );
+            cand_tokens.push(cand_next);
+            ref_tokens.push(ref_next);
+            next_tok = cand_next;
+        }
+        cand_stepper.end_decode().unwrap();
+        ref_stepper.end_decode().unwrap();
+    }
+    {
+        let ssd = cand.decoder.ssd_kv.as_ref().unwrap();
+        assert_eq!(
+            ssd.stats().gpu_syncs,
+            syncs_after_prefill,
+            "hot Solo AR PagedStepModel::paged_step_greedy must perform 0 ssd_kv gpu_syncs"
+        );
+        assert!(
+            ssd.layer_gpu_busy_for_test(0) && ssd.layer_gpu_busy_for_test(1),
+            "hot Solo AR paged_step_greedy must leave layers busy without per-token GPU barrier"
+        );
+    }
+
+    // Phase 3: 2 consecutive Solo AR steps via `DecodeStep::forward_with_token`
+    // directly on `Step` (entering with `gpu_busy == true` on every QSA layer).
+    {
+        let mut cand_stepper = cand.begin_paged_decode().unwrap();
+        let mut ref_stepper = reference.begin_paged_decode().unwrap();
+        for step_idx in 0..2 {
+            let tok_arr = MxArray::from_int32(&[next_tok as i32], &[1]).unwrap();
+            let (cand_logits, _) =
+                DecodeStep::forward_with_token(&mut cand_stepper.0, &tok_arr, next_tok).unwrap();
+            let (ref_logits, _) =
+                DecodeStep::forward_with_token(&mut ref_stepper.0, &tok_arr, next_tok).unwrap();
+            assert_logits_bit_exact(
+                &cand_logits,
+                &ref_logits,
+                &format!("hot Solo AR DecodeStep::forward_with_token {step_idx}"),
+            );
+            let cand_next = greedy_token(&cand_logits);
+            let ref_next = greedy_token(&ref_logits);
+            assert_eq!(cand_next, ref_next);
+            cand_tokens.push(cand_next);
+            ref_tokens.push(ref_next);
+            next_tok = cand_next;
+        }
+        cand_stepper.end_decode().unwrap();
+        ref_stepper.end_decode().unwrap();
+    }
+
+    let ssd_final = cand.decoder.ssd_kv.as_ref().unwrap();
+    assert_eq!(
+        ssd_final.stats().gpu_syncs,
+        syncs_after_prefill,
+        "hot Solo AR DecodeStep::forward_with_token must perform 0 ssd_kv gpu_syncs"
+    );
+    assert_eq!(
+        ssd_final.stats().evictions,
+        0,
+        "hot Solo AR decode must incur 0 evictions"
+    );
+    assert_eq!(
+        ssd_final.stats().ssd_reads,
+        0,
+        "hot Solo AR decode must incur 0 SSD reads"
+    );
+    assert_eq!(
+        cand_tokens, ref_tokens,
+        "hot Solo AR tokens must match pure-RAM LayerKVPool bit-for-bit"
+    );
+}
+
+/// Regression test for Fix E: direct `write_plane = true` indexer store on
+/// `SsdKvPool` (`block_indexer_k_pool_store[_tail]` + `commit_native_index_write`)
+/// produces bit-exact `index_rows_ref` and logits across non-4-aligned chunks
+/// (exercising `tail in 0..=3`, `blocks == 0` tail carry, and trailing tail
+/// completion during AR decode) as well as layer-grouped SSD-KV prefill.
+#[test]
+fn ssd_kv_direct_write_plane_index_store_tail_carry_parity() {
+    if !metal_ssd_kv_available()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+    let num_qsa_layers = full_attention_layers(c);
+    assert_eq!(num_qsa_layers, 2);
+
+    // 263 prompt tokens = 65 complete 4-token index blocks + trailing tail = 3.
+    // 5 AR decode steps advance 263 -> 268 tokens = 67 complete index blocks.
+    let prompt = varied_tokens(263, 0xE0E1_F0F1_1234_5678, c.vocab_size);
+    let ar_tokens = varied_tokens(5, 0x9876_5432_10FE_DCBA, c.vocab_size);
+    let prefill_blocks = (prompt.len() / SSD_KV_PAGE_TOKENS) as u32;
+    let total_blocks = ((prompt.len() + ar_tokens.len()) / SSD_KV_PAGE_TOKENS) as u32;
+    assert_eq!(prefill_blocks, 65);
+    assert_eq!(total_blocks, 67);
+
+    // Part 1: Chunked SSD-KV prefill with non-4-aligned chunks exercising every
+    // `tail in 0..=3` carry (`tail_in = 0, 1, 2, 3` with `blocks > 0`, plus
+    // `blocks == 0` sub-block accumulation `tail: 1 -> 3`, ending with `tail = 3`).
+    let chunk_sizes = [17usize, 17, 17, 17, 19, 2, 2, 50, 61, 61];
+    assert_eq!(chunk_sizes.iter().sum::<usize>(), prompt.len());
+
+    let mut paged_ref = new_in_ram_decoder(dir, c, 16);
+    let mut flat_ref = new_decoder(dir, c);
+    let mut chunked_ssd = new_ssd_kv_decoder(dir, c, 36, 1024);
+
+    let mut pos = 0usize;
+    let mut ref_chunked_logits = None;
+    let mut cand_chunked_logits = None;
+    for &sz in &chunk_sizes {
+        let slice = &prompt[pos..pos + sz];
+        let is_last = pos + sz == prompt.len();
+        let rl = paged_ref.prefill_chunk(slice, None, is_last).unwrap();
+        let _ = flat_ref.prefill_chunk(slice, None, false).unwrap();
+        let cl = chunked_ssd.prefill_chunk(slice, None, is_last).unwrap();
+        if is_last {
+            ref_chunked_logits = Some(rl);
+            cand_chunked_logits = Some(cl);
+        }
+        pos += sz;
+    }
+
+    assert_logits_bit_exact(
+        cand_chunked_logits.as_ref().unwrap(),
+        ref_chunked_logits.as_ref().unwrap(),
+        "Fix E Part 1 chunked tail-carry prefill logits",
+    );
+    for q in 0..num_qsa_layers {
+        let ssd_idx = chunked_ssd
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .index_rows_ref(q, prefill_blocks)
+            .unwrap();
+        let ref_idx = paged_ref
+            .paged
+            .as_ref()
+            .unwrap()
+            .index_rows(q as u32, prefill_blocks)
+            .unwrap();
+        assert_logits_bit_exact(
+            &ssd_idx,
+            &ref_idx,
+            &format!("Fix E Part 1 chunked prefill index_rows_ref layer {q} vs paged"),
+        );
+    }
+    // Layer 3 (QSA layer 0) precedes any Int8 KV attention, so its index rows
+    // also match the non-`write_plane` flat RAM indexer path bit-exact!
+    assert_logits_bit_exact(
+        &chunked_ssd
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .index_rows_ref(0, prefill_blocks)
+            .unwrap(),
+        &flat_ref.index_keys(3).unwrap(),
+        "Fix E Part 1 chunked prefill index_rows_ref QSA layer 0 vs pure flat RAM",
+    );
+
+    for (step_idx, &tok) in ar_tokens.iter().enumerate() {
+        let rl = paged_ref.step(tok).unwrap();
+        let cl = chunked_ssd.step(tok).unwrap();
+        assert_logits_bit_exact(
+            &cl,
+            &rl,
+            &format!("Fix E Part 1 chunked post-prefill AR step {step_idx}"),
+        );
+    }
+    for q in 0..num_qsa_layers {
+        let ssd_idx = chunked_ssd
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .index_rows_ref(q, total_blocks)
+            .unwrap();
+        let ref_idx = paged_ref
+            .paged
+            .as_ref()
+            .unwrap()
+            .index_rows(q as u32, total_blocks)
+            .unwrap();
+        assert_logits_bit_exact(
+            &ssd_idx,
+            &ref_idx,
+            &format!("Fix E Part 1 post-AR index_rows_ref layer {q}"),
+        );
+    }
+    assert!(
+        chunked_ssd.ssd_kv.as_ref().unwrap().stats().evictions > 0,
+        "Fix E Part 1 must exercise SSD spill alongside direct write_plane index store"
+    );
+
+    // Part 2: Layer-grouped SSD-KV prefill on the same non-4-aligned 263-token
+    // prompt (`prefill_chunk_size = 64` -> chunks `[64, 64, 64, 64, 7]`, trailing
+    // `tail = 3` carried into subsequent AR decode).
+    let mut grouped_ref = new_in_ram_decoder(dir, c, 16);
+    let mut grouped_flat = new_decoder(dir, c);
+    let mut grouped_ssd = new_ssd_kv_decoder(dir, c, 48, 1024);
+    grouped_ssd.prefill_chunk_size = 64;
+    grouped_ssd.set_ssd_kv_prefetch_for_test(Some(false));
+
+    let grouped_chunks = [64usize, 64, 64, 64, 7];
+    assert_eq!(grouped_chunks.iter().sum::<usize>(), prompt.len());
+    let mut gpos = 0usize;
+    let mut ref_grouped_logits = None;
+    for &sz in &grouped_chunks {
+        let slice = &prompt[gpos..gpos + sz];
+        let is_last = gpos + sz == prompt.len();
+        let rl = grouped_ref.prefill_chunk(slice, None, is_last).unwrap();
+        let _ = grouped_flat.prefill_chunk(slice, None, false).unwrap();
+        if is_last {
+            ref_grouped_logits = Some(rl);
+        }
+        gpos += sz;
+    }
+    let cand_grouped_logits = grouped_ssd
+        .prefill_ssd_kv_layer_grouped(&prompt, true)
+        .unwrap();
+    {
+        let stats = grouped_ssd.ssd_kv.as_ref().unwrap().stats();
+        assert!(
+            stats.prefill_warm_read_blocks > 0 && stats.prefill_sub_tiles == 0,
+            "Fix E Part 2 must run layer-grouped prefill (got {stats:?})"
+        );
+    }
+    assert_logits_bit_exact(
+        &cand_grouped_logits,
+        ref_grouped_logits.as_ref().unwrap(),
+        "Fix E Part 2 layer-grouped prefill logits",
+    );
+    for q in 0..num_qsa_layers {
+        let ssd_idx = grouped_ssd
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .index_rows_ref(q, prefill_blocks)
+            .unwrap();
+        let ref_idx = grouped_ref
+            .paged
+            .as_ref()
+            .unwrap()
+            .index_rows(q as u32, prefill_blocks)
+            .unwrap();
+        assert_logits_bit_exact(
+            &ssd_idx,
+            &ref_idx,
+            &format!("Fix E Part 2 layer-grouped prefill index_rows_ref layer {q}"),
+        );
+    }
+    assert_logits_bit_exact(
+        &grouped_ssd
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .index_rows_ref(0, prefill_blocks)
+            .unwrap(),
+        &grouped_flat.index_keys(3).unwrap(),
+        "Fix E Part 2 layer-grouped prefill index_rows_ref QSA layer 0 vs pure flat RAM",
+    );
+
+    for (step_idx, &tok) in ar_tokens.iter().enumerate() {
+        let rl = grouped_ref.step(tok).unwrap();
+        let cl = grouped_ssd.step(tok).unwrap();
+        assert_logits_bit_exact(
+            &cl,
+            &rl,
+            &format!("Fix E Part 2 layer-grouped post-prefill AR step {step_idx}"),
+        );
+    }
+    for q in 0..num_qsa_layers {
+        let ssd_idx = grouped_ssd
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .index_rows_ref(q, total_blocks)
+            .unwrap();
+        let ref_idx = grouped_ref
+            .paged
+            .as_ref()
+            .unwrap()
+            .index_rows(q as u32, total_blocks)
+            .unwrap();
+        assert_logits_bit_exact(
+            &ssd_idx,
+            &ref_idx,
+            &format!("Fix E Part 2 layer-grouped post-AR index_rows_ref layer {q}"),
+        );
+    }
+
+    // Part 3: Direct `SsdKvPool::commit_native_index_write` geometry/dtype
+    // validation, dirty/gpu_busy tracking, and `index_rows_ref` readback.
+    let mut pool = SsdKvPool::new(1, 4, 64).unwrap();
+    let num_idx_pages = pool.planes_for_test().num_idx_pages() as i64;
+    assert!(!pool.layer_has_index_array_for_test(0));
+    assert!(!pool.layer_gpu_busy_for_test(0));
+
+    let bad_dtype = MxArray::zeros(
+        &[
+            num_idx_pages,
+            SSD_KV_INDEX_ROWS_PER_PAGE as i64,
+            SSD_KV_INDEX_DIM as i64,
+        ],
+        Some(DType::Float32),
+    )
+    .unwrap();
+    assert!(
+        pool.commit_native_index_write(0, bad_dtype).is_err(),
+        "commit_native_index_write must reject non-BFloat16 plane"
+    );
+    let bad_shape = MxArray::zeros(
+        &[
+            num_idx_pages + 1,
+            SSD_KV_INDEX_ROWS_PER_PAGE as i64,
+            SSD_KV_INDEX_DIM as i64,
+        ],
+        Some(DType::BFloat16),
+    )
+    .unwrap();
+    assert!(
+        pool.commit_native_index_write(0, bad_shape).is_err(),
+        "commit_native_index_write must reject mismatched plane shape"
+    );
+    assert!(!pool.layer_has_index_array_for_test(0));
+    assert!(!pool.layer_gpu_busy_for_test(0));
+
+    let total_elems = (num_idx_pages as usize) * SSD_KV_INDEX_ROWS_PER_PAGE * SSD_KV_INDEX_DIM;
+    let vals: Vec<f32> = (0..total_elems)
+        .map(|i| ((i % 97) as f32 - 48.0) * 0.25)
+        .collect();
+    let written = MxArray::from_float32(
+        &vals,
+        &[
+            num_idx_pages,
+            SSD_KV_INDEX_ROWS_PER_PAGE as i64,
+            SSD_KV_INDEX_DIM as i64,
+        ],
+    )
+    .unwrap()
+    .astype(DType::BFloat16)
+    .unwrap();
+    pool.commit_native_index_write(0, written.clone()).unwrap();
+    assert!(pool.layer_has_index_array_for_test(0));
+    assert!(pool.layer_gpu_busy_for_test(0));
+
+    let expected = written
+        .reshape(&[
+            num_idx_pages * (SSD_KV_INDEX_ROWS_PER_PAGE as i64),
+            SSD_KV_INDEX_DIM as i64,
+        ])
+        .unwrap()
+        .slice_axis(0, 0, 11)
+        .unwrap();
+    let readback = pool.index_rows_ref(0, 11).unwrap();
+    assert_logits_bit_exact(
+        &readback,
+        &expected,
+        "Fix E Part 3 commit_native_index_write readback",
+    );
+}
+
+/// Regression test for Fix F: `prefill_prompt` and `prefill_ssd_kv_layer_grouped`
+/// automatically apply `skip_before_row = total_len - keep` when `draft_taps_on`
+/// (`keep == Some(ring_rows)`) is active with `skip_before_row == None`, skipping
+/// `stream_mean` work on early chunks while retaining bit-exact tail taps for
+/// the draft ring (both straddling and non-straddling chunk boundaries).
+#[test]
+fn ssd_kv_prefill_prompt_auto_skip_before_row_preserves_draft_ring_tail() {
+    use mlx_core::models::qwen3_5::dflash2::DFlash2ContextCache;
+
+    if !metal_ssd_kv_available()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+    let draft = synthetic_ssd_kv_draft(c);
+    let keep = draft.config.sliding_window - 1;
+    let tap_layers = &draft.config.target_layers;
+    assert_eq!(keep, 7);
+    assert!(!tap_layers.is_empty());
+
+    // Helper: slice the exact last `k` rows of `layer_idx` across consecutive
+    // tap passes covering `[.., total_len)`.
+    let slice_tail_rows =
+        |passes: &[decoder::TappedRows], total_len: usize, k: usize, layer_idx: usize| -> MxArray {
+            let floor = total_len - k;
+            let mut parts: Vec<MxArray> = Vec::new();
+            for pass in passes {
+                let rows = pass.rows().unwrap();
+                let end = pass.first + rows;
+                if end <= floor {
+                    continue;
+                }
+                let local_start = floor.saturating_sub(pass.first) as i64;
+                let local_end = (end.min(total_len) - pass.first) as i64;
+                parts.push(
+                    pass.hidden[layer_idx]
+                        .slice_axis(1, local_start, local_end)
+                        .unwrap(),
+                );
+            }
+            assert!(
+                !parts.is_empty(),
+                "expected tap passes covering [{floor}, {total_len})"
+            );
+            let mut out = parts[0].clone();
+            for part in &parts[1..] {
+                out = MxArray::concatenate(&out, part, 1).unwrap();
+            }
+            assert_eq!(out.shape_at(1).unwrap() as usize, k);
+            out
+        };
+
+    // Part 1a: Multi-chunk `prefill_prompt` (chunked SSD-KV path, hot_slots=48
+    // => 192 hot tokens >= 132) where the last `keep = 7` rows STRADDLE chunks
+    // `[96..128]` and `[128..132]` (`cutoff = 125`; early chunks `[0..32, 32..64, 64..96]`
+    // must be completely skipped!).
+    let prompt_straddle = varied_tokens(132, 0xF1F2_A1A2_B1B2_C1C2, c.vocab_size);
+    let mut auto_straddle = new_ssd_kv_decoder(dir, c, 48, 512);
+    auto_straddle.prefill_chunk_size = 32;
+    auto_straddle.draft_taps_on(&draft).unwrap();
+
+    let mut full_straddle = new_ssd_kv_decoder(dir, c, 48, 512);
+    full_straddle.prefill_chunk_size = 32;
+    full_straddle
+        .set_hidden_taps_with_mode(Some(tap_layers), decoder::hidden_taps::TapMode::StreamMean)
+        .unwrap();
+
+    let m0 = decoder::stream_means();
+    let auto_logits = auto_straddle.prefill_prompt(&prompt_straddle).unwrap();
+    let auto_means = decoder::stream_means() - m0;
+
+    let m1 = decoder::stream_means();
+    let full_logits = full_straddle.prefill_prompt(&prompt_straddle).unwrap();
+    let full_means = decoder::stream_means() - m1;
+
+    assert_logits_bit_exact(
+        &auto_logits,
+        &full_logits,
+        "Fix F Part 1a straddling prefill_prompt logits",
+    );
+    assert_eq!(
+        auto_means,
+        2 * (tap_layers.len() as u64),
+        "auto skip_before_row must tap ONLY the 2 chunks overlapping the last {keep} rows"
+    );
+    assert_eq!(
+        full_means,
+        5 * (tap_layers.len() as u64),
+        "unbounded tap capture must tap all 5 chunks"
+    );
+
+    let auto_taps = auto_straddle.take_hidden_taps();
+    let full_taps = full_straddle.take_hidden_taps();
+    assert_eq!(auto_taps.len(), 2);
+    assert_eq!(auto_taps[0].first, 96);
+    assert_eq!(auto_taps[1].first, 128);
+    assert_eq!(full_taps.len(), 5);
+    for pass in &auto_taps {
+        assert!(
+            pass.first + pass.rows().unwrap() > prompt_straddle.len() - keep,
+            "every retained tap pass must overlap the last {keep} rows"
+        );
+    }
+    for (l_idx, &layer) in tap_layers.iter().enumerate() {
+        let actual_tail = slice_tail_rows(&auto_taps, prompt_straddle.len(), keep, l_idx);
+        let expected_tail = slice_tail_rows(&full_taps, prompt_straddle.len(), keep, l_idx);
+        assert_logits_bit_exact(
+            &actual_tail,
+            &expected_tail,
+            &format!("Fix F Part 1a straddling tail tap layer {layer}"),
+        );
+    }
+
+    let mut ctx_auto_1 = DFlash2ContextCache::new(&draft.config);
+    let mut ctx_full_1 = DFlash2ContextCache::new(&draft.config);
+    decoder::follow_history(&draft, &mut ctx_auto_1, &auto_taps, &prompt_straddle).unwrap();
+    decoder::follow_history(&draft, &mut ctx_full_1, &full_taps, &prompt_straddle).unwrap();
+    for (idx, (av, fv)) in ctx_auto_1
+        .window_views()
+        .iter()
+        .zip(ctx_full_1.window_views().iter())
+        .enumerate()
+    {
+        let (ak, av_arr) = av.as_ref().expect("Fix F Part 1a auto context view");
+        let (fk, fv_arr) = fv.as_ref().expect("Fix F Part 1a full context view");
+        assert_logits_bit_exact(ak, fk, &format!("Fix F Part 1a context K layer {idx}"));
+        assert_logits_bit_exact(
+            av_arr,
+            fv_arr,
+            &format!("Fix F Part 1a context V layer {idx}"),
+        );
+    }
+
+    // Confirm `prefill_prompt` restored `skip_before_row` cleanly: a follow-up
+    // decode step still captures its tap pass at row 132.
+    let next_tok = greedy_token(&auto_logits);
+    let _ = auto_straddle.step(next_tok).unwrap();
+    let step_taps = auto_straddle.take_hidden_taps();
+    assert_eq!(step_taps.len(), 1);
+    assert_eq!(step_taps[0].first, prompt_straddle.len());
+    assert_eq!(step_taps[0].rows().unwrap(), 1);
+
+    // Part 1b: Non-straddling `prefill_prompt` (`160` tokens, chunks of `32`,
+    // `cutoff = 153`) must tap ONLY the single final chunk `[128..160]`.
+    let prompt_aligned = varied_tokens(160, 0x1020_3040_5060_7080, c.vocab_size);
+    let mut auto_aligned = new_ssd_kv_decoder(dir, c, 48, 512);
+    auto_aligned.prefill_chunk_size = 32;
+    auto_aligned.draft_taps_on(&draft).unwrap();
+
+    let m2 = decoder::stream_means();
+    let _ = auto_aligned.prefill_prompt(&prompt_aligned).unwrap();
+    let aligned_means = decoder::stream_means() - m2;
+    assert_eq!(
+        aligned_means,
+        tap_layers.len() as u64,
+        "non-straddling 160-token prefill_prompt must tap ONLY the final chunk [128..160]"
+    );
+    let aligned_taps = auto_aligned.take_hidden_taps();
+    assert_eq!(aligned_taps.len(), 1);
+    assert_eq!(aligned_taps[0].first, 128);
+    assert_eq!(aligned_taps[0].rows().unwrap(), 32);
+
+    // Part 2: Multi-group `prefill_ssd_kv_layer_grouped` (`260` tokens > 48 * 4 = 192
+    // hot tokens -> 2 layer groups; `prefill_chunk_size = 64` -> 5 chunks
+    // `[0..64, 64..128, 128..192, 192..256, 256..260]`; `cutoff = 253` straddles
+    // chunks 3 and 4 so early chunks 0, 1, 2 are skipped across BOTH layer groups!).
+    let prompt_lg = varied_tokens(260, 0xCAFE_1234_BABE_5678, c.vocab_size);
+    let mut lg_auto = new_ssd_kv_decoder(dir, c, 48, 1024);
+    lg_auto.prefill_chunk_size = 64;
+    lg_auto.set_ssd_kv_prefetch_for_test(Some(false));
+    lg_auto.draft_taps_on(&draft).unwrap();
+
+    let mut lg_full = new_ssd_kv_decoder(dir, c, 48, 1024);
+    lg_full.prefill_chunk_size = 64;
+    lg_full.set_ssd_kv_prefetch_for_test(Some(false));
+    lg_full
+        .set_hidden_taps_with_mode(Some(tap_layers), decoder::hidden_taps::TapMode::StreamMean)
+        .unwrap();
+
+    let m3 = decoder::stream_means();
+    let lg_auto_logits = lg_auto
+        .prefill_ssd_kv_layer_grouped(&prompt_lg, true)
+        .unwrap();
+    let lg_auto_means = decoder::stream_means() - m3;
+
+    let m4 = decoder::stream_means();
+    let lg_full_logits = lg_full
+        .prefill_ssd_kv_layer_grouped(&prompt_lg, true)
+        .unwrap();
+    let lg_full_means = decoder::stream_means() - m4;
+
+    assert_logits_bit_exact(
+        &lg_auto_logits,
+        &lg_full_logits,
+        "Fix F Part 2 layer-grouped prefill logits",
+    );
+    assert_eq!(
+        lg_auto_means,
+        2 * (tap_layers.len() as u64),
+        "layer-grouped prefill auto skip_before_row must tap ONLY the 2 tail chunks overlapping the last {keep} rows"
+    );
+    assert_eq!(
+        lg_full_means,
+        5 * (tap_layers.len() as u64),
+        "unbounded layer-grouped prefill must tap all 5 chunks"
+    );
+
+    let lg_auto_taps = lg_auto.take_hidden_taps();
+    let lg_full_taps = lg_full.take_hidden_taps();
+    assert_eq!(lg_auto_taps.len(), 2);
+    assert_eq!(lg_auto_taps[0].first, 192);
+    assert_eq!(lg_auto_taps[1].first, 256);
+    assert_eq!(lg_full_taps.len(), 5);
+    for (l_idx, &layer) in tap_layers.iter().enumerate() {
+        let actual_tail = slice_tail_rows(&lg_auto_taps, prompt_lg.len(), keep, l_idx);
+        let expected_tail = slice_tail_rows(&lg_full_taps, prompt_lg.len(), keep, l_idx);
+        assert_logits_bit_exact(
+            &actual_tail,
+            &expected_tail,
+            &format!("Fix F Part 2 layer-grouped tail tap layer {layer}"),
+        );
+    }
+
+    let mut ctx_lg_auto = DFlash2ContextCache::new(&draft.config);
+    let mut ctx_lg_full = DFlash2ContextCache::new(&draft.config);
+    decoder::follow_history(&draft, &mut ctx_lg_auto, &lg_auto_taps, &prompt_lg).unwrap();
+    decoder::follow_history(&draft, &mut ctx_lg_full, &lg_full_taps, &prompt_lg).unwrap();
+    for (idx, (av, fv)) in ctx_lg_auto
+        .window_views()
+        .iter()
+        .zip(ctx_lg_full.window_views().iter())
+        .enumerate()
+    {
+        let (ak, av_arr) = av.as_ref().expect("Fix F Part 2 auto context view");
+        let (fk, fv_arr) = fv.as_ref().expect("Fix F Part 2 full context view");
+        assert_logits_bit_exact(ak, fk, &format!("Fix F Part 2 context K layer {idx}"));
+        assert_logits_bit_exact(
+            av_arr,
+            fv_arr,
+            &format!("Fix F Part 2 context V layer {idx}"),
+        );
+    }
+}
+
+/// Regression test for Fix G: `pre_evict_headroom()` returns `0` for
+/// `hot_slots < 2048`, `32` for `hot_slots == 2048`, and caps at `64` for
+/// `hot_slots >= 4096` (observed via both `begin_async_prefetch_wave` headroom
+/// top-up and `exit_layer_prefill_and_warm` post-warmup free slots).
+#[test]
+fn ssd_kv_pre_evict_headroom_bounds() {
+    use mlx_core::models::qwen4_exp::ssd_kv::SSD_KV_MIN_HOT_SLOTS_PER_LAYER;
+
+    if !mlx_core::accelerator::host_has_metal() {
+        return;
+    }
+    const _: () = assert!(SSD_KV_MIN_HOT_SLOTS_PER_LAYER == 2_048);
+
+    // Part 1: Observe exact `pre_evict_headroom()` across boundary regimes via
+    // an all-hit `begin_async_prefetch_wave(..., min_write_headroom = 0)` on a
+    // full 1-layer pool (`free_slots` rises from 0 -> `pre_evict_headroom()`).
+    for (hot_slots, expected_headroom) in [
+        (SSD_KV_MIN_HOT_SLOTS_PER_LAYER - 1, 0usize),
+        (SSD_KV_MIN_HOT_SLOTS_PER_LAYER, 32),
+        (4_096, 64),
+        (6_144, 64),
+    ] {
+        let total_tokens = (hot_slots as usize) * SSD_KV_PAGE_TOKENS;
+        let mut pool = SsdKvPool::new(1, hot_slots, total_tokens as u32).unwrap();
+        pool.prepare_write_blocks(0, 0, total_tokens).unwrap();
+        assert_eq!(
+            pool.layer_free_slots_len_for_test(0),
+            0,
+            "hot_slots={hot_slots}: pool must start with 0 free slots before wave"
+        );
+
+        let reqs: [(usize, &[u32]); 1] = [(0, &[0])];
+        let mut wave = pool
+            .begin_async_prefetch_wave(total_tokens, &reqs, hot_slots as usize, None, 0)
+            .unwrap();
+        assert_eq!(
+            pool.finish_async_prefetch_wave_layer(&mut wave, 0).unwrap(),
+            Some(0)
+        );
+        pool.finish_async_prefetch_wave(wave).unwrap();
+        assert_eq!(
+            pool.layer_free_slots_len_for_test(0),
+            expected_headroom,
+            "hot_slots={hot_slots}: begin_async_prefetch_wave headroom top-up must leave {expected_headroom} free slots"
+        );
+        pool.drain_writer_for_test().unwrap();
+    }
+
+    // Part 2: Observe exact `pre_evict_headroom()` via `exit_layer_prefill_and_warm`
+    // post-warmup free slots across `< 2048` (`0`), `== 2048` (`32`), and `>= 4096` (`64`).
+    for (hot_slots, prompt_blocks, expected_headroom) in [
+        (8u32, 12usize, 0usize),
+        (SSD_KV_MIN_HOT_SLOTS_PER_LAYER, 2_049, 32),
+        (4_096, 4_097, 64),
+    ] {
+        let prompt_tokens = prompt_blocks * SSD_KV_PAGE_TOKENS;
+        let max_tokens = ((prompt_blocks + 8) * SSD_KV_PAGE_TOKENS) as u32;
+        let mut pool = SsdKvPool::new(2, hot_slots, max_tokens).unwrap();
+        assert_eq!(
+            pool.enter_layer_prefill(prompt_tokens).unwrap(),
+            Some(1),
+            "hot_slots={hot_slots}: expected width=1 layer prefill for {prompt_blocks} blocks"
+        );
+        let prompt_toks = vec![1u32; prompt_tokens];
+        pool.record_tokens(&prompt_toks).unwrap();
+        pool.flush_layer_prefill_group(0, 1, prompt_blocks, None)
+            .unwrap();
+        pool.flush_layer_prefill_group(1, 2, prompt_blocks, None)
+            .unwrap();
+        pool.exit_layer_prefill_and_warm(prompt_blocks, None)
+            .unwrap();
+
+        for layer in 0..2 {
+            assert_eq!(
+                pool.layer_free_slots_len_for_test(layer),
+                expected_headroom,
+                "hot_slots={hot_slots} layer={layer}: exit_layer_prefill_and_warm must leave {expected_headroom} free slots"
+            );
+        }
+    }
+}
+
+/// Regression test for Codex Round 4 Finding #1: after migrating a short prefix
+/// from in-RAM `LayerKVPool` into an `SsdKvPool` with ample hot slots, the
+/// migrated blocks start cold (`evicted_any == true`). Once a dense
+/// `DraftStepper::verify` faults every prefix block into hot slots and commits
+/// a full accept (`commit(4, 4)` without calling `rollback_to_len`),
+/// `refresh_evicted_any_for_len` must clear `has_cold_blocks` on every QSA
+/// layer so the next dense `DraftStepper::verify` stays on the zero-sync hot
+/// path while matching the in-RAM reference bit-exact.
+#[test]
+fn ssd_kv_migrated_hot_prefix_full_accept_clears_cold_path() {
+    use mlx_core::engine::backend::DsparkStepper;
+    use mlx_core::models::qwen3_5::dflash2::DFlash2ContextCache;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+
+    // Part 1: Direct unit check of all 3 branches of `refresh_evicted_any_for_len`
+    // (O(1) fast-out when `mapped < keep_blocks`, exact scan preserving `true`
+    // when `mapped >= keep_blocks` with a cold hole, and clearing `evicted_any`
+    // once `0..keep_blocks` are all resident).
+    {
+        let mut pool = SsdKvPool::new(1, 4, 32).unwrap();
+        pool.set_evict_policy_lru_for_test(true);
+        let init_tokens = vec![1u32; 6 * SSD_KV_PAGE_TOKENS];
+        pool.record_tokens(&init_tokens).unwrap();
+        for b in 0..6u32 {
+            let pos = (b as usize) * SSD_KV_PAGE_TOKENS;
+            let tok_slot = pool.prepare_write_single(0, pos).unwrap();
+            let slot = (tok_slot / (SSD_KV_PAGE_TOKENS as i32)) as u32;
+            let rec = make_tagged_record(0, b, 91);
+            // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+            unsafe {
+                pool.planes_for_test().write_kv_slot(0, slot, &rec).unwrap();
+            }
+        }
+        pool.drain_writer_for_test().unwrap();
+        assert!(pool.has_cold_blocks(0));
+
+        // 24 tokens => keep_blocks = 6 > mapped = 4 -> O(1) fast-out stays true.
+        pool.refresh_evicted_any_for_len(6 * SSD_KV_PAGE_TOKENS);
+        assert!(
+            pool.has_cold_blocks(0),
+            "O(1) fast-out must keep evicted_any == true when mapped < keep_blocks"
+        );
+
+        // 16 tokens => keep_blocks = 4 <= mapped = 4, but blocks 0..2 are cold -> exact scan stays true.
+        pool.refresh_evicted_any_for_len(4 * SSD_KV_PAGE_TOKENS);
+        assert!(
+            pool.has_cold_blocks(0),
+            "exact scan must keep evicted_any == true when any block in 0..keep_blocks is cold"
+        );
+
+        // Fault blocks 0..4 into all 4 hot slots; `evicted_any` is still latched until refreshed.
+        pool.ensure_blocks_resident_and_build_table(0, &[0, 1, 2, 3], 6)
+            .unwrap();
+        assert!(pool.has_cold_blocks(0));
+        pool.refresh_evicted_any_for_len(4 * SSD_KV_PAGE_TOKENS);
+        assert!(
+            !pool.has_cold_blocks(0),
+            "refresh_evicted_any_for_len must clear evicted_any once 0..keep_blocks are all resident"
+        );
+    }
+
+    // Part 2: End-to-end `LayerKVPool` -> `SsdKvPool` migration + dense `DraftStepper`
+    // verify/full-accept cycle. On `metal_qsa_int8_fixture()`, `topk = 32 / 4 = 8` blocks
+    // (32 tokens), so 24 prompt tokens (6 blocks) + Verify 1 (4 tokens -> 7 blocks)
+    // + Verify 2 (4 tokens -> 8 blocks) both run dense QSA attention (`nb <= topk`).
+    let (dir, c) = metal_qsa_int8_fixture();
+    let draft = synthetic_ssd_kv_draft(c);
+    let prompt = varied_tokens(24, 0x4142_5152_6162_7172, c.vocab_size);
+    let verify1 = varied_tokens(4, 0x1357_2468_AAAA_BBBB, c.vocab_size);
+    let verify2 = varied_tokens(4, 0x9BDF_0ACE_CCCC_DDDD, c.vocab_size);
+    let ar_tokens = varied_tokens(4, 0x2468_1357_EEEE_FFFF, c.vocab_size);
+
+    let mut reference = new_in_ram_decoder(dir, c, 16);
+    let mut candidate = new_in_ram_decoder(dir, c, 16);
+    reference.draft_taps_on(&draft).unwrap();
+    candidate.draft_taps_on(&draft).unwrap();
+
+    reference.prefill_chunk(&prompt, None, false).unwrap();
+    candidate.prefill_chunk(&prompt, None, false).unwrap();
+
+    // Migrate `candidate` from `LayerKVPool` to `SsdKvPool` with 64 hot slots
+    // (256 hot tokens, easily holding the entire 24-token migrated prefix + verifies).
+    {
+        let adapter = candidate.paged.as_mut().unwrap();
+        adapter.eval_pending_pool_writes().unwrap();
+    }
+    mlx_core::array::synchronize();
+    let staging = {
+        let adapter = candidate.paged.as_ref().unwrap();
+        let page_ids = adapter.block_table_for(1).unwrap().block_ids();
+        // SAFETY: All prior GPU writes to `candidate.paged` completed above and
+        // no concurrent GPU or host thread accesses the pool during staging.
+        unsafe {
+            SsdKvStaging::extract_from_paged(
+                adapter.layer_kv_pool(),
+                &page_ids,
+                candidate.history.len(),
+                1024,
+            )
+        }
+        .unwrap()
+    };
+    let preflight = SsdKvPreflight::from_staging(staging).unwrap();
+    candidate.paged = None;
+    mlx_core::array::clear_cache();
+    let (mut ssd_kv, hydration) =
+        SsdKvPool::allocate_from_preflight(preflight, 64, candidate.history.clone()).unwrap();
+    if let Some(hydration) = hydration {
+        ssd_kv.hydrate_from_staging(hydration).unwrap();
+    }
+    assert!(
+        ssd_kv.has_cold_blocks(0) && ssd_kv.has_cold_blocks(1),
+        "migrated prefix blocks must start cold before first verify"
+    );
+    candidate.ssd_kv = Some(ssd_kv);
+
+    let mut ref_ctx = DFlash2ContextCache::new(&draft.config);
+    let mut cand_ctx = DFlash2ContextCache::new(&draft.config);
+    {
+        let mut ref_stepper =
+            decoder::DraftStepper::new(&mut reference, &draft, &mut ref_ctx, 4).unwrap();
+        let mut cand_stepper =
+            decoder::DraftStepper::new(&mut candidate, &draft, &mut cand_ctx, 4).unwrap();
+
+        // Verify 1 (dense, pos 24..28): faults all 6 migrated cold blocks into hot slots.
+        let (syncs_before_v1, reads_before_v1, rollbacks_before) = {
+            let ssd = cand_stepper.decoder().ssd_kv.as_ref().unwrap();
+            (
+                ssd.stats().gpu_syncs,
+                ssd.stats().ssd_reads,
+                ssd.stats().rollback_calls,
+            )
+        };
+        let ref_out1 = ref_stepper.verify(&verify1).unwrap();
+        let cand_out1 = cand_stepper.verify(&verify1).unwrap();
+        cand_out1.logits.eval();
+        for row in 0..4i64 {
+            assert_logits_bit_exact(
+                &cand_out1.logits.slice_axis(1, row, row + 1).unwrap(),
+                &ref_out1.logits.slice_axis(1, row, row + 1).unwrap(),
+                &format!("Round 4 Finding #1 Verify 1 row {row}"),
+            );
+        }
+        {
+            let ssd = cand_stepper.decoder().ssd_kv.as_ref().unwrap();
+            assert!(
+                ssd.stats().ssd_reads > reads_before_v1,
+                "Verify 1 must fault the migrated cold blocks from SSD"
+            );
+            assert!(
+                ssd.stats().gpu_syncs > syncs_before_v1,
+                "Verify 1 cold path must perform per-layer sync before faulting"
+            );
+            assert_eq!(ssd.stats().evictions, 0);
+            assert!(
+                ssd.has_cold_blocks(0) && ssd.has_cold_blocks(1),
+                "evicted_any remains set before full-accept commit refreshes it"
+            );
+        }
+
+        // Full accept `commit(4, 4)` skips `rollback_to_len` and refreshes `evicted_any`.
+        ref_stepper.commit(4, 4).unwrap();
+        cand_stepper.commit(4, 4).unwrap();
+        {
+            let ssd = cand_stepper.decoder().ssd_kv.as_ref().unwrap();
+            assert_eq!(
+                ssd.stats().rollback_calls,
+                rollbacks_before,
+                "full-accept commit(4, 4) must not call rollback_to_len"
+            );
+            assert!(
+                !ssd.has_cold_blocks(0) && !ssd.has_cold_blocks(1),
+                "full-accept commit(4, 4) must clear has_cold_blocks on every QSA layer once all blocks are hot"
+            );
+        }
+
+        // Verify 2 (dense, pos 28..32): every block is resident and `evicted_any == false`,
+        // so the verify pass must incur 0 mid-verify `gpu_syncs` and 0 `ssd_reads`!
+        let (syncs_before_v2, reads_before_v2) = {
+            let ssd = cand_stepper.decoder().ssd_kv.as_ref().unwrap();
+            (ssd.stats().gpu_syncs, ssd.stats().ssd_reads)
+        };
+        let ref_out2 = ref_stepper.verify(&verify2).unwrap();
+        let cand_out2 = cand_stepper.verify(&verify2).unwrap();
+        cand_out2.logits.eval();
+        {
+            let ssd = cand_stepper.decoder().ssd_kv.as_ref().unwrap();
+            assert_eq!(
+                ssd.stats().gpu_syncs,
+                syncs_before_v2,
+                "Verify 2 on fully resident hot KV must incur 0 mid-verify gpu_syncs"
+            );
+            assert_eq!(
+                ssd.stats().ssd_reads,
+                reads_before_v2,
+                "Verify 2 on fully resident hot KV must incur 0 ssd_reads"
+            );
+            assert_eq!(ssd.stats().evictions, 0);
+        }
+        for row in 0..4i64 {
+            assert_logits_bit_exact(
+                &cand_out2.logits.slice_axis(1, row, row + 1).unwrap(),
+                &ref_out2.logits.slice_axis(1, row, row + 1).unwrap(),
+                &format!("Round 4 Finding #1 Verify 2 row {row}"),
+            );
+        }
+        ref_stepper.commit(4, 4).unwrap();
+        cand_stepper.commit(4, 4).unwrap();
+        {
+            let ssd = cand_stepper.decoder().ssd_kv.as_ref().unwrap();
+            assert_eq!(ssd.stats().rollback_calls, rollbacks_before);
+            assert!(!ssd.has_cold_blocks(0) && !ssd.has_cold_blocks(1));
+        }
+    }
+
+    for (step_idx, &tok) in ar_tokens.iter().enumerate() {
+        let rl = reference.step(tok).unwrap();
+        let cl = candidate.step(tok).unwrap();
+        assert_logits_bit_exact(
+            &cl,
+            &rl,
+            &format!("Round 4 Finding #1 post-commit AR step {step_idx}"),
+        );
+    }
+}
+
+/// Regression test for Codex Round 4 Finding #2: when `DraftStepper::commit`
+/// enters `commit_verified_states` with unevaluated (`!is_available()`) verify
+/// `logits`, the first commit GPU barrier must route through
+/// `SsdKvPool::sync_all_layers_for_commit` so:
+/// 1) On success, it performs ONE checked multi-stream sync and marks every
+///    layer quiescent (0 redundant syncs in the later full-accept/rollback path).
+/// 2) On failure, it latches `gpu_fault` on `SsdKvPool` (without incrementing
+///    `gpu_syncs` or clearing `gpu_busy`) so subsequent `prepare_write_blocks`,
+///    `begin_async_prefetch_wave`, and `rollback_to_len` all fail closed even
+///    after Metal clears its stream error until `pool.reset()` completes.
+#[test]
+fn ssd_kv_first_commit_barrier_failure_on_lazy_logits_poisons_pool() {
+    use mlx_core::engine::backend::DsparkStepper;
+    use mlx_core::models::qwen3_5::dflash2::DFlash2ContextCache;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+
+    let (dir, c) = metal_qsa_int8_fixture();
+    let draft = synthetic_ssd_kv_draft(c);
+    let prompt = varied_tokens(192, 0xD1D2_E1E2_F1F2_0102, c.vocab_size);
+    let verify1 = varied_tokens(4, 0x1234_5678_9ABC_DEF0, c.vocab_size);
+    let verify2 = varied_tokens(4, 0x0FED_CBA9_8765_4321, c.vocab_size);
+
+    let mut reference = new_in_ram_decoder(dir, c, 16);
+    let mut candidate = new_ssd_kv_decoder(dir, c, 36, 1024);
+    reference.draft_taps_on(&draft).unwrap();
+    candidate.draft_taps_on(&draft).unwrap();
+
+    for chunk in prompt.chunks(64) {
+        reference.prefill_chunk(chunk, None, false).unwrap();
+        candidate.prefill_chunk(chunk, None, false).unwrap();
+    }
+
+    let lazy_seed = MxArray::from_float32(&[1.0, 2.0, 3.0, 4.0], &[4]).unwrap();
+    let mut ref_ctx = DFlash2ContextCache::new(&draft.config);
+    let mut cand_ctx = DFlash2ContextCache::new(&draft.config);
+
+    let (syncs_before_fault, evictions_before, ssd_writes_before, ssd_write_blocks_before) = {
+        let mut ref_stepper =
+            decoder::DraftStepper::new(&mut reference, &draft, &mut ref_ctx, 4).unwrap();
+        let mut cand_stepper =
+            decoder::DraftStepper::new(&mut candidate, &draft, &mut cand_ctx, 4).unwrap();
+
+        // Part 1: Non-faulted lazy-logits full-accept commit runs exactly ONE
+        // GPU sync inside `sync_all_layers_for_commit` and 0 redundant syncs in
+        // `ensure_all_layers_gpu_quiescent_checked`.
+        let ref_out1 = ref_stepper.verify(&verify1).unwrap();
+        let cand_out1 = cand_stepper.verify(&verify1).unwrap();
+        for row in 0..4i64 {
+            assert_logits_bit_exact(
+                &cand_out1.logits.slice_axis(1, row, row + 1).unwrap(),
+                &ref_out1.logits.slice_axis(1, row, row + 1).unwrap(),
+                &format!("Round 4 Finding #2 Verify 1 row {row}"),
+            );
+        }
+        let lazy_logits1 = lazy_seed.add(&lazy_seed).unwrap();
+        assert!(
+            !lazy_logits1.is_available(),
+            "lazy logits must be unevaluated to exercise the first commit barrier"
+        );
+        cand_stepper.set_verified_logits_lazy_for_test(lazy_logits1);
+
+        let (syncs_before_ok, rollbacks_before_ok) = {
+            let ssd = cand_stepper.decoder().ssd_kv.as_ref().unwrap();
+            assert!(
+                ssd.layer_gpu_busy_for_test(1),
+                "verify must leave final QSA layer gpu_busy before commit"
+            );
+            (ssd.stats().gpu_syncs, ssd.stats().rollback_calls)
+        };
+        ref_stepper.commit(4, 4).unwrap();
+        cand_stepper.commit(4, 4).unwrap();
+        {
+            let ssd = cand_stepper.decoder().ssd_kv.as_ref().unwrap();
+            assert_eq!(
+                ssd.stats().gpu_syncs,
+                syncs_before_ok + 1,
+                "lazy-logits commit must run exactly 1 GPU sync via sync_all_layers_for_commit (0 redundant syncs later)"
+            );
+            assert_eq!(ssd.stats().rollback_calls, rollbacks_before_ok);
+            assert!(
+                !ssd.layer_gpu_busy_for_test(0) && !ssd.layer_gpu_busy_for_test(1),
+                "sync_all_layers_for_commit must clear gpu_busy on every QSA layer"
+            );
+            assert!(!ssd.is_gpu_faulted_for_test());
+        }
+
+        // Part 2: Faulted first commit barrier on lazy logits must return Err
+        // and latch `gpu_fault` on `SsdKvPool` without clearing `gpu_busy`.
+        let _cand_out2 = cand_stepper.verify(&verify2).unwrap();
+        let lazy_logits2 = lazy_seed.add(&lazy_seed).unwrap();
+        assert!(
+            !lazy_logits2.is_available(),
+            "lazy logits must be unevaluated to exercise the faulted first commit barrier"
+        );
+        cand_stepper.set_verified_logits_lazy_for_test(lazy_logits2);
+
+        let (syncs_before_fault, evictions_before, ssd_writes_before, ssd_write_blocks_before) = {
+            let ssd = cand_stepper.decoder_mut().ssd_kv.as_mut().unwrap();
+            assert!(
+                ssd.layer_gpu_busy_for_test(1),
+                "Verify 2 must leave final QSA layer gpu_busy before faulted commit"
+            );
+            ssd.inject_next_commit_sync_error_for_test("injected first commit barrier fault");
+            (
+                ssd.stats().gpu_syncs,
+                ssd.stats().evictions,
+                ssd.stats().ssd_writes,
+                ssd.stats().ssd_write_blocks,
+            )
+        };
+
+        let err = cand_stepper
+            .commit(4, 4)
+            .expect_err("injected first commit barrier fault must fail DraftStepper::commit");
+        assert!(
+            err.to_string()
+                .contains("injected first commit barrier fault"),
+            "unexpected commit error: {err}"
+        );
+        (
+            syncs_before_fault,
+            evictions_before,
+            ssd_writes_before,
+            ssd_write_blocks_before,
+        )
+    };
+
+    let ssd = candidate.ssd_kv.as_mut().unwrap();
+    assert!(
+        ssd.is_gpu_faulted_for_test(),
+        "failed first commit barrier on lazy logits must poison SsdKvPool"
+    );
+    assert_eq!(
+        ssd.stats().gpu_syncs,
+        syncs_before_fault,
+        "failed first commit barrier must not increment gpu_syncs"
+    );
+    assert!(
+        ssd.layer_gpu_busy_for_test(1),
+        "failed first commit barrier must preserve gpu_busy == true on final QSA layer"
+    );
+
+    // Simulate Metal clearing its stream error after throwing on the first barrier.
+    mlx_core::array::synchronize();
+
+    let total_tokens = ssd.request_tokens().len();
+    let total_blocks = total_tokens.div_ceil(SSD_KV_PAGE_TOKENS);
+
+    let err_write = ssd
+        .prepare_write_blocks(0, total_tokens, SSD_KV_PAGE_TOKENS)
+        .err()
+        .expect("prepare_write_blocks must fail closed while pool is poisoned");
+    assert!(
+        err_write
+            .to_string()
+            .contains("injected first commit barrier fault"),
+        "prepare_write_blocks must report latched fault reason: {err_write}"
+    );
+
+    let wave_blocks = [0u32, 1u32];
+    let wave_reqs: [(usize, &[u32]); 1] = [(0, &wave_blocks)];
+    let err_wave = ssd
+        .begin_async_prefetch_wave(
+            total_tokens,
+            &wave_reqs,
+            total_blocks,
+            Some((total_tokens, SSD_KV_PAGE_TOKENS)),
+            0,
+        )
+        .err()
+        .expect("begin_async_prefetch_wave must fail closed while pool is poisoned");
+    assert!(
+        err_wave
+            .to_string()
+            .contains("injected first commit barrier fault"),
+        "begin_async_prefetch_wave must report latched fault reason: {err_wave}"
+    );
+
+    let err_rb = ssd
+        .rollback_to_len(prompt.len())
+        .expect_err("rollback_to_len must fail closed while pool is poisoned");
+    assert!(
+        err_rb
+            .to_string()
+            .contains("injected first commit barrier fault"),
+        "rollback_to_len must report latched fault reason: {err_rb}"
+    );
+
+    assert_eq!(
+        ssd.stats().gpu_syncs,
+        syncs_before_fault,
+        "poisoned retries must fail closed before running additional GPU syncs"
+    );
+    assert_eq!(
+        ssd.stats().evictions,
+        evictions_before,
+        "poisoned retries must evict 0 dirty slots"
+    );
+    assert_eq!(
+        ssd.stats().ssd_writes,
+        ssd_writes_before,
+        "poisoned retries must issue 0 swap writes"
+    );
+    assert_eq!(
+        ssd.stats().ssd_write_blocks,
+        ssd_write_blocks_before,
+        "poisoned retries must spill 0 dirty blocks to swap"
+    );
+
+    // Full `reset()` clears the latched GPU fault and restores normal operation.
+    ssd.reset()
+        .expect("pool.reset() must recover from first commit barrier fault");
+    assert!(!ssd.is_gpu_faulted_for_test());
+    assert!(!ssd.layer_gpu_busy_for_test(0) && !ssd.layer_gpu_busy_for_test(1));
+    let (_bt, slots) = ssd
+        .prepare_write_blocks(0, 0, SSD_KV_PAGE_TOKENS)
+        .expect("prepare_write_blocks must succeed cleanly after pool.reset()");
+    assert_eq!(slots.len(), SSD_KV_PAGE_TOKENS);
+}
+
+/// Regression test for Codex Round 5 Finding #2: a successful `abort_layer_prefill`
+/// drains GPU streams, restores and zeroes normal planes, and resets all layer
+/// metadata, so it must clear any latched `gpu_fault` and allow a fresh
+/// layer-grouped prefill on the same decoder without requiring an extra `reset()`.
+#[cfg(target_os = "macos")]
+#[test]
+fn ssd_kv_layer_prefill_abort_clears_latched_gpu_fault_for_fresh_prefill() {
+    let (dir, c) = metal_qsa_int8_fixture();
+    let prompt = varied_tokens(128, 0xA1B2_C3D4_E5F6_0718, c.vocab_size);
+    let mut reference = new_in_ram_decoder(dir, c, 16);
+    let mut candidate = new_ssd_kv_decoder(dir, c, 24, 1024);
+
+    // Enter layer-grouped prefill, latch a GPU sync fault, and confirm
+    // layer-prefill operations fail closed while poisoned.
+    {
+        let ssd = candidate.ssd_kv.as_mut().unwrap();
+        let width = ssd
+            .enter_layer_prefill(prompt.len())
+            .expect("enter_layer_prefill")
+            .expect("enter_layer_prefill width");
+        assert!(width >= 1);
+        ssd.record_tokens(&prompt).expect("record_tokens");
+        let (k, v, ks, vs) = ssd.kv_pool_arrays(0).expect("kv_pool_arrays");
+        ssd.commit_kv_write(0, k, v, ks, vs);
+        ssd.mark_pending_gpu_writes_submitted();
+        let err = ssd
+            .confirm_submitted_gpu_completed_with_injected_sync_error_for_test(
+                "injected layer-prefill flush GPU fault",
+            )
+            .expect_err("injected GPU fault must fail closed");
+        assert!(
+            err.to_string()
+                .contains("injected layer-prefill flush GPU fault")
+        );
+        assert!(ssd.is_gpu_faulted_for_test());
+        assert!(
+            ssd.flush_layer_prefill_group(
+                0,
+                width,
+                prompt.len().div_ceil(SSD_KV_PAGE_TOKENS),
+                None,
+            )
+            .is_err(),
+            "flush_layer_prefill_group must fail closed while gpu_fault is latched"
+        );
+
+        // Clean abort drains GPU streams, restores & zeroes normal planes,
+        // resets metadata, and must clear `gpu_fault`.
+        ssd.abort_layer_prefill()
+            .expect("abort_layer_prefill must recover cleanly");
+        assert!(
+            !ssd.is_gpu_faulted_for_test(),
+            "successful abort_layer_prefill must clear latched gpu_fault"
+        );
+    }
+
+    // Mirror `try_prefill_ssd_kv_layer_grouped`'s error cleanup (`abort_layer_prefill`
+    // followed by `Decoder::reset()` without an extra `ssd_kv.reset()`), then run
+    // a fresh layer-grouped prefill and verify bit-exact parity against pure RAM.
+    candidate.reset();
+    let ref_logits = reference.prefill_prompt(&prompt).unwrap();
+    let cand_logits = candidate
+        .prefill_ssd_kv_layer_grouped(&prompt, true)
+        .expect("fresh layer-grouped prefill must run after successful abort_layer_prefill");
+    assert_logits_bit_exact(
+        &cand_logits,
+        &ref_logits,
+        "Round 5 Finding #2 fresh layer-grouped prefill after abort_layer_prefill",
+    );
+}
+
+/// Regression test for reverse-direction cross-stream fallback (`base -> Stream::generation()`):
+/// on a fresh thread where `BASE_GPU_STREAM` has never been cached, submitting
+/// work on the base GPU stream without pre-synchronizing and then entering
+/// `begin_async_prefetch_wave`, `ensure_all_layers_gpu_quiescent_checked` (even
+/// after `discard_pending_gpu_writes`), or `flush_layer_prefill_group` from
+/// `Stream::generation()` must explicitly synchronize and error-check the
+/// recorded base stream before clearing `gpu_busy` or spilling dirty slots.
+#[cfg(target_os = "macos")]
+#[test]
+fn ssd_kv_reverse_cross_stream_checks_recorded_base_stream_without_pre_sync() {
+    use mlx_core::stream::StreamContext;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+
+    // Run each sub-case on a fresh OS thread so thread-local `BASE_GPU_STREAM`
+    // is guaranteed to be `None` when entering `StreamContext::new(Stream::generation())`.
+    std::thread::spawn(|| {
+        const NUM_LAYERS: usize = 2;
+        const HOT_SLOTS: u32 = 2;
+        const MAX_TOKENS: u32 = 16;
+
+        let base_stream = Stream::default(DeviceType::Gpu);
+        let gen_stream = Stream::generation();
+        assert_ne!(
+            base_stream.inner.index, gen_stream.inner.index,
+            "Metal host must provide a distinct Stream::generation()"
+        );
+
+        let seed = MxArray::from_float32(&[1.0f32, 2.0, 3.0, 4.0], &[4]).unwrap();
+        seed.eval();
+
+        // Sub-case A: Base-stream write (no pre-sync) -> switch to generation stream ->
+        // `begin_async_prefetch_wave` eviction must check `base_stream`, latch `gpu_fault`,
+        // leave `gpu_busy == true`, and spill zero dirty slots.
+        let mut pool = SsdKvPool::new(NUM_LAYERS, HOT_SLOTS, MAX_TOKENS).unwrap();
+        let tokens = vec![1u32; 3 * SSD_KV_PAGE_TOKENS];
+        pool.record_tokens(&tokens).unwrap();
+        let (_bt, _sm) = pool
+            .prepare_write_blocks(0, 0, 2 * SSD_KV_PAGE_TOKENS)
+            .unwrap();
+        let w = seed.add(&seed).unwrap();
+        MxArray::async_eval_arrays(&[&w]);
+        pool.commit_kv_write(0, w.clone(), w.clone(), w.clone(), w.clone());
+        pool.mark_pending_gpu_writes_submitted();
+        pool.inject_stream_sync_error_for_test(
+            base_stream.inner.index,
+            "simulated Metal base-stream fault during eviction",
+        );
+
+        {
+            let _ctx = StreamContext::new(gen_stream);
+            let err = match pool.begin_async_prefetch_wave(
+                2 * SSD_KV_PAGE_TOKENS,
+                &[(0, &[])],
+                3,
+                Some((2 * SSD_KV_PAGE_TOKENS, SSD_KV_PAGE_TOKENS)),
+                0,
+            ) {
+                Ok(_) => panic!("reverse-stream fallback must check recorded base stream"),
+                Err(err) => err,
+            };
+            assert!(
+                err.reason
+                    .contains("simulated Metal base-stream fault during eviction"),
+                "unexpected error: {}",
+                err.reason
+            );
+        }
+        assert!(
+            pool.is_gpu_faulted_for_test(),
+            "base-stream fault must latch gpu_fault"
+        );
+        assert!(
+            pool.layer_gpu_busy_for_test(0),
+            "base-stream fault must preserve gpu_busy"
+        );
+        assert_eq!(
+            pool.layer_on_disk_for_test(0)[0],
+            0,
+            "dirty slot 0 must not be spilled after failed base-stream check"
+        );
+        assert_eq!(
+            pool.stats().ssd_writes,
+            0,
+            "no SSD writes may happen after failed base-stream check"
+        );
+    })
+    .join()
+    .expect("sub-case A thread panicked");
+
+    // Sub-case B: `discard_pending_gpu_writes` must retain the recorded base stream
+    // so a subsequent `ensure_all_layers_gpu_quiescent_checked` from `Stream::generation()`
+    // still checks `base_stream` on a fresh thread (`BASE_GPU_STREAM == None`).
+    std::thread::spawn(|| {
+        const NUM_LAYERS: usize = 2;
+        const HOT_SLOTS: u32 = 2;
+        const MAX_TOKENS: u32 = 16;
+
+        let base_stream = Stream::default(DeviceType::Gpu);
+        let gen_stream = Stream::generation();
+        let seed = MxArray::from_float32(&[2.0f32, 3.0, 4.0, 5.0], &[4]).unwrap();
+        seed.eval();
+
+        let mut pool = SsdKvPool::new(NUM_LAYERS, HOT_SLOTS, MAX_TOKENS).unwrap();
+        let w = seed.add(&seed).unwrap();
+        MxArray::async_eval_arrays(&[&w]);
+        pool.commit_kv_write(0, w.clone(), w.clone(), w.clone(), w.clone());
+        pool.discard_pending_gpu_writes();
+        pool.inject_stream_sync_error_for_test(
+            base_stream.inner.index,
+            "simulated base-stream fault after discard",
+        );
+
+        {
+            let _ctx = StreamContext::new(gen_stream);
+            let err = pool
+                .ensure_all_layers_gpu_quiescent_checked("test_reverse_after_discard")
+                .expect_err("fallback after discard must still check recorded base stream");
+            assert!(
+                err.reason
+                    .contains("simulated base-stream fault after discard"),
+                "unexpected error: {}",
+                err.reason
+            );
+        }
+        assert!(pool.is_gpu_faulted_for_test());
+        assert!(pool.layer_gpu_busy_for_test(0));
+    })
+    .join()
+    .expect("sub-case B thread panicked");
+
+    // Sub-case C: `flush_layer_prefill_group` invoked on `Stream::generation()` after
+    // base-stream prefill writes (fresh thread, `BASE_GPU_STREAM == None`) must check
+    // the recorded base stream before flushing blocks to swap.
+    std::thread::spawn(|| {
+        const NUM_LAYERS: usize = 2;
+        const HOT_SLOTS: u32 = 2;
+        const MAX_TOKENS: u32 = 32;
+
+        let base_stream = Stream::default(DeviceType::Gpu);
+        let gen_stream = Stream::generation();
+        let seed = MxArray::from_float32(&[3.0f32, 4.0, 5.0, 6.0], &[4]).unwrap();
+        seed.eval();
+
+        let mut pool = SsdKvPool::new(NUM_LAYERS, HOT_SLOTS, MAX_TOKENS).unwrap();
+        let prompt_tokens = 3 * SSD_KV_PAGE_TOKENS;
+        let width = pool
+            .enter_layer_prefill(prompt_tokens)
+            .unwrap()
+            .expect("3 blocks > 2 hot slots must enter layer prefill");
+        assert!(width >= 1);
+
+        let w = seed.add(&seed).unwrap();
+        MxArray::async_eval_arrays(&[&w]);
+        pool.commit_kv_write(0, w.clone(), w.clone(), w.clone(), w.clone());
+        pool.mark_pending_gpu_writes_submitted();
+        pool.inject_stream_sync_error_for_test(
+            base_stream.inner.index,
+            "simulated base-stream fault in layer prefill flush",
+        );
+
+        {
+            let _ctx = StreamContext::new(gen_stream);
+            let err = pool
+                .flush_layer_prefill_group(0, 1, 3, None)
+                .expect_err("layer prefill flush must check recorded base stream");
+            assert!(
+                err.reason
+                    .contains("simulated base-stream fault in layer prefill flush"),
+                "unexpected error: {}",
+                err.reason
+            );
+        }
+        assert!(pool.is_gpu_faulted_for_test());
+        assert!(pool.layer_gpu_busy_for_test(0));
+        assert_eq!(pool.layer_on_disk_for_test(0)[0], 0);
+        assert_eq!(pool.stats().ssd_writes, 0);
+    })
+    .join()
+    .expect("sub-case C thread panicked");
+
+    // Sub-case D: Healthy reverse-stream path (`base` -> `Stream::generation()`,
+    // fresh thread, `BASE_GPU_STREAM == None`, no pre-sync) synchronizes `base`
+    // cleanly, clears `gpu_busy`, and spills the dirty slot.
+    std::thread::spawn(|| {
+        const NUM_LAYERS: usize = 2;
+        const HOT_SLOTS: u32 = 2;
+        const MAX_TOKENS: u32 = 16;
+
+        let gen_stream = Stream::generation();
+        let seed = MxArray::from_float32(&[4.0f32, 5.0, 6.0, 7.0], &[4]).unwrap();
+        seed.eval();
+
+        let mut pool = SsdKvPool::new(NUM_LAYERS, HOT_SLOTS, MAX_TOKENS).unwrap();
+        let tokens = vec![1u32; 3 * SSD_KV_PAGE_TOKENS];
+        pool.record_tokens(&tokens).unwrap();
+        let (_bt, _sm) = pool
+            .prepare_write_blocks(0, 0, 2 * SSD_KV_PAGE_TOKENS)
+            .unwrap();
+        let w = seed.add(&seed).unwrap();
+        MxArray::async_eval_arrays(&[&w]);
+        pool.commit_kv_write(0, w.clone(), w.clone(), w.clone(), w.clone());
+        pool.mark_pending_gpu_writes_submitted();
+
+        let wave = {
+            let _ctx = StreamContext::new(gen_stream);
+            pool.begin_async_prefetch_wave(
+                2 * SSD_KV_PAGE_TOKENS,
+                &[(0, &[])],
+                3,
+                Some((2 * SSD_KV_PAGE_TOKENS, SSD_KV_PAGE_TOKENS)),
+                0,
+            )
+            .expect("healthy reverse-stream wave must succeed")
+        };
+        assert!(!pool.is_gpu_faulted_for_test());
+        assert!(!pool.layer_gpu_busy_for_test(0));
+        pool.finish_async_prefetch_wave(wave).unwrap();
+        pool.drain_writer_for_test().unwrap();
+        assert!(
+            pool.layer_on_disk_for_test(0)[0] != 0 || pool.layer_on_disk_for_test(0)[1] != 0,
+            "eviction must spill a dirty slot once base stream sync succeeds"
+        );
+    })
+    .join()
+    .expect("sub-case D thread panicked");
+}

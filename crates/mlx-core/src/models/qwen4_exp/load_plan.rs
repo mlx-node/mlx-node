@@ -661,10 +661,18 @@ pub fn host_margin() -> crate::engine::memory_plan::Margin {
 
 /// Soft-skip an inline bundled `blk.{L}` MTP head on tight memory when no
 /// DFlash2 draft is attached and MTP was not requested via an explicit
-/// `auxiliaryModelPath`: if planning with inline MTP enabled does not achieve
-/// `store.whole == true` (or fails), disable inline MTP and plan with
-/// `no_mtp_inventory`. When `store.whole == true` even with inline MTP (48/64/
-/// 128 GiB Macs or small fixtures), keep inline MTP enabled.
+/// `auxiliaryModelPath`:
+/// - If planning with inline MTP enabled does not achieve `store.whole == true`
+///   (or fails), disable inline MTP and plan with `no_mtp_inventory`.
+/// - Even when `store.whole == true`, if the projected effective context window
+///   with inline MTP falls below `target_context_floor` (e.g. because `has_mtp`
+///   disables SSD KV on 256K context or the inline MTP block crowds out KV
+///   pages), compare against `no_mtp_inventory`; when dropping inline MTP
+///   unlocks a valid plan or a strictly larger effective window while keeping
+///   `store.whole == true`, disable inline MTP.
+/// - When `store.whole == true` and the projected effective window already
+///   meets `target_context_floor` (or dropping inline MTP does not improve it),
+///   keep inline MTP enabled.
 ///
 /// Returns `(decision, effective_has_mtp)`.
 #[allow(clippy::too_many_arguments)]
@@ -697,6 +705,49 @@ pub fn plan_store_with_inline_mtp_policy(
         )?;
         return Ok((decision, has_mtp));
     }
+    let target_context_floor = match max_context {
+        Some(req) => c.served_context_tokens().min(req),
+        None => c
+            .served_context_tokens()
+            .min(super::ssd_kv::SSD_KV_MAX_CONTEXT_TOKENS),
+    };
+    let project_effective_window =
+        |inv: &LoadInventory, dec: &StoreDecision, mtp: bool| -> Option<u32> {
+            let loaded = LiveMemory {
+                active_bytes: live.active_bytes.saturating_add(inv.store_fixed_bytes),
+                ..live
+            };
+            let held_back = dec
+                .store
+                .expert_cap_bytes
+                .saturating_add(dec.store.row_cache_bytes)
+                .saturating_add(vision_reserve_bytes(c, inv));
+            let plan = plan_engine_with_margin(
+                label,
+                c,
+                loaded,
+                held_back,
+                max_memory,
+                mtp,
+                disk,
+                DraftPrice::default(),
+                dec.states,
+                margin,
+            )
+            .ok()?;
+            let pool = plan.pool.as_ref()?;
+            let ssd_kv = SsdKvPlan::resolve(
+                c,
+                pool,
+                mtp,
+                disk,
+                max_context,
+                crate::accelerator::host_has_metal(),
+            );
+            check_context_with_ssd_kv(label, &plan, max_context, ssd_kv).ok()?;
+            let physical = pool.lane.window.maximum();
+            Some(ssd_kv.map_or(physical, |s| s.virtual_window_tokens.max(physical)))
+        };
     if let Ok(decision) = plan_store_with_ssd_kv_policy(
         label,
         c,
@@ -710,6 +761,36 @@ pub fn plan_store_with_inline_mtp_policy(
         margin,
     ) && decision.store.whole
     {
+        let mtp_window = project_effective_window(base_inventory, &decision, true);
+        if mtp_window.is_some_and(|w| w >= target_context_floor) {
+            return Ok((decision, true));
+        }
+        if let Ok(no_mtp_decision) = plan_store_with_ssd_kv_policy(
+            label,
+            c,
+            no_mtp_inventory,
+            live,
+            max_memory,
+            max_context,
+            false,
+            disk,
+            DraftPrice::default(),
+            margin,
+        ) {
+            let no_mtp_window = project_effective_window(no_mtp_inventory, &no_mtp_decision, false);
+            if matches!((mtp_window, no_mtp_window), (None, Some(_)))
+                || matches!(
+                    (mtp_window, no_mtp_window),
+                    (Some(w_mtp), Some(w_no_mtp))
+                        if no_mtp_decision.store.whole && w_no_mtp > w_mtp
+                )
+            {
+                tracing::info!(
+                    "{label}: soft-skipping inline MTP head to expand effective context window ({mtp_window:?} -> {no_mtp_window:?}, target_context_floor={target_context_floor})"
+                );
+                return Ok((no_mtp_decision, false));
+            }
+        }
         return Ok((decision, true));
     }
     tracing::info!(
@@ -1363,10 +1444,229 @@ pub fn settle(
     engine(held_back - shortfall)
 }
 
-/// Bounded wait budget per [`resolve_post_pin_plan`] call for cleared PLE
-/// tables whose in-flight readers are finishing before final
-/// `PinnedPleReservation` drop unregisters `CacheLimitCoordinator`.
+/// Run [`settle`], refusing any streamed expert-cap reduction while
+/// `forbid_cap_reduction` is true (i.e. a unified-memory GGUF PLE pin is
+/// held). When a shortfall would shrink streamed expert capacity under a
+/// unified PLE pin, returns `Err` without lowering the cap so callers can
+/// unpin the PLE and retry with the unchanged expert residency.
+pub fn settle_preserving_unified_ple_pin(
+    engine: &dyn Fn(u64) -> Result<MemoryPlan>,
+    held_back: u64,
+    allowance: u64,
+    forbid_cap_reduction: bool,
+    weights: &mut super::weights::Store,
+) -> Result<MemoryPlan> {
+    settle(engine, held_back, allowance, &mut |shortfall| {
+        if forbid_cap_reduction {
+            if weights.can_lower_store_cap(shortfall) {
+                return Err(Error::from_reason(
+                    "unified-memory pinned PLE would shrink streamed expert cache; release PLE pin before reducing expert residency",
+                ));
+            }
+            return Ok(false);
+        }
+        weights.lower_store_cap(shortfall)
+    })
+}
+
+/// Dry-run whether a host-pinned GGUF PLE table on unified memory (plus any
+/// not-yet-reserved `extra_ple_unified` bytes) fits the current live engine
+/// memory plan, satisfies `max_context` (with SSD KV when paged), and keeps
+/// `dynamic_budget_bytes >= allowance` whenever `settle` could lower the
+/// store cap (`!store_whole && held_back > 0`).
+///
+/// Unlike [`ple_pin_fits_engine_plan`], `extra_ple_unified == 0` does **not**
+/// short-circuit to `true`, so callers can revalidate after
+/// `Store::finish_gguf_ple_pin` when the pinned PLE bytes are already counted
+/// inside `live.registered_pool_bytes`.
+#[allow(clippy::too_many_arguments)]
+pub fn ple_pin_fits_current_live_plan(
+    label: &str,
+    c: &Config,
+    live: LiveMemory,
+    held_back: u64,
+    vision_reserve: u64,
+    extra_ple_unified: u64,
+    max_memory: Option<u64>,
+    max_context: Option<u32>,
+    has_mtp: bool,
+    disk: bool,
+    draft: DraftPrice,
+    states: u64,
+    margin: crate::engine::memory_plan::Margin,
+    use_paged: bool,
+    store_whole: bool,
+    allowance: u64,
+) -> bool {
+    let dry_held_back = held_back
+        .saturating_add(vision_reserve)
+        .saturating_add(extra_ple_unified);
+    let Ok(dry_plan) = plan_engine_with_margin(
+        label,
+        c,
+        live,
+        dry_held_back,
+        max_memory,
+        has_mtp,
+        disk,
+        draft,
+        states,
+        margin,
+    ) else {
+        return false;
+    };
+    let Some(pool) = dry_plan.pool.as_ref() else {
+        return false;
+    };
+    let dry_ssd_kv = if use_paged {
+        SsdKvPlan::resolve(
+            c,
+            pool,
+            has_mtp,
+            disk,
+            max_context,
+            crate::accelerator::host_has_metal(),
+        )
+    } else {
+        None
+    };
+    if check_context_with_ssd_kv(label, &dry_plan, max_context, dry_ssd_kv).is_err() {
+        return false;
+    }
+    if let Some(req) = max_context {
+        let physical = pool.lane.window.maximum();
+        let effective_window =
+            dry_ssd_kv.map_or(physical, |s| s.virtual_window_tokens.max(physical));
+        if effective_window < req {
+            return false;
+        }
+    }
+    store_whole || held_back == 0 || dry_plan.dynamic_budget_bytes >= allowance
+}
+
+/// Dry-run whether reserving `candidate_ple_unified` bytes for a host-pinned
+/// GGUF PLE table on unified memory still fits the engine memory plan,
+/// satisfies `max_context` (with SSD KV when paged), and preserves streamed
+/// expert slots (`dynamic_budget_bytes >= allowance` when `!store_whole`).
+#[allow(clippy::too_many_arguments)]
+pub fn ple_pin_fits_engine_plan(
+    label: &str,
+    c: &Config,
+    live: LiveMemory,
+    held_back: u64,
+    vision_reserve: u64,
+    candidate_ple_unified: u64,
+    max_memory: Option<u64>,
+    max_context: Option<u32>,
+    has_mtp: bool,
+    disk: bool,
+    draft: DraftPrice,
+    states: u64,
+    margin: crate::engine::memory_plan::Margin,
+    use_paged: bool,
+    store_whole: bool,
+    allowance: u64,
+) -> bool {
+    if candidate_ple_unified == 0 {
+        return true;
+    }
+    ple_pin_fits_current_live_plan(
+        label,
+        c,
+        live,
+        held_back,
+        vision_reserve,
+        candidate_ple_unified,
+        max_memory,
+        max_context,
+        has_mtp,
+        disk,
+        draft,
+        states,
+        margin,
+        use_paged,
+        store_whole,
+        allowance,
+    )
+}
+
+/// Bounded wait budget per [`resolve_post_pin_plan`] /
+/// [`release_overbudget_pinned_ple_before_settle`] call for cleared PLE tables
+/// whose in-flight readers are finishing before final `PinnedPleReservation`
+/// drop unregisters `CacheLimitCoordinator`.
 const POST_PIN_RECLAMATION_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Revalidate a newly pinned unified-memory GGUF PLE table against the current
+/// live memory snapshot BEFORE [`resolve_post_pin_plan`] / [`settle`] runs.
+///
+/// While `pool_growth_lock` was dropped to read the multi-GiB PLE table, a
+/// sibling model may have grown its KV pool so that keeping the pinned PLE
+/// would cause `settle` to compute `shortfall > 0` and permanently shrink the
+/// streamed expert cache via `Store::lower_store_cap`, or fail planning /
+/// `max_context`. If `fits_unchanged(weights)` is `false` (and stays `false`
+/// after waiting up to [`POST_PIN_RECLAMATION_WAIT_BUDGET`] for any in-flight
+/// sibling PLE reclamations to finish unregistering), this releases the pinned
+/// PLE and waits for its reservation to unregister before `settle` runs.
+///
+/// Returns `true` if this store's pinned PLE was released.
+pub fn release_overbudget_pinned_ple_before_settle<F>(
+    weights: &mut super::weights::Store,
+    mut fits_unchanged: F,
+) -> bool
+where
+    F: FnMut(&super::weights::Store) -> bool,
+{
+    if weights.pinned_ple_bytes() == 0 {
+        return false;
+    }
+    weights.wait_for_pending_ple_release();
+    if weights.pinned_ple_bytes() == 0 {
+        return false;
+    }
+
+    let mut wait_deadline: Option<std::time::Instant> = None;
+    loop {
+        let epoch_before = super::weights::pinned_ple_reclamation_epoch();
+        if fits_unchanged(weights) {
+            return false;
+        }
+        weights.wait_for_pending_ple_release();
+        if weights.pinned_ple_bytes() == 0 {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        let advanced = if super::weights::pinned_ple_reclamation_epoch() != epoch_before {
+            let deadline =
+                *wait_deadline.get_or_insert_with(|| now + POST_PIN_RECLAMATION_WAIT_BUDGET);
+            now < deadline
+        } else if super::weights::pending_ple_reclamations() == 0 {
+            if super::weights::pinned_ple_reclamation_epoch() != epoch_before {
+                let deadline =
+                    *wait_deadline.get_or_insert_with(|| now + POST_PIN_RECLAMATION_WAIT_BUDGET);
+                now < deadline
+            } else {
+                false
+            }
+        } else {
+            let deadline =
+                *wait_deadline.get_or_insert_with(|| now + POST_PIN_RECLAMATION_WAIT_BUDGET);
+            match deadline.checked_duration_since(now) {
+                Some(remaining) if !remaining.is_zero() => {
+                    super::weights::wait_for_ple_reclamation_advance(epoch_before, remaining)
+                        != epoch_before
+                }
+                _ => false,
+            }
+        };
+        if !advanced {
+            break;
+        }
+    }
+
+    let released = weights.unpin_gguf_ple();
+    weights.wait_for_pending_ple_release();
+    released
+}
 
 /// Re-resolve the memory plan after `Store::finish_gguf_ple_pin`, rolling back
 /// or invalidating and retrying whenever a releasable GGUF PLE pin fails
@@ -1498,6 +1798,46 @@ where
                 };
             }
         }
+    }
+}
+
+/// Run [`resolve_post_pin_plan`] while forbidding streamed expert-cap
+/// reductions whenever a unified-memory GGUF PLE pin is held
+/// (`candidate_ple_unified > 0 && weights.pinned_ple_bytes() > 0`).
+///
+/// If planning fails while a unified-memory PLE pin remains held (e.g. a
+/// non-releasable `MLX_QWEN4_PLE_PIN=1` pin or a concurrent active-memory
+/// jump between pre-settle validation and [`settle`]), unpins the PLE, waits
+/// for its reservation to unregister, and retries once with
+/// `forbid_cap_reduction = false`.
+pub fn resolve_post_pin_plan_with_unpin_fallback<T, FResolve, FNeedsUnpin>(
+    weights: &mut super::weights::Store,
+    candidate_ple_unified: u64,
+    mut resolve_plan: FResolve,
+    plan_needs_ple_unpin: FNeedsUnpin,
+) -> Result<T>
+where
+    FResolve: FnMut(&mut super::weights::Store, bool) -> Result<T>,
+    FNeedsUnpin: Fn(&T) -> bool,
+{
+    match resolve_post_pin_plan(
+        weights,
+        |w| resolve_plan(w, candidate_ple_unified > 0 && w.pinned_ple_bytes() > 0),
+        plan_needs_ple_unpin,
+    ) {
+        Ok(resolved) => Ok(resolved),
+        Err(post_pin_err) if candidate_ple_unified > 0 && weights.pinned_ple_bytes() > 0 => {
+            tracing::warn!(
+                target: "mlx_core::qwen4_exp",
+                pinned_mib = weights.pinned_ple_bytes() / (1 << 20),
+                error = %post_pin_err.reason,
+                "Post-pin memory plan failed after MLX_QWEN4_PLE_PIN=1; unpinning PLE and falling back to streamed PlePool"
+            );
+            let _ = weights.unpin_gguf_ple();
+            weights.wait_for_pending_ple_release();
+            resolve_plan(weights, false)
+        }
+        Err(post_pin_err) => Err(post_pin_err),
     }
 }
 

@@ -656,41 +656,69 @@ impl Decoder {
                 && use_metal_qsa
                 && dtype == DType::BFloat16
                 && tail <= 3
-                && self.paged.is_some()
+                && (self.paged.is_some() || self.ssd_kv.is_some())
             {
                 let layer = self.pool_layer(i);
                 let direct_target: Option<(MxArray, MxArray)> = (|| {
-                    let adapter = self.paged.as_ref()?;
-                    let plane = adapter.index_pool_array(layer).ok()?;
-                    if plane.ndim().ok() != Some(3)
-                        || plane.dtype().ok() != Some(DType::BFloat16)
-                        || plane.shape_at(2).ok() != Some(id)
-                    {
-                        return None;
+                    if let Some(adapter) = self.paged.as_ref() {
+                        let plane = adapter.index_pool_array(layer).ok()?;
+                        if plane.ndim().ok() != Some(3)
+                            || plane.dtype().ok() != Some(DType::BFloat16)
+                            || plane.shape_at(2).ok() != Some(id)
+                        {
+                            return None;
+                        }
+                        let index_rows = u32::try_from(plane.shape_at(1).ok()?).ok()?;
+                        let page_size = adapter.block_size();
+                        if index_rows == 0
+                            || !page_size.is_multiple_of(index_rows)
+                            || (page_size / index_rows) as usize != ratio
+                        {
+                            return None;
+                        }
+                        let table = adapter.block_table()?;
+                        let mut slot_vals = Vec::with_capacity(blocks);
+                        for b in 0..blocks {
+                            let block = u32::try_from(cache.index_blocks + b).ok()?;
+                            let token = block.checked_mul(page_size / index_rows)?;
+                            let slot = table.absolute_slot_index(token)?;
+                            let page = slot / i64::from(page_size);
+                            let plane_row = i32::try_from(
+                                page * i64::from(index_rows) + i64::from(block % index_rows),
+                            )
+                            .ok()?;
+                            slot_vals.push(plane_row);
+                        }
+                        let block_slots = MxArray::from_int32(&slot_vals, &[blocks as i64]).ok()?;
+                        Some((plane, block_slots))
+                    } else if let Some(ssd_kv) = self.ssd_kv.as_mut() {
+                        let plane = ssd_kv.index_pool_array(layer as usize).ok()?;
+                        if plane.ndim().ok() != Some(3)
+                            || plane.dtype().ok() != Some(DType::BFloat16)
+                            || plane.shape_at(2).ok() != Some(id)
+                            || plane.shape_at(1).ok()
+                                != Some(super::super::ssd_kv::SSD_KV_INDEX_ROWS_PER_PAGE as i64)
+                            || ratio != super::super::ssd_kv::SSD_KV_PAGE_TOKENS
+                        {
+                            return None;
+                        }
+                        let total_rows = u64::try_from(plane.shape_at(0).ok()?)
+                            .ok()?
+                            .checked_mul(super::super::ssd_kv::SSD_KV_INDEX_ROWS_PER_PAGE as u64)?;
+                        let start_block = u32::try_from(cache.index_blocks).ok()?;
+                        let count_u32 = u32::try_from(blocks).ok()?;
+                        let end_block = u64::from(start_block).checked_add(u64::from(count_u32))?;
+                        if end_block > total_rows || end_block > i32::MAX as u64 {
+                            return None;
+                        }
+                        let slot_vals: Vec<i32> = (start_block..start_block + count_u32)
+                            .map(|b| b as i32)
+                            .collect();
+                        let block_slots = MxArray::from_int32(&slot_vals, &[blocks as i64]).ok()?;
+                        Some((plane, block_slots))
+                    } else {
+                        None
                     }
-                    let index_rows = u32::try_from(plane.shape_at(1).ok()?).ok()?;
-                    let page_size = adapter.block_size();
-                    if index_rows == 0
-                        || !page_size.is_multiple_of(index_rows)
-                        || (page_size / index_rows) as usize != ratio
-                    {
-                        return None;
-                    }
-                    let table = adapter.block_table()?;
-                    let mut slot_vals = Vec::with_capacity(blocks);
-                    for b in 0..blocks {
-                        let block = u32::try_from(cache.index_blocks + b).ok()?;
-                        let token = block.checked_mul(page_size / index_rows)?;
-                        let slot = table.absolute_slot_index(token)?;
-                        let page = slot / i64::from(page_size);
-                        let plane_row = i32::try_from(
-                            page * i64::from(index_rows) + i64::from(block % index_rows),
-                        )
-                        .ok()?;
-                        slot_vals.push(plane_row);
-                    }
-                    let block_slots = MxArray::from_int32(&slot_vals, &[blocks as i64]).ok()?;
-                    Some((plane, block_slots))
                 })();
                 if let Some((plane, block_slots)) = direct_target {
                     let k_norm_w = self.qsa_ik_norm_weight(i)?;
@@ -800,6 +828,9 @@ impl Decoder {
                             adapter
                                 .commit_native_index_write(layer, written_plane.clone())
                                 .map_err(Error::from_reason)?;
+                        } else if let Some(ssd_kv) = self.ssd_kv.as_mut() {
+                            ssd_kv
+                                .commit_native_index_write(layer as usize, written_plane.clone())?;
                         }
                         cache.index_blocks += blocks;
                         if let Some(planes) = &mut self.index_planes {

@@ -2872,9 +2872,11 @@ struct LayerSlots {
     evicted_any: bool,
     current_kv_views: Option<(MxArray, MxArray, Option<(MxArray, MxArray)>)>,
     pending_writers: Vec<MxArray>,
+    submitted_writers: Vec<MxArray>,
     pending_readers: Vec<MxArray>,
     index_array: Option<MxArray>,
     index_dirty: bool,
+    sync_forced: bool,
     gpu_busy: bool,
     /// Cached `[1, total_logical_blocks]` Int32 block table for this layer on
     /// macOS unified memory; invalidated on every `logical_to_slot` mutation.
@@ -2886,6 +2888,51 @@ struct LayerSlots {
     /// Persistent device `bt` + `res_bits` view and delta patch list on CUDA.
     #[cfg(not(target_os = "macos"))]
     meta_device: Mutex<MetaDeviceState>,
+    submitted_stream: Option<crate::stream::Stream>,
+    extra_streams: Vec<crate::stream::Stream>,
+}
+
+#[inline]
+fn stream_eq(a: crate::stream::Stream, b: crate::stream::Stream) -> bool {
+    a.inner.index == b.inner.index && a.inner.device_type == b.inner.device_type
+}
+
+#[inline]
+fn active_gpu_stream() -> crate::stream::Stream {
+    crate::stream::Stream::default(crate::accelerator::default_stream_device())
+}
+
+#[inline]
+fn note_layer_stream(state: &mut LayerSlots, stream: crate::stream::Stream) {
+    match state.submitted_stream {
+        None => state.submitted_stream = Some(stream),
+        Some(prev) if stream_eq(prev, stream) => {}
+        Some(_) => {
+            // Layer touched by multiple GPU streams: require a full
+            // multi-stream `sync_all_layers_gpu` before clearing `gpu_busy`.
+            state.sync_forced = true;
+            if !state.extra_streams.iter().any(|&s| stream_eq(s, stream)) {
+                state.extra_streams.push(stream);
+            }
+        }
+    }
+}
+
+fn collect_recorded_streams(layers: &[LayerSlots]) -> Vec<crate::stream::Stream> {
+    let mut streams = Vec::new();
+    for state in layers {
+        if let Some(stream) = state.submitted_stream
+            && !streams.iter().any(|&s| stream_eq(s, stream))
+        {
+            streams.push(stream);
+        }
+        for &stream in &state.extra_streams {
+            if !streams.iter().any(|&s| stream_eq(s, stream)) {
+                streams.push(stream);
+            }
+        }
+    }
+    streams
 }
 
 impl LayerSlots {
@@ -2910,9 +2957,11 @@ impl LayerSlots {
             evicted_any: false,
             current_kv_views: None,
             pending_writers: Vec::new(),
+            submitted_writers: Vec::new(),
             pending_readers: Vec::new(),
             index_array: None,
             index_dirty: false,
+            sync_forced: false,
             gpu_busy: false,
             #[cfg(target_os = "macos")]
             cached_bt: Mutex::new(None),
@@ -2925,6 +2974,8 @@ impl LayerSlots {
                 dirty_bt_blocks: Vec::new(),
                 meta_full_sync: true,
             }),
+            submitted_stream: None,
+            extra_streams: Vec::new(),
         }
     }
 
@@ -3055,10 +3106,14 @@ impl LayerSlots {
         self.evicted_any = false;
         self.current_kv_views = None;
         self.pending_writers.clear();
+        self.submitted_writers.clear();
         self.pending_readers.clear();
         self.index_array = None;
         self.index_dirty = false;
+        self.sync_forced = false;
         self.gpu_busy = false;
+        self.submitted_stream = None;
+        self.extra_streams.clear();
         self.mark_meta_full_sync(true);
     }
 }
@@ -3242,6 +3297,11 @@ pub struct SsdKvPool {
     planes_corrupted: bool,
     layer_residency_price: Vec<f32>,
     residency_bonus_cfg: ResidencyBonusConfig,
+    gpu_fault: Option<String>,
+    #[cfg(feature = "test-hooks")]
+    injected_commit_sync_error: Option<String>,
+    #[cfg(feature = "test-hooks")]
+    injected_stream_sync_error: Option<(i32, String)>,
     stats: SsdKvStats,
     last_logged_stats: SsdKvStats,
 }
@@ -3319,6 +3379,11 @@ impl SsdKvPool {
             planes_corrupted: false,
             layer_residency_price: vec![0.0f32; preflight.num_layers],
             residency_bonus_cfg: ResidencyBonusConfig::from_env(),
+            gpu_fault: None,
+            #[cfg(feature = "test-hooks")]
+            injected_commit_sync_error: None,
+            #[cfg(feature = "test-hooks")]
+            injected_stream_sync_error: None,
             stats: SsdKvStats::default(),
             last_logged_stats: SsdKvStats::default(),
         };
@@ -3569,6 +3634,11 @@ impl SsdKvPool {
             planes_corrupted: _,
             layer_residency_price: _,
             residency_bonus_cfg: _,
+            gpu_fault: _,
+            #[cfg(feature = "test-hooks")]
+                injected_commit_sync_error: _,
+            #[cfg(feature = "test-hooks")]
+                injected_stream_sync_error: _,
             stats: _,
             last_logged_stats: _,
         } = self;
@@ -3671,6 +3741,24 @@ impl SsdKvPool {
     #[doc(hidden)]
     pub fn layer_gpu_busy_for_test(&self, layer: usize) -> bool {
         self.layers[layer].gpu_busy
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn is_gpu_faulted_for_test(&self) -> bool {
+        self.gpu_fault.is_some()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn inject_next_commit_sync_error_for_test(&mut self, err: &str) {
+        self.injected_commit_sync_error = Some(err.to_string());
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn inject_stream_sync_error_for_test(&mut self, stream_index: i32, err: &str) {
+        self.injected_stream_sync_error = Some((stream_index, err.to_string()));
     }
 
     #[cfg(feature = "test-hooks")]
@@ -3778,8 +3866,22 @@ impl SsdKvPool {
     /// meaning an immediately preceding `default_stream(Gpu)` sync guarantees
     /// all prior GPU work on every layer has completed.
     pub fn all_layers_writers_and_readers_submitted(&self) -> bool {
+        if self.gpu_fault.is_some() {
+            return false;
+        }
+        let cur_stream = active_gpu_stream();
         self.layers.iter().all(|state| {
-            state.pending_writers.iter().all(MxArray::is_available)
+            !state.sync_forced
+                && state.extra_streams.is_empty()
+                && (!state.gpu_busy
+                    || state
+                        .submitted_stream
+                        .is_some_and(|st| stream_eq(st, cur_stream)))
+                && state
+                    .submitted_stream
+                    .is_none_or(|st| stream_eq(st, cur_stream))
+                && state.pending_writers.iter().all(MxArray::is_available)
+                && state.submitted_writers.iter().all(MxArray::is_available)
                 && state.pending_readers.iter().all(MxArray::is_available)
                 && (!state.index_dirty
                     || state.index_array.as_ref().is_none_or(MxArray::is_available))
@@ -3889,7 +3991,7 @@ impl SsdKvPool {
         if self.hot_slots < SSD_KV_MIN_HOT_SLOTS_PER_LAYER {
             return 0;
         }
-        ((self.hot_slots as usize) / 64).clamp(16, 64)
+        ((self.hot_slots as usize) / 64).min(64)
     }
 
     /// Maintain at least `min_free` pre-evicted free slots on `layer` while
@@ -3897,6 +3999,9 @@ impl SsdKvPool {
     /// (`prepare_write_single` / `prepare_write_blocks`) avoid redundant
     /// pre-write GPU sync barriers.
     fn top_up_pre_evict_headroom(&mut self, layer: usize, min_free: usize) {
+        if self.gpu_fault.is_some() {
+            return;
+        }
         let cur_free = self.layers[layer].free_slots.len();
         if min_free == 0 || cur_free >= min_free {
             return;
@@ -3982,10 +4087,14 @@ impl SsdKvPool {
             for state in &mut self.layers {
                 state.current_kv_views = None;
                 state.pending_writers.clear();
+                state.submitted_writers.clear();
                 state.pending_readers.clear();
                 state.index_array = None;
                 state.index_dirty = false;
+                state.sync_forced = false;
                 state.gpu_busy = false;
+                state.submitted_stream = None;
+                state.extra_streams.clear();
                 state.mark_meta_full_sync(true);
             }
             if let Some(planes_mut) = Arc::get_mut(&mut self.planes) {
@@ -4032,6 +4141,7 @@ impl SsdKvPool {
     }
 
     pub fn record_tokens(&mut self, tokens: &[u32]) -> Result<()> {
+        self.check_gpu_fault("SsdKvPool::record_tokens")?;
         if !self.in_layer_prefill() {
             self.ensure_normal_kv_planes("SsdKvPool::record_tokens")?;
         }
@@ -4125,6 +4235,7 @@ impl SsdKvPool {
     /// or `Ok(None)` if the prompt already fits in `hot_slots`, exceeds
     /// `num_layers * hot_slots`, or the pool is non-empty.
     pub fn enter_layer_prefill(&mut self, prompt_tokens: usize) -> Result<Option<usize>> {
+        self.check_gpu_fault("SsdKvPool::enter_layer_prefill")?;
         if self.layer_prefill.is_some() {
             return Err(Error::from_reason(
                 "SsdKvPool::enter_layer_prefill: already in layer prefill mode".to_string(),
@@ -4198,6 +4309,7 @@ impl SsdKvPool {
         prompt_blocks: usize,
         cancelled: Option<&AtomicBool>,
     ) -> Result<()> {
+        self.check_gpu_fault("SsdKvPool::flush_layer_prefill_group")?;
         check_prefill_cancelled(cancelled)?;
         let Some(LayerPrefillPhase::Active(ref lp)) = self.layer_prefill else {
             return Err(Error::from_reason(
@@ -4233,6 +4345,7 @@ impl SsdKvPool {
             for arr in state
                 .pending_writers
                 .iter()
+                .chain(state.submitted_writers.iter())
                 .chain(state.pending_readers.iter())
             {
                 if !arr.is_available() {
@@ -4248,11 +4361,37 @@ impl SsdKvPool {
         }
         if !to_eval.is_empty() {
             let refs: Vec<&MxArray> = to_eval.iter().collect();
-            MxArray::eval_arrays(&refs)?;
+            if let Err(err) = MxArray::eval_arrays(&refs) {
+                self.latch_gpu_fault(&err);
+                return Err(err);
+            }
         }
-        crate::transformer::paged_kv_cache_adapter::synchronize_active_gpu_stream_checked(
-            "qwen4::ssd_kv::flush_layer_prefill_group",
-        )?;
+        let cur_stream = active_gpu_stream();
+        let needs_multi_stream = self.layers[qsa_start..qsa_end].iter().any(|state| {
+            state.sync_forced
+                || !state.extra_streams.is_empty()
+                || (state.gpu_busy
+                    && !state
+                        .submitted_stream
+                        .is_some_and(|st| stream_eq(st, cur_stream)))
+                || state
+                    .submitted_stream
+                    .is_some_and(|st| !stream_eq(st, cur_stream))
+        });
+        if needs_multi_stream {
+            let streams = collect_recorded_streams(&self.layers[qsa_start..qsa_end]);
+            self.synchronize_recorded_and_gpu_streams_checked(
+                &streams,
+                "qwen4::ssd_kv::flush_layer_prefill_group",
+            )?;
+        } else if let Err(err) =
+            crate::transformer::paged_kv_cache_adapter::synchronize_active_gpu_stream_checked(
+                "qwen4::ssd_kv::flush_layer_prefill_group",
+            )
+        {
+            self.latch_gpu_fault(&err);
+            return Err(err);
+        }
         self.stats.gpu_syncs = self.stats.gpu_syncs.saturating_add(1);
         self.stats.gpu_sync_micros = self
             .stats
@@ -4261,10 +4400,14 @@ impl SsdKvPool {
 
         for state in &mut self.layers[qsa_start..qsa_end] {
             state.pending_writers.clear();
+            state.submitted_writers.clear();
             state.pending_readers.clear();
             state.current_kv_views = None;
             state.index_dirty = false;
+            state.sync_forced = false;
             state.gpu_busy = false;
+            state.submitted_stream = None;
+            state.extra_streams.clear();
         }
 
         if prompt_blocks == 0 || qsa_start == qsa_end {
@@ -4452,6 +4595,7 @@ impl SsdKvPool {
         prompt_blocks: usize,
         cancelled: Option<&AtomicBool>,
     ) -> Result<()> {
+        self.check_gpu_fault("SsdKvPool::exit_layer_prefill_and_warm")?;
         check_prefill_cancelled(cancelled)?;
         let expected_blocks = match self.layer_prefill {
             Some(LayerPrefillPhase::Active(ref lp)) => lp.window_slots as usize,
@@ -4495,7 +4639,7 @@ impl SsdKvPool {
         // Release all MLX views of the prefill window BEFORE reallocating planes
         // while keeping `index_array` views intact (index buffers are preserved).
         self.invalidate_inflight_prefetches();
-        self.sync_all_layers_gpu(false, true, "qwen4::ssd_kv::exit_layer_prefill")?;
+        self.sync_all_layers_gpu(false, "qwen4::ssd_kv::exit_layer_prefill")?;
         check_prefill_cancelled(cancelled)?;
 
         let planes_mut = Arc::get_mut(&mut self.planes).ok_or_else(|| {
@@ -4889,11 +5033,11 @@ impl SsdKvPool {
     pub fn abort_layer_prefill(&mut self) -> Result<()> {
         self.invalidate_inflight_prefetches();
         let t_sync = Instant::now();
-        if let Err(sync_err) =
-            crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
-                "qwen4::ssd_kv::abort_layer_prefill",
-            )
-        {
+        let streams = collect_recorded_streams(&self.layers);
+        if let Err(sync_err) = self.synchronize_recorded_and_gpu_streams_checked(
+            &streams,
+            "qwen4::ssd_kv::abort_layer_prefill",
+        ) {
             // GPU drain failed: gate the pool without releasing, reallocating,
             // or zeroing any Metal planes and leave `gpu_busy` intact so
             // in-flight GPU work cannot race with CPU teardown.
@@ -4910,10 +5054,14 @@ impl SsdKvPool {
         for state in &mut self.layers {
             state.current_kv_views = None;
             state.pending_writers.clear();
+            state.submitted_writers.clear();
             state.pending_readers.clear();
             state.index_array = None;
             state.index_dirty = false;
+            state.sync_forced = false;
             state.gpu_busy = false;
+            state.submitted_stream = None;
+            state.extra_streams.clear();
             state.mark_meta_full_sync(true);
         }
         let restore_res = if let Some(planes_mut) = Arc::get_mut(&mut self.planes) {
@@ -4966,6 +5114,14 @@ impl SsdKvPool {
         for state in &mut self.layers {
             state.reset(hot);
         }
+        if restore_res.is_ok() {
+            self.gpu_fault = None;
+            #[cfg(feature = "test-hooks")]
+            {
+                self.injected_commit_sync_error = None;
+                self.injected_stream_sync_error = None;
+            }
+        }
         restore_res
     }
 
@@ -5010,6 +5166,7 @@ impl SsdKvPool {
         min_write_headroom: usize,
         already_synced_active_stream: bool,
     ) -> Result<PendingSsdPrefetchWave> {
+        self.check_gpu_fault("SsdKvPool::begin_async_prefetch_wave")?;
         if self.layer_prefill.is_some() {
             return Err(Error::from_reason(
                 "SsdKvPool::begin_async_prefetch_wave: cannot prefetch during layer prefill"
@@ -5085,15 +5242,20 @@ impl SsdKvPool {
         if pre_synced {
             for state in &mut self.layers {
                 state.pending_writers.clear();
+                state.submitted_writers.clear();
                 state.pending_readers.clear();
                 state.current_kv_views = None;
                 state.index_dirty = false;
+                state.sync_forced = false;
                 state.gpu_busy = false;
+                state.submitted_stream = None;
+                state.extra_streams.clear();
             }
         }
 
         let build_res = (|| -> Result<()> {
             let mut synced_gpu = pre_synced;
+            let mut synced_active = pre_synced;
             for req_idx in order {
                 let (layer, predicted_blocks) = layer_requests[req_idx];
 
@@ -5193,15 +5355,34 @@ impl SsdKvPool {
                 let needs_cpu_plane_write = !cold_predicted.is_empty()
                     || cold_writes.iter().any(|&(_, needs_read)| needs_read);
                 let needs_headroom_evict = free_now.saturating_sub(total_missing) < target_free;
+                let needs_meta_upload = cfg!(not(target_os = "macos")) && !cold_writes.is_empty();
 
-                if (needs_eviction || needs_cpu_plane_write || needs_headroom_evict) && !synced_gpu
+                if (needs_eviction
+                    || needs_cpu_plane_write
+                    || needs_headroom_evict
+                    || needs_meta_upload)
+                    && !synced_gpu
+                    && self.layer_is_gpu_busy(layer)
                 {
-                    self.sync_all_layers_gpu(
-                        false,
-                        false,
-                        "qwen4::ssd_kv::begin_async_prefetch_wave",
-                    )?;
-                    synced_gpu = true;
+                    if !synced_active {
+                        let all_quiescent = self.confirm_submitted_gpu_completed_checked(
+                            "qwen4::ssd_kv::begin_async_prefetch_wave",
+                        )?;
+                        synced_active = true;
+                        if all_quiescent {
+                            synced_gpu = true;
+                        }
+                    }
+                    if self.layer_is_gpu_busy(layer) {
+                        self.sync_all_layers_gpu(
+                            false,
+                            "qwen4::ssd_kv::begin_async_prefetch_wave",
+                        )?;
+                        synced_gpu = true;
+                    }
+                }
+                if needs_cpu_plane_write {
+                    self.layers[layer].current_kv_views = None;
                 }
 
                 if total_missing == 0 {
@@ -5370,6 +5551,7 @@ impl SsdKvPool {
         wave: &mut PendingSsdPrefetchWave,
         layer: usize,
     ) -> Result<Option<usize>> {
+        self.check_gpu_fault("SsdKvPool::finish_async_prefetch_wave_layer")?;
         if wave.pool_id != self.pool_id {
             return Err(Error::from_reason(
                 "SsdKvPool::finish_async_prefetch_wave_layer: prefetch wave handle belongs to a different pool"
@@ -5698,6 +5880,7 @@ impl SsdKvPool {
         keys: &MxArray,
         start_block: u32,
     ) -> Result<MxArray> {
+        self.check_gpu_fault("SsdKvPool::store_index_rows")?;
         self.validate_layer(layer, "SsdKvPool::store_index_rows")?;
         self.ensure_not_warm_incomplete("SsdKvPool::store_index_rows")?;
         if keys.ndim()? != 2 {
@@ -5757,10 +5940,12 @@ impl SsdKvPool {
             )));
         }
         let written = MxArray::from_handle(out, "ssd_kv_paged_index_store")?;
+        let stream = active_gpu_stream();
         let state = &mut self.layers[layer];
         state.index_array = Some(written.clone());
         state.index_dirty = true;
         state.gpu_busy = true;
+        note_layer_stream(state, stream);
         Ok(written)
     }
 
@@ -5777,6 +5962,41 @@ impl SsdKvPool {
             )));
         }
         MxArray::from_handle(raw, "ssd_kv_index_dequant_fp8_cuda")
+    }
+
+    /// Commit a directly written BF16 index-pool handle produced in-place by
+    /// `block_indexer_k_pool_store[_tail](write_plane = true)` without an extra
+    /// `mlx_paged_index_store` dispatch.
+    pub fn commit_native_index_write(&mut self, layer: usize, written: MxArray) -> Result<()> {
+        self.check_gpu_fault("SsdKvPool::commit_native_index_write")?;
+        self.validate_layer(layer, "SsdKvPool::commit_native_index_write")?;
+        self.ensure_not_warm_incomplete("SsdKvPool::commit_native_index_write")?;
+        if self.format.index_is_fp8() {
+            return Err(Error::from_reason(format!(
+                "SsdKvPool::commit_native_index_write: direct BFloat16 index write is unsupported for {:?} FP8 index planes (layer {layer})",
+                self.format
+            )));
+        }
+        let expected_pages = i64::from(self.planes.num_idx_pages());
+        let expected_rows = SSD_KV_INDEX_ROWS_PER_PAGE as i64;
+        let expected_dim = SSD_KV_INDEX_DIM as i64;
+        if written.ndim()? != 3
+            || written.dtype()? != DType::BFloat16
+            || written.shape_at(0)? != expected_pages
+            || written.shape_at(1)? != expected_rows
+            || written.shape_at(2)? != expected_dim
+        {
+            return Err(Error::from_reason(format!(
+                "SsdKvPool::commit_native_index_write: expected [{expected_pages}, {expected_rows}, {expected_dim}] BFloat16 (layer {layer})"
+            )));
+        }
+        let stream = active_gpu_stream();
+        let state = &mut self.layers[layer];
+        state.index_array = Some(written);
+        state.index_dirty = true;
+        state.gpu_busy = true;
+        note_layer_stream(state, stream);
+        Ok(())
     }
 
     pub fn index_rows(&mut self, layer: usize, num_blocks: u32) -> Result<MxArray> {
@@ -5956,6 +6176,7 @@ impl SsdKvPool {
         let Some(state) = self.layers.get_mut(layer) else {
             return;
         };
+        let stream = active_gpu_stream();
         state.current_kv_views = Some((k.clone(), v.clone(), scales.clone()));
         state.pending_writers.push(k);
         state.pending_writers.push(v);
@@ -5964,6 +6185,7 @@ impl SsdKvPool {
             state.pending_writers.push(vs);
         }
         state.gpu_busy = true;
+        note_layer_stream(state, stream);
     }
 
     pub fn commit_kv_write(
@@ -5981,6 +6203,7 @@ impl SsdKvPool {
         let Some(state) = self.layers.get_mut(layer) else {
             return;
         };
+        let stream = active_gpu_stream();
         // Drop completed attention outputs so long hot-only prefill prefixes do
         // not pin hundreds of megabytes per layer before the first eviction sync.
         state.pending_readers.retain(|a| !a.is_available());
@@ -5988,6 +6211,7 @@ impl SsdKvPool {
             state.pending_readers.push(out.clone());
         }
         state.gpu_busy = true;
+        note_layer_stream(state, stream);
     }
 
     /// Enforce unified-memory GPU-to-CPU / CPU-to-GPU coherence before the CPU
@@ -6000,6 +6224,7 @@ impl SsdKvPool {
     /// pending GPU writers/readers of `layer` in ONE `MxArray::eval_arrays` +
     /// GPU stream barrier so spilled layers pay at most one sync per layer.
     pub fn eval_with_layer_sync(&mut self, layer: usize, extra: &[&MxArray]) -> Result<()> {
+        self.check_gpu_fault("SsdKvPool::eval_with_layer_sync")?;
         self.validate_layer(layer, "SsdKvPool::eval_with_layer_sync")?;
         let mut to_eval: Vec<MxArray> = Vec::with_capacity(extra.len() + 6);
         for arr in extra {
@@ -6012,6 +6237,7 @@ impl SsdKvPool {
             for arr in state
                 .pending_writers
                 .iter()
+                .chain(state.submitted_writers.iter())
                 .chain(state.pending_readers.iter())
             {
                 if !arr.is_available() {
@@ -6025,6 +6251,9 @@ impl SsdKvPool {
                 to_eval.push(idx_arr.clone());
             }
             state.gpu_busy
+                || state.sync_forced
+                || state.submitted_stream.is_some()
+                || !state.extra_streams.is_empty()
         };
 
         let t_sync0 = Instant::now();
@@ -6032,13 +6261,20 @@ impl SsdKvPool {
         if evaluated_any {
             // Mark `gpu_busy` before evaluating so a partial eval or subsequent
             // GPU sync failure never leaves callers believing slots are clean.
+            let stream = active_gpu_stream();
             self.layers[layer].gpu_busy = true;
+            note_layer_stream(&mut self.layers[layer], stream);
             let refs: Vec<&MxArray> = to_eval.iter().collect();
-            MxArray::eval_arrays(&refs)?;
+            if let Err(err) = MxArray::eval_arrays(&refs) {
+                self.latch_gpu_fault(&err);
+                return Err(err);
+            }
         }
 
         if was_gpu_busy || evaluated_any {
-            crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+            let streams = collect_recorded_streams(&self.layers);
+            self.synchronize_recorded_and_gpu_streams_checked(
+                &streams,
                 "qwen4::ssd_kv::sync_layer",
             )?;
             self.stats.gpu_syncs = self.stats.gpu_syncs.saturating_add(1);
@@ -6051,15 +6287,27 @@ impl SsdKvPool {
         // Clear pending tracking ONLY after eval and checked GPU sync succeed.
         let state = &mut self.layers[layer];
         state.pending_writers.clear();
+        state.submitted_writers.clear();
         state.pending_readers.clear();
         state.current_kv_views = None;
         state.index_dirty = false;
+        state.sync_forced = false;
+        state.submitted_stream = None;
+        state.extra_streams.clear();
 
         if was_gpu_busy || evaluated_any {
             for l in &mut self.layers {
                 l.pending_readers.retain(|a| !a.is_available());
-                if l.pending_writers.is_empty() && l.pending_readers.is_empty() && !l.index_dirty {
+                l.submitted_writers.retain(|a| !a.is_available());
+                if l.pending_writers.is_empty()
+                    && l.pending_readers.is_empty()
+                    && l.submitted_writers.is_empty()
+                    && !l.index_dirty
+                {
                     l.gpu_busy = false;
+                    l.sync_forced = false;
+                    l.submitted_stream = None;
+                    l.extra_streams.clear();
                 }
             }
         }
@@ -6075,6 +6323,7 @@ impl SsdKvPool {
         base: usize,
         rows: usize,
     ) -> Result<(MxArray, Vec<i32>)> {
+        self.check_gpu_fault("SsdKvPool::prepare_write_blocks")?;
         self.validate_layer(layer, "SsdKvPool::prepare_write_blocks")?;
         if !self.in_layer_prefill() {
             self.ensure_normal_kv_planes("SsdKvPool::prepare_write_blocks")?;
@@ -6209,6 +6458,7 @@ impl SsdKvPool {
     /// Fast 1-token write preparation path for autoregressive decode.
     /// Returns the flat physical token slot `phys_slot * 4 + (pos % 4)`.
     pub fn prepare_write_single(&mut self, layer: usize, pos: usize) -> Result<i32> {
+        self.check_gpu_fault("SsdKvPool::prepare_write_single")?;
         self.validate_layer(layer, "SsdKvPool::prepare_write_single")?;
         self.ensure_normal_kv_planes("SsdKvPool::prepare_write_single")?;
         if self.layers[layer].reserved_count > 0 {
@@ -6285,6 +6535,7 @@ impl SsdKvPool {
         needed_blocks: &[u32],
         total_logical_blocks: usize,
     ) -> Result<MxArray> {
+        self.check_gpu_fault("SsdKvPool::ensure_blocks_resident_and_build_table")?;
         self.validate_layer(layer, "SsdKvPool::ensure_blocks_resident_and_build_table")?;
         self.ensure_normal_kv_planes("SsdKvPool::ensure_blocks_resident_and_build_table")?;
         if self.layers[layer].reserved_count > 0 {
@@ -6555,6 +6806,7 @@ impl SsdKvPool {
 
     #[cfg(not(target_os = "macos"))]
     fn flush_layer_meta_to_device(&self, layer: usize) -> Result<()> {
+        self.check_gpu_fault("SsdKvPool::flush_layer_meta_to_device")?;
         let state = &self.layers[layer];
         let mut meta = state.meta_device.lock().unwrap_or_else(|e| e.into_inner());
         if !meta.meta_full_sync && meta.dirty_bt_blocks.is_empty() {
@@ -6564,8 +6816,9 @@ impl SsdKvPool {
             collect_meta_patch_runs(&state.logical_to_slot, &state.resident_bits, &mut meta);
         if !bt_runs.is_empty() || !res_runs.is_empty() {
             // SAFETY: `self.planes` owns `layer`'s persistent `bt`/`res_bits` planes;
-            // `sync_compute_stream = state.gpu_busy` synchronizes MLX's default GPU
-            // stream whenever prior kernels on `layer` may still read `bt`/`res_bits`.
+            // `sync_compute_stream = self.layer_is_gpu_busy(layer)` synchronizes MLX's
+            // default GPU stream whenever prior kernels on `layer` may still read
+            // `bt`/`res_bits`.
             unsafe {
                 self.planes.write_kv_slots_and_patch_meta(
                     layer,
@@ -6573,7 +6826,7 @@ impl SsdKvPool {
                     &[],
                     &bt_runs,
                     &res_runs,
-                    state.gpu_busy,
+                    self.layer_is_gpu_busy(layer),
                 )
             }
             .map_err(Error::from_reason)?;
@@ -6600,6 +6853,7 @@ impl SsdKvPool {
     /// Roll back sequence state to `new_len` tokens, synchronizing GPU streams,
     /// draining async write-behind, and freeing every logical block `>= new_len.div_ceil(4)`.
     pub fn rollback_to_len(&mut self, new_len: usize) -> Result<()> {
+        self.check_gpu_fault("SsdKvPool::rollback_to_len")?;
         if !self.in_layer_prefill() {
             self.ensure_normal_kv_planes("SsdKvPool::rollback_to_len")?;
         }
@@ -6612,12 +6866,14 @@ impl SsdKvPool {
 
         self.invalidate_inflight_prefetches();
         self.stats.rollback_calls = self.stats.rollback_calls.saturating_add(1);
-        let t_rb0 = Instant::now();
-        self.sync_all_layers_gpu(false, true, "qwen4::ssd_kv::rollback")?;
-        self.stats.rollback_sync_micros = self
-            .stats
-            .rollback_sync_micros
-            .saturating_add(t_rb0.elapsed().as_micros() as u64);
+        if self.any_layer_gpu_busy() {
+            let t_rb0 = Instant::now();
+            self.sync_all_layers_gpu(false, "qwen4::ssd_kv::rollback")?;
+            self.stats.rollback_sync_micros = self
+                .stats
+                .rollback_sync_micros
+                .saturating_add(t_rb0.elapsed().as_micros() as u64);
+        }
 
         let keep_blocks = new_len.div_ceil(SSD_KV_PAGE_TOKENS);
         let t_rb1 = Instant::now();
@@ -6655,6 +6911,28 @@ impl SsdKvPool {
         Ok(())
     }
 
+    /// Refresh each layer's `evicted_any` cold-block flag for a fully accepted
+    /// sequence of `len` tokens without calling `rollback_to_len`.
+    ///
+    /// O(1) fast-out for genuinely spilled layers (`mapped_slots < keep_blocks`),
+    /// and exact scan only when a previously migrated/cold layer now has enough
+    /// mapped hot slots to cover all `0..keep_blocks` blocks.
+    pub fn refresh_evicted_any_for_len(&mut self, len: usize) {
+        let keep_blocks = len
+            .div_ceil(SSD_KV_PAGE_TOKENS)
+            .min(self.max_logical_blocks as usize);
+        let hot = self.hot_slots as usize;
+        for state in &mut self.layers {
+            if !state.evicted_any {
+                continue;
+            }
+            let mapped = hot.saturating_sub(state.free_slots.len());
+            if mapped >= keep_blocks {
+                state.evicted_any = (0..keep_blocks).any(|b| state.logical_to_slot[b] < 0);
+            }
+        }
+    }
+
     /// Collect all unevaluated GPU write arrays across all layers without
     /// clearing dirty tracking, so callers can submit them in one combined eval.
     pub fn pending_gpu_write_arrays(&self) -> Vec<MxArray> {
@@ -6676,33 +6954,187 @@ impl SsdKvPool {
     }
 
     /// Clear pending writer queues after caller submitted [`Self::pending_gpu_write_arrays`],
-    /// and prune any completed reader outputs that are already available.
+    /// move any still-unevaluated write handles into `submitted_writers`, and prune any
+    /// completed submitted writers or reader outputs that are already available.
     pub fn mark_pending_gpu_writes_submitted(&mut self) {
+        let stream = active_gpu_stream();
         for state in &mut self.layers {
             if !state.pending_writers.is_empty() || state.index_dirty {
                 state.gpu_busy = true;
+                note_layer_stream(state, stream);
             }
-            state.pending_writers.clear();
+            for arr in state.pending_writers.drain(..) {
+                if !arr.is_available() {
+                    state.submitted_writers.push(arr);
+                }
+            }
+            if state.index_dirty
+                && let Some(idx_arr) = &state.index_array
+                && !idx_arr.is_available()
+            {
+                state.submitted_writers.push(idx_arr.clone());
+            }
+            state.submitted_writers.retain(|a| !a.is_available());
             state.pending_readers.retain(|a| !a.is_available());
             state.index_dirty = false;
         }
     }
 
+    /// Run a checked active-stream synchronization BEFORE polling `is_available()`
+    /// on any handle so a failed async Metal command buffer (which still signals
+    /// events on `MTLCommandBufferStatusError`) cannot clear `gpu_busy`. Layers
+    /// whose work ran on a different stream or across multiple streams remain
+    /// `gpu_busy` so callers fall back to full multi-stream `sync_all_layers_gpu`.
+    ///
+    /// Returns `Ok(true)` when every layer is GPU-quiescent after the check, or
+    /// `Ok(false)` when at least one layer remains GPU-busy and requires a full
+    /// multi-stream `sync_all_layers_gpu`.
+    fn confirm_submitted_gpu_completed_checked_with_sync<F>(
+        &mut self,
+        context: &str,
+        sync_active: F,
+    ) -> Result<bool>
+    where
+        F: FnOnce(&str) -> Result<()>,
+    {
+        self.check_gpu_fault("SsdKvPool::confirm_submitted_gpu_completed_checked")?;
+        if !self.any_layer_gpu_busy() {
+            return Ok(true);
+        }
+        let cur_stream = active_gpu_stream();
+        let any_eligible = self.layers.iter().any(|s| {
+            !s.sync_forced
+                && s.extra_streams.is_empty()
+                && s.pending_writers.is_empty()
+                && !s.index_dirty
+                && s.submitted_stream
+                    .is_some_and(|st| stream_eq(st, cur_stream))
+        });
+        if !any_eligible {
+            return Ok(false);
+        }
+        let t_sync = Instant::now();
+        if let Err(err) = sync_active(context) {
+            self.latch_gpu_fault(&err);
+            return Err(err);
+        }
+        self.stats.gpu_syncs = self.stats.gpu_syncs.saturating_add(1);
+        self.stats.gpu_sync_micros = self
+            .stats
+            .gpu_sync_micros
+            .saturating_add(t_sync.elapsed().as_micros() as u64);
+        for state in &mut self.layers {
+            if !state.sync_forced
+                && state.extra_streams.is_empty()
+                && state.pending_writers.is_empty()
+                && !state.index_dirty
+                && state
+                    .submitted_stream
+                    .is_some_and(|st| stream_eq(st, cur_stream))
+            {
+                state.pending_readers.retain(|a| !a.is_available());
+                state.submitted_writers.retain(|a| !a.is_available());
+                if state.pending_readers.is_empty() && state.submitted_writers.is_empty() {
+                    state.current_kv_views = None;
+                    state.submitted_stream = None;
+                    state.extra_streams.clear();
+                    state.gpu_busy = false;
+                }
+            }
+        }
+        Ok(!self.any_layer_gpu_busy())
+    }
+
+    /// Confirm submitted GPU writers/readers completed cleanly on the active
+    /// GPU stream via a checked active-stream sync before polling
+    /// `is_available()` and clearing `gpu_busy`.
+    ///
+    /// Returns `Ok(true)` when every layer is GPU-quiescent after the check, or
+    /// `Ok(false)` when at least one layer remains GPU-busy.
+    pub fn confirm_submitted_gpu_completed_checked(&mut self, context: &str) -> Result<bool> {
+        self.confirm_submitted_gpu_completed_checked_with_sync(
+            context,
+            crate::transformer::paged_kv_cache_adapter::synchronize_active_gpu_stream_checked,
+        )
+    }
+
+    /// Confirm every layer is error-free and GPU-quiescent before committing a
+    /// full-accept draft state without `rollback_to_len`. Uses the fast
+    /// active-stream checked sync when all layers ran on the active stream, and
+    /// falls back to a full multi-stream checked barrier if any layer remains
+    /// GPU-busy (e.g. cross-stream writes, `sync_forced`, or unsubmitted ops).
+    pub fn ensure_all_layers_gpu_quiescent_checked(&mut self, context: &str) -> Result<()> {
+        self.check_gpu_fault("SsdKvPool::ensure_all_layers_gpu_quiescent_checked")?;
+        if !self.confirm_submitted_gpu_completed_checked(context)? && self.any_layer_gpu_busy() {
+            self.sync_all_layers_gpu(false, context)?;
+        }
+        Ok(())
+    }
+
+    /// Synchronize all GPU streams and evaluate any pending/submitted layer
+    /// writers/readers during a draft commit whose verify `logits` have not
+    /// been evaluated yet. Latches `gpu_fault` on any failure so a consumed
+    /// Metal stream error can never leave `SsdKvPool` unpoisoned, and marks
+    /// all layers quiescent so the subsequent full-accept or rollback path
+    /// performs zero redundant GPU syncs.
+    pub fn sync_all_layers_for_commit(&mut self, context: &str) -> Result<()> {
+        self.check_gpu_fault("SsdKvPool::sync_all_layers_for_commit")?;
+        #[cfg(feature = "test-hooks")]
+        if let Some(msg) = self.injected_commit_sync_error.take() {
+            let err = Error::from_reason(msg);
+            self.latch_gpu_fault(&err);
+            return Err(err);
+        }
+        self.sync_all_layers_gpu(false, context)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn confirm_submitted_gpu_completed_with_injected_sync_error_for_test(
+        &mut self,
+        err: &str,
+    ) -> Result<bool> {
+        self.confirm_submitted_gpu_completed_checked_with_sync(
+            "qwen4::ssd_kv::confirm_submitted_gpu_completed_injected_sync_error_for_test",
+            |_| Err(Error::from_reason(err.to_string())),
+        )
+    }
+
     /// Evaluate all pending GPU write arrays across all layers.
     pub fn eval_pending_gpu_writes(&mut self) -> Result<()> {
+        self.check_gpu_fault("SsdKvPool::eval_pending_gpu_writes")?;
         let arrays = self.pending_gpu_write_arrays();
         if !arrays.is_empty() {
             let refs: Vec<&MxArray> = arrays.iter().collect();
-            MxArray::eval_arrays(&refs)?;
+            if let Err(err) = MxArray::eval_arrays(&refs) {
+                self.latch_gpu_fault(&err);
+                return Err(err);
+            }
         }
         self.mark_pending_gpu_writes_submitted();
         Ok(())
     }
 
     /// Discard pending GPU write/reader graphs on an error abort path.
+    ///
+    /// Preserves `submitted_stream` and `extra_streams` so the next multi-stream
+    /// synchronization still checks every stream that touched the pool before
+    /// clearing `gpu_busy`.
     pub fn discard_pending_gpu_writes(&mut self) {
         for state in &mut self.layers {
+            if state.gpu_busy
+                || state.submitted_stream.is_some()
+                || !state.extra_streams.is_empty()
+                || !state.pending_writers.is_empty()
+                || !state.submitted_writers.is_empty()
+                || !state.pending_readers.is_empty()
+                || state.index_dirty
+            {
+                state.sync_forced = true;
+                state.gpu_busy = true;
+            }
             state.pending_writers.clear();
+            state.submitted_writers.clear();
             state.pending_readers.clear();
             state.current_kv_views = None;
             if state.index_dirty {
@@ -6717,7 +7149,7 @@ impl SsdKvPool {
     /// mutating layer tables.
     pub fn quiesce_for_reset(&mut self) -> Result<()> {
         self.invalidate_inflight_prefetches();
-        self.sync_all_layers_gpu(false, true, "qwen4::ssd_kv::quiesce")?;
+        self.sync_all_layers_gpu(false, "qwen4::ssd_kv::quiesce")?;
         self.writer.drain()
     }
 
@@ -6779,6 +7211,12 @@ impl SsdKvPool {
         for state in &mut self.layers {
             state.reset(hot);
         }
+        self.gpu_fault = None;
+        #[cfg(feature = "test-hooks")]
+        {
+            self.injected_commit_sync_error = None;
+            self.injected_stream_sync_error = None;
+        }
         Ok(SsdKvResetOutcome::Reset)
     }
 
@@ -6795,6 +7233,21 @@ impl SsdKvPool {
     // Internal helpers
     // ------------------------------------------------------------------------
 
+    fn check_gpu_fault(&self, op: &str) -> Result<()> {
+        if let Some(reason) = &self.gpu_fault {
+            return Err(Error::from_reason(format!(
+                "{op}: SsdKvPool is poisoned by an earlier GPU sync failure ({reason}); reset the pool before reusing it"
+            )));
+        }
+        Ok(())
+    }
+
+    fn latch_gpu_fault(&mut self, err: &Error) {
+        if self.gpu_fault.is_none() {
+            self.gpu_fault = Some(err.reason.clone());
+        }
+    }
+
     fn validate_layer(&self, layer: usize, ctx: &str) -> Result<()> {
         if self.planes_corrupted {
             return Err(Error::from_reason(format!(
@@ -6810,18 +7263,90 @@ impl SsdKvPool {
         Ok(())
     }
 
-    fn sync_all_layers_gpu(
+    #[inline]
+    fn layer_is_gpu_busy(&self, layer: usize) -> bool {
+        let st = &self.layers[layer];
+        st.gpu_busy
+            || st.sync_forced
+            || st.submitted_stream.is_some()
+            || !st.extra_streams.is_empty()
+            || !st.pending_writers.is_empty()
+            || !st.pending_readers.is_empty()
+            || !st.submitted_writers.is_empty()
+            || st.index_dirty
+    }
+
+    #[inline]
+    fn any_layer_gpu_busy(&self) -> bool {
+        (0..self.layers.len()).any(|l| self.layer_is_gpu_busy(l))
+    }
+
+    fn synchronize_recorded_and_gpu_streams_checked(
         &mut self,
-        clear_index_arrays: bool,
-        sync_generation_stream: bool,
+        streams: &[crate::stream::Stream],
         context: &str,
     ) -> Result<()> {
+        // Explicitly check every recorded stream that differs from the
+        // generation and active default streams so an uncached base stream
+        // (when `BASE_GPU_STREAM` was never populated on this thread) or custom
+        // stream is still synchronized and error-checked before clearing
+        // `gpu_busy`. Drain every recorded stream and the standard GPU streams
+        // without short-circuiting on the first error so no stream is left
+        // holding pool buffers if a caller tears down the pool after failure.
+        let default_dev = crate::accelerator::default_stream_device();
+        let generation = crate::stream::Stream::generation();
+        let current_default = crate::stream::Stream::default(default_dev);
+        let mut first_err: Option<Error> = None;
+        for &stream in streams {
+            if stream_eq(stream, generation) || stream_eq(stream, current_default) {
+                continue;
+            }
+            #[cfg(feature = "test-hooks")]
+            if let Some((_, msg)) = self
+                .injected_stream_sync_error
+                .as_ref()
+                .filter(|(idx, _)| *idx == stream.inner.index)
+                .cloned()
+            {
+                self.injected_stream_sync_error = None;
+                let err = Error::from_reason(msg);
+                self.latch_gpu_fault(&err);
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                continue;
+            }
+            if let Err(err) = crate::transformer::paged_kv_cache_adapter::synchronize_stream_checked(
+                stream, context,
+            ) {
+                self.latch_gpu_fault(&err);
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            crate::transformer::paged_kv_cache_adapter::drain_gpu_streams_best_effort(context);
+            return Err(err);
+        }
+        if let Err(err) =
+            crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(context)
+        {
+            self.latch_gpu_fault(&err);
+            crate::transformer::paged_kv_cache_adapter::drain_gpu_streams_best_effort(context);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn sync_all_layers_gpu(&mut self, clear_index_arrays: bool, context: &str) -> Result<()> {
         let t_sync = Instant::now();
         let mut to_eval: Vec<MxArray> = Vec::new();
         for state in &self.layers {
             for arr in state
                 .pending_writers
                 .iter()
+                .chain(state.submitted_writers.iter())
                 .chain(state.pending_readers.iter())
             {
                 if !arr.is_available() {
@@ -6837,15 +7362,13 @@ impl SsdKvPool {
         }
         if !to_eval.is_empty() {
             let refs: Vec<&MxArray> = to_eval.iter().collect();
-            MxArray::eval_arrays(&refs)?;
+            if let Err(err) = MxArray::eval_arrays(&refs) {
+                self.latch_gpu_fault(&err);
+                return Err(err);
+            }
         }
-        if sync_generation_stream {
-            crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(context)?;
-        } else {
-            crate::transformer::paged_kv_cache_adapter::synchronize_active_gpu_stream_checked(
-                context,
-            )?;
-        }
+        let streams = collect_recorded_streams(&self.layers);
+        self.synchronize_recorded_and_gpu_streams_checked(&streams, context)?;
         self.stats.gpu_syncs = self.stats.gpu_syncs.saturating_add(1);
         self.stats.gpu_sync_micros = self
             .stats
@@ -6853,18 +7376,23 @@ impl SsdKvPool {
             .saturating_add(t_sync.elapsed().as_micros() as u64);
         for state in &mut self.layers {
             state.pending_writers.clear();
+            state.submitted_writers.clear();
             state.pending_readers.clear();
             state.current_kv_views = None;
             state.index_dirty = false;
             if clear_index_arrays {
                 state.index_array = None;
             }
+            state.sync_forced = false;
             state.gpu_busy = false;
+            state.submitted_stream = None;
+            state.extra_streams.clear();
         }
         Ok(())
     }
 
     fn fault_single_block_into_slot(&mut self, layer: usize, block: u32, slot: u32) -> Result<()> {
+        self.check_gpu_fault("SsdKvPool::fault_single_block_into_slot")?;
         let rec_bytes = self.format.record_bytes();
         let mut rec = vec![0u8; rec_bytes];
         if self.writer.lookup_in_flight(layer, block, &mut rec)? {
@@ -6918,6 +7446,7 @@ impl SsdKvPool {
     /// Caller MUST have already synced GPU work if eviction is required and
     /// pinned all blocks that must remain resident.
     fn allocate_slots_for_layer(&mut self, layer: usize, count: usize) -> Result<Vec<u32>> {
+        self.check_gpu_fault("SsdKvPool::allocate_slots_for_layer")?;
         if count == 0 {
             return Ok(Vec::new());
         }

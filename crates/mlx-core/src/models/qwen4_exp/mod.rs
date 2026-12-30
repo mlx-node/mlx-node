@@ -2271,7 +2271,9 @@ impl Qwen4ExpModel {
                                     }
                                 }
                             }
-                            let resolve_plan = |weights: &mut weights::Store| -> Result<(
+                            let resolve_plan = |weights: &mut weights::Store,
+                                                forbid_cap_reduction: bool|
+                             -> Result<(
                                 crate::engine::memory_plan::MemoryPlan,
                                 Option<load_plan::SsdKvPlan>,
                             )> {
@@ -2297,11 +2299,12 @@ impl Qwen4ExpModel {
                                         margin,
                                     )
                                 };
-                                let plan = load_plan::settle(
+                                let plan = load_plan::settle_preserving_unified_ple_pin(
                                     &engine,
                                     cur_held_back,
                                     decision.allowance,
-                                    &mut |bytes| weights.lower_store_cap(bytes),
+                                    forbid_cap_reduction,
+                                    weights,
                                 )?;
                                 let ssd_kv_plan = if use_paged {
                                     plan.pool.as_ref().and_then(|pool_plan| {
@@ -2341,11 +2344,11 @@ impl Qwen4ExpModel {
                                     effective_window < requested
                                 };
                             let (mut plan, mut ssd_kv_plan) =
-                                match resolve_plan(&mut decoder.weights) {
+                                match resolve_plan(&mut decoder.weights, false) {
                                     Ok(ok) => ok,
                                     Err(first_err) => {
                                         if decoder.weights.unpin_safe_embed_tokens() {
-                                            resolve_plan(&mut decoder.weights)?
+                                            resolve_plan(&mut decoder.weights, false)?
                                         } else {
                                             return Err(first_err);
                                         }
@@ -2367,67 +2370,46 @@ impl Qwen4ExpModel {
                                     None
                                 };
                                 if decoder.weights.can_pin_gguf_ple(plan_ceiling_unified) {
-                                    let forced = weights::ple_pin_forced();
-                                    let dry_run_ok = if forced || candidate_ple_unified == 0 {
+                                    let dry_run_ok = if candidate_ple_unified == 0 {
                                         true
                                     } else {
                                         // Sibling unified pinned PLEs are already in
                                         // `live_dry.registered_pool_bytes`; add only this
                                         // store's not-yet-reserved `candidate_ple_unified`.
-                                        let dry_held_back = decoder
-                                            .weights
-                                            .held_back_bytes()
-                                            .saturating_add(vision_reserve)
-                                            .saturating_add(candidate_ple_unified);
-                                        memory::live_memory()
-                                            .and_then(|live_dry| {
-                                                load_plan::plan_engine_with_margin(
-                                                    LABEL,
-                                                    &config,
-                                                    live_dry,
-                                                    dry_held_back,
-                                                    max_memory,
-                                                    effective_has_mtp,
-                                                    disk,
-                                                    draft_price,
-                                                    decision.states,
-                                                    margin,
-                                                )
-                                                .ok()
-                                            })
-                                            .is_some_and(|dry_plan| {
-                                                let dry_ssd_kv = if use_paged {
-                                                    dry_plan.pool.as_ref().and_then(|pool_plan| {
-                                                        load_plan::SsdKvPlan::resolve(
-                                                            &config,
-                                                            pool_plan,
-                                                            effective_has_mtp,
-                                                            disk,
-                                                            max_context,
-                                                            crate::accelerator::host_has_metal(),
-                                                        )
-                                                    })
-                                                } else {
-                                                    None
-                                                };
-                                                dry_plan.pool.is_some()
-                                                    && load_plan::check_context_with_ssd_kv(
-                                                        LABEL,
-                                                        &dry_plan,
-                                                        max_context,
-                                                        dry_ssd_kv,
-                                                    )
-                                                    .is_ok()
-                                                    && !plan_needs_ple_unpin(&dry_plan, dry_ssd_kv)
-                                            })
+                                        memory::live_memory().is_some_and(|live_dry| {
+                                            load_plan::ple_pin_fits_engine_plan(
+                                                LABEL,
+                                                &config,
+                                                live_dry,
+                                                decoder.weights.held_back_bytes(),
+                                                vision_reserve,
+                                                candidate_ple_unified,
+                                                max_memory,
+                                                max_context,
+                                                effective_has_mtp,
+                                                disk,
+                                                draft_price,
+                                                decision.states,
+                                                margin,
+                                                use_paged,
+                                                decision.store.whole && decoder.weights.plan.direct,
+                                                decision.allowance,
+                                            )
+                                        })
                                     };
                                     if !dry_run_ok {
-                                        tracing::info!(
+                                        let ple_gib =
+                                            candidate_ple as f64 / (1024.0 * 1024.0 * 1024.0);
+                                        let hard_budget_gib = plan.hard_budget_bytes as f64
+                                            / (1024.0 * 1024.0 * 1024.0);
+                                        tracing::warn!(
                                             target: "mlx_core::qwen4_exp",
                                             ple_mib = candidate_ple / (1 << 20),
+                                            ple_gib = format!("{ple_gib:.2}"),
+                                            hard_budget_gib = format!("{hard_budget_gib:.2}"),
                                             ceiling_mib = plan.ceiling_bytes() / (1 << 20),
                                             max_context = ?max_context,
-                                            "Host-pinned GGUF PLE skipped: memory plan or requested context needs the RAM"
+                                            "MLX_QWEN4_PLE_PIN=1 skipped: PLE table ({ple_gib:.2} GiB) exceeds working-set memory plan ({hard_budget_gib:.2} GiB); falling back to streamed PlePool"
                                         );
                                     } else if let Some(prepared) =
                                         decoder.weights.prepare_gguf_ple_pin(plan_ceiling_unified)
@@ -2446,11 +2428,46 @@ impl Qwen4ExpModel {
                                                 .lock()
                                                 .unwrap_or_else(|e| e.into_inner()),
                                         );
-                                        (plan, ssd_kv_plan) = load_plan::resolve_post_pin_plan(
-                                            &mut decoder.weights,
-                                            resolve_plan,
-                                            |(p, s)| plan_needs_ple_unpin(p, *s),
-                                        )?;
+                                        if candidate_ple_unified > 0
+                                            && load_plan::release_overbudget_pinned_ple_before_settle(
+                                                &mut decoder.weights,
+                                                |w| {
+                                                    memory::live_memory().is_some_and(|live_now| {
+                                                        load_plan::ple_pin_fits_current_live_plan(
+                                                            LABEL,
+                                                            &config,
+                                                            live_now,
+                                                            w.held_back_bytes(),
+                                                            vision_reserve,
+                                                            0,
+                                                            max_memory,
+                                                            max_context,
+                                                            effective_has_mtp,
+                                                            disk,
+                                                            draft_price,
+                                                            decision.states,
+                                                            margin,
+                                                            use_paged,
+                                                            decision.store.whole && w.plan.direct,
+                                                            decision.allowance,
+                                                        )
+                                                    })
+                                                },
+                                            )
+                                        {
+                                            tracing::warn!(
+                                                target: "mlx_core::qwen4_exp",
+                                                ple_mib = candidate_ple / (1 << 20),
+                                                "MLX_QWEN4_PLE_PIN=1 no longer fits after concurrent memory growth; released pinned PLE before replanning to preserve expert residency"
+                                            );
+                                        }
+                                        (plan, ssd_kv_plan) =
+                                            load_plan::resolve_post_pin_plan_with_unpin_fallback(
+                                                &mut decoder.weights,
+                                                candidate_ple_unified,
+                                                resolve_plan,
+                                                |(p, s)| plan_needs_ple_unpin(p, *s),
+                                            )?;
                                     }
                                 }
                             }
