@@ -394,7 +394,7 @@ mod governor_pools_vis {
     use super::*;
 
     /// Governor-registered hybrid dynamic KV pools for Muse-Glimmer:
-    /// - Group 0: 13 Global (full-attention, NoPE) layers (`Int8` default or `Bf16`,
+    /// - Group 0: 13 Global (full-attention, NoPE) layers (`Bf16` default or `Int8` opt-in,
     ///   geometric extent-grown, shared [`CacheRecency`] clock).
     /// - Group 1: 39 Sliding-Window (`2048`) layers (`Bf16`, linearly extent-grown up
     ///   to `plan.swa_max_blocks`).
@@ -420,8 +420,8 @@ pub use governor_pools_vis::MuseGovernorPagedPools;
 /// Build Muse-Glimmer's governor-managed hybrid dynamic KV pools from a resolved
 /// [`MuseGlimmerPoolPlan`].
 ///
-/// - Group 0 (Full, `plan.kv_format` -> `MetalDtype::Int8` or `MetalDtype::BFloat16`,
-///   vLLM `PageLayout::default()`): `BlockAllocator::with_recency`, governor admission,
+/// - Group 0 (Full, `plan.kv_format` -> `MetalDtype::BFloat16` default or `MetalDtype::Int8`
+///   opt-in, vLLM `PageLayout::default()`): `BlockAllocator::with_recency`, governor admission,
 ///   geometric extent growth (`extent ..= extent * 8`), memory ceiling, and activations.
 /// - Group 1 (SWA, `MetalDtype::BFloat16`, vLLM `PageLayout::default()`):
 ///   `BlockAllocator::new`, governor admission, linear extent growth, memory ceiling,
@@ -450,6 +450,41 @@ pub fn build_governor_paged_pools(
     activations: Activations,
 ) -> Result<MuseGovernorPagedPools> {
     build_governor_paged_pools_inner(model_id, config, plan, governor, activations)
+}
+
+/// Clamp upfront `initial_blocks` and shrink-floor `runway_blocks` for growable
+/// zero-copy CUDA VMM KV pools to the exact 2 MiB-aligned VMM block floor per
+/// attention kind and KV format, leaving `max_blocks` untouched.
+///
+/// When `!zero_copy_cuda_vmm` (Metal, CPU, or legacy non-VMM CUDA) or the pool
+/// is fixed-capacity (`initial_blocks >= max_blocks`, e.g. 1-lane SWA where
+/// `swa_runway_blocks == swa_max_blocks`), returns `(initial_blocks, runway_blocks)`
+/// unchanged. Clamping a fixed-capacity pool below `max_blocks` would convert a
+/// contiguous Legacy pool into a VMM pool whose 2 MiB-per-layer-plane rounding
+/// overhead exceeds the fixed Legacy budget, whereas growable pools
+/// (`initial_blocks < max_blocks`) already use VMM so clamping strictly reduces
+/// initial/idle VMM without raising peak VMM.
+pub fn clamp_cuda_vmm_pool_blocks(
+    attention_kind: AttentionKind,
+    kv_format: KvFormat,
+    initial_blocks: u32,
+    runway_blocks: u32,
+    max_blocks: u32,
+    zero_copy_cuda_vmm: bool,
+) -> (u32, u32) {
+    if !zero_copy_cuda_vmm || initial_blocks >= max_blocks {
+        return (initial_blocks, runway_blocks);
+    }
+    let target = match attention_kind {
+        AttentionKind::Full => match kv_format {
+            KvFormat::Int8 => 512,
+            KvFormat::Bf16 | KvFormat::Nvfp4 | KvFormat::Fp8 => 256,
+        },
+        AttentionKind::SlidingWindow { .. } => 256,
+    };
+    let clamped_runway = runway_blocks.min(target).min(max_blocks).max(1);
+    let clamped_initial = initial_blocks.min(clamped_runway).min(max_blocks).max(1);
+    (clamped_initial, clamped_runway)
 }
 
 fn build_governor_paged_pools_inner(
@@ -506,6 +541,24 @@ fn build_governor_paged_pools_inner(
     };
     let ceiling_bytes = plan.memory_plan.ceiling_bytes();
     let recency = Arc::new(CacheRecency::new());
+    let zero_copy_cuda_vmm = !crate::accelerator::host_has_metal()
+        && crate::accelerator::cuda_ops_available()
+        && unsafe { mlx_sys::mlx_cuda_kv_vmm_is_supported() };
+
+    let raw_global_initial = plan
+        .global_initial_blocks
+        .max(plan.global_runway_blocks)
+        .min(plan.global_max_blocks);
+    let raw_global_runway = plan.global_runway_blocks.min(plan.global_max_blocks);
+    let (target_initial_blocks, global_runway_blocks) = clamp_cuda_vmm_pool_blocks(
+        AttentionKind::Full,
+        plan.kv_format,
+        raw_global_initial,
+        raw_global_runway,
+        plan.global_max_blocks,
+        zero_copy_cuda_vmm,
+    );
+    let min_initial_blocks = global_runway_blocks.min(plan.global_max_blocks);
 
     let build_for_global_initial = |global_initial_blocks: u32| -> std::result::Result<
         (ModelGuard<'static>, HybridKVCacheCoordinator),
@@ -520,22 +573,32 @@ fn build_governor_paged_pools_inner(
                 match group.attention_kind {
                     AttentionKind::Full => (
                         global_initial_blocks
-                            .max(plan.global_runway_blocks)
+                            .max(global_runway_blocks)
                             .min(plan.global_max_blocks),
-                        plan.global_runway_blocks.min(plan.global_max_blocks),
+                        global_runway_blocks.min(plan.global_max_blocks),
                         plan.global_max_blocks,
                         plan.global_bytes_per_block,
                         plan.global_extent_blocks,
                         full_metal_dtype,
                     ),
-                    AttentionKind::SlidingWindow { .. } => (
-                        plan.swa_runway_blocks,
-                        plan.swa_runway_blocks,
-                        plan.swa_max_blocks,
-                        plan.swa_bytes_per_block,
-                        plan.swa_extent_blocks,
-                        sliding_metal_dtype,
-                    ),
+                    AttentionKind::SlidingWindow { .. } => {
+                        let (swa_initial, swa_runway) = clamp_cuda_vmm_pool_blocks(
+                            group.attention_kind,
+                            KvFormat::Bf16,
+                            plan.swa_runway_blocks,
+                            plan.swa_runway_blocks,
+                            plan.swa_max_blocks,
+                            zero_copy_cuda_vmm,
+                        );
+                        (
+                            swa_initial,
+                            swa_runway,
+                            plan.swa_max_blocks,
+                            plan.swa_bytes_per_block,
+                            plan.swa_extent_blocks,
+                            sliding_metal_dtype,
+                        )
+                    }
                 };
             let group_memory_mb = bpb
                 .saturating_mul(u64::from(max_blocks))
@@ -631,6 +694,7 @@ fn build_governor_paged_pools_inner(
                     }
                     AttentionKind::SlidingWindow { .. } if initial_blocks < max_blocks => {
                         adapter.set_extent_growth(extent_blocks.max(1));
+                        adapter.set_extent_runway_blocks(runway_blocks.min(initial_blocks));
                     }
                     _ => {}
                 }
@@ -643,11 +707,6 @@ fn build_governor_paged_pools_inner(
         })
     };
 
-    let target_initial_blocks = plan
-        .global_initial_blocks
-        .max(plan.global_runway_blocks)
-        .min(plan.global_max_blocks);
-    let min_initial_blocks = plan.global_runway_blocks.min(plan.global_max_blocks);
     let (guard, mut coordinator) = match build_for_global_initial(target_initial_blocks) {
         Ok(loaded) => loaded,
         Err(first_err) if target_initial_blocks > min_initial_blocks => {

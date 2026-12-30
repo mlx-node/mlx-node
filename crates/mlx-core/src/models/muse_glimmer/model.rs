@@ -144,7 +144,7 @@ pub struct MuseGlimmerLoadOptions {
     /// Auto-discover a colocated/sibling DFlash2 or GGUF companion drafter when `draft_model_path`
     /// is unset (default `true`).
     pub auto_load_draft: Option<bool>,
-    /// Group 0 (Global full-attention) KV cache format: `'int8'` (default on GPU paged) or `'bf16'`.
+    /// Group 0 (Global full-attention) KV cache format: `'bf16'` (default) or `'int8'` (opt-in on GPU paged).
     #[napi(ts_type = "'int8' | 'bf16' | undefined")]
     pub kv_format: Option<String>,
     /// GPU/host memory budget ceiling in bytes (`--max-memory`).
@@ -2620,6 +2620,102 @@ impl MuseGlimmerInner {
         Ok(())
     }
 
+    /// True when any mid-step/paused prefill run or open speculative verify wave
+    /// is currently active and must not have KV extents shrunk underneath it.
+    pub(crate) fn has_active_mid_step_state(&self) -> bool {
+        !self.prefill_runs.is_empty()
+            || self.open_multi_lane_tree.is_some()
+            || self.scheduled_dflash_verify.is_some()
+            || self
+                .scheduled_dflash_states
+                .values()
+                .any(|s| s.has_open_verify())
+    }
+
+    /// Release any cached CUDA dense-prefill copies held by the decoder layers,
+    /// `lm_head`, and optional draft model projections.
+    pub(crate) fn clear_cuda_dense_prefill(&self) {
+        for layer in &self.layers {
+            layer.clear_cuda_dense_prefill();
+        }
+        if let Some(lm_head) = &self.lm_head {
+            lm_head.clear_cuda_dense_prefill();
+        }
+        if let Some(dflash2) = &self.dflash2 {
+            dflash2.clear_cuda_dense_prefill();
+        }
+        if let Some(dflash) = &self.dflash {
+            dflash.clear_cuda_dense_prefill();
+        }
+    }
+
+    /// Unmap completely free tail CUDA VMM extents above `runway_blocks` across
+    /// every KV group (Group 0 Global + Group 1 SWA) without evicting warm cached
+    /// prefixes (`evict_cached = false`).
+    ///
+    /// Raw helper NOT gated on `!exclusive_turn_active` so explicit
+    /// `reset_caches(ResetScope::Command)` inside `execute_chat_barrier` can
+    /// shrink both groups immediately after `release_all_and_purge()`.
+    pub(crate) fn release_vmm_pool_extents_all_groups(&mut self) -> u64 {
+        let Some(paged) = self.paged.as_mut() else {
+            return 0;
+        };
+        let num_groups = paged.coordinator.groups().len();
+        let mut total_freed = 0u64;
+        for gid in 0..num_groups {
+            let Ok(adapter) = paged.coordinator.adapter_mut(gid) else {
+                continue;
+            };
+            if !adapter.layer_kv_pool().has_vmm_planes() {
+                continue;
+            }
+            let want = adapter.pool_allocated_bytes().unwrap_or(0);
+            if want == 0 {
+                continue;
+            }
+            total_freed = total_freed.saturating_add(adapter.try_release_pool_extents(want, false));
+        }
+        if total_freed > 0 {
+            tracing::debug!(
+                target: "mlx_core::muse_glimmer::memory",
+                released_pool_bytes = total_freed,
+                "unmapped free tail CUDA VMM KV extents across Muse-Glimmer KV groups"
+            );
+        }
+        total_freed
+    }
+
+    /// Pressure-gated idle CUDA reclaim: zero-overhead no-op whenever VRAM is
+    /// plentiful (`!cuda_memory_pressure_is_tight_now()`), on Metal/CPU, or while
+    /// any turn, active scheduled sequence, prefill run, or open verify wave is
+    /// still in flight.
+    ///
+    /// When idle and tight, unmaps free tail CUDA VMM extents across both KV
+    /// groups without evicting warm cached prefixes, clears prefill workspaces
+    /// and cached CUDA dense-prefill copies, and trims MLX's idle CUDA buffer
+    /// cache.
+    pub(crate) fn maybe_trim_cuda_on_idle(&mut self) {
+        if !crate::array::cuda_memory_pressure_is_tight_now() {
+            return;
+        }
+        if self
+            .paged
+            .as_ref()
+            .is_some_and(|rt| rt.exclusive_turn_active || !rt.active_scheduled_seqs.is_empty())
+        {
+            return;
+        }
+        if self.has_active_mid_step_state() {
+            return;
+        }
+        self.release_vmm_pool_extents_all_groups();
+        if let Some(rt) = self.paged.as_mut() {
+            rt.coordinator.clear_prefill_workspaces_all();
+        }
+        self.clear_cuda_dense_prefill();
+        let _ = crate::array::trim_cuda_cache_on_idle();
+    }
+
     /// True when Group 1 (SWA) has at least one unpruned physical block strictly
     /// before `basis_tokens.saturating_sub(sliding_window)` eligible for pruning.
     ///
@@ -3583,53 +3679,54 @@ impl PagedBackend for MuseGlimmerInner {
                     self.cached_token_history.clear();
                 }
             }
-            return;
-        }
-
-        // Legacy `cold_sidecar` path for unit tests without Gen-2 StateDisk.
-        let result = (|| -> std::result::Result<Vec<Vec<u64>>, String> {
-            let paged = self
-                .paged
-                .as_mut()
-                .ok_or_else(|| "checked Muse paged runtime".to_string())?;
-            paged.coordinator.activate_request_all(seq_id)?;
-            paged.coordinator.eval_pending_pool_writes_all()?;
-            let full = paged.coordinator.full_adapter();
-            let extra = crate::engine::build_paged_extra_keys(
-                full.request_tokens().len(),
-                full.block_size(),
-                &[],
-            );
-            if reuse_cache {
-                paged
-                    .coordinator
-                    .finalize_keep_live_all(seq_id, &extra, cache_salt)?;
-            } else {
-                paged
-                    .coordinator
-                    .register_full_for_cold_capture(seq_id, &extra, cache_salt)?;
+        } else {
+            // Legacy `cold_sidecar` path for unit tests without Gen-2 StateDisk.
+            let result = (|| -> std::result::Result<Vec<Vec<u64>>, String> {
+                let paged = self
+                    .paged
+                    .as_mut()
+                    .ok_or_else(|| "checked Muse paged runtime".to_string())?;
+                paged.coordinator.activate_request_all(seq_id)?;
+                paged.coordinator.eval_pending_pool_writes_all()?;
+                let full = paged.coordinator.full_adapter();
+                let extra = crate::engine::build_paged_extra_keys(
+                    full.request_tokens().len(),
+                    full.block_size(),
+                    &[],
+                );
+                if reuse_cache {
+                    paged
+                        .coordinator
+                        .finalize_keep_live_all(seq_id, &extra, cache_salt)?;
+                } else {
+                    paged
+                        .coordinator
+                        .register_full_for_cold_capture(seq_id, &extra, cache_salt)?;
+                }
+                Ok(extra)
+            })();
+            if let Ok(extra) = result.as_ref() {
+                self.capture_sliding_cold_sidecar(seq_id, extra, cache_salt);
+                if !reuse_cache && let Err(error) = self.release_paged_request(seq_id) {
+                    tracing::warn!("Muse-Glimmer paged release after cold capture failed: {error}");
+                }
+                if let Some(paged) = self.paged.as_mut() {
+                    paged.seq_extra_capture_boundaries.remove(&seq_id);
+                }
             }
-            Ok(extra)
-        })();
-        if let Ok(extra) = result.as_ref() {
-            self.capture_sliding_cold_sidecar(seq_id, extra, cache_salt);
-            if !reuse_cache && let Err(error) = self.release_paged_request(seq_id) {
-                tracing::warn!("Muse-Glimmer paged release after cold capture failed: {error}");
-            }
-            if let Some(paged) = self.paged.as_mut() {
-                paged.seq_extra_capture_boundaries.remove(&seq_id);
+            if let Err(error) = result {
+                tracing::warn!("Muse-Glimmer paged finalize failed: {error}");
+                let _ = self.release_paged_request(seq_id);
+                self.cached_token_history.clear();
             }
         }
-        if let Err(error) = result {
-            tracing::warn!("Muse-Glimmer paged finalize failed: {error}");
-            let _ = self.release_paged_request(seq_id);
-            self.cached_token_history.clear();
-        }
+        self.maybe_trim_cuda_on_idle();
     }
 
     fn abort_paged_turn(&mut self) {
         let _ = self.release_paged_request(self.active_paged_seq);
         self.cached_token_history.clear();
+        self.maybe_trim_cuda_on_idle();
     }
 
     fn save_paged_history(
@@ -3799,6 +3896,49 @@ impl ChatBackend for MuseGlimmerInner {
         self.cached_token_history.clear();
         self.dflash_turn_state = None;
         self.dflash_context = None;
+        if scope == ResetScope::Command && self.paged.is_some() {
+            let mut drain_err: Option<Error> = None;
+            if let Err(err) = self.eval_pending_pool_writes_batched_all("muse_reset_caches") {
+                tracing::warn!(
+                    target: "mlx_core::muse_glimmer",
+                    error = %err,
+                    "Muse-Glimmer reset_caches: pending paged KV write drain failed before full cache reset; discarding"
+                );
+                if let Some(paged) = self.paged.as_mut() {
+                    for gid in 0..paged.coordinator.groups().len() {
+                        if let Ok(adapter) = paged.coordinator.adapter_mut(gid) {
+                            adapter.discard_pending_pool_writes();
+                        }
+                    }
+                }
+                drain_err = Some(err);
+            }
+            if let Err(err) =
+                crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                    "muse_reset_caches",
+                )
+            {
+                tracing::warn!(
+                    target: "mlx_core::muse_glimmer",
+                    error = %err,
+                    "Muse-Glimmer reset_caches: GPU stream synchronize failed before full cache reset"
+                );
+                crate::transformer::paged_kv_cache_adapter::drain_gpu_streams_best_effort(
+                    "muse_reset_caches",
+                );
+                drain_err.get_or_insert(err);
+            }
+            if let Some(err) = drain_err {
+                if let Some(paged) = self.paged.as_mut() {
+                    for gid in 0..paged.coordinator.groups().len() {
+                        if let Ok(adapter) = paged.coordinator.adapter_mut(gid) {
+                            adapter.mark_gpu_sync_faulted();
+                        }
+                    }
+                }
+                return Err(err);
+            }
+        }
         if let Some(paged) = self.paged.as_mut() {
             if scope == ResetScope::Command {
                 paged.draft_windows.clear();
@@ -3810,6 +3950,7 @@ impl ChatBackend for MuseGlimmerInner {
                 paged.active_scheduled_seqs.clear();
                 paged.state_store.clear_ram_and_checkpoints();
                 paged.state_store.sync_marks(&paged.coordinator);
+                paged.coordinator.clear_prefill_workspaces_all();
                 paged
                     .coordinator
                     .release_all_and_purge()
@@ -3819,6 +3960,16 @@ impl ChatBackend for MuseGlimmerInner {
                     .seq_extra_capture_boundaries
                     .remove(&self.active_paged_seq);
                 paged.invalidate_draft_window(self.active_paged_seq);
+            }
+        }
+        if scope == ResetScope::Command {
+            self.release_vmm_pool_extents_all_groups();
+            self.clear_cuda_dense_prefill();
+            if !crate::accelerator::host_has_metal() && crate::accelerator::cuda_ops_available() {
+                unsafe {
+                    mlx_sys::mlx_cuda_release_static_workspaces();
+                }
+                let _ = crate::array::trim_cuda_cache_on_reset();
             }
         }
         Ok(())
