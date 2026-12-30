@@ -219,17 +219,21 @@ prerelease identifiers and build metadata. Pass `--skip-msix` for local portable
 builds, or override identity fields via `MSIX_IDENTITY_NAME`, `MSIX_PUBLISHER`,
 `MSIX_PUBLISHER_DISPLAY_NAME`, and `MSIX_DISPLAY_NAME`.
 
-To submit a release to the Microsoft Store:
+Stable tagged **Desktop Release** runs submit that `.msix` to Partner Center automatically
+after the GitHub Release is published (the `ms-store` job, in parallel with WinGet).
+The job uses `microsoft/microsoft-store-apppublisher` and the repository secrets
+`PARTNER_CENTER_TENANT_ID`, `PARTNER_CENTER_SELLER_ID`, `PARTNER_CENTER_CLIENT_ID`,
+and `PARTNER_CENTER_CLIENT_SECRET` (Entra app with the Manager role). It never runs
+on pull requests, forks, dry runs, or prerelease versions. Partner Center signs the
+package with Microsoft's Store certificate during ingestion. The unsigned `.msix`
+is intentionally excluded from GitHub Releases because Windows refuses to sideload
+unsigned packages.
 
-1. Download the `mlx-node-desktop-windows-arm64-msix` artifact from the tagged
-   **Desktop Release** workflow run.
-2. Upload the `.msix` directly to Partner Center for **Portato**; Partner Center signs
-   the package with Microsoft's Store certificate during ingestion. The unsigned `.msix`
-   is intentionally excluded from GitHub Releases because Windows refuses to sideload
-   unsigned packages.
-3. Disclose the runtime system requirements in the Partner Center Store listing:
-   Windows 11 24H2 (OS build `26100` or newer) on ARM64 and an NVIDIA RTX Spark GPU
-   with NVIDIA R615+ drivers (required by CUDA 13.4 on Windows on Arm).
+Disclose the runtime system requirements in the Partner Center Store listing:
+Windows 11 24H2 (OS build `26100` or newer) on ARM64 and an NVIDIA RTX Spark GPU
+with NVIDIA R615+ drivers (required by CUDA 13.4 on Windows on Arm). A first-time
+listing change (screenshots, description, system requirements) is still done in
+Partner Center; this job publishes package updates only.
 
 When running inside a Store MSIX container (`process.windowsStore === true`), the app
 disables in-app auto-updates, hides update menu items, and disables external `mlx agent`
@@ -270,7 +274,8 @@ with `WINGET_TOKEN` scoped strictly to that submission step via `GITHUB_TOKEN`.
 The macOS DMG and update ZIP contain the same Developer ID signed, notarized, and stapled app. The ZIP is
 created after stapling, then extracted to verify its signature, ticket, and version
 before publication. Dry runs build and verify the macOS and Windows artifacts but
-skip notarization and release uploads.
+skip notarization, GitHub Release uploads, WinGet, and Microsoft Store
+publishing.
 
 The app uses [electron-updater](https://www.electron.build/v26/docs/features/auto-update/)
 with public GitHub Releases. macOS installation still uses Squirrel.Mac. Keep the

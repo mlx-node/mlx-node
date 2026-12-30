@@ -10,7 +10,8 @@ name: Desktop Release
 # Neither Linux job uses the `desktop-release` environment; their only secrets are
 # GITHUB_TOKEN and, in `linux`'s package step, the two Gmail client secrets and the Cloudflare client id. `publish` (`ubuntu-latest`) waits for all four, downloads and
 # verifies all seven assets, publishes the GitHub Release, and bumps the
-# Homebrew cask; `winget` submits the WinGet update.
+# Homebrew cask; `winget` submits the WinGet update; `ms-store` uploads the
+# unsigned ARM64 MSIX to Partner Center for the live Store app.
 #
 # `dry_run` builds, packages and signs but does NOT notarize or publish. That path
 # needs only CSC_LINK + CSC_KEY_PASSWORD, so the pipeline is exercisable before the
@@ -40,6 +41,11 @@ name: Desktop Release
 #                                Both, or none: without them Gmail reads as unavailable in the build.
 #   PORTATO_CLOUDFLARE_CLIENT_ID Portato's public Cloudflare OAuth client id (no secret), only the three
 #                                package steps. Without it Remote over Cloudflare asks for an API token.
+#   PARTNER_CENTER_TENANT_ID     Entra tenant ID                 } `ms-store` only, after a
+#   PARTNER_CENTER_SELLER_ID     Partner Center seller ID        } published stable GitHub
+#   PARTNER_CENTER_CLIENT_ID     Entra app (Manager) client ID   } Release. All four are
+#   PARTNER_CENTER_CLIENT_SECRET Entra app client secret         } required; the job never
+#                                runs on pull requests, forks, or dry runs.
 #
 # Notarization authenticates with an App Store Connect API key rather than
 # `--apple-id` + an app-specific password. The key belongs to the organization
@@ -104,6 +110,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       windows_installer_name: ${{ steps.version.outputs.windows_installer_name }}
       windows_installer_sha256: ${{ steps.installer_hash.outputs.sha256 }}
+      windows_msix_name: ${{ steps.version.outputs.windows_msix_name }}
     permissions:
       contents: read
       # Read the signed binaries that an earlier run of this workflow kept.
@@ -2646,3 +2653,114 @@ jobs:
             echo "::error::WinGet verification failed: neither default branch ($INSTALLER_MANIFEST) nor any open PR matches $INSTALLER_URL ($EXPECTED_SHA256)."
           fi
           exit 1
+
+  # Unsigned ARM64 MSIX → Partner Center for the live Store listing
+  # LongYinan.Portato (product 9NR38V5FCX2N, family LongYinan.Portato_h621d7dq4yy36,
+  # publisher CN=F04DA088-C2D4-46E8-921E-82D147E19F3F). Partner Center signs it
+  # during ingestion. Same trigger as `winget`: a published stable GitHub Release
+  # on mlx-node/mlx-node, never pull requests, forks, dry runs, or prereleases.
+  ms-store:
+    name: Publish to Microsoft Store
+    # Live listing: LongYinan.Portato, publisher CN=F04DA088-C2D4-46E8-921E-82D147E19F3F,
+    # family LongYinan.Portato_h621d7dq4yy36 (arm64 MSIX only).
+    # Runs on windows-latest so `msstore reconfigure` uses Windows Credential
+    # Manager natively instead of requiring a headless Linux libsecret/keyring daemon.
+    needs: [windows, publish]
+    runs-on: windows-latest
+    environment: desktop-release
+    if: always() && github.repository == 'mlx-node/mlx-node' && github.event.repository.fork == false && needs.publish.outputs.published == 'true' && inputs.dry_run != true && !contains(needs.publish.outputs.version, '-') && !contains(needs.publish.outputs.version, '+')
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.windows.outputs.commit }}
+
+      - name: Verify checked-out commit
+        shell: pwsh
+        env:
+          EXPECTED_SHA: ${{ needs.windows.outputs.commit }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $headSha = ((& git rev-parse HEAD) | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $headSha -ne $env:EXPECTED_SHA) {
+            throw "Microsoft Store checkout ($headSha) does not match verified build commit ($($env:EXPECTED_SHA))"
+          }
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: 'yarn'
+
+      - name: Install dependencies
+        run: yarn install --immutable --mode=skip-build
+
+      - name: Download the Windows ARM64 MSIX artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: mlx-node-desktop-windows-arm64-msix
+          path: packages/desktop/out/store-msix
+
+      - name: Verify the Store MSIX identity and version
+        id: verify
+        shell: pwsh
+        env:
+          TAG: ${{ needs.publish.outputs.release_tag }}
+          VERSION: ${{ needs.publish.outputs.version }}
+          MSIX_NAME: ${{ needs.windows.outputs.windows_msix_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:TAG) -or [string]::IsNullOrWhiteSpace($env:VERSION) -or [string]::IsNullOrWhiteSpace($env:MSIX_NAME)) {
+            throw 'Missing release outputs required to publish to the Microsoft Store (release_tag, version, or windows_msix_name).'
+          }
+          $expectedName = "Portato-$($env:VERSION)-win32-arm64.msix"
+          if ($env:MSIX_NAME -ne $expectedName) {
+            throw "Windows MSIX name mismatch: windows=$($env:MSIX_NAME) expected=$expectedName"
+          }
+          $msix = "packages/desktop/out/store-msix/$($env:MSIX_NAME)"
+          if (-not (Test-Path -LiteralPath $msix -PathType Leaf) -or (Get-Item -LiteralPath $msix).Length -eq 0) {
+            throw "Missing or empty Windows MSIX artifact: $msix"
+          }
+          & yarn oxnode packages/desktop/scripts/check-release.ts verify-store-msix `
+            --tag $env:TAG --manifest packages/desktop/package.json --msix $msix
+          if ($LASTEXITCODE -ne 0) {
+            throw "verify-store-msix failed with exit code $LASTEXITCODE"
+          }
+          "msix=$msix" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Setup Microsoft Store Developer CLI
+        uses: microsoft/microsoft-store-apppublisher@v1.4
+        with:
+          version: v0.4.5
+
+      - name: Submit the MSIX to Partner Center
+        shell: pwsh
+        env:
+          PARTNER_CENTER_TENANT_ID: ${{ secrets.PARTNER_CENTER_TENANT_ID }}
+          PARTNER_CENTER_SELLER_ID: ${{ secrets.PARTNER_CENTER_SELLER_ID }}
+          PARTNER_CENTER_CLIENT_ID: ${{ secrets.PARTNER_CENTER_CLIENT_ID }}
+          PARTNER_CENTER_CLIENT_SECRET: ${{ secrets.PARTNER_CENTER_CLIENT_SECRET }}
+          MSIX: ${{ steps.verify.outputs.msix }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:PARTNER_CENTER_TENANT_ID) -or [string]::IsNullOrWhiteSpace($env:PARTNER_CENTER_SELLER_ID) -or [string]::IsNullOrWhiteSpace($env:PARTNER_CENTER_CLIENT_ID) -or [string]::IsNullOrWhiteSpace($env:PARTNER_CENTER_CLIENT_SECRET)) {
+            throw 'Partner Center repository secrets are not set (PARTNER_CENTER_TENANT_ID, PARTNER_CENTER_SELLER_ID, PARTNER_CENTER_CLIENT_ID, PARTNER_CENTER_CLIENT_SECRET).'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:MSIX) -or -not (Test-Path -LiteralPath $env:MSIX -PathType Leaf) -or (Get-Item -LiteralPath $env:MSIX).Length -eq 0) {
+            throw "Missing or empty Windows MSIX: $($env:MSIX)"
+          }
+          & msstore reconfigure `
+            --tenantId $env:PARTNER_CENTER_TENANT_ID `
+            --sellerId $env:PARTNER_CENTER_SELLER_ID `
+            --clientId $env:PARTNER_CENTER_CLIENT_ID `
+            --clientSecret $env:PARTNER_CENTER_CLIENT_SECRET
+          if ($LASTEXITCODE -ne 0) {
+            throw "msstore reconfigure failed with exit code $LASTEXITCODE"
+          }
+          & msstore publish $env:MSIX --appId 9NR38V5FCX2N --replacePackages --uploadTimeout 600
+          if ($LASTEXITCODE -ne 0) {
+            throw "msstore publish failed with exit code $LASTEXITCODE"
+          }

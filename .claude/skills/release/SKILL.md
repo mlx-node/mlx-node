@@ -8,7 +8,7 @@ description: Release a new mlx-node / Portato version (npm packages + desktop ap
 One release = ONE commit on `main` whose message is exactly the version (`0.0.28`), plus a signed tag `v0.0.28` on it.
 
 - The commit starts CI. CI's `Publish` job publishes the 15 public npm packages.
-- The tag starts `Desktop Release`. It signs, notarizes and publishes the macOS, Windows and Linux apps, and submits WinGet.
+- The tag starts `Desktop Release`. It signs, notarizes and publishes the macOS, Windows and Linux apps, submits WinGet, and publishes the Windows ARM64 MSIX to the Microsoft Store.
 - The commit also starts the `Website` workflow, because it changes `changelog.ts`. Its `deploy` job deploys
   https://portato.si, so `/changelog` lists the version.
 
@@ -114,7 +114,7 @@ The release commit also runs the Windows ARM64 CUDA build, which PRs skip. It ca
 
 **Desktop Release is done when:**
 
-- every job is green, WinGet included.
+- every job is green, WinGet and Microsoft Store included.
 - the GitHub release `v$NEW` has 7 assets: the `.dmg`, the macOS `.zip`, its `.blockmap`, the `.deb`, the Windows
   `setup.exe`, `latest-mac.yml` and `latest-linux-arm64.yml`:
   `gh release view "v$NEW" -R mlx-node/mlx-node --json assets -q '.assets[].name'`
