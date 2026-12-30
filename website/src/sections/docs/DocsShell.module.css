@@ -54,7 +54,7 @@
     justify-content: start;
   }
   .main {
-    max-width: 72ch;
+    max-width: calc(72 * var(--ch));
   }
 }
 

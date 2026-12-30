@@ -3,6 +3,7 @@ import '@fontsource-variable/geist-mono';
 import '@fontsource-variable/inter';
 import '@/components/arc/foundation.css';
 import '@void/md/theme-content.css';
+import '@/styles/font-fallbacks.css';
 import './style.css';
 import type { ReactNode } from 'react';
 

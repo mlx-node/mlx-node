@@ -39,7 +39,7 @@
 }
 
 .lead {
-  max-width: 60ch;
+  max-width: calc(60 * var(--ch));
   margin: 0;
   color: var(--text-secondary);
   font-size: var(--text-base);
@@ -48,7 +48,7 @@
 }
 
 .note {
-  max-width: 72ch;
+  max-width: calc(72 * var(--ch));
   margin: 0;
   color: var(--text-secondary);
   font-size: var(--text-sm);

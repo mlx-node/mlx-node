@@ -74,7 +74,7 @@
 }
 
 .text {
-  max-width: 60ch;
+  max-width: calc(60 * var(--ch));
   margin: var(--space-2) 0 0;
   color: var(--text-secondary);
   font-size: var(--text-base);

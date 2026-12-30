@@ -72,6 +72,8 @@ source. What changed, against the registry files:
 - The subscribe form, the photo and code media, `CopyButton`, `lib/media.ts`, the sample data and the `next/image`
   import are removed. The props are new: `releases`, `months`, `endNote`, `defaultOpen`, `stickyTop`, `className`.
 - Every animation has a reduced-motion branch that is instant, as upstream.
+- The two list widths are counted in `--ch` (`pages/style.css`), not in `ch`, so a list keeps its width when the web
+  font loads.
 
 ## Arc Pro items (Arc Pro license, NOT MIT)
 

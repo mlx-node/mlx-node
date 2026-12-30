@@ -17,7 +17,7 @@
   font-size: clamp(var(--text-3xl), 4vw, var(--text-4xl));
 }
 .measured section > div > header > p {
-  max-width: 60ch;
+  max-width: calc(60 * var(--ch));
   justify-self: start;
   line-height: var(--leading-body);
 }
