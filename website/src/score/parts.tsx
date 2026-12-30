@@ -1,7 +1,7 @@
 import { Explain, Translate } from '@/legato/icons';
 import { LegatoIcon } from '@/legato/Mark';
 import { ModelLogo } from '@dashboard/components/arc-x/model-badge/model-logos';
-import { Check, Camera, FileText, GitMerge, Image as Picture, SquareTerminal, Braces } from 'lucide-react';
+import { Check, Camera, FileText, FlaskConical, GitMerge, Image as Picture, PenLine, Braces } from 'lucide-react';
 import type { ReactNode } from 'react';
 
 /** Where something stands on its staff, in percent of the staff's width: the start and the length. */
@@ -58,10 +58,20 @@ const bars = (
   </svg>
 );
 
+/** What the agent changed, in the colors of the app's diffs. */
+const diff = (
+  <>
+    <span style={{ color: 'var(--success)' }}>+18</span> <span style={{ color: 'var(--danger)' }}>−4</span>
+  </>
+);
+
 /**
  * One day on one computer: each part is a way to use the same loaded model, and its name opens its page. The devices have
  * no brand: Portato also runs on DGX Spark and RTX Spark. Only `/v1/systemone` asks another model, a decision model of
  * Cloudflare (CLEF, Clairic), so that note has Cloudflare's mark.
+ *
+ * The coding agent is Work in Portato, the way we recommend, so its notes are plain requests and never a command for a
+ * terminal. It stands over the phone, because the phone allows what the agent asks: that answer has the agent's tone.
  */
 export const PARTS: Part[] = [
   {
@@ -79,21 +89,53 @@ export const PARTS: Part[] = [
       },
       { id: 'bars', text: bars, tone: 'amber', places: { wide: [31.5, 6.5], middle: [42, 10], narrow: [75, 18] } },
       {
-        id: 'merge',
-        text: 'Merge the pull request',
-        icon: <GitMerge {...glyph} />,
-        tone: 'amber',
-        places: { wide: [40, 23], middle: [60, 36] },
-      },
-      {
         id: 'letter',
         text: 'What does this letter say?',
         icon: <Picture {...glyph} />,
         tone: 'amber',
-        places: { wide: [69, 26] },
+        places: { wide: [56, 26], middle: [60, 36] },
       },
     ],
-    slurs: [{ down: true, places: { wide: [51, 14.2] } }],
+  },
+  {
+    name: 'Coding agent',
+    where: 'in Portato',
+    href: '#work',
+    icon: portato,
+    notes: [
+      {
+        id: 'flaky',
+        text: 'Fix the flaky test',
+        icon: <FlaskConical {...glyph} />,
+        tone: 'teal',
+        places: { wide: [4, 21], middle: [2, 28], narrow: [2, 54] },
+      },
+      {
+        id: 'flaky-diff',
+        text: diff,
+        code: true,
+        tone: 'teal',
+        places: { wide: [29, 9], middle: [33.5, 11.5], narrow: [66, 24] },
+      },
+      {
+        id: 'merge',
+        text: 'Merge the pull request',
+        icon: <GitMerge {...glyph} />,
+        tone: 'teal',
+        places: { wide: [41.5, 23], middle: [48.5, 32] },
+      },
+      {
+        id: 'docs',
+        text: 'Write the docs',
+        icon: <PenLine {...glyph} />,
+        tone: 'teal',
+        places: { wide: [76, 19] },
+      },
+    ],
+    slurs: [
+      { places: { wide: [14.5, 19], middle: [16, 23.25], narrow: [29, 49] } },
+      { down: true, places: { wide: [53, 12.2], middle: [64.5, 9.1] } },
+    ],
   },
   {
     name: 'Portato',
@@ -105,8 +147,8 @@ export const PARTS: Part[] = [
         id: 'allow',
         text: 'Allow once',
         icon: <Check {...glyph} />,
-        tone: 'amber',
-        places: { wide: [65.6, 14], middle: [66, 23], narrow: [52, 41] },
+        tone: 'teal',
+        places: { wide: [65.6, 14], middle: [74, 21.5], narrow: [52, 41] },
       },
       {
         id: 'cook',
@@ -165,23 +207,6 @@ export const PARTS: Part[] = [
     slurs: [
       { places: { wide: [26.5, 12], middle: [23, 19.5], narrow: [31, 31.5] } },
       { places: { wide: [60.5, 13.5], middle: [64.5, 21.5] } },
-    ],
-  },
-  {
-    name: 'Coding agents',
-    where: 'in your terminal',
-    href: '/docs/cli#coding-agents',
-    icon: <SquareTerminal size={18} strokeWidth={1.75} aria-hidden="true" />,
-    notes: [
-      {
-        id: 'flaky',
-        text: 'claude "fix the flaky test"',
-        code: true,
-        tone: 'teal',
-        places: { wide: [11, 28], middle: [6, 43], narrow: [2, 72] },
-      },
-      { id: 'flaky-diff', text: '+18 −4', code: true, tone: 'teal', places: { wide: [43, 9], middle: [52, 13] } },
-      { id: 'docs', text: 'claude "write the docs"', code: true, tone: 'teal', places: { wide: [71, 25] } },
     ],
   },
   {
