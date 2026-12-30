@@ -32,6 +32,7 @@ public sealed class DoubleCopyWatcher : IDoubleCopyWatcher
 
     private int _drainingUpdates;
     private long _lastCtrlCKeyMs;
+    private int _lastCtrlCPid;
     private long _firstCopyMs;
     private uint _lastObservedSeq;
     private int _lastClipboardUses;
@@ -181,6 +182,10 @@ public sealed class DoubleCopyWatcher : IDoubleCopyWatcher
                 && !Win32.IsKeyDown(Win32.VK_LWIN)
                 && !Win32.IsKeyDown(Win32.VK_RWIN))
             {
+                var fgHwnd = Win32.GetForegroundWindow();
+                uint fgPid = 0;
+                if (fgHwnd != 0) _ = Win32.GetWindowThreadProcessId(fgHwnd, out fgPid);
+                Volatile.Write(ref _lastCtrlCPid, (int)fgPid);
                 var now = Environment.TickCount64;
                 Interlocked.Exchange(ref _lastCtrlCKeyMs, now);
             }
@@ -258,10 +263,11 @@ public sealed class DoubleCopyWatcher : IDoubleCopyWatcher
             return;
         }
 
-        // Only attribute clipboard updates to an explicit user Ctrl+C press within SettleMs,
-        // and reject updates whose clipboard owner belongs to another (or excluded) process.
+        // Only attribute clipboard updates to an explicit user Ctrl+C press in the same foreground process within SettleMs,
+        // and reject updates whose clipboard owner belongs to an excluded or unresolvable process.
         var lastKeyMs = Interlocked.Read(ref _lastCtrlCKeyMs);
-        if (lastKeyMs == 0 || nowMs - lastKeyMs > SettleMs)
+        var lastKeyPid = Volatile.Read(ref _lastCtrlCPid);
+        if (lastKeyMs == 0 || nowMs - lastKeyMs > SettleMs || (lastKeyPid != 0 && lastKeyPid != app.ProcessId))
             return;
 
         var ownerHwnd = Win32.GetClipboardOwner();
