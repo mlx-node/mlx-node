@@ -1301,10 +1301,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@fontsource-variable/inter@npm:6.0.1":
-  version: 6.0.1
-  resolution: "@fontsource-variable/inter@npm:6.0.1"
-  checksum: 10c0/665781305f25155885b01501fea3dd1f2efb64ad21da1f96dcc65984234204562447c1c063c59c2c70fd91ba3c935074d4762650e9db1d950069032f3a7a3820
+"@fontsource-variable/inter@npm:6.0.2":
+  version: 6.0.2
+  resolution: "@fontsource-variable/inter@npm:6.0.2"
+  checksum: 10c0/e7fbbb637b38fa1413f87229f02cea94ba88996a733a04a7b7f3f14cde4d71793ee2907f702c5587d91e5b22ff4a3fd273c94ef0e1bc4ce7d034d735b91d204a
   languageName: node
   linkType: hard
 
@@ -1315,10 +1315,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@fontsource/inter@npm:6.0.1":
-  version: 6.0.1
-  resolution: "@fontsource/inter@npm:6.0.1"
-  checksum: 10c0/4f3c5564b27c20aeddf1d37e9cbec529a81f8840ef3a840ce325c2c69b0acd9cdc02cab81dee6dbdff4604b8467949f446819f18d2e5610be09ce226f932c119
+"@fontsource/inter@npm:6.0.2":
+  version: 6.0.2
+  resolution: "@fontsource/inter@npm:6.0.2"
+  checksum: 10c0/68df98a53ba2d2bec0428a5547ed2a91d46b57714e9c11de077322c581e720cf798be88d1a61b0f51b67cef7db60aedf1759f9a0b6ae10d08f1ea5303e24d3e5
   languageName: node
   linkType: hard
 
@@ -2061,7 +2061,7 @@ __metadata:
   dependencies:
     "@fontsource-variable/geist": "npm:6.0.2"
     "@fontsource-variable/geist-mono": "npm:6.0.2"
-    "@fontsource-variable/inter": "npm:6.0.1"
+    "@fontsource-variable/inter": "npm:6.0.2"
     "@huggingface/hub": "npm:^2.17.10"
     "@mlx-node/agent": "workspace:*"
     "@mlx-node/asr": "workspace:*"
@@ -10737,9 +10737,9 @@ __metadata:
   dependencies:
     "@fontsource-variable/geist": "npm:6.0.2"
     "@fontsource-variable/geist-mono": "npm:6.0.2"
-    "@fontsource-variable/inter": "npm:6.0.1"
+    "@fontsource-variable/inter": "npm:6.0.2"
     "@fontsource/geist": "npm:6.0.2"
-    "@fontsource/inter": "npm:6.0.1"
+    "@fontsource/inter": "npm:6.0.2"
     "@radix-ui/react-portal": "npm:1.3.3"
     "@radix-ui/react-tabs": "npm:1.2.8"
     "@resvg/resvg-js": "npm:2.6.2"
