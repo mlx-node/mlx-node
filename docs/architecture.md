@@ -146,6 +146,7 @@ mlx-node/
 ├── package.json                npm workspaces (12 top-level packages + examples + website), one yarn.lock
 ├── vite.config.ts              Vitest + Oxlint + Oxfmt config
 ├── tsconfig.json               TypeScript project references
+├── tsconfig.packages.json      The packages that emit `dist`, built first
 │
 ├── crates/
 │   ├── mlx-sys/                MLX C/C++ FFI bridge — see ffi-cpp.md
@@ -203,7 +204,7 @@ mlx-node/
 | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `vp run build`        | `vp run build:native && vp run build:ts`                                                                                                                                                                                           |
 | `vp run build:native` | macOS: `packages/core/index.cjs`, `mlx-core.darwin-arm64.node`, `mlx.metallib`, `paged_attn.metallib`. Linux/CUDA: `mlx-core.linux-arm64-gnu.node` (no metallibs). Then `packages/genui/index.cjs` and `mlx-genui.<platform>.node` |
-| `vp run build:ts`     | `packages/*/dist/` via `tsc -b` (project references)                                                                                                                                                                               |
+| `vp run build:ts`     | `packages/*/dist/` via `tsc -b`: `tsconfig.packages.json`, then the root (project references)                                                                                                                                      |
 | `vp run typecheck`    | TypeScript type-check only                                                                                                                                                                                                         |
 
 `vp run build:native` is the **canonical native build** — runs the napi-rs pipeline through `packages/core/build.ts`, then `packages/genui/build.ts` (both executed via `oxnode`). Running `cargo build` directly does **not** produce the `.node` addon.
