@@ -51,7 +51,7 @@ export default function LegatoModel() {
               <span className={styles.one}>
                 <ModelLogo model="Qwen4-35B-A3B" className={styles.logo} />
                 Qwen4-35B-A3B
-                <span>Loaded on your Mac</span>
+                <span>Loaded on your computer</span>
               </span>
               <Brace className={styles.brace} />
               <span className={styles.many}>

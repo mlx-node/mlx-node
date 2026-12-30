@@ -130,6 +130,7 @@
   color: var(--text-secondary);
   font-size: var(--text-sm);
   line-height: var(--leading-body);
+  white-space: nowrap;
 }
 
 .modelState::before,
@@ -347,6 +348,10 @@
 .text > svg {
   display: block;
   color: var(--tone);
+}
+
+.verb {
+  display: none;
 }
 
 /* The answer that fills the note while the line goes over it. */
@@ -652,6 +657,12 @@
 }
 
 /* ---------- staves with room for more notes ---------- */
+
+@container score (min-width: 780px) {
+  .verb {
+    display: inline;
+  }
+}
 
 @container score (min-width: 780px) and (max-width: 1139.98px) {
   .note,
