@@ -94,8 +94,9 @@ public sealed class WinSelection : ISelectionSource, IDisposable
     private readonly object _originLock = new();
     private readonly List<StoredOrigin> _origins = [];
     private LastCopyRecord? _lastCopy;
+    private HashSet<string> _excluded = new(StringComparer.OrdinalIgnoreCase);
 
-    public ISet<string> Excluded { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    public IReadOnlySet<string> Excluded => Volatile.Read(ref _excluded);
     public Func<bool>? IsOwnWindowFocused { get; set; }
     public Func<Task>? PrepareTargetFocusAsync { get; set; }
 
@@ -103,6 +104,19 @@ public sealed class WinSelection : ISelectionSource, IDisposable
     {
         _clipboard = clipboard;
     }
+
+    public void SetExcluded(IEnumerable<string> ids)
+    {
+        ArgumentNullException.ThrowIfNull(ids);
+        var next = new HashSet<string>(ids, StringComparer.OrdinalIgnoreCase);
+        Interlocked.Exchange(ref _excluded, next);
+    }
+
+    public bool IsExcluded(string? id) =>
+        !string.IsNullOrEmpty(id) && Volatile.Read(ref _excluded).Contains(id);
+
+    public bool TryWriteTextIfUnchanged(string text, uint expectedSequence) =>
+        _clipboard.TryWriteTextIfUnchanged(text, expectedSequence);
 
     public SourceApp? GetForegroundApp()
     {
@@ -138,7 +152,7 @@ public sealed class WinSelection : ISelectionSource, IDisposable
         var app = GetForegroundApp() ?? throw SelectionProblem.NoAnswer().ToException();
         if (app.ProcessId == _ownPid)
             throw SelectionProblem.NothingSelected().ToException();
-        if (Excluded.Contains(app.Id))
+        if (IsExcluded(app.Id))
             throw SelectionProblem.Excluded(app).ToException();
 
         var pointer = GetPointer();
@@ -223,7 +237,7 @@ public sealed class WinSelection : ISelectionSource, IDisposable
             return text;
 
         var origin = FindOrigin(text.SelectionId);
-        if (origin is null || origin.IsWhole || Excluded.Contains(text.Source.Id))
+        if (origin is null || origin.IsWhole || IsExcluded(text.Source.Id))
             return text;
 
         var now = await QueryUiaWithTimeoutAsync(text.Source, cancellationToken).ConfigureAwait(false);
@@ -235,7 +249,7 @@ public sealed class WinSelection : ISelectionSource, IDisposable
 
     public async Task<DeskText> PlaceAsync(DeskText text, CancellationToken cancellationToken = default)
     {
-        if (Excluded.Contains(text.Source.Id) || text.Source.ProcessId == _ownPid)
+        if (IsExcluded(text.Source.Id) || text.Source.ProcessId == _ownPid)
             return text;
 
         var now = await QueryUiaWithTimeoutAsync(text.Source, cancellationToken).ConfigureAwait(false);
@@ -379,7 +393,7 @@ public sealed class WinSelection : ISelectionSource, IDisposable
         string replacement,
         CancellationToken cancellationToken = default)
     {
-        if (!target.IsEditable || Excluded.Contains(target.Source.Id) || target.Source.ProcessId == _ownPid)
+        if (!target.IsEditable || IsExcluded(target.Source.Id) || target.Source.ProcessId == _ownPid)
             return ReplaceOutcome.Refused;
 
         var newText = KeepingEdges(target.Text, replacement);
@@ -775,7 +789,7 @@ public sealed class WinSelection : ISelectionSource, IDisposable
         }
 
         if (!valid) return null;
-        return new RectF(minX, minY, maxX - minX, maxY - minY);
+        return ScreenCapture.PhysicalRectToDip(minX, minY, maxX - minX, maxY - minY);
     }
 
     private static Task<T> RunUiaWithTimeoutAsync<T>(Func<T> work, T fallback, int timeoutMs, CancellationToken ct)
@@ -910,8 +924,7 @@ public sealed class WinSelection : ISelectionSource, IDisposable
     private static string NormalizeLineEndings(string s) =>
         s.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
 
-    private static PointF GetPointer() =>
-        Win32.GetCursorPos(out var pt) ? new PointF(pt.X, pt.Y) : new PointF(0, 0);
+    private static PointF GetPointer() => ScreenCapture.GetCursorPositionDip();
 
     public void Dispose()
     {

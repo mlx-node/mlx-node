@@ -167,6 +167,7 @@ public sealed class PanelModel : IDisposable
     }
 
     public PanelWork? Work { get; private set; }
+    public DeskText? Origin => _origin;
     public IReadOnlyList<PanelWork> Recent => _recent;
     public PanelNotice? Notice { get; private set; }
     public bool IsReading { get; private set; }
@@ -658,23 +659,31 @@ public sealed class PanelModel : IDisposable
                     break;
                 }
 
-                RunOnUi(() => answer.WaitForStart());
+                await RunOnUiAsync(() =>
+                {
+                    answer.WaitForStart();
+                    return true;
+                }, fallback: false).ConfigureAwait(false);
 
+                bool keepWaiting;
                 do
                 {
                     await Task.Delay(RetryPause).ConfigureAwait(false);
+                    keepWaiting = await RunOnUiAsync(
+                        () => answer.IsStarting && IsShown(answer) && IsChanged,
+                        fallback: false).ConfigureAwait(false);
                 }
-                while (answer.IsStarting && IsShown(answer) && IsChanged);
+                while (keepWaiting);
 
-                bool canRetry = false;
-                RunOnUi(() =>
+                bool canRetry = await RunOnUiAsync(() =>
                 {
-                    canRetry = answer.IsStarting && IsShown(answer) && ChangeSince(answer) is null;
-                    if (canRetry)
+                    bool allowed = answer.IsStarting && IsShown(answer) && ChangeSince(answer) is null;
+                    if (allowed)
                     {
                         _ = check.StartAsync(work.Text);
                     }
-                });
+                    return allowed;
+                }, fallback: false).ConfigureAwait(false);
 
                 if (!canRetry) break;
             }
@@ -1237,6 +1246,32 @@ public sealed class PanelModel : IDisposable
             _dispatcher.TryEnqueue(() => action());
         else
             action();
+    }
+
+    private Task<T> RunOnUiAsync<T>(Func<T> func, T fallback = default!)
+    {
+        if (_dispatcher is null || _dispatcher.HasThreadAccess)
+        {
+            return Task.FromResult(func());
+        }
+
+        var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool enqueued = _dispatcher.TryEnqueue(() =>
+        {
+            try
+            {
+                tcs.TrySetResult(func());
+            }
+            catch (Exception ex)
+            {
+                tcs.TrySetException(ex);
+            }
+        });
+        if (!enqueued)
+        {
+            tcs.TrySetResult(fallback);
+        }
+        return tcs.Task;
     }
 
     public static DeskText MakeSyntheticDeskText(string text, DeskTextWay way = DeskTextWay.Typed) =>

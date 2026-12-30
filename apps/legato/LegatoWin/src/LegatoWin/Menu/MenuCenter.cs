@@ -303,7 +303,9 @@ public sealed class MenuCenter
     }
 
     /// <summary>Closes the currently open menu, optionally returning focus to its parent window.</summary>
-    public void Close(bool givesBack = true)
+    public void Close(bool givesBack = true) => CloseCore(givesBack, windowAlreadyClosed: false);
+
+    private void CloseCore(bool givesBack, bool windowAlreadyClosed)
     {
         DeskPanelWindow? window = _window;
         if (window is null) return;
@@ -311,7 +313,7 @@ public sealed class MenuCenter
         DetachListeners(window);
 
         IntPtr parentHwnd = _parentHwnd;
-        bool hadKeys = window.IsKeyWindow;
+        bool hadKeys = !windowAlreadyClosed && window.IsKeyWindow;
         bool shouldGiveBack = givesBack && hadKeys && _keyboard.GoesBackToParent && parentHwnd != IntPtr.Zero;
 
         _owner = null;
@@ -329,15 +331,22 @@ public sealed class MenuCenter
             SetForegroundWindow(parentHwnd);
         }
 
+        if (windowAlreadyClosed) return;
+
         // Without fade when it still holds keys so subsequent keystrokes go directly to the underlying app.
         if (hadKeys)
         {
             window.HideImmediate();
-            window.Close();
+            try { window.Close(); }
+            catch { }
         }
         else
         {
-            _ = window.LeaveAsync(() => window.Close(), goesBack: true);
+            _ = window.LeaveAsync(() =>
+            {
+                try { window.Close(); }
+                catch { }
+            }, goesBack: true);
         }
     }
 
@@ -445,6 +454,7 @@ public sealed class MenuCenter
     {
         window.RootElement.AddHandler(UIElement.PreviewKeyDownEvent, _previewKeyDownHandler, true);
         window.ActivationChanged += OnMenuActivationChanged;
+        window.Closed += OnMenuWindowClosed;
 
         if (_parentRoot is not null)
         {
@@ -467,6 +477,7 @@ public sealed class MenuCenter
 
         window.RootElement.RemoveHandler(UIElement.PreviewKeyDownEvent, _previewKeyDownHandler);
         window.ActivationChanged -= OnMenuActivationChanged;
+        window.Closed -= OnMenuWindowClosed;
 
         if (_list is not null)
         {
@@ -483,6 +494,14 @@ public sealed class MenuCenter
             _parentDeskWindow.FrameMoved -= OnParentFrameMoved;
             _parentDeskWindow.ActivationChanged -= OnParentActivationChanged;
             _parentDeskWindow.Closed -= OnParentClosed;
+        }
+    }
+
+    private void OnMenuWindowClosed(object sender, WindowEventArgs args)
+    {
+        if (sender is DeskPanelWindow window && ReferenceEquals(_window, window))
+        {
+            CloseCore(givesBack: false, windowAlreadyClosed: true);
         }
     }
 

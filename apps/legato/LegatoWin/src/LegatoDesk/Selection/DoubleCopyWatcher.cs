@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using LegatoCore.Model;
 using LegatoDesk.Native;
@@ -18,18 +19,18 @@ public sealed class DoubleCopyWatcher : IDoubleCopyWatcher
 
     private readonly ClipboardGuard _clipboard;
     private readonly ISelectionSource _selection;
-    private readonly string _className = $"LegatoDoubleCopy_{Guid.NewGuid():N}";
     private readonly Win32.WndProcDelegate _wndProcDelegate;
     private readonly Win32.LowLevelHookProc _kbHookDelegate;
     private readonly object _stateLock = new();
+    private readonly object _updateLock = new();
+    private readonly ConcurrentQueue<(uint Seq, long NowMs)> _pendingUpdates = new();
 
     private Thread? _thread;
     private uint _threadId;
-    private nint _hwnd;
-    private nint _kbHook;
     private bool _running;
     private bool _disposed;
 
+    private int _drainingUpdates;
     private long _lastCtrlCKeyMs;
     private long _firstCopyMs;
     private uint _lastObservedSeq;
@@ -53,19 +54,31 @@ public sealed class DoubleCopyWatcher : IDoubleCopyWatcher
         lock (_stateLock)
         {
             if (_running || _disposed) return;
-            _running = true;
-            _lastObservedSeq = ClipboardGuard.SequenceNumber;
-            _lastClipboardUses = _clipboard.Uses;
-            _firstCopyMs = 0;
-            _lastCtrlCKeyMs = 0;
 
-            _thread = new Thread(RunLoop)
+            lock (_updateLock)
+            {
+                while (_pendingUpdates.TryDequeue(out _)) { }
+                _lastObservedSeq = ClipboardGuard.SequenceNumber;
+                _lastClipboardUses = _clipboard.Uses;
+                _firstCopyMs = 0;
+            }
+            Interlocked.Exchange(ref _lastCtrlCKeyMs, 0);
+            Volatile.Write(ref _running, true);
+
+            using var ready = new ManualResetEventSlim(false);
+            uint startedTid = 0;
+
+            var thread = new Thread(() => RunLoop(ready, tid => Volatile.Write(ref startedTid, tid)))
             {
                 IsBackground = true,
                 Name = "LegatoDesk.DoubleCopyWatcher"
             };
-            _thread.SetApartmentState(ApartmentState.STA);
-            _thread.Start();
+            thread.SetApartmentState(ApartmentState.STA);
+            _thread = thread;
+            thread.Start();
+
+            ready.Wait(TimeSpan.FromSeconds(5));
+            _threadId = Volatile.Read(ref startedTid);
         }
     }
 
@@ -76,7 +89,7 @@ public sealed class DoubleCopyWatcher : IDoubleCopyWatcher
         lock (_stateLock)
         {
             if (!_running) return;
-            _running = false;
+            Volatile.Write(ref _running, false);
             tid = _threadId;
             thread = _thread;
             _thread = null;
@@ -84,40 +97,53 @@ public sealed class DoubleCopyWatcher : IDoubleCopyWatcher
         }
 
         CancelSettle();
+        while (_pendingUpdates.TryDequeue(out _)) { }
         if (tid != 0)
             Win32.PostThreadMessageW(tid, Win32.WM_QUIT, 0, 0);
         thread?.Join(TimeSpan.FromSeconds(2));
     }
 
-    private void RunLoop()
+    private void RunLoop(ManualResetEventSlim ready, Action<uint> onThreadId)
     {
-        _threadId = Win32.GetCurrentThreadId();
+        var className = $"LegatoDoubleCopy_{Guid.NewGuid():N}";
         var hInstance = Win32.GetModuleHandleW(null);
-
-        var wc = new Win32.WNDCLASSEXW
-        {
-            cbSize = (uint)Marshal.SizeOf<Win32.WNDCLASSEXW>(),
-            lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProcDelegate),
-            hInstance = hInstance,
-            lpszClassName = _className
-        };
-
-        var atom = Win32.RegisterClassExW(ref wc);
-        if (atom != 0)
-        {
-            _hwnd = Win32.CreateWindowExW(
-                0, _className, "LegatoDoubleCopy", 0,
-                0, 0, 0, 0,
-                Win32.HWND_MESSAGE, 0, hInstance, 0);
-        }
-
-        if (_hwnd != 0)
-            Win32.AddClipboardFormatListener(_hwnd);
-
-        _kbHook = Win32.SetWindowsHookExW(Win32.WH_KEYBOARD_LL, _kbHookDelegate, hInstance, 0);
+        nint hwnd = 0;
+        nint kbHook = 0;
+        ushort atom = 0;
+        var readySignaled = false;
 
         try
         {
+            var tid = Win32.GetCurrentThreadId();
+            // Force Win32 message queue creation before signaling ready so PostThreadMessageW(WM_QUIT) is never dropped.
+            _ = Win32.PeekMessageW(out _, 0, 0, 0, Win32.PM_NOREMOVE);
+
+            var wc = new Win32.WNDCLASSEXW
+            {
+                cbSize = (uint)Marshal.SizeOf<Win32.WNDCLASSEXW>(),
+                lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProcDelegate),
+                hInstance = hInstance,
+                lpszClassName = className
+            };
+
+            atom = Win32.RegisterClassExW(ref wc);
+            if (atom != 0)
+            {
+                hwnd = Win32.CreateWindowExW(
+                    0, className, "LegatoDoubleCopy", 0,
+                    0, 0, 0, 0,
+                    Win32.HWND_MESSAGE, 0, hInstance, 0);
+            }
+
+            if (hwnd != 0)
+                Win32.AddClipboardFormatListener(hwnd);
+
+            kbHook = Win32.SetWindowsHookExW(Win32.WH_KEYBOARD_LL, _kbHookDelegate, hInstance, 0);
+
+            onThreadId(tid);
+            readySignaled = true;
+            try { ready.Set(); } catch (ObjectDisposedException) { }
+
             while (Win32.GetMessageW(out var msg, 0, 0, 0) > 0)
             {
                 Win32.TranslateMessage(ref msg);
@@ -126,18 +152,19 @@ public sealed class DoubleCopyWatcher : IDoubleCopyWatcher
         }
         finally
         {
-            if (_kbHook != 0)
+            if (!readySignaled)
             {
-                Win32.UnhookWindowsHookEx(_kbHook);
-                _kbHook = 0;
+                try { ready.Set(); } catch (ObjectDisposedException) { }
             }
-            if (_hwnd != 0)
+            if (kbHook != 0)
+                Win32.UnhookWindowsHookEx(kbHook);
+            if (hwnd != 0)
             {
-                Win32.RemoveClipboardFormatListener(_hwnd);
-                Win32.DestroyWindow(_hwnd);
-                _hwnd = 0;
+                Win32.RemoveClipboardFormatListener(hwnd);
+                Win32.DestroyWindow(hwnd);
             }
-            Win32.UnregisterClassW(_className, hInstance);
+            if (atom != 0)
+                Win32.UnregisterClassW(className, hInstance);
         }
     }
 
@@ -158,7 +185,7 @@ public sealed class DoubleCopyWatcher : IDoubleCopyWatcher
                 Interlocked.Exchange(ref _lastCtrlCKeyMs, now);
             }
         }
-        return Win32.CallNextHookEx(_kbHook, nCode, wParam, lParam);
+        return Win32.CallNextHookEx(0, nCode, wParam, lParam);
     }
 
     private nint WndProc(nint hWnd, uint msg, nuint wParam, nint lParam)
@@ -167,13 +194,42 @@ public sealed class DoubleCopyWatcher : IDoubleCopyWatcher
         {
             var seq = ClipboardGuard.SequenceNumber;
             var now = Environment.TickCount64;
-            Task.Run(() => HandleClipboardUpdate(seq, now));
+            _pendingUpdates.Enqueue((seq, now));
+            if (Interlocked.CompareExchange(ref _drainingUpdates, 1, 0) == 0)
+                Task.Run(DrainClipboardUpdates);
             return 0;
         }
         return Win32.DefWindowProcW(hWnd, msg, wParam, lParam);
     }
 
-    private void HandleClipboardUpdate(uint seq, long nowMs)
+    private void DrainClipboardUpdates()
+    {
+        try
+        {
+            while (true)
+            {
+                lock (_updateLock)
+                {
+                    while (_pendingUpdates.TryDequeue(out var item))
+                    {
+                        if (!Volatile.Read(ref _running))
+                            continue;
+                        HandleClipboardUpdateLocked(item.Seq, item.NowMs);
+                    }
+                }
+
+                Interlocked.Exchange(ref _drainingUpdates, 0);
+                if (_pendingUpdates.IsEmpty || Interlocked.CompareExchange(ref _drainingUpdates, 1, 0) != 0)
+                    return;
+            }
+        }
+        catch
+        {
+            Interlocked.Exchange(ref _drainingUpdates, 0);
+        }
+    }
+
+    private void HandleClipboardUpdateLocked(uint seq, long nowMs)
     {
         // Ignore Legato's own clipboard operations.
         var currentUses = _clipboard.Uses;
@@ -189,10 +245,13 @@ public sealed class DoubleCopyWatcher : IDoubleCopyWatcher
             return;
         _lastObservedSeq = seq;
 
+        // Any newer clipboard change invalidates a pending delayed double-copy emit (even from an excluded app).
+        CancelSettle();
+
         var app = _selection.GetForegroundApp();
         if (app is null
             || app.ProcessId == Environment.ProcessId
-            || _selection.Excluded.Contains(app.Id)
+            || _selection.IsExcluded(app.Id)
             || (_selection.IsOwnWindowFocused?.Invoke() == true))
         {
             _firstCopyMs = 0;
@@ -208,17 +267,14 @@ public sealed class DoubleCopyWatcher : IDoubleCopyWatcher
             return;
 
         var isDouble = false;
-        lock (_stateLock)
+        if (_firstCopyMs == 0 || nowMs - _firstCopyMs > WindowMs)
         {
-            if (_firstCopyMs == 0 || nowMs - _firstCopyMs > WindowMs)
-            {
-                _firstCopyMs = nowMs;
-            }
-            else if (nowMs - _firstCopyMs >= MinGapMs)
-            {
-                _firstCopyMs = 0;
-                isDouble = true;
-            }
+            _firstCopyMs = nowMs;
+        }
+        else if (nowMs - _firstCopyMs >= MinGapMs)
+        {
+            _firstCopyMs = 0;
+            isDouble = true;
         }
 
         if (isDouble && IsEnabled)
@@ -227,9 +283,18 @@ public sealed class DoubleCopyWatcher : IDoubleCopyWatcher
 
     private void ScheduleDoubleCopyEmit(SourceApp app, uint seq)
     {
-        CancelSettle();
         var cts = new CancellationTokenSource();
-        _settleCts = cts;
+        var prev = Interlocked.Exchange(ref _settleCts, cts);
+        if (prev is not null)
+        {
+            try { prev.Cancel(); } catch { }
+            prev.Dispose();
+        }
+        if (!Volatile.Read(ref _running))
+        {
+            CancelSettle();
+            return;
+        }
         var token = cts.Token;
 
         _ = Task.Run(async () =>
@@ -237,20 +302,35 @@ public sealed class DoubleCopyWatcher : IDoubleCopyWatcher
             try
             {
                 await Task.Delay(SettleMs, token).ConfigureAwait(false);
-                if (token.IsCancellationRequested || !IsEnabled) return;
+                if (token.IsCancellationRequested || !IsEnabled || _selection.IsExcluded(app.Id)) return;
 
                 string? copied = null;
+                uint readSeq = 0;
                 for (var attempt = 0; attempt < 8 && copied is null && !token.IsCancellationRequested; attempt++)
                 {
-                    copied = await _clipboard.ReadTextAsync(token).ConfigureAwait(false);
+                    if (ClipboardGuard.SequenceNumber != seq)
+                        return;
+
+                    var (text, lockedSeq, opened) = await _clipboard.ReadTextAndSequenceAsync(token).ConfigureAwait(false);
+                    if (opened)
+                    {
+                        if (lockedSeq != seq)
+                            return;
+                        copied = text;
+                        readSeq = lockedSeq;
+                    }
                     if (copied is null)
                         await Task.Delay(20, token).ConfigureAwait(false);
                 }
 
-                if (token.IsCancellationRequested || string.IsNullOrWhiteSpace(copied))
+                if (token.IsCancellationRequested
+                    || string.IsNullOrWhiteSpace(copied)
+                    || readSeq != seq
+                    || ClipboardGuard.SequenceNumber != seq
+                    || _selection.IsExcluded(app.Id))
                     return;
 
-                _selection.RecordUserCopy(app, ClipboardGuard.SequenceNumber, copied);
+                _selection.RecordUserCopy(app, seq, copied);
                 var ptr = GetPointer();
                 var deskText = new DeskText(
                     Text: copied,
@@ -286,8 +366,7 @@ public sealed class DoubleCopyWatcher : IDoubleCopyWatcher
         }
     }
 
-    private static PointF GetPointer() =>
-        Win32.GetCursorPos(out var pt) ? new PointF(pt.X, pt.Y) : new PointF(0, 0);
+    private static PointF GetPointer() => ScreenCapture.GetCursorPositionDip();
 
     public void Dispose()
     {

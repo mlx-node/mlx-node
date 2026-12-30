@@ -44,11 +44,8 @@ public sealed class SelectionWatcher : ISelectionWatcher
     private Thread? _workerThread;
     private CancellationTokenSource? _runCts;
     private uint _hookThreadId;
-    private nint _mouseHook;
-    private nint _keyboardHook;
-    private nint _winEventHook;
 
-    private bool _isWatching;
+    private volatile bool _isWatching;
     private bool _disposed;
 
     // Gesture state (accessed only on worker / serialized via _stateLock)
@@ -99,13 +96,19 @@ public sealed class SelectionWatcher : ISelectionWatcher
             };
             _workerThread.Start();
 
-            _hookThread = new Thread(HookMessageLoop)
+            using var ready = new ManualResetEventSlim(false);
+            uint startedTid = 0;
+
+            _hookThread = new Thread(() => HookMessageLoop(ready, tid => Volatile.Write(ref startedTid, tid)))
             {
                 IsBackground = true,
                 Name = "LegatoDesk.SelectionHooks"
             };
             _hookThread.SetApartmentState(ApartmentState.STA);
             _hookThread.Start();
+
+            ready.Wait(TimeSpan.FromSeconds(5));
+            _hookThreadId = Volatile.Read(ref startedTid);
         }
     }
 
@@ -138,7 +141,6 @@ public sealed class SelectionWatcher : ISelectionWatcher
         if (runCts is not null)
         {
             try { runCts.Cancel(); } catch { }
-            runCts.Dispose();
         }
 
         if (tid != 0)
@@ -149,26 +151,40 @@ public sealed class SelectionWatcher : ISelectionWatcher
 
         hThread?.Join(TimeSpan.FromSeconds(2));
         wThread?.Join(TimeSpan.FromSeconds(2));
+
+        // Dispose runCts ONLY AFTER wThread has exited so GetConsumingEnumerable(ct) never observes a disposed CTS.
+        runCts?.Dispose();
     }
 
-    private void HookMessageLoop()
+    private void HookMessageLoop(ManualResetEventSlim ready, Action<uint> onThreadId)
     {
-        _hookThreadId = Win32.GetCurrentThreadId();
         var hInstance = Win32.GetModuleHandleW(null);
-
-        _mouseHook = Win32.SetWindowsHookExW(Win32.WH_MOUSE_LL, _mouseHookDelegate, hInstance, 0);
-        _keyboardHook = Win32.SetWindowsHookExW(Win32.WH_KEYBOARD_LL, _keyboardHookDelegate, hInstance, 0);
-        _winEventHook = Win32.SetWinEventHook(
-            Win32.EVENT_SYSTEM_FOREGROUND,
-            Win32.EVENT_SYSTEM_FOREGROUND,
-            0,
-            _winEventDelegate,
-            0,
-            0,
-            Win32.WINEVENT_OUTOFCONTEXT | Win32.WINEVENT_SKIPOWNPROCESS);
+        nint mouseHook = 0;
+        nint keyboardHook = 0;
+        nint winEventHook = 0;
+        var readySignaled = false;
 
         try
         {
+            var tid = Win32.GetCurrentThreadId();
+            // Force Win32 message queue creation before signaling ready so PostThreadMessageW(WM_QUIT) is never dropped.
+            _ = Win32.PeekMessageW(out _, 0, 0, 0, Win32.PM_NOREMOVE);
+
+            mouseHook = Win32.SetWindowsHookExW(Win32.WH_MOUSE_LL, _mouseHookDelegate, hInstance, 0);
+            keyboardHook = Win32.SetWindowsHookExW(Win32.WH_KEYBOARD_LL, _keyboardHookDelegate, hInstance, 0);
+            winEventHook = Win32.SetWinEventHook(
+                Win32.EVENT_SYSTEM_FOREGROUND,
+                Win32.EVENT_SYSTEM_FOREGROUND,
+                0,
+                _winEventDelegate,
+                0,
+                0,
+                Win32.WINEVENT_OUTOFCONTEXT | Win32.WINEVENT_SKIPOWNPROCESS);
+
+            onThreadId(tid);
+            readySignaled = true;
+            try { ready.Set(); } catch (ObjectDisposedException) { }
+
             while (Win32.GetMessageW(out var msg, 0, 0, 0) > 0)
             {
                 Win32.TranslateMessage(ref msg);
@@ -177,9 +193,13 @@ public sealed class SelectionWatcher : ISelectionWatcher
         }
         finally
         {
-            if (_mouseHook != 0) { Win32.UnhookWindowsHookEx(_mouseHook); _mouseHook = 0; }
-            if (_keyboardHook != 0) { Win32.UnhookWindowsHookEx(_keyboardHook); _keyboardHook = 0; }
-            if (_winEventHook != 0) { Win32.UnhookWinEvent(_winEventHook); _winEventHook = 0; }
+            if (!readySignaled)
+            {
+                try { ready.Set(); } catch (ObjectDisposedException) { }
+            }
+            if (mouseHook != 0) Win32.UnhookWindowsHookEx(mouseHook);
+            if (keyboardHook != 0) Win32.UnhookWindowsHookEx(keyboardHook);
+            if (winEventHook != 0) Win32.UnhookWinEvent(winEventHook);
         }
     }
 
@@ -207,7 +227,7 @@ public sealed class SelectionWatcher : ISelectionWatcher
                     break;
             }
         }
-        return Win32.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+        return Win32.CallNextHookEx(0, nCode, wParam, lParam);
     }
 
     private nint KeyboardHookProc(int nCode, nuint wParam, nint lParam)
@@ -221,7 +241,7 @@ public sealed class SelectionWatcher : ISelectionWatcher
                 TryEnqueue(new HookEvent(kind, 0, 0, false, Environment.TickCount64));
             }
         }
-        return Win32.CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
+        return Win32.CallNextHookEx(0, nCode, wParam, lParam);
     }
 
     private void WinEventCallback(
@@ -242,6 +262,10 @@ public sealed class SelectionWatcher : ISelectionWatcher
                 _eventQueue.TryAdd(ev);
             }
         }
+        catch (ObjectDisposedException)
+        {
+            // Queue disposed during shutdown.
+        }
         catch (InvalidOperationException)
         {
             // Queue completed during disposal.
@@ -259,6 +283,9 @@ public sealed class SelectionWatcher : ISelectionWatcher
             }
         }
         catch (OperationCanceledException)
+        {
+        }
+        catch (ObjectDisposedException)
         {
         }
         catch (InvalidOperationException)

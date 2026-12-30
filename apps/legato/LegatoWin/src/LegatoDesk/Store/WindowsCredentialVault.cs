@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using LegatoCore.Model;
 using LegatoCore.Store;
@@ -111,18 +112,21 @@ public sealed class WindowsCredentialVault : ISecretVault
         if (!Win32.CredReadW(target, Win32.CRED_TYPE_GENERIC, 0, out var credPtr) || credPtr == 0)
             return null;
 
+        byte[]? bytes = null;
         try
         {
             var cred = Marshal.PtrToStructure<Win32.CREDENTIALW>(credPtr);
             if (cred.CredentialBlob == 0 || cred.CredentialBlobSize == 0)
                 return null;
 
-            var bytes = new byte[cred.CredentialBlobSize];
+            bytes = new byte[cred.CredentialBlobSize];
             Marshal.Copy(cred.CredentialBlob, bytes, 0, (int)cred.CredentialBlobSize);
             return Encoding.UTF8.GetString(bytes);
         }
         finally
         {
+            if (bytes is not null)
+                CryptographicOperations.ZeroMemory(bytes);
             Win32.CredFree(credPtr);
         }
     }
@@ -130,13 +134,17 @@ public sealed class WindowsCredentialVault : ISecretVault
     private static bool WriteToWindowsVault(string target, string secret, string userName)
     {
         var secretBytes = Encoding.UTF8.GetBytes(secret);
-        var targetPtr = Marshal.StringToCoTaskMemUni(target);
-        var userPtr = Marshal.StringToCoTaskMemUni(userName);
-        var blobPtr = secretBytes.Length > 0 ? Marshal.AllocCoTaskMem(secretBytes.Length) : 0;
+        IntPtr targetPtr = IntPtr.Zero;
+        IntPtr userPtr = IntPtr.Zero;
+        IntPtr blobPtr = IntPtr.Zero;
 
         try
         {
-            if (blobPtr != 0)
+            targetPtr = Marshal.StringToCoTaskMemUni(target);
+            userPtr = Marshal.StringToCoTaskMemUni(userName);
+            blobPtr = secretBytes.Length > 0 ? Marshal.AllocCoTaskMem(secretBytes.Length) : IntPtr.Zero;
+
+            if (blobPtr != IntPtr.Zero)
                 Marshal.Copy(secretBytes, 0, blobPtr, secretBytes.Length);
 
             var cred = new Win32.CREDENTIALW
@@ -158,15 +166,21 @@ public sealed class WindowsCredentialVault : ISecretVault
         }
         finally
         {
-            if (blobPtr != 0)
+            if (blobPtr != IntPtr.Zero)
             {
-                // Zero secret memory before freeing.
-                for (var i = 0; i < secretBytes.Length; i++)
-                    Marshal.WriteByte(blobPtr, i, 0);
+                // Zero unmanaged secret memory before freeing.
+                unsafe
+                {
+                    CryptographicOperations.ZeroMemory(new Span<byte>((void*)blobPtr, secretBytes.Length));
+                }
                 Marshal.FreeCoTaskMem(blobPtr);
             }
-            Marshal.FreeCoTaskMem(targetPtr);
-            Marshal.FreeCoTaskMem(userPtr);
+            if (targetPtr != IntPtr.Zero)
+                Marshal.FreeCoTaskMem(targetPtr);
+            if (userPtr != IntPtr.Zero)
+                Marshal.FreeCoTaskMem(userPtr);
+
+            CryptographicOperations.ZeroMemory(secretBytes);
         }
     }
 }

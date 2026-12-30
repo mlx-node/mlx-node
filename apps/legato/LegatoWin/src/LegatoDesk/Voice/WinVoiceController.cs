@@ -679,6 +679,7 @@ public sealed class WinVoiceController : IVoiceController
         private readonly AudioGraph _graph;
         private readonly AudioDeviceOutputNode _outputNode;
         private readonly AudioFrameInputNode _inputNode;
+        private readonly object _drainLock = new();
         private readonly TaskCompletionSource<bool> _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _pendingFrames;
         private bool _streamComplete;
@@ -720,7 +721,12 @@ public sealed class WinVoiceController : IVoiceController
 
         public unsafe void Enqueue(short[] pcm16Samples)
         {
-            if (_disposed || pcm16Samples.Length == 0) return;
+            if (pcm16Samples.Length == 0) return;
+
+            lock (_drainLock)
+            {
+                if (_disposed) return;
+            }
 
             var frame = new AudioFrame((uint)(pcm16Samples.Length * sizeof(float)));
             using (var buffer = frame.LockBuffer(AudioBufferAccessMode.Write))
@@ -735,21 +741,50 @@ public sealed class WinVoiceController : IVoiceController
                     floats[i] = pcm16Samples[i] / 32768f;
             }
 
-            Interlocked.Increment(ref _pendingFrames);
-            _inputNode.AddFrame(frame);
+            lock (_drainLock)
+            {
+                if (_disposed) return;
+                _pendingFrames++;
+            }
+
+            try
+            {
+                _inputNode.AddFrame(frame);
+            }
+            catch
+            {
+                bool shouldComplete;
+                lock (_drainLock)
+                {
+                    _pendingFrames--;
+                    shouldComplete = _streamComplete && _pendingFrames <= 0;
+                }
+                if (shouldComplete)
+                    _drained.TrySetResult(true);
+                throw;
+            }
         }
 
         public void Play()
         {
-            if (_disposed) return;
+            lock (_drainLock)
+            {
+                if (_disposed) return;
+            }
             _graph.Start();
             _inputNode.Start();
         }
 
         public async Task DrainAsync(CancellationToken ct)
         {
-            _streamComplete = true;
-            if (Volatile.Read(ref _pendingFrames) <= 0)
+            bool alreadyDrained;
+            lock (_drainLock)
+            {
+                _streamComplete = true;
+                alreadyDrained = _disposed || _pendingFrames <= 0;
+            }
+
+            if (alreadyDrained)
             {
                 _drained.TrySetResult(true);
                 return;
@@ -761,15 +796,24 @@ public sealed class WinVoiceController : IVoiceController
 
         private void OnFrameCompleted(AudioFrameInputNode sender, AudioFrameCompletedEventArgs args)
         {
-            var remaining = Interlocked.Decrement(ref _pendingFrames);
-            if (_streamComplete && remaining <= 0)
+            bool shouldComplete;
+            lock (_drainLock)
+            {
+                _pendingFrames--;
+                shouldComplete = _streamComplete && _pendingFrames <= 0;
+            }
+
+            if (shouldComplete)
                 _drained.TrySetResult(true);
         }
 
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
+            lock (_drainLock)
+            {
+                if (_disposed) return;
+                _disposed = true;
+            }
             _drained.TrySetResult(false);
             try { _inputNode.AudioFrameCompleted -= OnFrameCompleted; } catch { }
             try { _inputNode.Stop(); } catch { }
@@ -797,6 +841,7 @@ public sealed class WinVoiceController : IVoiceController
         private readonly double _speed;
 
         private nint _hWaveOut;
+        private int _activeUnprepares;
         private bool _playing;
         private bool _streamComplete;
         private bool _disposed;
@@ -850,15 +895,19 @@ public sealed class WinVoiceController : IVoiceController
 
         public async Task DrainAsync(CancellationToken ct)
         {
+            bool alreadyDrained;
             lock (_lock)
             {
                 _streamComplete = true;
-                if (_inFlight.Count == 0)
-                {
-                    _drained.TrySetResult(true);
-                    return;
-                }
+                alreadyDrained = _disposed || (_inFlight.Count == 0 && _activeUnprepares == 0);
             }
+
+            if (alreadyDrained)
+            {
+                _drained.TrySetResult(true);
+                return;
+            }
+
             using var reg = ct.Register(() => _drained.TrySetCanceled(ct));
             await _drained.Task.ConfigureAwait(false);
         }
@@ -909,26 +958,74 @@ public sealed class WinVoiceController : IVoiceController
         private void ReleaseCompletedBuffer(nint hdrPtr)
         {
             SubmittedBuffer? buf = null;
-            bool done = false;
-            nint hwo;
+            nint hwo = 0;
 
             lock (_lock)
             {
-                hwo = _hWaveOut;
                 if (_inFlight.Remove(hdrPtr, out buf))
-                    done = _streamComplete && _inFlight.Count == 0;
+                {
+                    hwo = _hWaveOut;
+                    _activeUnprepares++;
+                }
             }
 
-            if (buf is not null)
+            if (buf is null)
+                return;
+
+            var canFree = hwo == 0;
+            try
             {
                 if (hwo != 0)
-                    Win32.waveOutUnprepareHeader(hwo, buf.HeaderPtr, (uint)Marshal.SizeOf<Win32.WAVEHDR>());
-                Marshal.FreeHGlobal(buf.HeaderPtr);
-                buf.DataPin.Free();
+                {
+                    try
+                    {
+                        var rc = Win32.waveOutUnprepareHeader(hwo, buf.HeaderPtr, (uint)Marshal.SizeOf<Win32.WAVEHDR>());
+                        canFree = rc == 0;
+                    }
+                    catch
+                    {
+                        canFree = false;
+                    }
+                }
             }
+            finally
+            {
+                if (canFree)
+                {
+                    Marshal.FreeHGlobal(buf.HeaderPtr);
+                    if (buf.DataPin.IsAllocated) buf.DataPin.Free();
+                }
+                else
+                {
+                    // Driver still claims ownership (e.g. WAVERR_STILLPLAYING): keep pinned rather than freeing live DMA memory.
+                    RetainOwnedBuffer(buf);
+                }
 
-            if (done)
-                _drained.TrySetResult(true);
+                bool done;
+                lock (_lock)
+                {
+                    _activeUnprepares--;
+                    done = _streamComplete && _inFlight.Count == 0 && _activeUnprepares == 0;
+                    if (_activeUnprepares == 0)
+                        Monitor.PulseAll(_lock);
+                }
+
+                if (done)
+                    _drained.TrySetResult(true);
+            }
+        }
+
+        private static readonly object RetainedLock = new();
+        private static readonly List<object> RetainedNativeRoots = [];
+
+        private static void RetainOwnedBuffer(SubmittedBuffer buf)
+        {
+            lock (RetainedLock) RetainedNativeRoots.Add(buf);
+        }
+
+        private static void RetainActiveDelegate(Win32.WaveOutProc callback)
+        {
+            lock (RetainedLock) RetainedNativeRoots.Add(callback);
         }
 
         private static short[] ResampleLinear(short[] input, double speed)
@@ -956,16 +1053,12 @@ public sealed class WinVoiceController : IVoiceController
         public void Dispose()
         {
             nint hwo;
-            List<SubmittedBuffer> remaining;
 
             lock (_lock)
             {
                 if (_disposed) return;
                 _disposed = true;
                 hwo = _hWaveOut;
-                _hWaveOut = 0;
-                remaining = _inFlight.Values.ToList();
-                _inFlight.Clear();
                 _pendingBeforePlay.Clear();
             }
 
@@ -973,16 +1066,60 @@ public sealed class WinVoiceController : IVoiceController
 
             if (hwo != 0)
             {
+                // Call waveOutReset outside _lock so synchronous WOM_DONE callbacks from winmm never deadlock.
                 try { Win32.waveOutReset(hwo); } catch { }
+
+                List<SubmittedBuffer> remaining;
+                lock (_lock)
+                {
+                    remaining = _inFlight.Values.ToList();
+                    _inFlight.Clear();
+                }
+
                 var hdrSize = (uint)Marshal.SizeOf<Win32.WAVEHDR>();
                 foreach (var buf in remaining)
                 {
-                    try { Win32.waveOutUnprepareHeader(hwo, buf.HeaderPtr, hdrSize); } catch { }
-                    Marshal.FreeHGlobal(buf.HeaderPtr);
-                    if (buf.DataPin.IsAllocated) buf.DataPin.Free();
+                    var unprepOk = false;
+                    try
+                    {
+                        unprepOk = Win32.waveOutUnprepareHeader(hwo, buf.HeaderPtr, hdrSize) == 0;
+                    }
+                    catch
+                    {
+                        unprepOk = false;
+                    }
+
+                    if (unprepOk)
+                    {
+                        Marshal.FreeHGlobal(buf.HeaderPtr);
+                        if (buf.DataPin.IsAllocated) buf.DataPin.Free();
+                    }
+                    else
+                    {
+                        RetainOwnedBuffer(buf);
+                    }
                 }
-                try { Win32.waveOutClose(hwo); } catch { }
+
+                // Wait until all concurrent ReleaseCompletedBuffer calls finish waveOutUnprepareHeader
+                // before closing the waveOut device handle.
+                lock (_lock)
+                {
+                    while (_activeUnprepares > 0)
+                        Monitor.Wait(_lock);
+                    _hWaveOut = 0;
+                }
+
+                var closedOk = false;
+                try { closedOk = Win32.waveOutClose(hwo) == 0; } catch { closedOk = false; }
+                if (!closedOk)
+                {
+                    // Device handle refused close while callbacks may still fire: keep delegate rooted.
+                    RetainActiveDelegate(_callbackDelegate);
+                }
             }
+
+            // Keep native callback delegate alive until AFTER waveOutClose finishes.
+            GC.KeepAlive(_callbackDelegate);
         }
     }
 

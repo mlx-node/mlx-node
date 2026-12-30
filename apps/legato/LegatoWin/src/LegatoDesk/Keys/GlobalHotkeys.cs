@@ -196,25 +196,46 @@ public sealed class GlobalHotkeys : IShortcutKeys
 
     private T InvokeOnMessageThread<T>(Func<T> func)
     {
-        if (_disposed || _hwnd == 0) return default!;
-        if (Win32.GetCurrentThreadId() == _threadId)
+        var hwnd = Volatile.Read(ref _hwnd);
+        if (Volatile.Read(ref _disposed) || hwnd == 0) return default!;
+        if (Win32.GetCurrentThreadId() == Volatile.Read(ref _threadId))
             return func();
 
-        T result = default!;
-        Exception? error = null;
-        using var done = new ManualResetEventSlim(false);
+        var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         _workQueue.Enqueue(() =>
         {
-            try { result = func(); }
-            catch (Exception ex) { error = ex; }
-            finally { done.Set(); }
+            try
+            {
+                tcs.TrySetResult(func());
+            }
+            catch (Exception ex)
+            {
+                tcs.TrySetException(ex);
+            }
         });
 
-        Win32.PostMessageW(_hwnd, WM_EXECUTE_WORK, 0, 0);
-        done.Wait(TimeSpan.FromSeconds(5));
-        if (error is not null) throw error;
-        return result;
+        if (!Win32.PostMessageW(hwnd, WM_EXECUTE_WORK, 0, 0))
+            return default!;
+
+        try
+        {
+            if (!tcs.Task.Wait(TimeSpan.FromSeconds(5)))
+            {
+                _ = tcs.Task.ContinueWith(
+                    static t => _ = t.Exception,
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+                return default!;
+            }
+        }
+        catch (AggregateException)
+        {
+            return tcs.Task.GetAwaiter().GetResult();
+        }
+
+        return tcs.Task.GetAwaiter().GetResult();
     }
 
     private void MessageLoop()
@@ -239,7 +260,7 @@ public sealed class GlobalHotkeys : IShortcutKeys
                 Win32.HWND_MESSAGE, 0, hInstance, 0);
         }
 
-        _readyEvent.Set();
+        try { _readyEvent.Set(); } catch (ObjectDisposedException) { }
         if (_hwnd == 0) return;
 
         try

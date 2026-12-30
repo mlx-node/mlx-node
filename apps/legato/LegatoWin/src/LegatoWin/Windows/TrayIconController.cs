@@ -3,6 +3,7 @@
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
 using LegatoCore.Model;
 using LegatoCore.Shared;
 using Microsoft.UI.Dispatching;
@@ -74,9 +75,13 @@ public sealed class TrayIconController : IDisposable
     private bool _useV4;
     private bool _isPanelOpen;
     private bool _disposed;
+    private long _outsideDismissTick = -1;
     private string _tooltip = "Legato";
 
-    /// <summary>Optional update state shown in the context menu when non-null.</summary>
+    /// <summary>Whether to show the update item in the tray context menu (false unless an updater is configured).</summary>
+    public bool ShowUpdateItem { get; set; } = false;
+
+    /// <summary>Optional update state shown in the context menu when non-null and <see cref="ShowUpdateItem"/> is true.</summary>
     public UpdateState? UpdateState { get; set; }
 
     /// <summary>
@@ -140,6 +145,41 @@ public sealed class TrayIconController : IDisposable
 
     /// <summary>Marks the panel as open.</summary>
     public void PanelOpened() => _isPanelOpen = true;
+
+    /// <summary>
+    /// Records that the panel was just dismissed by an outside click so a simultaneous tray-icon click
+    /// within 300ms consumes the toggle instead of immediately reopening the panel.
+    /// </summary>
+    public void NotifyPanelDismissedByOutsideClick() =>
+        Volatile.Write(ref _outsideDismissTick, Environment.TickCount64);
+
+    /// <summary>
+    /// Returns true if the given physical screen coordinate lies inside the tray icon's bounding rect.
+    /// </summary>
+    public bool IsPhysicalPointInTrayIcon(int physX, int physY)
+    {
+        if (_disposed || _hwnd == IntPtr.Zero || !_iconAdded)
+        {
+            return false;
+        }
+
+        var id = new NOTIFYICONIDENTIFIER
+        {
+            cbSize = (uint)Marshal.SizeOf<NOTIFYICONIDENTIFIER>(),
+            hWnd = _hwnd,
+            uID = TrayIconId,
+            guidItem = Guid.Empty,
+        };
+
+        int hr = Shell_NotifyIconGetRect(ref id, out RECT rect);
+        if (hr != 0 || rect.Right <= rect.Left || rect.Bottom <= rect.Top)
+        {
+            return false;
+        }
+
+        return physX >= rect.Left && physX <= rect.Right &&
+               physY >= rect.Top && physY <= rect.Bottom;
+    }
 
     /// <summary>
     /// Returns the tray icon's screen bounding rectangle in DIPs via <c>Shell_NotifyIconGetRect</c>.
@@ -321,6 +361,12 @@ public sealed class TrayIconController : IDisposable
             }
             else
             {
+                long dismissedAt = Volatile.Read(ref _outsideDismissTick);
+                if (dismissedAt >= 0 && (Environment.TickCount64 - dismissedAt) <= 300)
+                {
+                    Volatile.Write(ref _outsideDismissTick, -1);
+                    return;
+                }
                 _isPanelOpen = true;
                 OpenAtAnchorRequested?.Invoke(this, anchor);
             }
@@ -389,6 +435,10 @@ public sealed class TrayIconController : IDisposable
 
     private string? ResolveUpdateTitle()
     {
+        if (!ShowUpdateItem)
+        {
+            return null;
+        }
         if (!string.IsNullOrEmpty(UpdateMenuTitle))
         {
             return UpdateMenuTitle;
@@ -651,11 +701,15 @@ public sealed class TrayIconController : IDisposable
         public uint bV5BlueMask;
         public uint bV5AlphaMask;
         public uint bV5CSType;
-        public long bV5Endpoints1;
-        public long bV5Endpoints2;
-        public long bV5Endpoints3;
-        public long bV5Endpoints4;
-        public uint bV5Endpoints5;
+        public int bV5EndpointsRedX;
+        public int bV5EndpointsRedY;
+        public int bV5EndpointsRedZ;
+        public int bV5EndpointsGreenX;
+        public int bV5EndpointsGreenY;
+        public int bV5EndpointsGreenZ;
+        public int bV5EndpointsBlueX;
+        public int bV5EndpointsBlueY;
+        public int bV5EndpointsBlueZ;
         public uint bV5GammaRed;
         public uint bV5GammaGreen;
         public uint bV5GammaBlue;

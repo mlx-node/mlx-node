@@ -8,7 +8,6 @@ using LegatoWin.Pill;
 using LegatoWin.Screen;
 using LegatoWin.Windows;
 using Microsoft.UI.Dispatching;
-using Windows.ApplicationModel.DataTransfer;
 
 namespace LegatoWin.AppState;
 
@@ -32,7 +31,6 @@ public sealed class WaysIn : IDisposable
 
     private Shortcuts? _lastShortcuts;
     private bool _lastRecording;
-    private bool _lastDoubleCopy;
     private bool _isWatching;
     private int _reads;
     private bool _disposed;
@@ -53,9 +51,13 @@ public sealed class WaysIn : IDisposable
 
         _pill.OnPick = (text, pick) => OpenFromPill(text, pick);
         _panel.OnClose = () => _tray.PanelClosed();
+        _panel.OnOutsideClickDismiss = () => _tray.NotifyPanelDismissedByOutsideClick();
+        _panel.IsPointOnTrayIcon = (x, y) => _tray.IsPhysicalPointInTrayIcon(x, y);
         _panel.Model.OnReadScreen = () => ReadScreen();
         _panel.Model.OnReadAgain = () => OpenSelection();
         _panel.Model.StateChanged += () => OnUi(FollowSettings);
+
+        _tray.ShowUpdateItem = App.HasUpdater;
 
         App.StateChanged += () => OnUi(FollowSettings);
         App.OwnSelectionChanged += text => OnUi(() => OfferOwn(text));
@@ -96,6 +98,7 @@ public sealed class WaysIn : IDisposable
 
         App.Desk.SelectionWatcher.SelectionDetected += text => OnUi(() =>
         {
+            if (App.Desk.Selection.IsExcluded(text.Source.Id)) return;
             if (_panel.IsPinned)
                 _panel.Show(PanelStart.FromText(text), PanelPlacement.Pointer(), takesKeys: false);
             else if (App.Settings.Desk.ShowsPill)
@@ -103,7 +106,13 @@ public sealed class WaysIn : IDisposable
         });
         App.Desk.SelectionWatcher.SelectionDismissed += () => OnUi(() => _pill.Close());
 
-        App.Desk.DoubleCopyWatcher.DoubleCopyDetected += text => OnUi(() => OpenGiven(text));
+        App.Desk.DoubleCopyWatcher.DoubleCopyDetected += text => OnUi(() =>
+        {
+            if (App.Desk.Selection.IsExcluded(text.Source.Id)) return;
+            OpenGiven(text);
+        });
+        App.Desk.DoubleCopyWatcher.IsEnabled = App.Settings.Desk.OpensOnDoubleCopy;
+        App.Desk.DoubleCopyWatcher.Start();
 
         FollowSettings();
     }
@@ -187,12 +196,11 @@ public sealed class WaysIn : IDisposable
         var isRecording = App.IsRecordingShortcut;
         var isPinned = _panel.IsPinned;
 
+        _tray.ShowUpdateItem = App.HasUpdater;
         _tray.UpdateState = App.UpdateState;
 
-        // Sync excluded apps
-        var excluded = App.Desk.Selection.Excluded;
-        excluded.Clear();
-        foreach (var item in desk.ExcludedApps) excluded.Add(item.Id);
+        // Sync excluded apps atomically
+        App.Desk.Selection.SetExcluded(desk.ExcludedApps.Select(a => a.Id));
 
         // Sync global hotkeys
         if (!Equals(_lastShortcuts, desk.Shortcuts) || _lastRecording != isRecording)
@@ -212,14 +220,8 @@ public sealed class WaysIn : IDisposable
         }
         if (!desk.ShowsPill) _pill.Close();
 
-        // Sync double-copy watcher
-        if (_lastDoubleCopy != desk.OpensOnDoubleCopy)
-        {
-            _lastDoubleCopy = desk.OpensOnDoubleCopy;
-            App.Desk.DoubleCopyWatcher.IsEnabled = desk.OpensOnDoubleCopy;
-            if (desk.OpensOnDoubleCopy) App.Desk.DoubleCopyWatcher.Start();
-            else App.Desk.DoubleCopyWatcher.Stop();
-        }
+        // Update double-copy trigger mode while keeping watcher running for 120s single-copy fallback
+        App.Desk.DoubleCopyWatcher.IsEnabled = desk.OpensOnDoubleCopy;
     }
 
     private void ApplyShortcuts(Shortcuts shortcuts)
@@ -242,6 +244,11 @@ public sealed class WaysIn : IDisposable
 
     private void OpenFromPill(DeskText text, PillPick pick)
     {
+        if (App.Desk.Selection.IsExcluded(text.Source.Id))
+        {
+            _pill.Close();
+            return;
+        }
         _reads++;
         _ = Task.Run(async () =>
         {
@@ -264,6 +271,11 @@ public sealed class WaysIn : IDisposable
                     },
                     show: start => OnUi(() =>
                     {
+                        if (App.Desk.Selection.IsExcluded(text.Source.Id))
+                        {
+                            _pill.Close();
+                            return;
+                        }
                         _panel.Show(start, PanelPlacement.FromPill(pick, text.SelectionRect));
                         _pill.HandOver();
                     }));
@@ -301,7 +313,9 @@ public sealed class WaysIn : IDisposable
                 try
                 {
                     DeskText text;
-                    if (App.OwnSelection is { } own)
+                    if (App.OwnSelection is { } own &&
+                        own.Source.WindowHandle != 0 &&
+                        GetForegroundWindow() == own.Source.WindowHandle)
                         text = own;
                     else
                         text = await App.Desk.Selection.ReadAsync(isAsked: true);
@@ -354,8 +368,19 @@ public sealed class WaysIn : IDisposable
                     return;
                 }
 
-                // If user copied something else while OCR ran, preserve their clipboard and show unsent text in panel.
-                if (GetClipboardSequenceNumber() != seqBefore)
+                // Atomically write text only if clipboard has not changed since OCR began;
+                // otherwise preserve the user's clipboard and show the unsent text in the panel.
+                bool copied;
+                try
+                {
+                    copied = App.Desk.Selection.TryWriteTextIfUnchanged(text, seqBefore);
+                }
+                catch
+                {
+                    copied = false;
+                }
+
+                if (!copied)
                 {
                     var center = new PointF(placeDip.MidX, placeDip.MidY);
                     var unsent = new DeskText(text, new SourceApp("screen", "Screen", "", 0, 0), placeDip, center, false, false, false, SelectionId: null, Way: DeskTextWay.Picture);
@@ -363,14 +388,7 @@ public sealed class WaysIn : IDisposable
                     return;
                 }
 
-                OnUi(() =>
-                {
-                    var pkg = new DataPackage();
-                    pkg.SetText(text);
-                    Clipboard.SetContent(pkg);
-                    Clipboard.Flush();
-                    _copied.Show(placeDip);
-                });
+                OnUi(() => _copied.Show(placeDip));
             }
             catch (PictureProblemException ex)
             {

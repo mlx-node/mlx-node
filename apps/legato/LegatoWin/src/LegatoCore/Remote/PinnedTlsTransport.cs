@@ -354,18 +354,20 @@ public readonly record struct RelayFrame(RelayFrameType Type, uint StreamId, byt
 /// <summary>Bidirectional Stream backed by a single multiplexed stream over a Cloudflare Relay WebSocket.</summary>
 public sealed class RelayMuxStream : Stream
 {
+    private const long MaxSendWindow = 16 * 1024 * 1024;
     private readonly ClientWebSocket _ws;
     private readonly uint _streamId;
     private readonly Channel<byte[]> _incoming = Channel.CreateUnbounded<byte[]>(new UnboundedChannelOptions { SingleReader = true });
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private readonly CancellationTokenSource _cts = new();
+    private readonly CancellationTokenSource _closedCts = new();
     private readonly Task _readLoop;
     private byte[]? _currentChunk;
     private int _currentOffset;
     private int _uncredited;
-    private int _sendWindow = RelayFrame.InitialWindowBytes;
-    private readonly SemaphoreSlim _windowSignal = new(0);
-    private bool _disposed;
+    private long _sendWindow = RelayFrame.InitialWindowBytes;
+    private readonly SemaphoreSlim _windowSignal = new(0, 1);
+    private int _disposed;
 
     private RelayMuxStream(ClientWebSocket ws, uint streamId)
     {
@@ -434,41 +436,118 @@ public sealed class RelayMuxStream : Stream
         {
             var credit = _uncredited;
             _uncredited = 0;
-            _ = SendFrameAsync(RelayFrame.Window(_streamId, credit), CancellationToken.None);
+            _ = SendWindowUpdateAsync(credit);
         }
         return toCopy;
     }
 
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         var offset = 0;
         while (offset < buffer.Length)
         {
             while (Volatile.Read(ref _sendWindow) <= 0)
             {
-                await _windowSignal.WaitAsync(cancellationToken);
+                if (_closedCts.IsCancellationRequested || Volatile.Read(ref _disposed) != 0)
+                    throw new IOException("Relay stream is closed.");
+
+                CancellationTokenSource linked;
+                try
+                {
+                    linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _closedCts.Token);
+                }
+                catch (ObjectDisposedException)
+                {
+                    throw new IOException("Relay stream is closed.");
+                }
+
+                using (linked)
+                {
+                    try
+                    {
+                        await _windowSignal.WaitAsync(linked.Token);
+                    }
+                    catch (OperationCanceledException) when (_closedCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+                    {
+                        throw new IOException("Relay stream is closed.");
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        throw new IOException("Relay stream is closed.");
+                    }
+                }
             }
 
-            var avail = Volatile.Read(ref _sendWindow);
-            var chunkLen = Math.Min(Math.Min(buffer.Length - offset, RelayFrame.MaxDataPayloadBytes), avail);
-            Interlocked.Add(ref _sendWindow, -chunkLen);
+            int chunkLen;
+            while (true)
+            {
+                var avail = Volatile.Read(ref _sendWindow);
+                if (avail <= 0)
+                {
+                    chunkLen = 0;
+                    break;
+                }
+                var want = (int)Math.Min(Math.Min(buffer.Length - offset, RelayFrame.MaxDataPayloadBytes), avail);
+                if (Interlocked.CompareExchange(ref _sendWindow, avail - want, avail) == avail)
+                {
+                    chunkLen = want;
+                    break;
+                }
+            }
+            if (chunkLen == 0) continue;
+
             var chunk = buffer.Slice(offset, chunkLen).ToArray();
             await SendFrameAsync(RelayFrame.Data(_streamId, chunk), cancellationToken);
             offset += chunkLen;
         }
     }
 
-    private async Task SendFrameAsync(RelayFrame frame, CancellationToken cancellationToken)
+    private async Task SendWindowUpdateAsync(int credit)
     {
-        await _sendLock.WaitAsync(cancellationToken);
         try
         {
-            if (_ws.State == WebSocketState.Open)
-                await _ws.SendAsync(frame.Encode(), WebSocketMessageType.Binary, endOfMessage: true, cancellationToken);
+            await SendFrameAsync(RelayFrame.Window(_streamId, credit), CancellationToken.None);
+        }
+        catch
+        {
+            // Best-effort window credit on closing/disposed stream.
+        }
+    }
+
+    private async Task SendFrameAsync(RelayFrame frame, CancellationToken cancellationToken)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            if (frame.Type == RelayFrameType.Data)
+                throw new IOException("Relay stream is closed.");
+            return;
+        }
+
+        var acquired = false;
+        try
+        {
+            await _sendLock.WaitAsync(cancellationToken);
+            acquired = true;
+            if (Volatile.Read(ref _disposed) != 0 || _ws.State != WebSocketState.Open)
+            {
+                if (frame.Type == RelayFrameType.Data)
+                    throw new IOException("Relay stream is closed.");
+                return;
+            }
+            await _ws.SendAsync(frame.Encode(), WebSocketMessageType.Binary, endOfMessage: true, cancellationToken);
+        }
+        catch (ObjectDisposedException)
+        {
+            if (frame.Type == RelayFrameType.Data)
+                throw new IOException("Relay stream is closed.");
         }
         finally
         {
-            _sendLock.Release();
+            if (acquired)
+            {
+                try { _sendLock.Release(); } catch (ObjectDisposedException) { }
+            }
         }
     }
 
@@ -508,9 +587,18 @@ public sealed class RelayMuxStream : Stream
                                 _incoming.Writer.TryWrite(frame.Payload);
                             break;
                         case RelayFrameType.Window:
-                            var credit = (int)BinaryPrimitives.ReadUInt32BigEndian(frame.Payload);
-                            Interlocked.Add(ref _sendWindow, credit);
-                            _windowSignal.Release();
+                            var credit = BinaryPrimitives.ReadUInt32BigEndian(frame.Payload);
+                            if (credit == 0) break;
+                            while (true)
+                            {
+                                var current = Volatile.Read(ref _sendWindow);
+                                var next = Math.Min(MaxSendWindow, current + credit);
+                                if (Interlocked.CompareExchange(ref _sendWindow, next, current) == current)
+                                    break;
+                            }
+                            try { _windowSignal.Release(); }
+                            catch (SemaphoreFullException) { }
+                            catch (ObjectDisposedException) { }
                             break;
                         case RelayFrameType.Fin:
                             _incoming.Writer.TryComplete();
@@ -527,19 +615,31 @@ public sealed class RelayMuxStream : Stream
         {
             _incoming.Writer.TryComplete(ex);
         }
+        finally
+        {
+            try { _closedCts.Cancel(); } catch (ObjectDisposedException) { }
+        }
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         if (disposing)
         {
             try { _cts.Cancel(); } catch { }
+            try { _closedCts.Cancel(); } catch { }
             try { _ws.Dispose(); } catch { }
-            _cts.Dispose();
-            _sendLock.Dispose();
-            _windowSignal.Dispose();
+            _ = _readLoop.ContinueWith(
+                static (_, state) =>
+                {
+                    var self = (RelayMuxStream)state!;
+                    try { self._cts.Dispose(); } catch { }
+                    try { self._closedCts.Dispose(); } catch { }
+                },
+                this,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
         }
         base.Dispose(disposing);
     }
@@ -724,7 +824,7 @@ public static class PinnedTlsTransport
         cts.CancelAfter(limit);
 
         await WriteHttpRequestAsync(conn.Ssl, method, path, conn.HostHeader, headers, body, keepAlive: false, cts.Token);
-        var (status, respHeaders, streamBody) = await ReadHttpHeadAndStreamAsync(conn, method, cts.Token);
+        var (status, respHeaders, streamBody) = await ReadHttpHeadAndStreamAsync(conn, method, cts.Token, cts.Token);
 
         using var ms = new MemoryStream();
         await foreach (var piece in streamBody.WithCancellation(cts.Token))
@@ -778,7 +878,8 @@ public static class PinnedTlsTransport
         ReadHttpHeadAndStreamAsync(
             TlsConnection conn,
             string requestMethod,
-            CancellationToken cancellationToken)
+            CancellationToken headerCancellationToken,
+            CancellationToken bodyCancellationToken = default)
     {
         var headerBuf = new List<byte>(1024);
         var temp = new byte[4096];
@@ -786,7 +887,7 @@ public static class PinnedTlsTransport
 
         while (headerEnd < 0)
         {
-            var read = await conn.Ssl.ReadAsync(temp, cancellationToken);
+            var read = await conn.Ssl.ReadAsync(temp, headerCancellationToken);
             if (read == 0) throw HostEngineException.Cut();
             for (var i = 0; i < read; i++) headerBuf.Add(temp[i]);
             headerEnd = FindHeaderEnd(headerBuf);
@@ -815,7 +916,7 @@ public static class PinnedTlsTransport
             ? headerBuf.GetRange(bodyStart, headerBuf.Count - bodyStart).ToArray()
             : [];
 
-        var bodyStream = ReadHttpBodyAsync(conn, requestMethod, status, headers, leftover, cancellationToken);
+        var bodyStream = ReadHttpBodyAsync(conn, requestMethod, status, headers, leftover, bodyCancellationToken);
         return (status, headers, bodyStream);
     }
 
@@ -981,6 +1082,7 @@ public static class PinnedTlsTransport
 /// </summary>
 public sealed class RemoteHostEngine
 {
+    private const int MaxErrorBodyBytes = 64 * 1024;
     private readonly PairedHost _host;
     private readonly Func<HostSecrets?> _readSecrets;
     private readonly Func<string> _deviceName;
@@ -1021,6 +1123,31 @@ public sealed class RemoteHostEngine
 
     public Task WarmUpAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
 
+    public async Task SendAndDrainAsync(
+        string method,
+        string path,
+        JsonNode? body,
+        TimeSpan limit,
+        CancellationToken cancellationToken = default)
+    {
+        var reply = await StreamAsync(method, path, body, limit, cancellationToken);
+        using var drainCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        drainCts.CancelAfter(limit);
+        await using var enumerator = reply.Body.GetAsyncEnumerator(drainCts.Token);
+        try
+        {
+            var drained = 0;
+            while (drained < MaxErrorBodyBytes && await enumerator.MoveNextAsync())
+            {
+                drained += enumerator.Current.Length;
+            }
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw HostEngineException.Timeout();
+        }
+    }
+
     public async Task<ModelReply> StreamAsync(
         string method,
         string path,
@@ -1043,16 +1170,24 @@ public sealed class RemoteHostEngine
             headCts.CancelAfter(limit);
             await PinnedTlsTransport.WriteHttpRequestAsync(
                 conn.Ssl, method, path, conn.HostHeader, authHeaders, body, keepAlive: false, headCts.Token);
-            var (status, respHeaders, respBody) = await PinnedTlsTransport.ReadHttpHeadAndStreamAsync(conn, method, cancellationToken);
+            var (status, respHeaders, respBody) = await PinnedTlsTransport.ReadHttpHeadAndStreamAsync(
+                conn, method, headCts.Token, cancellationToken);
 
             if (status is 401 or 403 or 503)
             {
                 using var ms = new MemoryStream();
-                await foreach (var piece in respBody.WithCancellation(cancellationToken))
-                    ms.Write(piece, 0, piece.Length);
-                var errJson = ms.Length > 0 ? TryParseJson(ms.ToArray()) : null;
+                await foreach (var piece in respBody.WithCancellation(headCts.Token))
+                {
+                    var remaining = MaxErrorBodyBytes - (int)ms.Length;
+                    if (remaining <= 0) break;
+                    var toWrite = Math.Min(piece.Length, remaining);
+                    ms.Write(piece, 0, toWrite);
+                    if (ms.Length >= MaxErrorBodyBytes) break;
+                }
+                var errBytes = ms.ToArray();
+                var errJson = errBytes.Length > 0 ? TryParseJson(errBytes) : null;
                 if (MapGatewayRefusal(status, errJson) is { } refusal) throw refusal;
-                return new ModelReply(status, respHeaders, SingleChunk(ms.ToArray()));
+                return new ModelReply(status, respHeaders, SingleChunk(errBytes));
             }
 
             return new ModelReply(status, respHeaders, respBody);

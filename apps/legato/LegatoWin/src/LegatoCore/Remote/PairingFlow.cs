@@ -18,14 +18,16 @@ public sealed record RemoteHostIdentity(
 
     public static RemoteHostIdentity? TryParse(JsonNode? json, string? leafFingerprint)
     {
-        if (json is null || json["version"]?.GetValue<int>() != 1) return null;
-        if (json["pqGroup"]?.GetValue<string>() != HostProof.PqGroup) return null;
-        if (TryVerifyProof(json, leafFingerprint) is not { } proof) return null;
-        if (json["pairingOpen"] is not JsonValue openVal || !openVal.TryGetValue<bool>(out var isOpen)) return null;
+        if (json is not JsonObject obj) return null;
+        if (TryGetInt(obj, "version") != 1) return null;
+        if (TryGetString(obj, "pqGroup") != HostProof.PqGroup) return null;
+        if (TryVerifyProof(obj, leafFingerprint) is not { } proof) return null;
+        if (TryGetBool(obj, "pairingOpen") is not { } isOpen) return null;
 
         var scopes = new HashSet<RemoteScope>();
-        if (json["capabilities"] is JsonArray caps)
+        if (obj.TryGetPropertyValue("capabilities", out var capsNode) && capsNode is not null)
         {
+            if (capsNode is not JsonArray caps) return null;
             foreach (var cap in caps)
             {
                 if (cap is not JsonValue cv || !cv.TryGetValue<string>(out var raw)) return null;
@@ -39,13 +41,13 @@ public sealed record RemoteHostIdentity(
 
     public static VerifiedProof? TryVerifyProof(JsonNode? json, string? leafFingerprint)
     {
-        if (json is null || string.IsNullOrEmpty(leafFingerprint)) return null;
-        var id = json["hostId"]?.GetValue<string>();
-        var name = json["name"]?.GetValue<string>();
-        var pem = json["identityPubKeyPem"]?.GetValue<string>();
-        var sig = json["certBindingSignature"]?.GetValue<string>();
-        var code = json["shortCode"]?.GetValue<string>();
-        var fp = HostProof.NormalizeFingerprint(json["certFingerprint256"]?.GetValue<string>());
+        if (json is not JsonObject obj || string.IsNullOrEmpty(leafFingerprint)) return null;
+        var id = TryGetString(obj, "hostId");
+        var name = TryGetString(obj, "name");
+        var pem = TryGetString(obj, "identityPubKeyPem");
+        var sig = TryGetString(obj, "certBindingSignature");
+        var code = TryGetString(obj, "shortCode");
+        var fp = HostProof.NormalizeFingerprint(TryGetString(obj, "certFingerprint256"));
 
         if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(name) || string.IsNullOrEmpty(pem)
             || string.IsNullOrEmpty(sig) || string.IsNullOrEmpty(code) || fp is null)
@@ -56,6 +58,30 @@ public sealed record RemoteHostIdentity(
         if (HostProof.NormalizeShortCode(code) != HostProof.FormatShortCode(id, fp)) return null;
 
         return new VerifiedProof(id, name, fp, pem);
+    }
+
+    internal static string? TryGetString(JsonObject obj, string key) =>
+        obj.TryGetPropertyValue(key, out var node) && node is JsonValue val && val.TryGetValue<string>(out var s)
+            ? s
+            : null;
+
+    internal static int? TryGetInt(JsonObject obj, string key) =>
+        obj.TryGetPropertyValue(key, out var node) && node is JsonValue val && val.TryGetValue<int>(out var n)
+            ? n
+            : null;
+
+    internal static bool? TryGetBool(JsonObject obj, string key) =>
+        obj.TryGetPropertyValue(key, out var node) && node is JsonValue val && val.TryGetValue<bool>(out var b)
+            ? b
+            : null;
+
+    internal static double? TryGetDouble(JsonObject obj, string key)
+    {
+        if (!obj.TryGetPropertyValue(key, out var node) || node is not JsonValue val) return null;
+        if (val.TryGetValue<double>(out var d)) return d;
+        if (val.TryGetValue<long>(out var l)) return l;
+        if (val.TryGetValue<int>(out var i)) return i;
+        return null;
     }
 }
 
@@ -445,7 +471,9 @@ public sealed class PairingFlow : IDisposable
         switch (answer.Status)
         {
             case 202:
-                var expiresMs = answer.Json?["expiresAt"]?.GetValue<double>();
+                var expiresMs = answer.Json is JsonObject reqObj
+                    ? RemoteHostIdentity.TryGetDouble(reqObj, "expiresAt")
+                    : null;
                 var until = expiresMs is > 0
                     ? DateTimeOffset.FromUnixTimeMilliseconds((long)expiresMs.Value)
                     : DateTimeOffset.UtcNow.AddSeconds(60);
@@ -461,7 +489,7 @@ public sealed class PairingFlow : IDisposable
             case 409:
                 throw PairingProblem.Expired().ToException();
             case 429:
-                var words = answer.Json?["error"]?["message"]?.GetValue<string>() ?? "";
+                var words = TryGetNestedString(answer.Json, "error", "message") ?? "";
                 throw (words.Contains("declined", StringComparison.Ordinal) || words.Contains("too often", StringComparison.Ordinal)
                     ? PairingProblem.CoolDown()
                     : PairingProblem.Busy()).ToException();
@@ -538,7 +566,10 @@ public sealed class PairingFlow : IDisposable
             }
 
             failures = 0;
-            var status = answer.IsOk ? answer.Json?["status"]?.GetValue<string>() : "expired";
+            var pollObj = answer.IsOk ? answer.Json as JsonObject : null;
+            var status = answer.IsOk
+                ? (pollObj is not null ? RemoteHostIdentity.TryGetString(pollObj, "status") : null)
+                : "expired";
             switch (status)
             {
                 case "pending":
@@ -547,7 +578,9 @@ public sealed class PairingFlow : IDisposable
                     known = "approved";
                     if (Stage.Kind == PairingStageKind.Ask)
                     {
-                        var pinExpMs = answer.Json?["pinExpiresAt"]?.GetValue<double>();
+                        var pinExpMs = pollObj is not null
+                            ? RemoteHostIdentity.TryGetDouble(pollObj, "pinExpiresAt")
+                            : null;
                         DateTimeOffset? pinUntil = pinExpMs is > 0
                             ? DateTimeOffset.FromUnixTimeMilliseconds((long)pinExpMs.Value)
                             : null;
@@ -592,13 +625,14 @@ public sealed class PairingFlow : IDisposable
         if (proof is null || proof.Value.Id != identity.Id || proof.Value.Fingerprint != identity.Fingerprint)
             throw PairingProblem.IdentityMismatch().ToException();
 
-        var token = reply?["deviceToken"]?.GetValue<string>();
-        var scopeRaw = reply?["scope"]?.GetValue<string>();
+        var replyObj = reply as JsonObject;
+        var token = replyObj is not null ? RemoteHostIdentity.TryGetString(replyObj, "deviceToken") : null;
+        var scopeRaw = replyObj is not null ? RemoteHostIdentity.TryGetString(replyObj, "scope") : null;
         if (string.IsNullOrEmpty(token) || scopeRaw != _scope.ToRawValue())
             throw PairingProblem.Refused("The host gave an answer that this app cannot read.").ToException();
 
         var relay = code?.Relay;
-        if (reply is JsonObject replyObj && replyObj.ContainsKey("relay"))
+        if (replyObj is not null && replyObj.ContainsKey("relay"))
         {
             relay = replyObj["relay"] is null ? null : RelayAddress.TryParseRoute(replyObj["relay"]) ?? relay;
         }
@@ -622,7 +656,7 @@ public sealed class PairingFlow : IDisposable
             Port: port,
             Fingerprint: proof.Value.Fingerprint,
             IdentityPublicKeyPem: proof.Value.Pem,
-            DeviceKind: reply?["deviceKind"]?.GetValue<string>(),
+            DeviceKind: replyObj is not null ? RemoteHostIdentity.TryGetString(replyObj, "deviceKind") : null,
             HasRelay: relay is not null,
             PairedAt: DateTimeOffset.UtcNow);
 
@@ -699,7 +733,7 @@ public sealed class PairingFlow : IDisposable
 
     private PairingProblem MapForbidden(JsonNode? answer)
     {
-        if (answer?["error"]?["type"]?.GetValue<string>() == "sharing_disabled")
+        if (TryGetNestedString(answer, "error", "type") == "sharing_disabled")
             return PairingProblem.SharingOff();
         return _scope == RemoteScope.Control
             ? PairingProblem.EngineOnly()
@@ -708,7 +742,7 @@ public sealed class PairingFlow : IDisposable
 
     private PairingProblem MapPairRefusal(int status, JsonNode? answer)
     {
-        var words = answer?["error"]?["message"]?.GetValue<string>() ?? "";
+        var words = TryGetNestedString(answer, "error", "message") ?? "";
         return status switch
         {
             401 when words.Contains("Invalid pairing PIN", StringComparison.Ordinal) => PairingProblem.WrongPin(),
@@ -722,6 +756,13 @@ public sealed class PairingFlow : IDisposable
             _ => PairingProblem.Refused("The host did not accept the pairing.")
         };
     }
+
+    private static string? TryGetNestedString(JsonNode? node, string outerKey, string innerKey) =>
+        node is JsonObject outer
+        && outer.TryGetPropertyValue(outerKey, out var innerNode)
+        && innerNode is JsonObject inner
+            ? RemoteHostIdentity.TryGetString(inner, innerKey)
+            : null;
 
     private static PairingProblem MapError(Exception ex) => ex switch
     {

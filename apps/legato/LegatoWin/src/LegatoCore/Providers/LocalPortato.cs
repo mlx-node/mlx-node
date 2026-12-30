@@ -114,18 +114,32 @@ public sealed class LocalPortato
 
     private EndpointInfo? ReadEndpointWindows()
     {
-        // Check parent directory is not a reparse point before opening.
+        // Check ALL ancestor directory components (e.g. %USERPROFILE%\.mlx-node, %USERPROFILE%\.mlx-node\desktop)
+        // to reject symlinks/junctions/reparse points before opening.
         var dir = Path.GetDirectoryName(_filePath);
         if (string.IsNullOrEmpty(dir)) return null;
-        try
-        {
-            var dirAttrs = File.GetAttributes(dir);
-            if ((dirAttrs & FileAttributes.ReparsePoint) != 0) return null;
-        }
-        catch
-        {
+        if (!ValidateAncestorDirectoriesWindows(dir)) return null;
+
+        // Open parent directory handle with FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+        // to inspect attributes and owner/DACL directly on the handle (zero TOCTOU).
+        using var dirHandle = CreateFileW(
+            dir,
+            READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            IntPtr.Zero,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            IntPtr.Zero);
+
+        if (dirHandle.IsInvalid) return null;
+        if (!GetFileInformationByHandle(dirHandle, out var dirInfo)) return null;
+        if ((dirInfo.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+            || (dirInfo.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
             return null;
-        }
+
+        // Validate parent directory owner/DACL directly on dirHandle when using default Windows validator.
+        if (_securityValidator is null && !ValidateHandleSecurityWindows(dirHandle))
+            return null;
 
         // Open atomically with FILE_FLAG_OPEN_REPARSE_POINT so symlinks/junctions are NEVER followed.
         using var handle = CreateFileW(
@@ -153,16 +167,25 @@ public sealed class LocalPortato
             : ValidateHandleSecurityWindows(handle);
         if (!isSecure) return null;
 
-        // Also validate parent directory security when using default Windows validator.
-        if (_securityValidator is null && !ValidatePathSecurityWindows(dir))
-            return null;
-
         byte[] data;
         try
         {
             using var fs = new FileStream(handle, FileAccess.Read, bufferSize: 4096, isAsync: false);
-            using var ms = new MemoryStream((int)fileSize);
-            fs.CopyTo(ms);
+            using var ms = new MemoryStream((int)Math.Min(fileSize, MaxFileSize));
+            var buf = new byte[4096];
+            long totalRead = 0;
+            while (true)
+            {
+                var remaining = (MaxFileSize + 1) - totalRead;
+                if (remaining <= 0) return null;
+                var toRead = (int)Math.Min(buf.Length, remaining);
+                var read = fs.Read(buf, 0, toRead);
+                if (read == 0) break;
+                totalRead += read;
+                if (totalRead > MaxFileSize) return null;
+                ms.Write(buf, 0, read);
+            }
+            if (totalRead == 0) return null;
             data = ms.ToArray();
         }
         catch
@@ -171,6 +194,81 @@ public sealed class LocalPortato
         }
 
         return ParseEndpointJson(data);
+    }
+
+    private static bool ValidateAncestorDirectoriesWindows(string dir)
+    {
+        string fullDir;
+        try
+        {
+            fullDir = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        catch
+        {
+            return false;
+        }
+        if (string.IsNullOrEmpty(fullDir)) return false;
+
+        string? startBase = null;
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrEmpty(userProfile))
+        {
+            try
+            {
+                var fullProfile = Path.GetFullPath(userProfile)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (fullDir.Equals(fullProfile, StringComparison.OrdinalIgnoreCase))
+                    return true;
+                if (fullDir.StartsWith(fullProfile + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                    startBase = fullProfile;
+            }
+            catch
+            {
+                // Fall back to path root below
+            }
+        }
+
+        string current;
+        string remainder;
+        if (startBase is not null)
+        {
+            current = startBase;
+            remainder = fullDir[(startBase.Length + 1)..];
+        }
+        else
+        {
+            var root = Path.GetPathRoot(fullDir);
+            if (string.IsNullOrEmpty(root)) return false;
+            current = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (fullDir.Length <= root.Length) return true;
+            remainder = fullDir[root.Length..];
+        }
+
+        foreach (var segment in remainder.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries))
+        {
+            current = current.Length > 0 && current[^1] == Path.DirectorySeparatorChar
+                ? current + segment
+                : current + Path.DirectorySeparatorChar + segment;
+            if (!IsRegularDirectoryWindows(current))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool IsRegularDirectoryWindows(string path)
+    {
+        using var h = CreateFileW(
+            path,
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            IntPtr.Zero,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            IntPtr.Zero);
+        if (h.IsInvalid) return false;
+        if (!GetFileInformationByHandle(h, out var info)) return false;
+        return (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+            && (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
     }
 
     private EndpointInfo? ReadEndpointFallback()
@@ -503,28 +601,6 @@ public sealed class LocalPortato
         }
     }
 
-    private static bool ValidatePathSecurityWindows(string path)
-    {
-        var userSid = GetCurrentUserSidWindows();
-        if (string.IsNullOrEmpty(userSid)) return false;
-
-        var status = GetNamedSecurityInfoW(
-            path,
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero,
-            out var sdPtr);
-        if (status != 0 || sdPtr == IntPtr.Zero) return false;
-        try
-        {
-            return ValidateSecurityDescriptorPtr(sdPtr, userSid);
-        }
-        finally
-        {
-            LocalFree(sdPtr);
-        }
-    }
-
     private static bool ValidateSecurityDescriptorPtr(IntPtr sdPtr, string userSid)
     {
         if (!ConvertSecurityDescriptorToStringSecurityDescriptorW(
@@ -546,10 +622,13 @@ public sealed class LocalPortato
     }
 
     private const uint GENERIC_READ = 0x80000000;
+    private const uint READ_CONTROL = 0x00020000;
+    private const uint FILE_READ_ATTRIBUTES = 0x00000080;
     private const uint FILE_SHARE_READ = 0x00000001;
     private const uint FILE_SHARE_WRITE = 0x00000002;
     private const uint FILE_SHARE_DELETE = 0x00000004;
     private const uint OPEN_EXISTING = 3;
+    private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
     private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
     private const uint FILE_TYPE_DISK = 1;
     private const uint FILE_ATTRIBUTE_DIRECTORY = 0x10;
@@ -618,11 +697,6 @@ public sealed class LocalPortato
     [DllImport("advapi32.dll")]
     private static extern uint GetSecurityInfo(
         SafeFileHandle handle, int objectType, uint securityInfo,
-        IntPtr ppsidOwner, IntPtr ppsidGroup, IntPtr ppDacl, IntPtr ppSacl, out IntPtr ppSecurityDescriptor);
-
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
-    private static extern uint GetNamedSecurityInfoW(
-        string pObjectName, int objectType, uint securityInfo,
         IntPtr ppsidOwner, IntPtr ppsidGroup, IntPtr ppDacl, IntPtr ppSacl, out IntPtr ppSecurityDescriptor);
 
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]

@@ -216,8 +216,14 @@ public enum StartupState
 
 public interface ISelectionSource
 {
-    /// <summary>Normalized executable IDs (e.g. "keepass.exe") where Legato does not read or replace text.</summary>
-    ISet<string> Excluded { get; }
+    /// <summary>Snapshot of normalized executable IDs (e.g. "keepass.exe") where Legato does not read or replace text.</summary>
+    IReadOnlySet<string> Excluded { get; }
+
+    /// <summary>Atomically replaces the excluded executable ID set.</summary>
+    void SetExcluded(IEnumerable<string> ids);
+
+    /// <summary>Thread-safely checks whether <paramref name="id"/> is excluded.</summary>
+    bool IsExcluded(string? id);
 
     /// <summary>Optional callback telling the selection layer when Legato's own window owns keyboard focus.</summary>
     Func<bool>? IsOwnWindowFocused { get; set; }
@@ -242,6 +248,9 @@ public interface ISelectionSource
 
     /// <summary>Records a user-initiated copy for fallback reading within the 120s TTL.</summary>
     void RecordUserCopy(SourceApp app, uint clipboardSequence, string? text = null);
+
+    /// <summary>Atomically writes <paramref name="text"/> to the clipboard only if its sequence number still matches <paramref name="expectedSequence"/>.</summary>
+    bool TryWriteTextIfUnchanged(string text, uint expectedSequence);
 }
 
 public interface IShortcutKeys : IDisposable
@@ -411,13 +420,26 @@ public static class PreviewDeskParts
 
 public sealed class PreviewSelectionSource : ISelectionSource
 {
-    public ISet<string> Excluded { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    private HashSet<string> _excluded = new(StringComparer.OrdinalIgnoreCase);
+
+    public IReadOnlySet<string> Excluded => Volatile.Read(ref _excluded);
     public Func<bool>? IsOwnWindowFocused { get; set; }
     public Func<Task>? PrepareTargetFocusAsync { get; set; }
 
     public DeskText Answer { get; set; } = DeskText.Preview;
     public SelectionProblem? ReadProblem { get; set; }
     public ReplaceOutcome ReplaceResult { get; set; } = ReplaceOutcome.Replaced;
+    public bool WriteTextIfUnchangedResult { get; set; } = true;
+
+    public void SetExcluded(IEnumerable<string> ids)
+    {
+        ArgumentNullException.ThrowIfNull(ids);
+        var next = new HashSet<string>(ids, StringComparer.OrdinalIgnoreCase);
+        Interlocked.Exchange(ref _excluded, next);
+    }
+
+    public bool IsExcluded(string? id) =>
+        !string.IsNullOrEmpty(id) && Volatile.Read(ref _excluded).Contains(id);
 
     public Task<DeskText> ReadAsync(bool isAsked, CancellationToken cancellationToken = default)
     {
@@ -437,6 +459,8 @@ public sealed class PreviewSelectionSource : ISelectionSource
     public SourceApp? GetForegroundApp() => Answer.Source;
 
     public void RecordUserCopy(SourceApp app, uint clipboardSequence, string? text = null) { }
+
+    public bool TryWriteTextIfUnchanged(string text, uint expectedSequence) => WriteTextIfUnchangedResult;
 }
 
 public sealed class PreviewShortcutKeys : IShortcutKeys

@@ -60,36 +60,54 @@ public sealed class MdnsBrowser : IDisposable
 
     public void Start()
     {
+        CancellationTokenSource cts;
+        CancellationToken token;
         lock (_lock)
         {
             if (_cts is not null) return;
-            _cts = new CancellationTokenSource();
+            cts = new CancellationTokenSource();
+            _cts = cts;
+            token = cts.Token;
         }
 
-        var token = _cts.Token;
         var multicastIp = IPAddress.Parse(MulticastAddress);
         var interfaces = GetCandidateIpv4Interfaces();
+        var created = new List<UdpClient>();
 
         if (interfaces.Count == 0)
         {
             var client = CreateMulticastSocket(null, multicastIp);
-            if (client is not null) _sockets.Add(client);
+            if (client is not null) created.Add(client);
         }
         else
         {
             foreach (var ip in interfaces)
             {
                 var client = CreateMulticastSocket(ip, multicastIp);
-                if (client is not null) _sockets.Add(client);
+                if (client is not null) created.Add(client);
             }
-            if (_sockets.Count == 0)
+            if (created.Count == 0)
             {
                 var fallback = CreateMulticastSocket(null, multicastIp);
-                if (fallback is not null) _sockets.Add(fallback);
+                if (fallback is not null) created.Add(fallback);
             }
         }
 
-        _loopTask = Task.Run(() => RunLoopsAsync(token), token);
+        var runSockets = created.ToArray();
+        lock (_lock)
+        {
+            // Verify this exact run instance is still active before publishing its sockets.
+            if (!ReferenceEquals(_cts, cts) || token.IsCancellationRequested)
+            {
+                foreach (var s in runSockets)
+                {
+                    try { s.Dispose(); } catch { }
+                }
+                return;
+            }
+            _sockets.AddRange(runSockets);
+            _loopTask = Task.Run(() => RunLoopsAsync(cts, runSockets, token), token);
+        }
     }
 
     public void Stop()
@@ -147,6 +165,7 @@ public sealed class MdnsBrowser : IDisposable
         var ts = now ?? DateTimeOffset.UtcNow;
         var allRecords = packet.Answers.Concat(packet.Additionals).ToList();
         var changed = false;
+        var touchedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         lock (_lock)
         {
@@ -158,6 +177,7 @@ public sealed class MdnsBrowser : IDisposable
                     if (rec.Ttl == 0)
                     {
                         if (_services.Remove(instance)) changed = true;
+                        touchedKeys.Remove(instance);
                     }
                     else if (!_services.ContainsKey(instance))
                     {
@@ -166,11 +186,13 @@ public sealed class MdnsBrowser : IDisposable
                             InstanceName = rec.Target,
                             ExpiresAt = ts.AddSeconds(rec.Ttl)
                         };
+                        touchedKeys.Add(instance);
                         changed = true;
                     }
                     else
                     {
                         _services[instance].ExpiresAt = ts.AddSeconds(rec.Ttl);
+                        touchedKeys.Add(instance);
                     }
                 }
                 else if (rec.Type == DnsTypeSrv && NormalizeName(rec.Name).EndsWith("." + ServiceType, StringComparison.Ordinal))
@@ -179,6 +201,7 @@ public sealed class MdnsBrowser : IDisposable
                     if (rec.Ttl == 0)
                     {
                         if (_services.Remove(key)) changed = true;
+                        touchedKeys.Remove(key);
                     }
                     else
                     {
@@ -190,6 +213,7 @@ public sealed class MdnsBrowser : IDisposable
                         entry.TargetHost = rec.Target;
                         entry.Port = rec.Port;
                         entry.ExpiresAt = ts.AddSeconds(rec.Ttl);
+                        touchedKeys.Add(key);
                         changed = true;
                     }
                 }
@@ -199,6 +223,7 @@ public sealed class MdnsBrowser : IDisposable
                     if (rec.Ttl == 0)
                     {
                         if (_services.Remove(key)) changed = true;
+                        touchedKeys.Remove(key);
                     }
                     else
                     {
@@ -209,6 +234,7 @@ public sealed class MdnsBrowser : IDisposable
                         }
                         entry.Txt = rec.Txt;
                         entry.ExpiresAt = ts.AddSeconds(rec.Ttl);
+                        touchedKeys.Add(key);
                         changed = true;
                     }
                 }
@@ -229,12 +255,12 @@ public sealed class MdnsBrowser : IDisposable
                 }
             }
 
-            // Fallback sender IP if SRV target has no A/AAAA yet
-            if (!string.IsNullOrEmpty(senderAddress))
+            // Fallback sender IP only for services touched by this packet if SRV target has no A/AAAA yet
+            if (!string.IsNullOrEmpty(senderAddress) && touchedKeys.Count > 0)
             {
-                foreach (var entry in _services.Values)
+                foreach (var key in touchedKeys)
                 {
-                    if (entry.TargetHost is null) continue;
+                    if (!_services.TryGetValue(key, out var entry) || entry.TargetHost is null) continue;
                     var hostKey = NormalizeName(entry.TargetHost);
                     if (!_hostAddresses.TryGetValue(hostKey, out var list) || list.Count == 0)
                     {
@@ -314,29 +340,33 @@ public sealed class MdnsBrowser : IDisposable
         }
     }
 
-    private async Task RunLoopsAsync(CancellationToken token)
+    private async Task RunLoopsAsync(CancellationTokenSource runCts, UdpClient[] sockets, CancellationToken token)
     {
         var queryBytes = EncodePtrQuery(ServiceType);
         var multicastEp = new IPEndPoint(IPAddress.Parse(MulticastAddress), MulticastPort);
 
-        var tasks = new List<Task>();
-        foreach (var sock in _sockets)
+        var tasks = new List<Task>(sockets.Length + 1);
+        foreach (var sock in sockets)
         {
-            tasks.Add(ReceiveLoopAsync(sock, token));
+            tasks.Add(ReceiveLoopAsync(runCts, sock, token));
         }
-        tasks.Add(QueryAndSweepLoopAsync(queryBytes, multicastEp, token));
+        tasks.Add(QueryAndSweepLoopAsync(runCts, sockets, queryBytes, multicastEp, token));
 
         try { await Task.WhenAll(tasks); }
         catch (OperationCanceledException) { }
     }
 
-    private async Task ReceiveLoopAsync(UdpClient client, CancellationToken token)
+    private async Task ReceiveLoopAsync(CancellationTokenSource runCts, UdpClient client, CancellationToken token)
     {
         while (!token.IsCancellationRequested)
         {
             try
             {
                 var result = await client.ReceiveAsync(token);
+                lock (_lock)
+                {
+                    if (!ReferenceEquals(_cts, runCts)) return;
+                }
                 ProcessPacket(result.Buffer, result.RemoteEndPoint.Address.ToString());
             }
             catch (OperationCanceledException)
@@ -354,16 +384,25 @@ public sealed class MdnsBrowser : IDisposable
         }
     }
 
-    private async Task QueryAndSweepLoopAsync(byte[] queryBytes, IPEndPoint multicastEp, CancellationToken token)
+    private async Task QueryAndSweepLoopAsync(
+        CancellationTokenSource runCts,
+        UdpClient[] sockets,
+        byte[] queryBytes,
+        IPEndPoint multicastEp,
+        CancellationToken token)
     {
         var lastQuery = DateTimeOffset.MinValue;
         while (!token.IsCancellationRequested)
         {
+            lock (_lock)
+            {
+                if (!ReferenceEquals(_cts, runCts)) return;
+            }
             var now = DateTimeOffset.UtcNow;
             if (now - lastQuery >= TimeSpan.FromSeconds(15))
             {
                 lastQuery = now;
-                foreach (var sock in _sockets)
+                foreach (var sock in sockets)
                 {
                     try { await sock.SendAsync(queryBytes, multicastEp, token); } catch { }
                 }

@@ -389,7 +389,14 @@ public sealed class ScreenOverlayWindow : Window
         _root.AddHandler(UIElement.PreviewKeyDownEvent, new KeyEventHandler(OnPreviewKeyDown), true);
 
         Content = _root;
-        Closed += (_, _) => _isClosed = true;
+        Closed += (_, _) =>
+        {
+            if (!_isClosed)
+            {
+                _isClosed = true;
+                _onCancelAll();
+            }
+        };
     }
 
     public void ShowOverlay()

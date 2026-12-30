@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.InteropServices;
@@ -116,6 +117,9 @@ public class DeskPanelWindow : Window
 
     /// <summary>The root element of the window (useful for theme and focus queries).</summary>
     public FrameworkElement RootElement => _rootGrid;
+
+    /// <summary>Optional monitor handle pinned when placing this panel beside a specific source window.</summary>
+    public IntPtr AnchorMonitor { get; set; }
 
     /// <summary>The edge that stays anchored when content height changes.</summary>
     public VerticalEdge FixedEdge { get; set; } = VerticalEdge.Top;
@@ -652,27 +656,26 @@ public class DeskPanelWindow : Window
     // Monitor & DPI Coordinate Helpers (Y-down DIPs <-> Physical Pixels)
     // -------------------------------------------------------------------------
 
-    /// <summary>Returns the work area (in DIPs) of the monitor containing <paramref name="anchorDip"/> (or primary monitor).</summary>
-    public static RectF GetWorkAreaDip(RectF? anchorDip = null)
+    /// <summary>Returns the work area (in DIPs) of the monitor containing <paramref name="anchorDip"/> (or <paramref name="preferredMonitor"/> when provided).</summary>
+    public static RectF GetWorkAreaDip(RectF? anchorDip = null, IntPtr preferredMonitor = 0)
     {
-        IntPtr hMon;
-        if (anchorDip is { } a)
+        if (preferredMonitor != IntPtr.Zero)
         {
-            double approxScale = GetPrimaryDpiScale();
-            var pt = new POINT
-            {
-                X = (int)Math.Round(a.MidX * approxScale),
-                Y = (int)Math.Round(a.MidY * approxScale),
-            };
-            hMon = MonitorFromPoint(pt, MonitorDefaultToNearest);
-        }
-        else
-        {
-            hMon = MonitorFromPoint(new POINT { X = 0, Y = 0 }, MonitorDefaultToNearest);
+            return GetMonitorWorkAreaDip(preferredMonitor);
         }
 
+        if (anchorDip is { } a)
+        {
+            return FindMonitorForDipRect(a).DipWork;
+        }
+
+        IntPtr hMon = MonitorFromPoint(new POINT { X = 0, Y = 0 }, MonitorDefaultToNearest);
         return GetMonitorWorkAreaDip(hMon);
     }
+
+    /// <summary>Resolves the native monitor handle for a source window handle (or zero if invalid).</summary>
+    public static IntPtr GetMonitorForWindow(IntPtr hwnd) =>
+        hwnd != IntPtr.Zero ? MonitorFromWindow(hwnd, MonitorDefaultToNearest) : IntPtr.Zero;
 
     /// <summary>Returns the work area (in DIPs) of the monitor containing the specified HWND.</summary>
     public static RectF GetWorkAreaDipForWindow(IntPtr hwnd)
@@ -752,15 +755,166 @@ public class DeskPanelWindow : Window
         return 1.0;
     }
 
+    private readonly record struct MonitorGeometry(
+        IntPtr Handle,
+        double Scale,
+        RectF DipMonitor,
+        RectF DipWork);
+
+    private static List<MonitorGeometry> EnumerateMonitors()
+    {
+        var monitors = new List<MonitorGeometry>(4);
+        MonitorEnumProc callback = (hMon, _, _, _) =>
+        {
+            var info = new MONITORINFO { cbSize = (uint)Marshal.SizeOf<MONITORINFO>() };
+            if (GetMonitorInfoW(hMon, ref info))
+            {
+                double scale = GetMonitorDpiScale(hMon);
+                monitors.Add(new MonitorGeometry(
+                    hMon,
+                    scale,
+                    PhysicalToDip(info.rcMonitor, scale),
+                    PhysicalToDip(info.rcWork, scale)));
+            }
+            return true;
+        };
+
+        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, callback, IntPtr.Zero);
+        GC.KeepAlive(callback);
+        return monitors;
+    }
+
+    /// <summary>
+    /// Resolves which monitor owns <paramref name="dipRect"/> by comparing against each monitor's own
+    /// consistent DIP rect (<c>PhysicalToDip(rcMonitor/rcWork, monScale)</c>), avoiding mixing primary-monitor
+    /// scale with secondary-monitor coordinates.
+    /// </summary>
+    private static MonitorGeometry FindMonitorForDipRect(RectF dipRect, IntPtr preferredMonitor = default)
+    {
+        List<MonitorGeometry> monitors = EnumerateMonitors();
+        if (monitors.Count == 0)
+        {
+            IntPtr fallbackMon = MonitorFromPoint(new POINT { X = 0, Y = 0 }, MonitorDefaultToNearest);
+            double fallbackScale = GetMonitorDpiScale(fallbackMon);
+            RectF fallbackWork = GetMonitorWorkAreaDip(fallbackMon);
+            return new MonitorGeometry(fallbackMon, fallbackScale, fallbackWork, fallbackWork);
+        }
+
+        if (monitors.Count == 1)
+        {
+            return monitors[0];
+        }
+
+        var center = new PointF(dipRect.MidX, dipRect.MidY);
+        var candidates = new List<MonitorGeometry>(monitors.Count);
+        foreach (MonitorGeometry mon in monitors)
+        {
+            if (mon.DipWork.Contains(center) || mon.DipMonitor.Contains(center))
+            {
+                candidates.Add(mon);
+            }
+        }
+
+        if (candidates.Count == 1)
+        {
+            return candidates[0];
+        }
+
+        IntPtr cursorMonitor = GetCursorPos(out POINT cursorPt)
+            ? MonitorFromPoint(cursorPt, MonitorDefaultToNearest)
+            : IntPtr.Zero;
+
+        if (candidates.Count > 1)
+        {
+            // Mixed-DPI monitors can overlap in DIP space. Break ties by work-area containment/overlap,
+            // then preferred window monitor, then cursor monitor, then closest work-area center.
+            double bestOverlap = -1.0;
+            var top = new List<MonitorGeometry>(candidates.Count);
+            foreach (MonitorGeometry mon in candidates)
+            {
+                double overlap = dipRect.IsEmpty
+                    ? (mon.DipWork.Contains(center) ? 1.0 : 0.0)
+                    : (dipRect.Intersect(mon.DipWork) is { } inter ? inter.Width * inter.Height : 0.0);
+
+                if (overlap > bestOverlap + 0.5)
+                {
+                    bestOverlap = overlap;
+                    top.Clear();
+                    top.Add(mon);
+                }
+                else if (Math.Abs(overlap - bestOverlap) <= 0.5)
+                {
+                    top.Add(mon);
+                }
+            }
+
+            if (top.Count == 1) return top[0];
+
+            if (preferredMonitor != IntPtr.Zero)
+            {
+                foreach (MonitorGeometry mon in top)
+                {
+                    if (mon.Handle == preferredMonitor) return mon;
+                }
+            }
+
+            if (cursorMonitor != IntPtr.Zero)
+            {
+                foreach (MonitorGeometry mon in top)
+                {
+                    if (mon.Handle == cursorMonitor) return mon;
+                }
+            }
+
+            MonitorGeometry closest = top[0];
+            double closestDist = DistanceSquaredToPoint(center, new PointF(closest.DipWork.MidX, closest.DipWork.MidY));
+            for (int i = 1; i < top.Count; i++)
+            {
+                double d = DistanceSquaredToPoint(center, new PointF(top[i].DipWork.MidX, top[i].DipWork.MidY));
+                if (d < closestDist)
+                {
+                    closestDist = d;
+                    closest = top[i];
+                }
+            }
+            return closest;
+        }
+
+        // Point lies outside every monitor's DIP bounds: pick nearest monitor in DIP space.
+        MonitorGeometry nearest = monitors[0];
+        double bestDist = DistanceSquaredToRect(center, nearest.DipMonitor);
+        for (int i = 1; i < monitors.Count; i++)
+        {
+            double d = DistanceSquaredToRect(center, monitors[i].DipMonitor);
+            if (d < bestDist - 0.5 ||
+                (Math.Abs(d - bestDist) <= 0.5 &&
+                 ((preferredMonitor != IntPtr.Zero && monitors[i].Handle == preferredMonitor) ||
+                  (cursorMonitor != IntPtr.Zero && monitors[i].Handle == cursorMonitor))))
+            {
+                bestDist = d;
+                nearest = monitors[i];
+            }
+        }
+        return nearest;
+    }
+
+    private static double DistanceSquaredToRect(PointF pt, RectF rect)
+    {
+        double dx = pt.X < rect.MinX ? rect.MinX - pt.X : pt.X > rect.MaxX ? pt.X - rect.MaxX : 0.0;
+        double dy = pt.Y < rect.MinY ? rect.MinY - pt.Y : pt.Y > rect.MaxY ? pt.Y - rect.MaxY : 0.0;
+        return dx * dx + dy * dy;
+    }
+
+    private static double DistanceSquaredToPoint(PointF a, PointF b)
+    {
+        double dx = a.X - b.X;
+        double dy = a.Y - b.Y;
+        return dx * dx + dy * dy;
+    }
+
     private static double GetMonitorDpiScaleForRect(RECT rect)
     {
         IntPtr hMon = MonitorFromRect(ref rect, MonitorDefaultToNearest);
-        return GetMonitorDpiScale(hMon);
-    }
-
-    private static double GetPrimaryDpiScale()
-    {
-        IntPtr hMon = MonitorFromPoint(new POINT { X = 0, Y = 0 }, MonitorDefaultToNearest);
         return GetMonitorDpiScale(hMon);
     }
 
@@ -843,21 +997,24 @@ public class DeskPanelWindow : Window
     {
         if (_isClosed || _hwnd == IntPtr.Zero) return;
 
-        double scale = DpiScale;
-        int x = (int)Math.Round(dipFrame.MinX * scale);
-        int y = (int)Math.Round(dipFrame.MinY * scale);
-        int w = Math.Max(1, (int)Math.Round(dipFrame.Width * scale));
-        int h = Math.Max(1, (int)Math.Round(dipFrame.Height * scale));
-
-        // Re-check monitor DPI at target coordinate for per-monitor DPI accuracy.
-        double targetScale = GetMonitorDpiScaleForPhysicalPoint(x + w / 2, y + h / 2);
-        if (Math.Abs(targetScale - scale) > 0.01)
+        double targetScale;
+        if (AnchorMonitor != IntPtr.Zero)
         {
-            x = (int)Math.Round(dipFrame.MinX * targetScale);
-            y = (int)Math.Round(dipFrame.MinY * targetScale);
-            w = Math.Max(1, (int)Math.Round(dipFrame.Width * targetScale));
-            h = Math.Max(1, (int)Math.Round(dipFrame.Height * targetScale));
+            targetScale = GetMonitorDpiScale(AnchorMonitor);
         }
+        else
+        {
+            IntPtr preferredMonitor = _isShown
+                ? MonitorFromWindow(_hwnd, MonitorDefaultToNearest)
+                : IntPtr.Zero;
+            MonitorGeometry target = FindMonitorForDipRect(dipFrame, preferredMonitor);
+            targetScale = target.Scale;
+        }
+
+        int x = (int)Math.Round(dipFrame.MinX * targetScale);
+        int y = (int)Math.Round(dipFrame.MinY * targetScale);
+        int w = Math.Max(1, (int)Math.Round(dipFrame.Width * targetScale));
+        int h = Math.Max(1, (int)Math.Round(dipFrame.Height * targetScale));
 
         _isFitting = true;
         try
@@ -1069,6 +1226,9 @@ public class DeskPanelWindow : Window
     private delegate IntPtr SubclassProc(
         IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam, nuint uIdSubclass, nuint dwRefData);
 
+    private delegate bool MonitorEnumProc(
+        IntPtr hMonitor, IntPtr hdcMonitor, IntPtr lprcMonitor, IntPtr dwData);
+
     [StructLayout(LayoutKind.Sequential)]
     private struct POINT
     {
@@ -1135,6 +1295,11 @@ public class DeskPanelWindow : Window
 
     [DllImport("user32.dll")]
     private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumDisplayMonitors(
+        IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

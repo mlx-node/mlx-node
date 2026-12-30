@@ -1,6 +1,7 @@
 using LegatoCore.Engine;
 using LegatoCore.Model;
 using LegatoCore.Providers;
+using LegatoCore.Remote;
 using LegatoCore.Shared;
 using LegatoCore.Store;
 using LegatoDesk;
@@ -18,6 +19,7 @@ public sealed class DeskModel
     public IWritingEngine Engine { get; }
     public DeskParts Desk { get; }
     public ActionDraft Draft { get; } = new();
+    public bool HasUpdater { get; init; } = false;
 
     private SettingsPage _settingsPage = SettingsPage.Model;
     private bool _isRecordingShortcut;
@@ -150,12 +152,16 @@ public sealed class DeskModel
 
     public void Forget(PairedHost host)
     {
-        var remote = Vault.CreateEngine(host);
-        _ = Task.Run(async () =>
+        var secrets = Vault.ReadSecrets(host.Id);
+        if (secrets is not null)
         {
-            try { await remote.StreamAsync("DELETE", "/remote/pair", null, TimeSpan.FromSeconds(5), CancellationToken.None); }
-            catch { }
-        });
+            var remote = new RemoteHostEngine(host, () => secrets, () => Vault.DeviceName, Vault.DeviceId);
+            _ = Task.Run(async () =>
+            {
+                try { await remote.SendAndDrainAsync("DELETE", "/remote/pair", null, TimeSpan.FromSeconds(5), CancellationToken.None); }
+                catch { }
+            });
+        }
         Vault.Forget(host.Id);
         if (Settings.HostId == host.Id)
             Store.Update(s => s.UseHost(LocalPortato.HostId));

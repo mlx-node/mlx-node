@@ -141,7 +141,10 @@ public sealed class PillController : IDisposable
 
         PointF pointer = DeskPanelWindow.GetCursorPositionDip();
         RectF anchor = text.SelectionRect ?? new RectF(pointer.X, pointer.Y, 0, 0);
-        RectF rawWorkArea = DeskPanelWindow.GetWorkAreaDip(anchor);
+        IntPtr sourceMonitor = text.SelectionRect is not null
+            ? DeskPanelWindow.GetMonitorForWindow(text.Source.WindowHandle)
+            : IntPtr.Zero;
+        RectF rawWorkArea = DeskPanelWindow.GetWorkAreaDip(anchor, sourceMonitor);
         var insetArea = new RectF(
             rawWorkArea.MinX + 4.0,
             rawWorkArea.MinY + 4.0,
@@ -179,6 +182,7 @@ public sealed class PillController : IDisposable
             content: view)
         {
             Title = "Legato",
+            AnchorMonitor = sourceMonitor,
         };
         AutomationProperties.SetName(window.RootElement, "Legato");
 

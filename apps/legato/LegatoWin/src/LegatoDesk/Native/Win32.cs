@@ -18,6 +18,8 @@ internal static class Win32
     public const uint WM_CLIPBOARDUPDATE = 0x031D;
     public const uint WM_APP = 0x8000;
 
+    public const uint PM_NOREMOVE = 0x0000;
+
     public const uint WM_KEYDOWN = 0x0100;
     public const uint WM_KEYUP = 0x0101;
     public const uint WM_SYSKEYDOWN = 0x0104;
@@ -387,6 +389,10 @@ internal static class Win32
     [DllImport("user32.dll", SetLastError = true)]
     public static extern int GetMessageW(out MSG lpMsg, nint hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool PeekMessageW(out MSG lpMsg, nint hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool TranslateMessage(ref MSG lpMsg);
@@ -564,6 +570,9 @@ internal static class Win32
 
     [DllImport("user32.dll")]
     public static extern nint MonitorFromPoint(POINT pt, uint dwFlags);
+
+    [DllImport("user32.dll")]
+    public static extern nint MonitorFromRect(ref RECT lprc, uint dwFlags);
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern nint GetDC(nint hWnd);

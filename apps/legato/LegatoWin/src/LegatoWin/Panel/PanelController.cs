@@ -77,6 +77,12 @@ public sealed class PanelController : IDisposable
     /// <summary>Invoked when the panel closes (except when reopened directly from the tray mark).</summary>
     public Action? OnClose { get; set; }
 
+    /// <summary>Invoked when the panel is dismissed by clicking outside the panel window.</summary>
+    public Action? OnOutsideClickDismiss { get; set; }
+
+    /// <summary>Optional hit-test returning true when a physical screen point lies inside the tray icon rect.</summary>
+    public Func<int, int, bool>? IsPointOnTrayIcon { get; set; }
+
     /// <summary>True when the panel window is open and pinned.</summary>
     public bool IsPinned => _window is not null && Model.IsPinned;
 
@@ -194,7 +200,12 @@ public sealed class PanelController : IDisposable
             _ => null,
         };
 
-        RectF rawWorkArea = DeskPanelWindow.GetWorkAreaDip(anchor);
+        IntPtr sourceMonitor = placement.Kind is PanelPlaceKind.Beside or PanelPlaceKind.Pill
+            && Model.Origin?.Source.WindowHandle is { } srcHwnd and not 0
+                ? DeskPanelWindow.GetMonitorForWindow(srcHwnd)
+                : IntPtr.Zero;
+
+        RectF rawWorkArea = DeskPanelWindow.GetWorkAreaDip(anchor, sourceMonitor);
         var area = new RectF(
             rawWorkArea.MinX + 8.0,
             rawWorkArea.MinY + 8.0,
@@ -233,6 +244,7 @@ public sealed class PanelController : IDisposable
             Title = "Legato",
             FixedEdge = place.Edge,
             IsDraggable = true,
+            AnchorMonitor = sourceMonitor,
         };
 
         _window = window;
@@ -319,6 +331,7 @@ public sealed class PanelController : IDisposable
         window.RootElement.AddHandler(UIElement.PreviewKeyDownEvent, _previewKeyDownHandler, true);
         window.FrameDragged += OnWindowFrameDragged;
         window.ActivationChanged += OnWindowActivationChanged;
+        window.Closed += OnWindowClosed;
         InstallMouseHook();
     }
 
@@ -331,6 +344,26 @@ public sealed class PanelController : IDisposable
         window.RootElement.RemoveHandler(UIElement.PreviewKeyDownEvent, _previewKeyDownHandler);
         window.FrameDragged -= OnWindowFrameDragged;
         window.ActivationChanged -= OnWindowActivationChanged;
+        window.Closed -= OnWindowClosed;
+    }
+
+    private void OnWindowClosed(object sender, WindowEventArgs args)
+    {
+        if (sender is not DeskPanelWindow window || !ReferenceEquals(_window, window)) return;
+
+        PanelView? view = _view;
+        UninstallMouseHook();
+        DetachWindowEvents(window, view);
+        MenuCenter.Shared.CloseForWindow(window.Hwnd);
+
+        _window = null;
+        _view = null;
+        _outsidePressPending = false;
+        _isHiddenForReplace = false;
+
+        Model.IsPinned = false;
+        Model.Close();
+        OnClose?.Invoke();
     }
 
     private void OnViewWantedHeightChanged(double wantedHeight)
@@ -343,6 +376,7 @@ public sealed class PanelController : IDisposable
     private void OnWindowFrameDragged(object? sender, RectF frame)
     {
         if (_window is not { } win || win.IsFitting) return;
+        win.AnchorMonitor = IntPtr.Zero;
         RectF workArea = DeskPanelWindow.GetWorkAreaDipForWindow(win.Hwnd);
         PanelPlace moved = PanelPlace.Moved(frame, workArea);
         win.FixedEdge = moved.Edge;
@@ -571,10 +605,16 @@ public sealed class PanelController : IDisposable
                 if (!IsPhysicalPointInsideWindow(win.Hwnd, info.pt) && !MenuCenter.Shared.OwnsRecentClick())
                 {
                     DeskPanelWindow captured = win;
+                    POINT releasePt = info.pt;
                     _dispatcher?.TryEnqueue(() =>
                     {
                         if (ReferenceEquals(_window, captured) && !Model.IsPinned && !_isHiddenForReplace && !MenuCenter.Shared.OwnsRecentClick())
                         {
+                            if (IsPointOnTrayIcon?.Invoke(releasePt.X, releasePt.Y) == true)
+                            {
+                                return;
+                            }
+                            OnOutsideClickDismiss?.Invoke();
                             Close();
                         }
                     });

@@ -58,14 +58,17 @@ public static class ScreenCapture
 
     public static double GetMonitorDpiScale(nint hMonitor)
     {
-        try
+        if (hMonitor != 0)
         {
-            if (Win32.GetDpiForMonitor(hMonitor, Win32.MDT_EFFECTIVE_DPI, out var dpiX, out _) == 0 && dpiX >= 72)
-                return dpiX / 96.0;
-        }
-        catch
-        {
-            // Fall back to system DPI.
+            try
+            {
+                if (Win32.GetDpiForMonitor(hMonitor, Win32.MDT_EFFECTIVE_DPI, out var dpiX, out _) == 0 && dpiX >= 72)
+                    return dpiX / 96.0;
+            }
+            catch
+            {
+                // Fall back to system DPI.
+            }
         }
 
         var dc = Win32.GetDC(0);
@@ -82,6 +85,34 @@ public static class ScreenCapture
             }
         }
         return 1.0;
+    }
+
+    /// <summary>Returns the current cursor position in DIPs using the monitor's effective DPI scale.</summary>
+    public static PointF GetCursorPositionDip()
+    {
+        if (!Win32.GetCursorPos(out var pt))
+            return new PointF(0, 0);
+
+        var hMon = Win32.MonitorFromPoint(pt, Win32.MONITOR_DEFAULTTONEAREST);
+        var scale = GetMonitorDpiScale(hMon);
+        if (scale <= 0) scale = 1.0;
+        return new PointF(pt.X / scale, pt.Y / scale);
+    }
+
+    /// <summary>Converts a physical-pixel rectangle to DIPs using the DPI scale of the monitor containing it.</summary>
+    public static RectF PhysicalRectToDip(double x, double y, double width, double height)
+    {
+        var rect = new Win32.RECT
+        {
+            Left = (int)Math.Floor(x),
+            Top = (int)Math.Floor(y),
+            Right = (int)Math.Ceiling(x + width),
+            Bottom = (int)Math.Ceiling(y + height)
+        };
+        var hMon = Win32.MonitorFromRect(ref rect, Win32.MONITOR_DEFAULTTONEAREST);
+        var scale = GetMonitorDpiScale(hMon);
+        if (scale <= 0) scale = 1.0;
+        return new RectF(x / scale, y / scale, width / scale, height / scale);
     }
 
     public static Task<IReadOnlyList<ScreenCaptureResult>> CaptureAllDisplaysAsync(CancellationToken ct = default) =>

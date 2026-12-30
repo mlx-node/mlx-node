@@ -26,8 +26,8 @@ public sealed class GeneralPage : UserControl
     private readonly ProblemLine _startupProblemLine;
     private readonly Button _openStartupSettingsBtn;
     private readonly SwitchRow _copyScreenSwitch;
-    private readonly SettingRow _updateRow;
-    private readonly Button _updateButton;
+    private readonly SettingRow? _updateRow;
+    private readonly Button? _updateButton;
     private readonly TextBlock _appTitleText;
     private readonly TextBlock _versionText;
 
@@ -93,14 +93,18 @@ public sealed class GeneralPage : UserControl
             ArcUi.CreateButton("Open first steps", ArcButtonKind.Secondary, () => _app.ShowSetup())));
 
         // --- 3. Updates ---
-        _updateButton = ArcUi.CreateButton(
-            _app.UpdateState.Button,
-            ArcButtonKind.Secondary,
-            () => _app.RequestCheckUpdates());
-        _updateRow = new SettingRow(_app.UpdateState.Title, _app.UpdateState.Detail, _updateButton);
+        RowGroup? updatesGroup = null;
+        if (_app.HasUpdater)
+        {
+            _updateButton = ArcUi.CreateButton(
+                _app.UpdateState.Button,
+                ArcButtonKind.Secondary,
+                () => _app.RequestCheckUpdates());
+            _updateRow = new SettingRow(_app.UpdateState.Title, _app.UpdateState.Detail, _updateButton);
 
-        var updatesGroup = new RowGroup { Title = "Updates" };
-        updatesGroup.AddRow(_updateRow);
+            updatesGroup = new RowGroup { Title = "Updates" };
+            updatesGroup.AddRow(_updateRow);
+        }
 
         // --- 4. About ---
         var mark = new LegatoMark(32) { VerticalAlignment = VerticalAlignment.Center };
@@ -149,7 +153,10 @@ public sealed class GeneralPage : UserControl
         var body = new SettingsPageBody();
         body.Add(generalGroup);
         body.Add(setupGroup);
-        body.Add(updatesGroup);
+        if (updatesGroup is not null)
+        {
+            body.Add(updatesGroup);
+        }
         body.Add(aboutGroup);
 
         Content = body;
@@ -221,10 +228,13 @@ public sealed class GeneralPage : UserControl
         _copyScreenSwitch.IsOn = _app.Settings.Desk.CopiesScreenText;
         _suppressSwitches = false;
 
-        UpdateState upd = _app.UpdateState;
-        _updateRow.Title = upd.Title;
-        _updateRow.Detail = upd.Detail;
-        _updateButton.Content = upd.Button;
+        if (_updateRow is not null && _updateButton is not null)
+        {
+            UpdateState upd = _app.UpdateState;
+            _updateRow.Title = upd.Title;
+            _updateRow.Detail = upd.Detail;
+            _updateButton.Content = upd.Button;
+        }
     }
 
     private void SyncStartupVisual()
