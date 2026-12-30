@@ -100,7 +100,7 @@ public sealed class WaysIn : IDisposable
         {
             OnUi(() =>
             {
-                if (App.Desk.SelectionWatcher.ReadGeneration != gen) return;
+                if (!App.Desk.SelectionWatcher.TryAcceptRead(gen, text)) return;
                 if (App.Desk.Selection.IsExcluded(text.Source.Id)) return;
                 if (_panel.IsPinned)
                     _panel.Show(PanelStart.FromText(text), PanelPlacement.Pointer(), takesKeys: false);

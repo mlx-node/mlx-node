@@ -126,6 +126,21 @@ public sealed class SelectionWatcher : ISelectionWatcher
         Interlocked.Increment(ref _turn);
     }
 
+    public bool TryAcceptRead(long generation, DeskText text)
+    {
+        lock (_stateLock)
+        {
+            if (!_isWatching || Interlocked.Read(ref _turn) != generation ||
+                Environment.TickCount64 <= Volatile.Read(ref _suppressUntilTick))
+            {
+                return false;
+            }
+            _knownKey = new SelectionKey(text.Source.ProcessId, text.Text, text.SelectionRect);
+            _isShown = true;
+            return true;
+        }
+    }
+
     public IReadOnlyList<MonitorInfo> GetMonitors() => ScreenCapture.GetMonitors();
 
     public MonitorInfo? MonitorAt(PointF point) => ScreenCapture.MonitorAt(point);
@@ -406,29 +421,33 @@ public sealed class SelectionWatcher : ISelectionWatcher
 
             if (resetKnownOnly)
             {
-                if (detected is null)
+                lock (_stateLock)
                 {
-                    _knownKey = null;
-                }
-                else
-                {
-                    var key = new SelectionKey(detected.Source.ProcessId, detected.Text, detected.SelectionRect);
-                    if (_knownKey != key) _knownKey = null;
+                    if (detected is null)
+                    {
+                        _knownKey = null;
+                    }
+                    else
+                    {
+                        var key = new SelectionKey(detected.Source.ProcessId, detected.Text, detected.SelectionRect);
+                        if (_knownKey != key) _knownKey = null;
+                    }
                 }
                 return;
             }
 
             if (detected is null)
             {
-                _knownKey = null;
+                lock (_stateLock) { _knownKey = null; }
                 return;
             }
 
             var newKey = new SelectionKey(detected.Source.ProcessId, detected.Text, detected.SelectionRect);
-            if (_knownKey == newKey) return;
+            lock (_stateLock)
+            {
+                if (_knownKey == newKey) return;
+            }
 
-            _knownKey = newKey;
-            _isShown = true;
             try { SelectionDetected?.Invoke(detected, mine); }
             catch { }
         });

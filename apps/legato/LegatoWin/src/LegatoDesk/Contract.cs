@@ -330,6 +330,7 @@ public interface ISelectionWatcher : IDisposable
     void Start(ISelectionSource selectionSource);
     void Stop();
     void CancelPendingRead();
+    bool TryAcceptRead(long generation, DeskText text);
 
     IReadOnlyList<MonitorInfo> GetMonitors();
     MonitorInfo? MonitorAt(PointF point);
@@ -667,6 +668,7 @@ public sealed class PreviewSelectionWatcher : ISelectionWatcher
     public void Start(ISelectionSource selectionSource) => IsWatching = true;
     public void Stop() => IsWatching = false;
     public void CancelPendingRead() => Interlocked.Increment(ref _generation);
+    public bool TryAcceptRead(long generation, DeskText text) => IsWatching && _generation == generation;
     public void SimulateSelection(DeskText text) => SelectionDetected?.Invoke(text, _generation);
     public void SimulateDismiss() => SelectionDismissed?.Invoke();
 
