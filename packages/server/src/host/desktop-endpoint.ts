@@ -860,6 +860,8 @@ export interface DesktopEndpoint {
   url: string;
   token: string;
   models: DesktopEndpointModel[];
+  /** Local models directory the desktop inference host discovered models from. */
+  modelsDir?: string;
   /** Portato uses the engine of this other device: every request to `url` goes there. */
   remote?: { name: string };
   /** The model a new chat starts on while no model is loaded. By itself the engine takes the first of its list. */
@@ -969,6 +971,7 @@ function validate(value: DesktopEndpoint): void {
     value.pid < 1 ||
     !Array.isArray(value.models) ||
     !value.models.every(validModel) ||
+    (value.modelsDir !== undefined && (typeof value.modelsDir !== 'string' || !isAbsolute(value.modelsDir))) ||
     value.url !== url.origin ||
     typeof value.token !== 'string' ||
     !value.token ||

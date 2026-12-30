@@ -5,15 +5,22 @@
  * instead of spawning a duplicate `mlx serve` per invocation.
  */
 
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import { agentConfigDir } from '@mlx-node/agent/paths';
 import { readDesktopEndpoint, type DesktopEndpoint } from '@mlx-node/server/host/desktop-endpoint';
 import { resolvePersistPagedCache } from '@mlx-node/server/host/persist-cache';
+import { parse as parseToml } from 'smol-toml';
 
-import { agentModelArg, hasSessionCarrierArg, type AgentArgScan, type PersistedGrokDefault } from './args.js';
+import {
+  agentModelArg,
+  hasSessionResumeArg,
+  sessionResumeIdArg,
+  type AgentArgScan,
+  type PersistedGrokDefault,
+} from './args.js';
 
 /** Minimal authenticated `/health` shape needed to verify liveness and pick a resident model. */
 export interface DesktopHealthSnapshot {
@@ -33,6 +40,21 @@ export interface DesktopReuseResult {
   resident: boolean;
   remoteName?: string;
 }
+
+export type DesktopReuseFailureCode =
+  | 'standalone-override'
+  | 'conflicting-endpoints'
+  | 'not-running'
+  | 'remote-desktop'
+  | 'no-models'
+  | 'unhealthy'
+  | 'model-not-found'
+  | 'session-model-unknown'
+  | 'preload-failed';
+
+export type DesktopReuseOutcome =
+  | ({ ok: true } & DesktopReuseResult)
+  | { ok: false; code: DesktopReuseFailureCode; reason: string };
 
 export interface ResolveDesktopReuseOptions {
   scan: AgentArgScan;
@@ -60,62 +82,33 @@ const ENDPOINT_OVERRIDE_KEYS: ReadonlySet<string> = new Set([
   'managed_config_url',
 ]);
 
-/**
- * Scan a TOML config file (plain line scanner, no regex) for an `[endpoints]`
- * section that overrides catalog or inference URLs. In `mlx-agent`, TOML
- * `[endpoints]` entries override env vars and would receive `XAI_API_KEY`.
- */
-function tomlHasEndpointOverrides(text: string): boolean {
-  let inEndpoints = false;
-  let start = 0;
-  while (start <= text.length) {
-    let end = text.indexOf('\n', start);
-    if (end === -1) end = text.length;
-    const rawLine = text.slice(start, end);
-    start = end + 1;
-
-    // Strip `#` comments outside quotes.
-    let line = '';
-    let quote: '"' | "'" | null = null;
-    for (let i = 0; i < rawLine.length; i++) {
-      const ch = rawLine[i]!;
-      if (quote !== null) {
-        if (ch === '\\' && quote === '"' && i + 1 < rawLine.length) {
-          line += ch + rawLine[++i]!;
-          continue;
-        }
-        if (ch === quote) quote = null;
-        line += ch;
-      } else if (ch === '"' || ch === "'") {
-        quote = ch;
-        line += ch;
-      } else if (ch === '#') {
-        break;
-      } else {
-        line += ch;
-      }
-    }
-
-    const trimmed = line.trim();
-    if (trimmed === '') continue;
-    if (trimmed.startsWith('[')) {
-      const close = trimmed.indexOf(']');
-      if (close !== -1) {
-        const header = trimmed.slice(1, close).trim();
-        inEndpoints = header === 'endpoints' || header.startsWith('endpoints.');
-      }
-      continue;
-    }
-    const eq = trimmed.indexOf('=');
-    if (eq <= 0) continue;
-    const key = trimmed.slice(0, eq).trim();
-    if (inEndpoints && ENDPOINT_OVERRIDE_KEYS.has(key)) return true;
-    if (key.startsWith('endpoints.')) {
-      const sub = key.slice('endpoints.'.length).trim();
-      if (ENDPOINT_OVERRIDE_KEYS.has(sub)) return true;
-    }
+function valueHasEndpointOverride(value: unknown, insideEndpoints = false): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  if (Array.isArray(value)) {
+    return value.some((item) => valueHasEndpointOverride(item, insideEndpoints));
+  }
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    if (insideEndpoints && ENDPOINT_OVERRIDE_KEYS.has(key)) return true;
+    if (key === 'endpoints' && valueHasEndpointOverride(child, true)) return true;
+    if (valueHasEndpointOverride(child, false)) return true;
   }
   return false;
+}
+
+/**
+ * Parse a TOML config file with `smol-toml` and check for any `endpoints`
+ * table (root or nested under e.g. `version_overrides`) that overrides catalog
+ * or inference URLs. In `mlx-agent`, TOML `[endpoints]` entries override env
+ * vars and would receive `XAI_API_KEY`. Fails closed on unparseable TOML.
+ */
+function tomlHasEndpointOverrides(text: string): boolean {
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = parseToml(text);
+  } catch {
+    return true;
+  }
+  return valueHasEndpointOverride(parsed);
 }
 
 /**
@@ -129,8 +122,10 @@ export function hasConflictingAgentEndpointsConfig(
 ): boolean {
   const paths = [
     join(agentHome, 'config.toml'),
+    join(agentHome, 'managed_config.toml'),
     join(agentHome, 'requirements.toml'),
     join(cwd, '.mlx-agent', 'config.toml'),
+    ...(process.platform !== 'win32' ? ['/etc/grok/managed_config.toml', '/etc/grok/requirements.toml'] : []),
   ];
   for (const filePath of paths) {
     let text: string;
@@ -144,6 +139,64 @@ export function hasConflictingAgentEndpointsConfig(
   return false;
 }
 
+function nonEnvModelsDirOverrideNames(scan: AgentArgScan, env: Readonly<Record<string, string | undefined>>): string[] {
+  const overrides: string[] = [];
+  if (scan.modelsDir !== undefined) overrides.push('--models-dir');
+  if (scan.trace) overrides.push('--trace');
+  if (scan.traceDir !== undefined) overrides.push('--trace-dir');
+  if (scan.kvFormat !== undefined) overrides.push('--kv-format');
+  if (scan.maxMemoryBytes !== undefined) overrides.push('--max-memory');
+  if (scan.maxContextTokens !== undefined) overrides.push('--max-context');
+  if (scan.decodeShare !== undefined) overrides.push('--decode-share');
+  if (scan.idleReleaseSeconds !== undefined) overrides.push('--idle-release');
+  if (!resolvePersistPagedCache(scan.persistPagedCache, env)) {
+    overrides.push(scan.persistPagedCache.flag === false ? '--no-persist-cache' : 'MLX_PERSIST_PAGED_CACHE=0');
+  }
+  if (scan.cacheDisk !== undefined) overrides.push('--max-cache-disk');
+  if (scan.cacheDir !== undefined) overrides.push('--cache-dir');
+  return overrides;
+}
+
+/**
+ * List the standalone engine flags or env overrides (`MLX_MODELS_DIR`,
+ * `MLX_PERSIST_PAGED_CACHE=0`) that cannot be applied to an already-running
+ * Desktop inference host.
+ */
+export function standaloneServerOverrideNames(
+  scan: AgentArgScan,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string[] {
+  const overrides = nonEnvModelsDirOverrideNames(scan, env);
+  if (typeof env.MLX_MODELS_DIR === 'string' && env.MLX_MODELS_DIR.trim() !== '') {
+    // Keep MLX_MODELS_DIR adjacent to --models-dir for consistent diagnostics.
+    const insertAt = scan.modelsDir !== undefined ? 1 : 0;
+    overrides.splice(insertAt, 0, 'MLX_MODELS_DIR');
+  }
+  return overrides;
+}
+
+function normalizeDirForCompare(dir: string, cwd: string): string {
+  const resolved = resolve(cwd, dir);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function canonicalDirForCompare(dir: string, cwd: string): string | null {
+  try {
+    const resolved = resolve(cwd, dir);
+    const real = realpathSync.native(resolved);
+    return process.platform === 'win32' ? real.toLowerCase() : real;
+  } catch {
+    return null;
+  }
+}
+
+function sameDirectoryPath(a: string, b: string, cwd: string): boolean {
+  if (normalizeDirForCompare(a, cwd) === normalizeDirForCompare(b, cwd)) return true;
+  const realA = canonicalDirForCompare(a, cwd);
+  const realB = canonicalDirForCompare(b, cwd);
+  return realA !== null && realB !== null && realA === realB;
+}
+
 /**
  * Explicit standalone engine flags or env overrides (`MLX_MODELS_DIR`,
  * `MLX_PERSIST_PAGED_CACHE=0`) cannot be applied to an already-running Desktop
@@ -153,21 +206,59 @@ export function hasStandaloneServerOverrides(
   scan: AgentArgScan,
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): boolean {
-  const envModelsDir = env.MLX_MODELS_DIR;
-  return (
-    scan.modelsDir !== undefined ||
-    (typeof envModelsDir === 'string' && envModelsDir.trim() !== '') ||
-    scan.trace ||
-    scan.traceDir !== undefined ||
-    scan.kvFormat !== undefined ||
-    scan.maxMemoryBytes !== undefined ||
-    scan.maxContextTokens !== undefined ||
-    scan.decodeShare !== undefined ||
-    scan.idleReleaseSeconds !== undefined ||
-    !resolvePersistPagedCache(scan.persistPagedCache, env) ||
-    scan.cacheDisk !== undefined ||
-    scan.cacheDir !== undefined
-  );
+  return standaloneServerOverrideNames(scan, env).length > 0;
+}
+
+/**
+ * Read `current_model_id` from a saved session's `summary.json` under
+ * `<agentHome>/sessions/<cwd>/<sessionId>/summary.json`. Returns `null` when
+ * the session ID is invalid, missing, ambiguous across multiple cwd folders,
+ * or records no model ID.
+ */
+export function readSavedSessionModel(agentHome: string, sessionId: string): string | null {
+  if (
+    sessionId === '' ||
+    sessionId === '.' ||
+    sessionId === '..' ||
+    sessionId.includes('/') ||
+    sessionId.includes('\\') ||
+    sessionId.includes('\0')
+  ) {
+    return null;
+  }
+  const sessionsRoot = join(agentHome, 'sessions');
+  let cwdEntries: string[];
+  try {
+    cwdEntries = readdirSync(sessionsRoot);
+  } catch {
+    return null;
+  }
+  let foundModel: string | null = null;
+  let matches = 0;
+  for (const cwdEntry of cwdEntries) {
+    const summaryPath = join(sessionsRoot, cwdEntry, sessionId, 'summary.json');
+    let isFile = false;
+    try {
+      isFile = statSync(summaryPath).isFile();
+    } catch {
+      continue;
+    }
+    if (!isFile) continue;
+    matches += 1;
+    if (matches > 1) return null;
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(summaryPath, 'utf8'));
+      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+        const model = (parsed as Record<string, unknown>).current_model_id;
+        if (typeof model === 'string' && model.trim() !== '') {
+          foundModel = model;
+        }
+      }
+    } catch {
+      return null;
+    }
+  }
+  return foundModel;
 }
 
 function isLoopbackHost(hostname: string): boolean {
@@ -347,47 +438,134 @@ export function preloadDesktopModel(
 }
 
 /**
- * Attempt to attach to a running Desktop inference engine.
- *
- * When the caller omitted `-m`/`--model`, prefers a chat model that is already
- * resident in the Desktop engine so no model swap or duplicate weight load
- * occurs. If the selected model is currently cold on Desktop (e.g. standby /
- * idle-released or an explicit `-m` switch), preloads it via `count_tokens`
- * before launching `mlx-agent` so `/v1/models` returns its real loaded context
- * window. Falls back to `null` (standalone `mlx serve`) when Desktop is not
- * running, remote, unreachable, fails to load, lacks the requested model, or
- * standalone server flags / cache opt-outs were given.
+ * Attempt to attach to a running Portato Desktop inference engine, returning
+ * either the resolved endpoint/model or a structured reason explaining why
+ * attachment was skipped or refused.
  */
-export async function resolveDesktopReuse(opts: ResolveDesktopReuseOptions): Promise<DesktopReuseResult | null> {
-  if (hasStandaloneServerOverrides(opts.scan, opts.env)) return null;
-  // When resuming/continuing a session without an explicit `-m`, `withDefaultModel`
-  // leaves the session's saved model intact; keep the standalone path instead of
-  // attaching to Desktop without validating that Desktop serves the saved model.
-  const explicitModel = agentModelArg(opts.scan.passthrough);
-  if (explicitModel === undefined && hasSessionCarrierArg(opts.scan.passthrough)) return null;
-  if (hasConflictingAgentEndpointsConfig(opts.agentHome, opts.cwd)) return null;
+export async function resolveDesktopReuseOutcome(opts: ResolveDesktopReuseOptions): Promise<DesktopReuseOutcome> {
+  const env = opts.env ?? process.env;
+  const cwd = opts.cwd ?? process.cwd();
+  const overrides = nonEnvModelsDirOverrideNames(opts.scan, env);
+  if (overrides.length > 0) {
+    return {
+      ok: false,
+      code: 'standalone-override',
+      reason: `Cannot attach to Portato Desktop with standalone server override(s): ${overrides.join(', ')}.`,
+    };
+  }
+
+  const resolvedAgentHome = opts.agentHome ?? agentConfigDir(env);
+  if (hasConflictingAgentEndpointsConfig(resolvedAgentHome, cwd)) {
+    return {
+      ok: false,
+      code: 'conflicting-endpoints',
+      reason:
+        'Cannot attach to Portato Desktop while [endpoints] overrides are set in mlx-agent config.toml or requirements.toml.',
+    };
+  }
 
   const endpoint = await (opts.readEndpoint ?? readDesktopEndpoint)();
-  if (!endpoint) return null;
+  if (!endpoint) {
+    return {
+      ok: false,
+      code: 'not-running',
+      reason: 'Portato Desktop is not running. Start Portato Desktop so mlx delegate workers share one loaded model.',
+    };
+  }
   // Never silently route local CLI prompts off-device when Desktop is connected to a remote engine.
-  if (endpoint.remote !== undefined) return null;
+  if (endpoint.remote !== undefined) {
+    return {
+      ok: false,
+      code: 'remote-desktop',
+      reason: `Portato Desktop is connected to remote engine "${endpoint.remote.name}". Switch Portato Desktop to a local engine and retry.`,
+    };
+  }
+
+  // Portato's bundled `~/.mlx-node/bin/mlx` wrapper exports `MLX_MODELS_DIR`
+  // whenever the user configures a custom Models Folder in Desktop settings.
+  // Allow Desktop reuse only when the endpoint publishes its exact `modelsDir`
+  // and `MLX_MODELS_DIR` matches it; refuse mismatches and legacy endpoints
+  // without `modelsDir` so `MLX_MODELS_DIR` is never silently ignored.
+  const envModelsDir = typeof env.MLX_MODELS_DIR === 'string' ? env.MLX_MODELS_DIR.trim() : '';
+  if (envModelsDir !== '') {
+    if (endpoint.modelsDir === undefined) {
+      return {
+        ok: false,
+        code: 'standalone-override',
+        reason:
+          'Cannot attach to Portato Desktop while MLX_MODELS_DIR is set because this Portato Desktop build does not publish its models folder. Update and restart Portato Desktop, or unset MLX_MODELS_DIR.',
+      };
+    }
+    if (!sameDirectoryPath(envModelsDir, endpoint.modelsDir, cwd)) {
+      return {
+        ok: false,
+        code: 'standalone-override',
+        reason: 'Cannot attach to Portato Desktop with standalone server override(s): MLX_MODELS_DIR.',
+      };
+    }
+  }
 
   const chatModels = endpoint.models.filter((m) => m.kind !== 'decision');
-  if (chatModels.length === 0) return null;
+  if (chatModels.length === 0) {
+    return {
+      ok: false,
+      code: 'no-models',
+      reason: 'Portato Desktop has no local chat models available. Download a model in Portato Desktop and retry.',
+    };
+  }
 
   const health = await (opts.probeHealth ?? probeDesktopHealth)(endpoint);
-  if (!health) return null;
+  if (!health) {
+    return {
+      ok: false,
+      code: 'not-running',
+      reason:
+        'Portato Desktop inference host is not responding. Ensure Portato Desktop is running and ready, then retry.',
+    };
+  }
   // Do not attach to a Desktop host reporting error status or failed resident workers.
   if (health.status === 'error' || (health.unhealthyModels !== undefined && health.unhealthyModels.length > 0)) {
-    return null;
+    return {
+      ok: false,
+      code: 'unhealthy',
+      reason: 'Portato Desktop inference host is unhealthy. Check Portato Desktop and retry.',
+    };
   }
 
   const chatNames = new Set(chatModels.map((m) => m.name));
+  const availableList = [...chatNames].join(', ');
+  const explicitModel = agentModelArg(opts.scan.passthrough);
 
   let modelId: string | undefined;
   if (explicitModel !== undefined) {
-    if (!chatNames.has(explicitModel)) return null;
+    if (!chatNames.has(explicitModel)) {
+      return {
+        ok: false,
+        code: 'model-not-found',
+        reason: `Model "${explicitModel}" is not available in Portato Desktop (available: ${availableList}).`,
+      };
+    }
     modelId = explicitModel;
+  } else if (hasSessionResumeArg(opts.scan.passthrough)) {
+    // When resuming/continuing a session without an explicit `-m`, validate the
+    // saved session's model against Desktop's catalog before attaching.
+    const resumeId = sessionResumeIdArg(opts.scan.passthrough);
+    const savedModel = resumeId !== undefined ? readSavedSessionModel(resolvedAgentHome, resumeId) : null;
+    if (savedModel === null) {
+      return {
+        ok: false,
+        code: 'session-model-unknown',
+        reason: `Cannot determine the saved model for this session. Pass -m <model> (available in Portato Desktop: ${availableList}).`,
+      };
+    }
+    if (!chatNames.has(savedModel)) {
+      return {
+        ok: false,
+        code: 'model-not-found',
+        reason: `Session "${resumeId}" uses model "${savedModel}", which is not available in Portato Desktop (available: ${availableList}). Pass -m <model> to override.`,
+      };
+    }
+    modelId = savedModel;
   } else {
     // 1. Prefer an already-resident chat model to avoid evicting loaded weights.
     modelId = health.models.resident.find((name) => chatNames.has(name));
@@ -406,14 +584,34 @@ export async function resolveDesktopReuse(opts: ResolveDesktopReuseOptions): Pro
   let resident = health.models.resident.includes(modelId);
   if (!resident) {
     const loaded = await (opts.preloadModel ?? preloadDesktopModel)(endpoint, modelId);
-    if (!loaded) return null;
+    if (!loaded) {
+      return {
+        ok: false,
+        code: 'preload-failed',
+        reason: `Portato Desktop failed to load model "${modelId}". Check Portato Desktop and retry.`,
+      };
+    }
     resident = true;
   }
 
   return {
+    ok: true,
     serveUrl: `${endpoint.url}/v1`,
     serveToken: endpoint.token,
     modelId,
     resident,
   };
+}
+
+/**
+ * Attempt to attach to a running Desktop inference engine.
+ *
+ * Returns `null` when Desktop is unavailable or cannot serve the request
+ * (letting `mlx agent` fall back to standalone `mlx serve`).
+ */
+export async function resolveDesktopReuse(opts: ResolveDesktopReuseOptions): Promise<DesktopReuseResult | null> {
+  const outcome = await resolveDesktopReuseOutcome(opts);
+  if (!outcome.ok) return null;
+  const { ok: _ok, ...result } = outcome;
+  return result;
 }

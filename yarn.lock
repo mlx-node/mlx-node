@@ -2012,6 +2012,7 @@ __metadata:
     "@mlx-node/tts": "workspace:*"
     "@napi-rs/keyring": "npm:^2.1.2"
     "@types/node": "npm:^26.6.6"
+    smol-toml: "npm:^1.9.1"
   bin:
     mlx: ./dist/cli.js
   languageName: unknown

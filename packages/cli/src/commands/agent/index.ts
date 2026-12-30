@@ -37,6 +37,7 @@ import {
   chooseDefaultModel,
   configureAgentTracing,
   expandAgentDir,
+  hasSessionResumeArg,
   readPersistedDefaultModel,
   scanAgentArgs,
   withDefaultModel,
@@ -45,7 +46,7 @@ import {
   type AgentTracingSetupOptions,
   type PersistedGrokDefault,
 } from './args.js';
-import { resolveDesktopReuse, type DesktopHealthSnapshot } from './desktop-reuse.js';
+import { resolveDesktopReuseOutcome, type DesktopHealthSnapshot } from './desktop-reuse.js';
 import {
   agentUpdateStatus,
   applyAgentUpdate,
@@ -108,6 +109,11 @@ export interface AgentRunDeps {
   extraEnv?: Readonly<Record<string, string>>;
   /** Headless output guard mode (used by `mlx delegate`). */
   outputGuard?: DelegateOutputMode;
+  /**
+   * Refuse to spawn a standalone `mlx serve` when Portato Desktop is unavailable
+   * (used by `mlx delegate` so concurrent workers always share one loaded model).
+   */
+  requireDesktop?: boolean;
 }
 
 /** Probe host GPU capabilities lazily via `@mlx-node/lm` on non-darwin hosts (fails closed to `undefined`). */
@@ -258,10 +264,6 @@ export async function run(argv: string[], deps: AgentRunDeps = {}): Promise<void
     return;
   }
 
-  // Must run before the spawned `mlx serve` starts so its native tracing
-  // subscriber picks up the env we export here.
-  configureAgentTracing(scan);
-
   const launch = deps.launch ?? launchGrokAgent;
 
   if (scan.help) {
@@ -281,16 +283,22 @@ export async function run(argv: string[], deps: AgentRunDeps = {}): Promise<void
   const persisted = (deps.readPersistedDefault ?? readPersistedDefaultModel)();
 
   // Prefer reusing a running Portato Desktop inference host (and its already-loaded
-  // chat model) when no standalone server-shaping flags were passed.
-  const desktop = await resolveDesktopReuse({
+  // chat model) when no standalone server-shaping flags were passed. When
+  // `requireDesktop` is set (used by `mlx delegate`), fail instead of spawning
+  // a standalone `mlx serve` so concurrent workers never load duplicate weights.
+  const desktop = await resolveDesktopReuseOutcome({
     scan,
     persisted,
     readEndpoint: deps.readDesktopEndpoint,
     probeHealth: deps.probeDesktopHealth,
     preloadModel: deps.preloadDesktopModel,
   });
-  if (desktop !== null) {
-    const agentArgv = withWebSearchDisabled(withDefaultModel(scan.passthrough, desktop.modelId));
+  if (desktop.ok) {
+    const withModel =
+      agentModelArg(scan.passthrough) !== undefined || hasSessionResumeArg(scan.passthrough)
+        ? scan.passthrough
+        : ['-m', desktop.modelId, ...scan.passthrough];
+    const agentArgv = withWebSearchDisabled(withModel);
     process.exitCode = await launch({
       argv: agentArgv,
       needsServer: true,
@@ -301,6 +309,15 @@ export async function run(argv: string[], deps: AgentRunDeps = {}): Promise<void
     });
     return;
   }
+  if (deps.requireDesktop) {
+    console.error(`mlx delegate: ${desktop.reason}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  // Must run before the spawned `mlx serve` starts so its native tracing
+  // subscriber picks up the env we export here.
+  configureAgentTracing(scan);
 
   const resolveModelsDir = deps.resolveModelsDir ?? (await import('@mlx-node/server/host/paths')).resolveModelsDir;
   const discover = deps.discoverModels ?? discoverModelNames;

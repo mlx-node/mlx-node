@@ -71,9 +71,10 @@ mlx delegate --output-format json 'Investigate the failing tests'
 mlx delegate github --caller-approved --repo owner/repo --pr 123 'Explain the failed checks with evidence'
 ```
 
-Runs on the same `mlx agent` runtime in headless print mode (`-p`), reusing the
-running Portato Desktop inference host and its loaded chat model when available
-(or spawning a local `mlx serve` otherwise). The worker runs with the isolated
+Runs on the same `mlx agent` runtime in headless print mode (`-p`) and requires
+a running Portato Desktop local inference host so concurrent workers share one
+loaded chat model instead of spawning a separate `mlx serve` per worker. The
+worker runs with the isolated
 `mlx-delegate` profile (`agentsMd: false`, `discoverSkills: false`,
 `read_file` + `run_terminal_cmd` tools, no subagents, and Claude/Cursor vendor
 compatibility disabled) so global `~/.claude/CLAUDE.md` and project `CLAUDE.md`

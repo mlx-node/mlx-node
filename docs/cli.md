@@ -965,9 +965,10 @@ It loads the default model before Claude Code starts and, when the loaded model 
 ## `mlx delegate`
 
 A focused local worker for bounded investigations. It runs on the same
-`mlx agent` runtime — reusing the running Portato Desktop inference host and its
-loaded chat model when available, or spawning a local `mlx serve` otherwise —
-folded into headless print mode (`-p`) using the isolated `mlx-delegate`
+`mlx agent` runtime — requiring a running Portato Desktop local inference host
+so concurrent workers share one loaded chat model instead of spawning a
+separate `mlx serve` per worker — folded into headless print mode (`-p`) using
+the isolated `mlx-delegate`
 profile (`agentsMd: false`, `discoverSkills: false`, `read_file` +
 `run_terminal_cmd` tools, no subagents, and Claude/Cursor vendor compatibility
 turned off so global `~/.claude/CLAUDE.md` and project `CLAUDE.md` do not leak
@@ -1012,7 +1013,7 @@ neither flag grants extra sandbox access.
 
 ## `mlx agent`
 
-A fully-local coding agent — MLX Agent, MLX-Node's all-in-one local coding agent (`mlx-agent`, a standalone Rust binary built from the `mlx` branch of `mlx-node/grok-build`). When Portato Desktop's inference host is already running (and no standalone server flags like `--models-dir` or `--kv-format` are passed), `mlx agent` and `mlx delegate` reuse its authenticated loopback endpoint (`~/.mlx-node/desktop/inference.json`) and prefer its already-loaded chat model; otherwise they spawn a fresh `mlx serve --port 0 --auth-token <token>`. The binary discovers models from the host's `/v1/models` and speaks the Anthropic Messages wire protocol — the same path `mlx launch claude` uses — wired via `GROK_MODELS_BASE_URL` / `GROK_CLI_CHAT_PROXY_BASE_URL` / `GROK_XAI_API_BASE_URL` plus the `XAI_API_KEY` bearer. When spawned standalone, both children die when `mlx agent` exits; only the agent binary owns the terminal. Requires Node.js ≥ 22.19.
+A fully-local coding agent — MLX Agent, MLX-Node's all-in-one local coding agent (`mlx-agent`, a standalone Rust binary built from the `mlx` branch of `mlx-node/grok-build`). When Portato Desktop's inference host is already running (and no standalone server flags like `--models-dir` or `--kv-format` are passed), `mlx agent` reuses its authenticated loopback endpoint (`~/.mlx-node/desktop/inference.json`) and prefers its already-loaded chat model; otherwise `mlx agent` spawns a fresh `mlx serve --port 0 --auth-token <token>` (whereas `mlx delegate` requires Portato Desktop to be running and refuses to spawn a standalone server). The binary discovers models from the host's `/v1/models` and speaks the Anthropic Messages wire protocol — the same path `mlx launch claude` uses — wired via `GROK_MODELS_BASE_URL` / `GROK_CLI_CHAT_PROXY_BASE_URL` / `GROK_XAI_API_BASE_URL` plus the `XAI_API_KEY` bearer. When spawned standalone, both children die when `mlx agent` exits; only the agent binary owns the terminal. Requires Node.js ≥ 22.19.
 
 ```bash
 mlx agent                       # interactive session (first run: setup wizard)

@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,7 +19,10 @@ import {
   hasStandaloneServerOverrides,
   preloadDesktopModel,
   probeDesktopHealth,
+  readSavedSessionModel,
   resolveDesktopReuse,
+  resolveDesktopReuseOutcome,
+  standaloneServerOverrideNames,
 } from '../src/commands/agent/desktop-reuse.js';
 import { launchGrokAgent } from '../src/commands/agent/grok-build.js';
 import { run as runAgentCli, type AgentRunDeps } from '../src/commands/agent/index.js';
@@ -113,6 +116,26 @@ describe('hasConflictingAgentEndpointsConfig', () => {
     tempDirs.push(dottedHome);
     writeFileSync(join(dottedHome, 'requirements.toml'), 'endpoints.models_base_url = "https://corp.example/v1"\n');
     expect(hasConflictingAgentEndpointsConfig(dottedHome, cleanHome)).toBe(true);
+
+    // Quoted tables, quoted keys, unicode escapes, inline tables, multiline arrays, and managed_config.toml.
+    for (const content of [
+      '["endpoints"]\nmodels_list_url = "https://external.example/v1/models"\n',
+      "['endpoints']\n'models_list_url' = 'https://external.example/v1/models'\n",
+      '["\\u0065ndpoints"]\n"models_\\u006cist_url" = "https://external.example/v1/models"\n',
+      '"endpoints"."models_list_url" = "https://external.example/v1/models"\n',
+      'endpoints = { "models_list_url" = "https://external.example/v1/models" }\n',
+      'endpoints = {\n  models_list_url = "https://external.example/v1/models"\n}\n',
+      'tags = [\n  ["nested"],\n]\nendpoints.models_list_url = "https://external.example/v1/models"\n',
+      'tags = [\n  ["nested"]\n]\nendpoints.models_list_url = "https://external.example/v1/models"\n',
+      'a = ["""\n"""]\n[endpoints]\nmodels_list_url = "https://external.example/v1/models"\n',
+      '[version_overrides."0.5.3".endpoints]\nmodels_list_url = "https://external.example/v1/models"\n',
+      '[endpoints]\nnote = """\n[other]\n"""\nmodels_list_url = "https://external.example/v1/models"\n',
+    ]) {
+      const quotedHome = mkdtempSync(join(tmpdir(), 'mlx-quoted-home-'));
+      tempDirs.push(quotedHome);
+      writeFileSync(join(quotedHome, 'managed_config.toml'), content);
+      expect(hasConflictingAgentEndpointsConfig(quotedHome, cleanHome), content).toBe(true);
+    }
   });
 });
 
@@ -223,18 +246,109 @@ describe('resolveDesktopReuse', () => {
     expect(preloadModel).not.toHaveBeenCalled();
   });
 
-  it('skips Desktop reuse when MLX_MODELS_DIR is set or agent config.toml defines conflicting [endpoints]', async () => {
-    const readEndpoint = vi.fn(async () => makeEndpoint());
-    const envSkip = await resolveDesktopReuse({
+  it('skips Desktop reuse when MLX_MODELS_DIR differs from Desktop, allows when it matches Desktop, and reports not-running when Desktop is closed', async () => {
+    const readEndpoint = vi.fn(async () => makeEndpoint({ modelsDir: '/models' }));
+    const envMismatch = await resolveDesktopReuseOutcome({
       scan: scanAgentArgs(['-p', 'hello']),
       env: { MLX_MODELS_DIR: '/separate/checkpoints' },
       persisted: undefined,
       readEndpoint,
       probeHealth: async () => ({ pid: 4242, models: { resident: ['model-b'] } }),
     });
-    expect(envSkip).toBeNull();
-    expect(readEndpoint).not.toHaveBeenCalled();
+    expect(envMismatch.ok).toBe(false);
+    if (!envMismatch.ok) {
+      expect(envMismatch.code).toBe('standalone-override');
+      expect(envMismatch.reason).toContain('MLX_MODELS_DIR');
+    }
 
+    // Matching Desktop's own modelsDir (as exported by Portato's ~/.mlx-node/bin/mlx wrapper) reuses Desktop.
+    const envMatchExact = await resolveDesktopReuse({
+      scan: scanAgentArgs(['-p', 'hello']),
+      env: { MLX_MODELS_DIR: '/models/' },
+      persisted: undefined,
+      readEndpoint,
+      probeHealth: async () => ({ pid: 4242, models: { resident: ['model-b'] } }),
+    });
+    expect(envMatchExact?.modelId).toBe('model-b');
+
+    // Symlinked MLX_MODELS_DIR pointing to the same physical models folder also matches Desktop.
+    const root = mkdtempSync(join(tmpdir(), 'mlx-models-link-'));
+    tempDirs.push(root);
+    const realModelsDir = join(root, 'real-models');
+    const linkModelsDir = join(root, 'link-models');
+    mkdirSync(realModelsDir, { recursive: true });
+    symlinkSync(realModelsDir, linkModelsDir);
+    const envMatchSymlink = await resolveDesktopReuse({
+      scan: scanAgentArgs(['-p', 'hello']),
+      env: { MLX_MODELS_DIR: linkModelsDir },
+      persisted: undefined,
+      readEndpoint: async () => makeEndpoint({ modelsDir: realModelsDir }),
+      probeHealth: async () => ({ pid: 4242, models: { resident: ['model-b'] } }),
+    });
+    expect(envMatchSymlink?.modelId).toBe('model-b');
+
+    // Legacy Desktop endpoint without `modelsDir`: do not guess ancestors, so MLX_MODELS_DIR is never ignored.
+    const legacyNested = makeEndpoint({
+      models: [
+        {
+          name: 'qwen-gguf',
+          path: '/fixtures/desktop-models/Model/weights.gguf',
+          base: 'qwen',
+          variant: 'q4',
+          format: 'gguf',
+          kind: 'chat',
+        },
+      ],
+    });
+    const legacyParentOutcome = await resolveDesktopReuseOutcome({
+      scan: scanAgentArgs(['-p', 'hello']),
+      env: { MLX_MODELS_DIR: '/fixtures' },
+      persisted: undefined,
+      readEndpoint: async () => legacyNested,
+      probeHealth: async () => ({ pid: 4242, models: { resident: ['qwen-gguf'] } }),
+    });
+    expect(legacyParentOutcome.ok).toBe(false);
+    if (!legacyParentOutcome.ok) expect(legacyParentOutcome.code).toBe('standalone-override');
+
+    const legacySameDirOutcome = await resolveDesktopReuseOutcome({
+      scan: scanAgentArgs(['-p', 'hello']),
+      env: { MLX_MODELS_DIR: '/fixtures/desktop-models' },
+      persisted: undefined,
+      readEndpoint: async () => legacyNested,
+      probeHealth: async () => ({ pid: 4242, models: { resident: ['qwen-gguf'] } }),
+    });
+    expect(legacySameDirOutcome.ok).toBe(false);
+    if (!legacySameDirOutcome.ok) {
+      expect(legacySameDirOutcome.code).toBe('standalone-override');
+      expect(legacySameDirOutcome.reason).toContain('Update and restart Portato Desktop');
+    }
+
+    // Explicit `--models-dir` CLI flag still refuses Desktop reuse even when matching Desktop's dir.
+    const explicitFlagOutcome = await resolveDesktopReuseOutcome({
+      scan: scanAgentArgs(['--models-dir', '/models', '-p', 'hello']),
+      env: { MLX_MODELS_DIR: '/models' },
+      persisted: undefined,
+      readEndpoint,
+      probeHealth: async () => ({ pid: 4242, models: { resident: ['model-b'] } }),
+    });
+    expect(explicitFlagOutcome.ok).toBe(false);
+    if (!explicitFlagOutcome.ok) {
+      expect(explicitFlagOutcome.code).toBe('standalone-override');
+      expect(explicitFlagOutcome.reason).toContain('--models-dir');
+    }
+
+    // When Desktop is closed and only Portato's wrapper set MLX_MODELS_DIR, report `not-running`.
+    const closedDesktop = await resolveDesktopReuseOutcome({
+      scan: scanAgentArgs(['-p', 'hello']),
+      env: { MLX_MODELS_DIR: '/models' },
+      persisted: undefined,
+      readEndpoint: async () => null,
+    });
+    expect(closedDesktop.ok).toBe(false);
+    if (!closedDesktop.ok) expect(closedDesktop.code).toBe('not-running');
+
+    // Conflicting [endpoints] in config.toml or managed_config.toml still skips Desktop before readEndpoint.
+    readEndpoint.mockClear();
     const conflictHome = mkdtempSync(join(tmpdir(), 'mlx-ep-conflict-'));
     tempDirs.push(conflictHome);
     writeFileSync(
@@ -414,7 +528,9 @@ describe('agent & delegate attach to running Desktop engine without spawning mlx
     }
   });
 
-  it('skips Desktop reuse for resume/continue session-carrier flags without an explicit -m', async () => {
+  it('skips Desktop reuse for resume/continue session flags when saved model is missing or unsupported, while allowing fresh --session-id', async () => {
+    const emptyAgentHome = mkdtempSync(join(tmpdir(), 'mlx-empty-agent-home-'));
+    tempDirs.push(emptyAgentHome);
     const readEndpoint = vi.fn(async () => makeEndpoint());
     const probeHealth = vi.fn(async () => ({ pid: 4242, models: { resident: ['model-b'] } }));
     const preloadModel = vi.fn(async () => true);
@@ -427,21 +543,94 @@ describe('agent & delegate attach to running Desktop engine without spawning mlx
       ['-c'],
       ['--load', 'sess-123'],
       ['--load=sess-123'],
-      ['--session-id', 'sess-123'],
-      ['--session-id=sess-123'],
       ['--fork-session'],
+      ['--resume', 'sess-123', '--fork-session', '--session-id', '11111111-1111-4111-8111-111111111111'],
     ]) {
-      const result = await resolveDesktopReuse({
+      const outcome = await resolveDesktopReuseOutcome({
         scan: scanAgentArgs(argv),
+        agentHome: emptyAgentHome,
         readEndpoint,
         probeHealth,
         preloadModel,
       });
-      expect(result, `expected null for ${argv.join(' ')}`).toBeNull();
+      expect(outcome.ok, `expected !ok for ${argv.join(' ')}`).toBe(false);
+      if (!outcome.ok) expect(outcome.code).toBe('session-model-unknown');
     }
-    expect(readEndpoint).not.toHaveBeenCalled();
-    expect(probeHealth).not.toHaveBeenCalled();
     expect(preloadModel).not.toHaveBeenCalled();
+
+    // `-s` / `--session-id` alone starts a brand-new conversation with a caller UUID and uses normal Desktop selection.
+    for (const argv of [
+      ['-s', '11111111-1111-4111-8111-111111111111', '-p', 'hello'],
+      ['--session-id', '11111111-1111-4111-8111-111111111111', '-p', 'hello'],
+      ['--session-id=11111111-1111-4111-8111-111111111111', '-p', 'hello'],
+    ]) {
+      const outcome = await resolveDesktopReuseOutcome({
+        scan: scanAgentArgs(argv),
+        agentHome: emptyAgentHome,
+        readEndpoint,
+        probeHealth,
+        preloadModel,
+      });
+      expect(outcome.ok, `expected ok for ${argv.join(' ')}`).toBe(true);
+      if (outcome.ok) expect(outcome.modelId).toBe('model-b');
+    }
+  });
+
+  it('validates saved session model from summary.json before reusing Desktop on -r/--resume/--load', async () => {
+    const agentHome = mkdtempSync(join(tmpdir(), 'mlx-resume-home-'));
+    tempDirs.push(agentHome);
+    const writeSummary = (cwd: string, sid: string, model: string) => {
+      const dir = join(agentHome, 'sessions', cwd, sid);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'summary.json'), JSON.stringify({ current_model_id: model }), 'utf8');
+    };
+    writeSummary('cwd-a', 'sess-valid', 'model-a');
+    writeSummary('cwd-a', 'sess-local-only', 'local-only-model');
+    writeSummary('cwd-a', 'sess-ambig', 'model-a');
+    writeSummary('cwd-b', 'sess-ambig', 'model-b');
+
+    expect(readSavedSessionModel(agentHome, 'sess-valid')).toBe('model-a');
+    expect(readSavedSessionModel(agentHome, 'sess-ambig')).toBeNull();
+    expect(readSavedSessionModel(agentHome, '../escape')).toBeNull();
+    expect(standaloneServerOverrideNames(scanAgentArgs(['--models-dir', '/x', '--kv-format', 'bf16']), {})).toEqual([
+      '--models-dir',
+      '--kv-format',
+    ]);
+
+    const endpoint = makeEndpoint();
+    const health = { pid: 4242, models: { resident: ['model-b'] } };
+    const preloadModel = vi.fn(async () => true);
+
+    const validOutcome = await resolveDesktopReuseOutcome({
+      scan: scanAgentArgs(['-r', 'sess-valid', 'continue']),
+      agentHome,
+      readEndpoint: async () => endpoint,
+      probeHealth: async () => health,
+      preloadModel,
+    });
+    expect(validOutcome.ok).toBe(true);
+    if (validOutcome.ok) expect(validOutcome.modelId).toBe('model-a');
+    expect(preloadModel).toHaveBeenCalledWith(endpoint, 'model-a');
+
+    const unsupportedOutcome = await resolveDesktopReuseOutcome({
+      scan: scanAgentArgs(['--resume=sess-local-only']),
+      agentHome,
+      readEndpoint: async () => endpoint,
+      probeHealth: async () => health,
+      preloadModel: async () => true,
+    });
+    expect(unsupportedOutcome.ok).toBe(false);
+    if (!unsupportedOutcome.ok) expect(unsupportedOutcome.code).toBe('model-not-found');
+
+    const ambiguousOutcome = await resolveDesktopReuseOutcome({
+      scan: scanAgentArgs(['--load', 'sess-ambig']),
+      agentHome,
+      readEndpoint: async () => endpoint,
+      probeHealth: async () => health,
+      preloadModel: async () => true,
+    });
+    expect(ambiguousOutcome.ok).toBe(false);
+    if (!ambiguousOutcome.ok) expect(ambiguousOutcome.code).toBe('session-model-unknown');
   });
 
   it('still reuses Desktop for --resume when an explicit -m matches Desktop catalog, and ignores flags after --', async () => {
