@@ -119,8 +119,7 @@ public sealed class ClipboardGuard : IDisposable
                 return false;
 
             // Win32 EmptyClipboard requires a non-null owner window for SetClipboardData to succeed reliably.
-            ownerHwnd = Win32.CreateWindowExW(
-                0, "STATIC", "", 0, 0, 0, 0, 0, Win32.HWND_MESSAGE, 0, 0, 0);
+            ownerHwnd = CreateClipboardOwnerWindow();
             if (ownerHwnd == 0)
                 return false;
 
@@ -617,31 +616,67 @@ public sealed class ClipboardGuard : IDisposable
         }
     }
 
+    private static nint CreateClipboardOwnerWindow() =>
+        Win32.CreateWindowExW(0, "STATIC", "", 0, 0, 0, 0, 0, Win32.HWND_MESSAGE, 0, 0, 0);
+
     private static bool WriteTransientTextCore(string text)
     {
-        if (!TryOpenClipboard()) return false;
+        var textBytes = Encoding.Unicode.GetBytes(text + "\0");
+        var zeroDword = BitConverter.GetBytes(0u);
+        var oneDword = BitConverter.GetBytes(1u);
+
+        var entries = new List<(uint Format, nint Handle)>(5);
+        nint ownerHwnd = 0;
         try
         {
-            if (!Win32.EmptyClipboard()) return false;
-
-            // Write CF_UNICODETEXT (null-terminated UTF-16LE).
-            var textBytes = Encoding.Unicode.GetBytes(text + "\0");
-            if (!SetClipboardBytes(Win32.CF_UNICODETEXT, textBytes))
-                return false;
+            var hText = AllocateGlobalBytes(textBytes);
+            if (hText == 0) return false;
+            entries.Add((Win32.CF_UNICODETEXT, hText));
 
             // Mark transient so Windows Clipboard History, Cloud Sync, and clipboard managers ignore it.
-            var zeroDword = BitConverter.GetBytes(0u);
-            var oneDword = BitConverter.GetBytes(1u);
-            if (RegExcludeMonitor != 0) SetClipboardBytes(RegExcludeMonitor, oneDword);
-            if (RegCanIncludeHistory != 0) SetClipboardBytes(RegCanIncludeHistory, zeroDword);
-            if (RegCanUploadCloud != 0) SetClipboardBytes(RegCanUploadCloud, zeroDword);
-            if (RegViewerIgnore != 0) SetClipboardBytes(RegViewerIgnore, [0]);
+            static void TryStage(List<(uint Format, nint Handle)> list, uint fmt, byte[] bytes)
+            {
+                if (fmt == 0) return;
+                var h = AllocateGlobalBytes(bytes);
+                if (h != 0) list.Add((fmt, h));
+            }
+            TryStage(entries, RegExcludeMonitor, oneDword);
+            TryStage(entries, RegCanIncludeHistory, zeroDword);
+            TryStage(entries, RegCanUploadCloud, zeroDword);
+            TryStage(entries, RegViewerIgnore, [0]);
 
-            return true;
+            ownerHwnd = CreateClipboardOwnerWindow();
+            if (ownerHwnd == 0) return false;
+
+            if (!TryOpenClipboard(ownerHwnd)) return false;
+            try
+            {
+                if (!Win32.EmptyClipboard()) return false;
+
+                if (Win32.SetClipboardData(entries[0].Format, entries[0].Handle) == 0)
+                    return false;
+                entries[0] = (entries[0].Format, 0); // Ownership transferred to Windows clipboard.
+
+                for (var i = 1; i < entries.Count; i++)
+                {
+                    if (Win32.SetClipboardData(entries[i].Format, entries[i].Handle) != 0)
+                        entries[i] = (entries[i].Format, 0);
+                }
+
+                return true;
+            }
+            finally
+            {
+                Win32.CloseClipboard();
+            }
         }
         finally
         {
-            Win32.CloseClipboard();
+            foreach (var (_, h) in entries)
+            {
+                if (h != 0) Win32.GlobalFree(h);
+            }
+            if (ownerHwnd != 0) Win32.DestroyWindow(ownerHwnd);
         }
     }
 
@@ -650,21 +685,47 @@ public sealed class ClipboardGuard : IDisposable
         if (Win32.GetClipboardSequenceNumber() != expectedSequence)
             return;
 
-        if (!TryOpenClipboard()) return;
+        var staged = new List<(uint Format, nint Handle)>(saved.Formats.Count);
+        nint ownerHwnd = 0;
         try
         {
-            // Re-check sequence inside clipboard lock to eliminate race window.
-            if (Win32.GetClipboardSequenceNumber() != expectedSequence)
-                return;
-
-            if (!Win32.EmptyClipboard()) return;
-
             foreach (var entry in saved.Formats)
-                SetClipboardBytes(entry.Format, entry.Data);
+            {
+                var h = AllocateGlobalBytes(entry.Data);
+                if (h == 0) return;
+                staged.Add((entry.Format, h));
+            }
+
+            ownerHwnd = CreateClipboardOwnerWindow();
+            if (ownerHwnd == 0) return;
+
+            if (!TryOpenClipboard(ownerHwnd)) return;
+            try
+            {
+                // Re-check sequence inside clipboard lock to eliminate race window.
+                if (Win32.GetClipboardSequenceNumber() != expectedSequence)
+                    return;
+
+                if (!Win32.EmptyClipboard()) return;
+
+                for (var i = 0; i < staged.Count; i++)
+                {
+                    if (Win32.SetClipboardData(staged[i].Format, staged[i].Handle) != 0)
+                        staged[i] = (staged[i].Format, 0);
+                }
+            }
+            finally
+            {
+                Win32.CloseClipboard();
+            }
         }
         finally
         {
-            Win32.CloseClipboard();
+            foreach (var (_, h) in staged)
+            {
+                if (h != 0) Win32.GlobalFree(h);
+            }
+            if (ownerHwnd != 0) Win32.DestroyWindow(ownerHwnd);
         }
     }
 
