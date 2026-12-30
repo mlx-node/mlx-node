@@ -87,7 +87,7 @@ import { modelPaint, PENDING_DELTA } from './metrics/shared';
 import { TokenActivity } from './overview/token-activity';
 
 const STATUS_DOT: Record<EngineStatus, { tone: LiveDotProps['tone']; pulse: boolean; label: string }> = {
-  running: { tone: 'success', pulse: true, label: 'Running' },
+  running: { tone: 'success', pulse: false, label: 'Running' },
   loading: { tone: 'accent', pulse: true, label: 'Loading a model' },
   starting: { tone: 'accent', pulse: true, label: 'Starting' },
   restarting: { tone: 'warning', pulse: true, label: 'Restarting' },
@@ -234,9 +234,10 @@ function EnginePanel({
   const dot = STATUS_DOT[status];
   const failedTitle = off === null ? FAILED_TITLE[status] : undefined;
   const shimmer = status === 'loading' || status === 'starting' || status === 'restarting';
+  const turns = status === 'running' && process !== null && process.models.some((model) => model.inFlight > 0);
   const statusRow = (
     <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
-      <LiveDot tone={dot.tone} pulse={dot.pulse} label={dot.label} showLabel shimmer={shimmer} />
+      <LiveDot tone={dot.tone} pulse={dot.pulse || turns} label={dot.label} showLabel shimmer={shimmer} />
       {remoteHostLabel !== null ? (
         process === null ? (
           <span className="text-body text-secondary">{`Remote · ${remoteHostLabel}`}</span>

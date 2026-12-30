@@ -62,7 +62,7 @@ function pillSummary(remote: RemoteState): {
     return {
       label: `${name} · Remote`,
       tone: statusDotTone(active.status),
-      pulse: active.status === 'connected' || active.status === 'connecting' || active.status === 'reconnecting',
+      pulse: active.status === 'connecting' || active.status === 'reconnecting',
       dotLabel: `Remote control ${active.status}`,
       isRemote: true,
     };
@@ -72,9 +72,7 @@ function pillSummary(remote: RemoteState): {
     return {
       label: `${name} · Engine`,
       tone: active.engineOff !== undefined ? 'warning' : statusDotTone(active.status),
-      pulse:
-        active.engineOff === undefined &&
-        (active.status === 'connected' || active.status === 'connecting' || active.status === 'reconnecting'),
+      pulse: active.engineOff === undefined && (active.status === 'connecting' || active.status === 'reconnecting'),
       dotLabel: `Remote engine ${engineStatus(active)}`,
       isRemote: true,
     };
