@@ -65,6 +65,7 @@ public sealed class SelectionWatcher : ISelectionWatcher
     public event Action? SelectionDismissed;
 
     public bool IsWatching => _isWatching;
+    public long ReadGeneration => Interlocked.Read(ref _turn);
 
     public SelectionWatcher()
     {

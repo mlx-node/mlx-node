@@ -96,14 +96,19 @@ public sealed class WaysIn : IDisposable
             else if (name == ShortcutName.ScreenText) ReadScreen();
         });
 
-        App.Desk.SelectionWatcher.SelectionDetected += text => OnUi(() =>
+        App.Desk.SelectionWatcher.SelectionDetected += text =>
         {
-            if (App.Desk.Selection.IsExcluded(text.Source.Id)) return;
-            if (_panel.IsPinned)
-                _panel.Show(PanelStart.FromText(text), PanelPlacement.Pointer(), takesKeys: false);
-            else if (App.Settings.Desk.ShowsPill)
-                ShowPill(text);
-        });
+            long gen = App.Desk.SelectionWatcher.ReadGeneration;
+            OnUi(() =>
+            {
+                if (App.Desk.SelectionWatcher.ReadGeneration != gen) return;
+                if (App.Desk.Selection.IsExcluded(text.Source.Id)) return;
+                if (_panel.IsPinned)
+                    _panel.Show(PanelStart.FromText(text), PanelPlacement.Pointer(), takesKeys: false);
+                else if (App.Settings.Desk.ShowsPill)
+                    ShowPill(text);
+            });
+        };
         App.Desk.SelectionWatcher.SelectionDismissed += () => OnUi(() => _pill.Close());
 
         App.Desk.DoubleCopyWatcher.DoubleCopyDetected += text => OnUi(() =>

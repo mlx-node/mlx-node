@@ -138,50 +138,51 @@ public sealed class WinOcr : IScreenText
     {
         var pixelCount = (long)capture.Width * capture.Height;
         var shouldUpscaleFirst = pixelCount <= UpscalePixelThreshold;
+        var maxDim = (int)OcrEngine.MaxImageDimension;
+        var canUpscaleRetry = !shouldUpscaleFirst && capture.Width * 2 <= maxDim && capture.Height * 2 <= maxDim;
+        var canDownscaleRetry = !shouldUpscaleFirst && capture.Width > MaxWidthForRetry;
 
         using var firstBitmap = shouldUpscaleFirst
             ? await ScaleBitmapAsync(capture, 2.0, ct).ConfigureAwait(false)
             : CreateSoftwareBitmap(capture.BgraPixels, capture.Width, capture.Height);
 
-        var text = await RunEnginesAsync(engines, firstBitmap, ct).ConfigureAwait(false);
-        if (!string.IsNullOrWhiteSpace(text))
-            return text;
+        SoftwareBitmap? upscaledBitmap = null;
+        SoftwareBitmap? downscaledBitmap = null;
 
-        // If the image was larger than 1.5 MP and produced nothing, try 2× upscale (if within engine max) or downscale if very wide.
-        if (!shouldUpscaleFirst)
+        try
         {
-            var maxDim = (int)OcrEngine.MaxImageDimension;
-            if (capture.Width * 2 <= maxDim && capture.Height * 2 <= maxDim)
+            // Exhaust applicable scaling passes for each recognizer in Windows profile order
+            // before falling back to lower-priority language packs.
+            foreach (var engine in engines)
             {
-                using var upscaled = await ScaleBitmapAsync(capture, 2.0, ct).ConfigureAwait(false);
-                text = await RunEnginesAsync(engines, upscaled, ct).ConfigureAwait(false);
+                var text = await RunEngineAsync(engine, firstBitmap, ct).ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(text))
                     return text;
+
+                if (canUpscaleRetry)
+                {
+                    upscaledBitmap ??= await ScaleBitmapAsync(capture, 2.0, ct).ConfigureAwait(false);
+                    text = await RunEngineAsync(engine, upscaledBitmap, ct).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(text))
+                        return text;
+                }
+
+                if (canDownscaleRetry)
+                {
+                    downscaledBitmap ??= await ScaleBitmapAsync(capture, (double)MaxWidthForRetry / capture.Width, ct).ConfigureAwait(false);
+                    text = await RunEngineAsync(engine, downscaledBitmap, ct).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(text))
+                        return text;
+                }
             }
 
-            if (capture.Width > MaxWidthForRetry)
-            {
-                var scale = (double)MaxWidthForRetry / capture.Width;
-                using var downscaled = await ScaleBitmapAsync(capture, scale, ct).ConfigureAwait(false);
-                text = await RunEnginesAsync(engines, downscaled, ct).ConfigureAwait(false);
-            }
+            return "";
         }
-
-        return text;
-    }
-
-    private static async Task<string> RunEnginesAsync(
-        IReadOnlyList<OcrEngine> engines,
-        SoftwareBitmap bitmap,
-        CancellationToken ct)
-    {
-        foreach (var engine in engines)
+        finally
         {
-            var text = await RunEngineAsync(engine, bitmap, ct).ConfigureAwait(false);
-            if (!string.IsNullOrWhiteSpace(text))
-                return text;
+            upscaledBitmap?.Dispose();
+            downscaledBitmap?.Dispose();
         }
-        return "";
     }
 
     private static async Task<string> RunEngineAsync(OcrEngine engine, SoftwareBitmap bitmap, CancellationToken ct)

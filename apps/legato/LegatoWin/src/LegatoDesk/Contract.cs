@@ -326,6 +326,7 @@ public interface ISelectionWatcher : IDisposable
     event Action? SelectionDismissed;
 
     bool IsWatching { get; }
+    long ReadGeneration { get; }
     void Start(ISelectionSource selectionSource);
     void Stop();
     void CancelPendingRead();
@@ -660,10 +661,12 @@ public sealed class PreviewSelectionWatcher : ISelectionWatcher
     public event Action<DeskText>? SelectionDetected;
     public event Action? SelectionDismissed;
     public bool IsWatching { get; private set; }
+    public long ReadGeneration => _generation;
+    private long _generation;
 
     public void Start(ISelectionSource selectionSource) => IsWatching = true;
     public void Stop() => IsWatching = false;
-    public void CancelPendingRead() { }
+    public void CancelPendingRead() => Interlocked.Increment(ref _generation);
     public void SimulateSelection(DeskText text) => SelectionDetected?.Invoke(text);
     public void SimulateDismiss() => SelectionDismissed?.Invoke();
 
