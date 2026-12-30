@@ -2127,7 +2127,7 @@ __metadata:
     "@napi-rs/image": "npm:1.17.1"
     "@types/node": "catalog:"
     app-builder-lib: "npm:26.18.0"
-    electron: "npm:45.8.2"
+    electron: "npm:45.8.3"
     electron-updater: "npm:6.8.11"
     happy-dom: "npm:21.0.4"
     tldts: "npm:7.6.10"
@@ -8678,9 +8678,9 @@ __metadata:
   languageName: node
   linkType: hard
 
-"electron@npm:45.8.2":
-  version: 45.8.2
-  resolution: "electron@npm:45.8.2"
+"electron@npm:45.8.3":
+  version: 45.8.3
+  resolution: "electron@npm:45.8.3"
   dependencies:
     "@electron-internal/extract-zip": "npm:^1.0.1"
     "@electron/get": "npm:^5.0.0"
@@ -8688,7 +8688,7 @@ __metadata:
   bin:
     electron: cli.js
     install-electron: install.js
-  checksum: 10c0/b2611786e723c6c7a5e20fdf2d9ef5dd16dd31c764bb899d10d176254e6e88ec1ca01d0e0da2271df0d5d807eb103911320c9662fba5d28c7cd840f69cc957e4
+  checksum: 10c0/d085bc5e82bb8c0ec5ef5c8d8a8b53f334d7764f3b80d93d2992cd6716003076d9670076976c4e59ee1aa4c054e00b3df33bb7a770e44c3bd860191fdad8934d
   languageName: node
   linkType: hard
 

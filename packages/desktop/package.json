@@ -39,7 +39,7 @@
     "@napi-rs/image": "1.17.1",
     "@types/node": "catalog:",
     "app-builder-lib": "26.18.0",
-    "electron": "45.8.2",
+    "electron": "45.8.3",
     "happy-dom": "21.0.4",
     "vite-plus": "catalog:"
   },
