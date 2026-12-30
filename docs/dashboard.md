@@ -3229,9 +3229,10 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   folder…). A create that fails before the conversation is stored removes the new folder (`rmdir`, never recursive) and
   its record; a create that gave up on a slow `session/new` does so only once that call ended (a late session is deleted
   first), so a retry in the same minute gets `-2`. Once the conversation is stored the folder stays. A conversation is
-  `noFolder: true` (on `ConversationInfo` and its list row) only when its folder has a record and the folder at that
-  path still has the recorded device and inode: a fork keeps the mark with its folder, and a folder picked by hand
-  (`~/Portato` and the folders in it included) is never marked or removed, nor is a new folder made at a recorded path.
+  `noFolder: true` (on `ConversationInfo` and its list row) when its folder's path has a record, for life: it stays
+  under Recents when the folder is removed or replaced later. A fork keeps the mark with its folder, and a folder picked
+  by hand (`~/Portato` and the folders in it included) is never marked or removed. A new folder made at a recorded path
+  is never removed: the app compares the inode, not the device number, which macOS can change at each restart.
   The hero reads "Work without a folder" with its own starters, the composer "Describe a task", the bar chip "No folder"
   (popover: the path, "This conversation has its own folder.", Copy path), the palette "Work · No folder · …". Delete
   says the folder is removed when empty: after the agent deleted the session the Control Panel calls `rmdir` on a

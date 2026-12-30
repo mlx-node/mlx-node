@@ -2,8 +2,8 @@
  * Work without a folder: each such conversation gets a new empty folder of its own under the scratch root
  * (`~/Portato`), named by the local minute of its first send. The app records each folder it makes
  * (`scratch-folders.json`: real path, device and inode) and removes one only when it is empty (`rmdir`, never
- * recursive): it never deletes a file in them. A folder with no record, or a new folder at a recorded path, is not the
- * app's.
+ * recursive): it never deletes a file in them. A conversation whose folder has a record started without a folder, for
+ * its life. A folder with no record, or a new folder at a recorded path, is not the app's to remove.
  */
 
 import { readFileSync, statSync } from 'node:fs';
@@ -72,20 +72,6 @@ export interface ScratchRecord {
   ino: string;
 }
 
-type Identity = Pick<ScratchRecord, 'dev' | 'ino'>;
-
-function identityOf(info: { dev: bigint; ino: bigint; isDirectory(): boolean }): Identity | null {
-  return info.isDirectory() ? { dev: String(info.dev), ino: String(info.ino) } : null;
-}
-
-function identityNow(path: string): Identity | null {
-  try {
-    return identityOf(statSync(path, { bigint: true }));
-  } catch {
-    return null;
-  }
-}
-
 /** The records of the file by path; a missing or broken file has none. */
 export function readScratchRecordsSync(file: string): Map<string, ScratchRecord> {
   const out = new Map<string, ScratchRecord>();
@@ -107,14 +93,6 @@ export function readScratchRecordsSync(file: string): Map<string, ScratchRecord>
   return out;
 }
 
-/** The app made `cwd`: a record names it and the folder there is still the one it made. */
-export function isOwned(cwd: string, records: ReadonlyMap<string, ScratchRecord>): boolean {
-  const record = records.get(cwd);
-  if (record === undefined) return false;
-  const now = identityNow(cwd);
-  return now !== null && now.dev === record.dev && now.ino === record.ino;
-}
-
 /** The records of the folders the app made: read once, the file written whole (mode 0600) after each change. */
 export class ScratchFolders {
   readonly file: string;
@@ -126,15 +104,28 @@ export class ScratchFolders {
     this.records = readScratchRecordsSync(file);
   }
 
+  /** The app made a folder at `cwd` for a conversation started without one; it may be gone or replaced since. */
+  has(cwd: string): boolean {
+    return this.records.has(cwd);
+  }
+
+  /** The folder at `cwd` is still the one the app made. `dev` is not compared: macOS can change it at each restart. */
   owns(cwd: string): boolean {
-    return isOwned(cwd, this.records);
+    const record = this.records.get(cwd);
+    if (record === undefined) return false;
+    try {
+      const now = statSync(cwd, { bigint: true });
+      return now.isDirectory() && String(now.ino) === record.ino;
+    } catch {
+      return false;
+    }
   }
 
   /** Records a folder just made; a write that fails takes the record out again and throws. */
   async add(path: string): Promise<void> {
-    const identity = identityOf(await stat(path, { bigint: true }));
-    if (identity === null) throw new Error('not a folder');
-    this.records.set(path, { path, ...identity });
+    const info = await stat(path, { bigint: true });
+    if (!info.isDirectory()) throw new Error('not a folder');
+    this.records.set(path, { path, dev: String(info.dev), ino: String(info.ino) });
     try {
       await this.write();
     } catch (error) {
