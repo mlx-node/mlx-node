@@ -298,6 +298,12 @@ public sealed class SelectionWatcher : ISelectionWatcher
         switch (ev.Kind)
         {
             case HookEventKind.LeftDown:
+                // Never dismiss the Pill when the user clicks inside one of Legato's own windows (Pill, Menu, Panel).
+                if (IsPointInOwnProcess(ev.X, ev.Y))
+                {
+                    _pointerIsDown = false;
+                    break;
+                }
                 _pointerIsDown = true;
                 _downPoint = new PointF(ev.X, ev.Y);
                 _downWasShift = ev.IsShift;
@@ -307,6 +313,7 @@ public sealed class SelectionWatcher : ISelectionWatcher
             case HookEventKind.LeftUp:
                 if (!_pointerIsDown) break;
                 _pointerIsDown = false;
+                if (IsPointInOwnProcess(ev.X, ev.Y)) break;
 
                 var upPoint = new PointF(ev.X, ev.Y);
                 var dragDist = double.Hypot(upPoint.X - _downPoint.X, upPoint.Y - _downPoint.Y);
@@ -336,12 +343,17 @@ public sealed class SelectionWatcher : ISelectionWatcher
                 break;
 
             case HookEventKind.OtherMouseDown:
+                if (!IsPointInOwnProcess(ev.X, ev.Y))
+                    EndActive();
+                break;
+
             case HookEventKind.ForegroundChanged:
                 EndActive();
                 break;
 
             case HookEventKind.Scroll:
-                HideIfShown();
+                if (!IsPointInOwnProcess(ev.X, ev.Y))
+                    HideIfShown();
                 break;
 
             case HookEventKind.KeyCopies:
@@ -424,6 +436,14 @@ public sealed class SelectionWatcher : ISelectionWatcher
         _isShown = false;
         try { SelectionDismissed?.Invoke(); }
         catch { }
+    }
+
+    private static bool IsPointInOwnProcess(int x, int y)
+    {
+        var hwnd = Win32.WindowFromPoint(new Win32.POINT { X = x, Y = y });
+        if (hwnd == 0) return false;
+        _ = Win32.GetWindowThreadProcessId(hwnd, out var pid);
+        return pid == (uint)Environment.ProcessId;
     }
 
     private static bool IsPureModifier(uint vk) =>

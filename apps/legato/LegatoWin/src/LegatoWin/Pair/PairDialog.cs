@@ -98,6 +98,7 @@ public sealed class PairDialog : Window
         _vault = vault;
         _onPaired = onPaired;
         Title = "Pair a computer";
+        Windows.DeskPanelWindow.RegisterWindow(this);
 
         _titleDragRegion = new Border
         {

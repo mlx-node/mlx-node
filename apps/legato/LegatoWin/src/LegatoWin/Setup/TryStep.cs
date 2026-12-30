@@ -28,7 +28,7 @@ namespace LegatoWin.Setup;
 public sealed class TryStep : UserControl
 {
     private const string PracticeText =
-        "Liebe Ines, nimm bitte einen warmen Mantel mit. Auf dem Oberdeck weht ein starker Wind.\n\n" +
+        "Liebe Ines, nimm bitte einen warmen Mantel mit. Auf dem Oberdeck weht ein starker Wind.\r\n\r\n" +
         "I have wrote to the captain yesterday, but he did not answered yet. We will cross that bridge when we come to it.";
 
     private readonly DeskModel _app;
@@ -53,10 +53,10 @@ public sealed class TryStep : UserControl
 
         _practiceBox = new TextBox
         {
-            Text = PracticeText,
-            IsReadOnly = true,
             AcceptsReturn = true,
             TextWrapping = TextWrapping.Wrap,
+            Text = PracticeText,
+            IsReadOnly = true,
             FontFamily = ArcFonts.UiRegular,
             FontSize = ArcFonts.Size(ArcTextStyle.Body),
             BorderThickness = new Thickness(0),
@@ -80,8 +80,24 @@ public sealed class TryStep : UserControl
             EmitSelection();
         }), true);
 
+        _practiceBox.AddHandler(PointerCaptureLostEvent, new PointerEventHandler((_, _) =>
+        {
+            _isPointerDown = false;
+            EmitSelection();
+        }), true);
+
+        _practiceBox.AddHandler(PointerCanceledEvent, new PointerEventHandler((_, _) =>
+        {
+            _isPointerDown = false;
+            EmitSelection();
+        }), true);
+
         _practiceBox.SelectionChanged += (_, _) =>
         {
+            if (_isPointerDown && (GetAsyncKeyState(VkLButton) & 0x8000) == 0)
+            {
+                _isPointerDown = false;
+            }
             if (!_isPointerDown)
             {
                 EmitSelection();
@@ -216,14 +232,7 @@ public sealed class TryStep : UserControl
             Way: DeskTextWay.Selection);
     }
 
-    private IntPtr GetHostHwnd()
-    {
-        if (XamlRoot?.ContentIslandEnvironment is { } env)
-        {
-            return Win32Interop.GetWindowFromWindowId(env.AppWindowId);
-        }
-        return IntPtr.Zero;
-    }
+    private IntPtr GetHostHwnd() => DeskPanelWindow.GetHwndForElement(this);
 
     private RectF? ComputeSelectionScreenRectDip()
     {
@@ -273,6 +282,11 @@ public sealed class TryStep : UserControl
         public int X;
         public int Y;
     }
+
+    private const int VkLButton = 0x01;
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int vKey);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

@@ -45,7 +45,11 @@ public sealed class SourceButton : UserControl
     public string Title
     {
         get => _titleText.Text;
-        set => _titleText.Text = value;
+        set
+        {
+            _titleText.Text = value;
+            AutomationProperties.SetName(_button, value);
+        }
     }
 
     public string Detail
@@ -123,6 +127,7 @@ public sealed class SourceButton : UserControl
         };
         ArcUi.ApplyButtonStyle(_button, ArcButtonKind.Quiet);
         ArcFocusRing.SetRadius(_button, ArcTheme.ControlRadius);
+        AutomationProperties.SetName(_button, title);
 
         _button.Click += (_, _) => onPick();
         _button.PointerEntered += (_, _) => { _isHovered = true; ApplyTheme(); };

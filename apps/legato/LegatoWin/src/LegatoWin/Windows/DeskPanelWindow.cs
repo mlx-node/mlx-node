@@ -34,6 +34,52 @@ namespace LegatoWin.Windows;
 public class DeskPanelWindow : Window
 {
     private static readonly ConcurrentDictionary<IntPtr, WeakReference<DeskPanelWindow>> LiveWindows = new();
+    private static readonly ConcurrentDictionary<IntPtr, WeakReference<Window>> RegisteredWindows = new();
+
+    /// <summary>Registers any WinUI 3 Window so child DeskMenu popups can resolve its parent HWND reliably.</summary>
+    public static void RegisterWindow(Window window)
+    {
+        IntPtr hwnd = WindowNative.GetWindowHandle(window);
+        if (hwnd == IntPtr.Zero) return;
+        RegisteredWindows[hwnd] = new WeakReference<Window>(window);
+        window.Closed += (_, _) => RegisteredWindows.TryRemove(hwnd, out _);
+    }
+
+    /// <summary>Resolves the Win32 HWND hosting <paramref name="element"/> across DeskPanelWindow and standard Windows.</summary>
+    public static IntPtr GetHwndForElement(FrameworkElement? element)
+    {
+        if (element is null) return IntPtr.Zero;
+
+        if (element.XamlRoot?.ContentIslandEnvironment is { } env)
+        {
+            IntPtr fromIsland = Win32Interop.GetWindowFromWindowId(env.AppWindowId);
+            if (fromIsland != IntPtr.Zero) return fromIsland;
+        }
+
+        XamlRoot? targetRoot = element.XamlRoot;
+        if (targetRoot is null) return IntPtr.Zero;
+
+        foreach (var kv in LiveWindows)
+        {
+            if (kv.Value.TryGetTarget(out DeskPanelWindow? desk) &&
+                !desk._isClosed &&
+                ReferenceEquals(desk._rootGrid.XamlRoot, targetRoot))
+            {
+                return kv.Key;
+            }
+        }
+
+        foreach (var kv in RegisteredWindows)
+        {
+            if (kv.Value.TryGetTarget(out Window? win) &&
+                ReferenceEquals(win.Content?.XamlRoot, targetRoot))
+            {
+                return kv.Key;
+            }
+        }
+
+        return IntPtr.Zero;
+    }
 
     private const int GwlExStyle = -20;
     private const nint WsExTransparent = 0x00000020;
@@ -187,6 +233,10 @@ public class DeskPanelWindow : Window
             if (_isClosed || !GetWindowRect(_hwnd, out RECT rect))
             {
                 return _targetFrame;
+            }
+            if (TryGetClientScreenRect(out RECT clientRect))
+            {
+                return PhysicalToDip(clientRect, GetMonitorDpiScaleForRect(clientRect));
             }
             return PhysicalToDip(rect, GetMonitorDpiScaleForRect(rect));
         }
@@ -1011,10 +1061,16 @@ public class DeskPanelWindow : Window
             targetScale = target.Scale;
         }
 
-        int x = (int)Math.Round(dipFrame.MinX * targetScale);
-        int y = (int)Math.Round(dipFrame.MinY * targetScale);
-        int w = Math.Max(1, (int)Math.Round(dipFrame.Width * targetScale));
-        int h = Math.Max(1, (int)Math.Round(dipFrame.Height * targetScale));
+        int cx = (int)Math.Round(dipFrame.MinX * targetScale);
+        int cy = (int)Math.Round(dipFrame.MinY * targetScale);
+        int cw = Math.Max(1, (int)Math.Round(dipFrame.Width * targetScale));
+        int ch = Math.Max(1, (int)Math.Round(dipFrame.Height * targetScale));
+
+        var (insetL, insetT, insetR, insetB) = GetNonClientInsets(targetScale);
+        int x = cx - insetL;
+        int y = cy - insetT;
+        int w = cw + insetL + insetR;
+        int h = ch + insetT + insetB;
 
         _isFitting = true;
         try
@@ -1022,6 +1078,21 @@ public class DeskPanelWindow : Window
             // Position and size BEFORE showing so the window never flashes at (0,0) or default size.
             uint preFlags = SwpNoActivate | SwpNoOwnerZOrder;
             SetWindowPos(_hwnd, HwndTopMost, x, y, w, h, preFlags);
+
+            // Re-measure non-client insets after WM_NCCALCSIZE on first move or DPI transition so
+            // the client area always matches dipFrame exactly without clipping the right/bottom edge.
+            var (actualL, actualT, actualR, actualB) = GetNonClientInsets(targetScale);
+            if (actualL != insetL || actualT != insetT || actualR != insetR || actualB != insetB)
+            {
+                SetWindowPos(
+                    _hwnd,
+                    HwndTopMost,
+                    cx - actualL,
+                    cy - actualT,
+                    cw + actualL + actualR,
+                    ch + actualT + actualB,
+                    preFlags);
+            }
 
             if (show && !_isShown)
             {
@@ -1047,6 +1118,49 @@ public class DeskPanelWindow : Window
         }
     }
 
+    private bool TryGetClientScreenRect(out RECT clientScreen)
+    {
+        clientScreen = default;
+        if (!GetClientRect(_hwnd, out RECT cr) || cr.Right <= cr.Left || cr.Bottom <= cr.Top)
+            return false;
+
+        var origin = new POINT { X = cr.Left, Y = cr.Top };
+        if (!ClientToScreen(_hwnd, ref origin))
+            return false;
+
+        clientScreen = new RECT
+        {
+            Left = origin.X,
+            Top = origin.Y,
+            Right = origin.X + (cr.Right - cr.Left),
+            Bottom = origin.Y + (cr.Bottom - cr.Top),
+        };
+        return true;
+    }
+
+    private (int Left, int Top, int Right, int Bottom) GetNonClientInsets(double targetScale)
+    {
+        if (!GetWindowRect(_hwnd, out RECT wr) || !TryGetClientScreenRect(out RECT cr))
+            return (0, 0, 0, 0);
+
+        int rawL = Math.Max(0, cr.Left - wr.Left);
+        int rawT = Math.Max(0, cr.Top - wr.Top);
+        int rawR = Math.Max(0, wr.Right - cr.Right);
+        int rawB = Math.Max(0, wr.Bottom - cr.Bottom);
+
+        double curScale = GetWindowDpiScale(_hwnd);
+        if (curScale > 0.01 && Math.Abs(targetScale - curScale) > 0.01)
+        {
+            double ratio = targetScale / curScale;
+            rawL = (int)Math.Round(rawL * ratio);
+            rawT = (int)Math.Round(rawT * ratio);
+            rawR = (int)Math.Round(rawR * ratio);
+            rawB = (int)Math.Round(rawB * ratio);
+        }
+
+        return (rawL, rawT, rawR, rawB);
+    }
+
     private void CancelArrival()
     {
         _isGrowing = false;
@@ -1066,8 +1180,7 @@ public class DeskPanelWindow : Window
     private void OnContentSizeChanged(object sender, SizeChangedEventArgs e)
     {
         if (!_fitsHeight || !_isShown || _isClosed || _isDraggingWindow) return;
-        double borderHeight = _groundBorder is not null ? 2.0 : 0.0;
-        double desiredHeight = Math.Ceiling(e.NewSize.Height + borderHeight);
+        double desiredHeight = Math.Ceiling(e.NewSize.Height);
         if (desiredHeight <= 0) return;
 
         RectF workArea = GetWorkAreaDipForWindow(_hwnd);
@@ -1279,6 +1392,14 @@ public class DeskPanelWindow : Window
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
 
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

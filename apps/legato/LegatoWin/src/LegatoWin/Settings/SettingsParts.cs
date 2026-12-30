@@ -204,6 +204,7 @@ public static class ArcUi
         };
         ApplyButtonStyle(button, ArcButtonKind.Quiet);
         ArcFocusRing.SetRadius(button, ArcTheme.ControlRadius);
+        AutomationProperties.SetName(button, title);
 
         bool isHovered = false;
         bool isPressed = false;
@@ -723,10 +724,10 @@ public sealed class TextArea : UserControl
     {
         _textBox = new TextBox
         {
-            Text = text,
-            PlaceholderText = prompt,
             AcceptsReturn = true,
             TextWrapping = TextWrapping.Wrap,
+            Text = text,
+            PlaceholderText = prompt,
             MinHeight = minHeight,
             FontFamily = ArcFonts.UiRegular,
             FontSize = ArcFonts.Size(ArcTextStyle.Callout),
@@ -1094,7 +1095,11 @@ public sealed class ChoiceRow : UserControl
     public string Title
     {
         get => _titleBlock.Text;
-        set => _titleBlock.Text = value ?? string.Empty;
+        set
+        {
+            _titleBlock.Text = value ?? string.Empty;
+            AutomationProperties.SetName(_button, _titleBlock.Text);
+        }
     }
 
     public string? Detail
@@ -1203,6 +1208,7 @@ public sealed class ChoiceRow : UserControl
         };
         ArcUi.ApplyButtonStyle(_button, ArcButtonKind.Quiet);
         ArcFocusRing.SetRadius(_button, ArcTheme.ControlRadius);
+        AutomationProperties.SetName(_button, title);
 
         _button.Click += (_, _) =>
         {

@@ -22,6 +22,8 @@ public partial class App : Application
     private WindowCenter? _windows;
     private WaysIn? _waysIn;
     private DispatcherQueue? _dispatcher;
+    // WinUI 3 exits the process when the last open Window closes; keep one hidden window alive for tray-app lifetime.
+    private Window? _keepAliveWindow;
 
     public App()
     {
@@ -46,6 +48,7 @@ public partial class App : Application
         }
 
         _dispatcher = DispatcherQueue.GetForCurrentThread();
+        _keepAliveWindow = CreateKeepAliveWindow();
         _windows = new WindowCenter();
         _deskModel = isDemo ? CreateDemoModel() : CreateLiveModel(cmdArgs);
         _waysIn = new WaysIn(_deskModel, _windows, _dispatcher);
@@ -163,9 +166,21 @@ public partial class App : Application
         _waysIn?.Dispose();
         _windows?.CloseAll();
         _deskModel?.Desk.Dispose();
+        try { _keepAliveWindow?.Close(); } catch { }
+        _keepAliveWindow = null;
         _instanceMutex?.ReleaseMutex();
         _instanceMutex?.Dispose();
         Exit();
+    }
+
+    private static Window CreateKeepAliveWindow()
+    {
+        var w = new Window { Title = "LegatoHost" };
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(w);
+        var appWin = Microsoft.UI.Windowing.AppWindow.GetFromWindowId(Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hwnd));
+        appWin.IsShownInSwitchers = false;
+        appWin.Hide();
+        return w;
     }
 
     private static bool TryGetArgFlag(string[] args, string longName, string shortName, out string? value)

@@ -47,15 +47,7 @@ public sealed class MenuAnchor
     public PointF? Spot { get; set; }
 
     /// <summary>Returns the Win32 HWND hosting the trigger element, or <see cref="IntPtr.Zero"/>.</summary>
-    public IntPtr GetParentHwnd()
-    {
-        FrameworkElement? el = Element;
-        if (el?.XamlRoot?.ContentIslandEnvironment is { } env)
-        {
-            return Win32Interop.GetWindowFromWindowId(env.AppWindowId);
-        }
-        return IntPtr.Zero;
-    }
+    public IntPtr GetParentHwnd() => DeskPanelWindow.GetHwndForElement(Element);
 
     /// <summary>Returns the trigger's screen rectangle in DIPs (Y-down), or null if not mounted.</summary>
     public RectF? GetScreenFrameDip()
@@ -142,6 +134,8 @@ public sealed class MenuCenter
     private LowLevelMouseProc? _mouseHookProc;
     private long _closingClickTick;
     private MenuAnchor? _lastClosedOwner;
+    private bool _menuWasActive;
+    private bool _parentWasActive;
 
     private readonly KeyEventHandler _previewKeyDownHandler;
 
@@ -243,6 +237,8 @@ public sealed class MenuCenter
         _parentDeskWindow = DeskPanelWindow.FromHwnd(parentHwnd);
         _parentRoot = anchor.Element?.XamlRoot?.Content;
         _lastClosedOwner = null;
+        _menuWasActive = false;
+        _parentWasActive = parentHasKeys;
 
         MenuPlace? place = ComputePlace();
         if (place is not { } placed)
@@ -511,7 +507,12 @@ public sealed class MenuCenter
 
     private void OnMenuActivationChanged(object? sender, bool isActive)
     {
-        if (!isActive)
+        if (isActive)
+        {
+            _menuWasActive = true;
+            return;
+        }
+        if (_menuWasActive)
         {
             _dispatcher?.TryEnqueue(CheckKeyWindowMoved);
         }
@@ -519,7 +520,16 @@ public sealed class MenuCenter
 
     private void OnParentActivationChanged(object? sender, bool isActive)
     {
-        _dispatcher?.TryEnqueue(CheckKeyWindowMoved);
+        if (isActive)
+        {
+            _parentWasActive = true;
+            _dispatcher?.TryEnqueue(CheckKeyWindowMoved);
+            return;
+        }
+        if (_parentWasActive)
+        {
+            _dispatcher?.TryEnqueue(CheckKeyWindowMoved);
+        }
     }
 
     private void CheckKeyWindowMoved()

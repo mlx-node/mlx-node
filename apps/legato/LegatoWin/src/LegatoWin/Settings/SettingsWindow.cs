@@ -67,6 +67,7 @@ public sealed class SettingsWindow : Window
         _app = app;
         _portato = app.CreatePortatoWatch();
         Title = "Legato Settings";
+        Windows.DeskPanelWindow.RegisterWindow(this);
 
         // --- Sidebar (200px) ---
         _sidebarGroups = new StackPanel

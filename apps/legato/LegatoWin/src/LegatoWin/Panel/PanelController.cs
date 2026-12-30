@@ -220,7 +220,7 @@ public sealed class PanelController : IDisposable
             Math.Max(0, rawWorkArea.Width - 16.0),
             Math.Max(0, rawWorkArea.Height - 16.0));
 
-        double totalWidth = PanelView.PanelWidth + 2.0; // +2px for raised ground border
+        double totalWidth = PanelView.PanelWidth; // DWM draws the raised border outside client area
         PanelPlace place = placement.Kind switch
         {
             PanelPlaceKind.Beside when placement.AnchorRect is { } rect =>

@@ -119,8 +119,7 @@ public sealed class PanelView : UserControl
         _bounds = bounds;
         _entrance = entrance;
 
-        Width = PanelWidth;
-        HorizontalAlignment = HorizontalAlignment.Left;
+        HorizontalAlignment = HorizontalAlignment.Stretch;
         AllowDrop = true;
         IsTabStop = false;
 
@@ -199,6 +198,7 @@ public sealed class PanelView : UserControl
             Orientation = Orientation.Vertical,
             Spacing = 0,
             HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Top,
         };
         _workMiddleStack.Children.Add(_readingPictureView);
         _workMiddleStack.Children.Add(_sourceVoiceHintPart);
@@ -266,7 +266,10 @@ public sealed class PanelView : UserControl
         // ---------------------------------------------------------------------
         var recentTopSpacer = new Border { Height = 6, IsHitTestVisible = false };
 
-        _recentList = new RecentList(_model);
+        _recentList = new RecentList(_model)
+        {
+            VerticalAlignment = VerticalAlignment.Top,
+        };
         _recentList.SizeChanged += (_, e) =>
         {
             _recentMiddleHeight = e.NewSize.Height;

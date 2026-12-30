@@ -63,6 +63,7 @@ public sealed class SetupWindow : Window
         _app = app;
         _portato = app.CreatePortatoWatch();
         Title = "Welcome to Legato";
+        Windows.DeskPanelWindow.RegisterWindow(this);
 
         _titleDragRegion = new Border
         {
@@ -279,7 +280,7 @@ public sealed class SetupWindow : Window
         var uiaRow = BuildReadinessRow(
             "hand.raised",
             "Reading selections in Windows apps",
-            "Works automatically via Windows UI Automation — no extra permission needed.",
+            "Works automatically via Windows UI Automation. No extra permission needed.",
             "Ready",
             ArcTone.Success,
             theme);

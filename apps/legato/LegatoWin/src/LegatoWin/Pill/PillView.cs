@@ -272,7 +272,7 @@ public sealed class PillView : UserControl
             .ToList();
 
         var footerRows = new List<MenuRow>();
-        if (_source is not null && !string.IsNullOrWhiteSpace(_source.Id))
+        if (_source is not null && !string.IsNullOrWhiteSpace(_source.Id) && _source.ProcessId != Environment.ProcessId)
         {
             string appId = _source.Id;
             string appName = string.IsNullOrWhiteSpace(_source.Name) ? _source.Id : _source.Name;

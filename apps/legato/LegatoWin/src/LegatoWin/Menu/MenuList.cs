@@ -422,8 +422,7 @@ public sealed class MenuList : UserControl
             : Math.Min(_measuredRowsHeight, availableForRows);
 
         _scrollContainer.Height = scrollH;
-        // Include 2px for the DeskPanelWindow raised ground border
-        return new SizeF(_lockedWidth + 2.0, Math.Ceiling(headerH + scrollH + 2.0));
+        return new SizeF(_lockedWidth, Math.Ceiling(headerH + scrollH));
     }
 
     /// <summary>Updates row bounds in MenuList-local Y-down coordinates for press-drag-release hit testing.</summary>
