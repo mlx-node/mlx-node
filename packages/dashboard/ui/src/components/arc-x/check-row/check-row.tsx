@@ -61,8 +61,8 @@ export function CheckRow({ label, checked, disabled = false, onCheckedChange }: 
             initial={false}
             animate={
               checked || still
-                ? { opacity: checked ? 1 : 0, pathLength: 1 }
-                : { opacity: 0, transitionEnd: { pathLength: 0 } }
+                ? { opacity: checked ? 1 : 0, pathLength: 1, pathSpacing: 1 }
+                : { opacity: 0, pathSpacing: 1, transitionEnd: { pathLength: 0 } }
             }
             transition={{ opacity: fade, pathLength: spring.snappy }}
           />

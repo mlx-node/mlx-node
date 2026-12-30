@@ -7,7 +7,7 @@ import { join } from 'node:path';
 
 import { act, createElement, type ReactElement } from 'react';
 import { createRoot } from 'react-dom/client';
-import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { motionX } from '../ui/src/components/arc-x/motion/motion.js';
 import { orbFrame } from '../ui/src/components/arc-x/wait-orb/engine.js';
@@ -98,11 +98,10 @@ function stubFrames(): { tick(ms: number): void; requested: () => number; cancel
 }
 
 /**
- * Every observed element is in view at once. motion's `inView` takes an element only when it is an `EventTarget`, and
- * the test's global `EventTarget` is Node's, not the DOM's.
+ * Every observed element is in view at once. motion makes one observer per document and keeps it, so the stub must be
+ * there before the first mount of this file.
  */
 function stubInView(): void {
-  vi.stubGlobal('EventTarget', Object.getPrototypeOf(Node.prototype).constructor);
   vi.stubGlobal(
     'IntersectionObserver',
     class {
@@ -134,6 +133,8 @@ async function withMotion(run: () => void): Promise<void> {
   }
 }
 
+beforeEach(stubInView);
+
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -161,7 +162,6 @@ describe('WaitOrb', () => {
   it('under static motion draws one still frame and asks for no animation frame', () => {
     const { draws } = stubContext();
     const frames = vi.spyOn(globalThis, 'requestAnimationFrame');
-    stubInView();
     for (const state of STATES) {
       const view = mount(createElement(WaitOrb, { state }));
       view.rerender(createElement(WaitOrb, { state: state === 'think' ? 'hold' : 'think' }));
@@ -174,7 +174,6 @@ describe('WaitOrb', () => {
 
   it('the fold state paints the compaction shape: its still frame dot for dot', () => {
     const { draws } = stubContext();
-    stubInView();
     const view = mount(createElement(WaitOrb, { state: 'fold' }));
     view.unmount();
     expect(draws.map((draw) => draw.dots)).toEqual([foldFrame(motionX.orb.still).length]);
@@ -184,7 +183,6 @@ describe('WaitOrb', () => {
   it('with motion draws 30 times per second: ticks at 0, 10, 20, 34, 50, 67 ms are 3 draws', async () => {
     const { draws } = stubContext();
     const frames = stubFrames();
-    stubInView();
     await withMotion(() => {
       const view = mount(createElement(WaitOrb, { state: 'think' }));
       draws.length = 0;
@@ -198,7 +196,6 @@ describe('WaitOrb', () => {
   it('a state change fades the old shape out, then the new one in', async () => {
     const { draws } = stubContext();
     const frames = stubFrames();
-    stubInView();
     vi.spyOn(performance, 'now').mockReturnValue(1_000);
     await withMotion(() => {
       const view = mount(createElement(WaitOrb, { state: 'think' }));
@@ -223,7 +220,6 @@ describe('WaitOrb', () => {
   it('cancels its frame on unmount, and starts no loop while the page is hidden', async () => {
     stubContext();
     const frames = stubFrames();
-    stubInView();
     await withMotion(() => {
       const view = mount(createElement(WaitOrb, { state: 'load' }));
       expect(frames.requested()).toBe(1);

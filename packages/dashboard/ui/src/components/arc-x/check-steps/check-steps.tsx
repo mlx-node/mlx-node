@@ -132,7 +132,7 @@ export function CheckMark({ checked, delay = 0, tone }: CheckMarkProps): ReactEl
           strokeLinecap="round"
           strokeLinejoin="round"
           initial={false}
-          animate={{ pathLength: checked || still ? 1 : 0, opacity: checked ? 1 : 0 }}
+          animate={{ pathLength: checked || still ? 1 : 0, pathSpacing: 1, opacity: checked ? 1 : 0 }}
           transition={tick}
         />
       </svg>

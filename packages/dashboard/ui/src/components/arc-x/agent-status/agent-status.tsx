@@ -78,8 +78,8 @@ function Orb({ state, mark, still }: { state: AgentStatusState; mark: ReactNode;
         <motion.path
           className={styles.stroke}
           d="M12 6.5v6.5M12 17.25v.01"
-          initial={still ? false : { pathLength: 0 }}
-          animate={{ pathLength: 1 }}
+          initial={still ? false : { pathLength: 0, pathSpacing: 1 }}
+          animate={{ pathLength: 1, pathSpacing: 1 }}
           transition={still ? INSTANT : { duration: motionTokens.duration.standard, ease: enterEase }}
         />
       </svg>

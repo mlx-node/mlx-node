@@ -71,8 +71,8 @@ function Marker({ index, done, still }: { index: number; done: boolean; still: b
           >
             <motion.path
               d="M4 12.5 9 17.5 20 6.5"
-              initial={still ? false : { pathLength: 0 }}
-              animate={{ pathLength: 1 }}
+              initial={still ? false : { pathLength: 0, pathSpacing: 1 }}
+              animate={{ pathLength: 1, pathSpacing: 1 }}
               transition={still ? { duration: 0 } : { ...enterFade, duration: motionTokens.duration.considered }}
             />
           </motion.svg>

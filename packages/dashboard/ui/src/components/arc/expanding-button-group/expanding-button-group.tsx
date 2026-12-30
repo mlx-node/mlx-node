@@ -78,7 +78,7 @@ const instant: Transition = { duration: motionTokens.duration.instant };
 /** The confirmation tick draws itself from its short stroke. */
 function DrawnCheck({ reduced }: { reduced: boolean }) {
   return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
-    <motion.path d="M4 12.5l5 5L20 6.5" initial={reduced ? false : { pathLength: 0, opacity: 0 }} animate={{ pathLength: 1, opacity: 1 }} transition={{ pathLength: { duration: motionTokens.duration.standard, ease: enter, delay: motionTokens.stagger.word }, opacity: { duration: motionTokens.duration.instant, delay: motionTokens.stagger.word } }} />
+    <motion.path d="M4 12.5l5 5L20 6.5" initial={reduced ? false : { pathLength: 0, pathSpacing: 1, opacity: 0 }} animate={{ pathLength: 1, pathSpacing: 1, opacity: 1 }} transition={{ pathLength: { duration: motionTokens.duration.standard, ease: enter, delay: motionTokens.stagger.word }, opacity: { duration: motionTokens.duration.instant, delay: motionTokens.stagger.word } }} />
   </svg>;
 }
 

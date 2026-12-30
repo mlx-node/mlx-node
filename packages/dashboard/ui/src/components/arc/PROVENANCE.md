@@ -186,6 +186,9 @@ is on the grid, as in every other field of the app, nothing changes.
 `stepBase` is for a minimum that is only a limit: 1,000 to 1,000,000 by 5,000 goes 5,000, 10,000. Without it a plus
 button asked for 6,000, the engine made that 5,000, and the field never left it.
 
+The drawn check of `copy-button` and `expanding-button-group` sets `pathSpacing: 1` beside each `pathLength`: motion 15
+makes the gap `1 - pathLength` without it, and a half-drawn check then shows a stray dot at its far end.
+
 All files compile under `ui/tsconfig.json` as shipped; no type fix was needed.
 
 ## Adapted from Arc Pro

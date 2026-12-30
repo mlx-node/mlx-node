@@ -62,7 +62,7 @@
     "happy-dom": "21.0.4",
     "lucide-react": "^1.70.0",
     "markstream-react": "2.0.44",
-    "motion": "14.14.0",
+    "motion": "15.0.3",
     "oxc-parser": "^0.165.0",
     "pdfjs-dist": "^6.5.438",
     "playwright-core": "1.66.1",

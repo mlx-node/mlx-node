@@ -80,8 +80,8 @@ function DrawnCheck({ reduced }: { reduced: boolean }): ReactElement {
     >
       <motion.path
         d="M4 12l5 5L20 6"
-        initial={reduced ? false : { pathLength: 0 }}
-        animate={{ pathLength: 1 }}
+        initial={reduced ? false : { pathLength: 0, pathSpacing: 1 }}
+        animate={{ pathLength: 1, pathSpacing: 1 }}
         transition={{ duration: motionTokens.duration.standard, ease: drawEase }}
       />
     </svg>

@@ -52,7 +52,7 @@ export function CopyGlyph({ state, pulse = 0, size = 16, reduced = false }: { st
     <AnimatePresence initial={false}>
       <motion.span key={key} className={styles.glyphLayer} {...motionProps}>
         {state === "copied" ? <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
-          <motion.path d="M5 12.5l4.5 4.5L19 7.5" initial={reduced ? false : { pathLength: 0 }} animate={{ pathLength: 1 }} transition={reduced ? instant : { duration: motionTokens.duration.standard, ease, delay: .06 }} />
+          <motion.path d="M5 12.5l4.5 4.5L19 7.5" initial={reduced ? false : { pathLength: 0, pathSpacing: 1 }} animate={{ pathLength: 1, pathSpacing: 1 }} transition={reduced ? instant : { duration: motionTokens.duration.standard, ease, delay: .06 }} />
         </svg> : state === "error" ? <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
           <circle cx="12" cy="12" r="9" /><path d="M12 7.5v5" /><path d="M12 16.2h.01" />
         </svg> : <CopyIcon size={size} />}

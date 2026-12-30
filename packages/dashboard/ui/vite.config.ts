@@ -21,6 +21,8 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': resolve(import.meta.dirname, 'src'),
+      // One chunk: `motion/react` would still load its `layout` and `drag` code with `import()`, after the first use.
+      'motion/react': 'motion/react-sync',
       'katex/contrib/mhchem': MARKSTREAM_OFF,
       katex: MARKSTREAM_OFF,
       mermaid: MARKSTREAM_OFF,

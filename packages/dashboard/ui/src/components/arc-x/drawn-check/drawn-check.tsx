@@ -51,8 +51,8 @@ export function DrawnCheck({ size = 32, className }: DrawnCheckProps): ReactElem
         strokeWidth={2}
         strokeLinecap="round"
         strokeLinejoin="round"
-        initial={still ? false : { pathLength: 0 }}
-        animate={{ pathLength: 1 }}
+        initial={still ? false : { pathLength: 0, pathSpacing: 1 }}
+        animate={{ pathLength: 1, pathSpacing: 1 }}
         transition={tick}
       />
     </svg>
