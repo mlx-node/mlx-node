@@ -469,6 +469,20 @@ pub enum ScheduledPrefillPass {
 /// This mirrors vLLM's scheduler/cache-manager boundary: the engine owns
 /// request state and policy, while a model runner supplies cache access and
 /// executes the planned prefill/decode work.
+/// Result of asking a backend to promote `LayerKVPool -> SsdKvPool` at a
+/// clean step boundary before admitting or continuing a scheduled turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScheduledSsdKvPromotion {
+    /// Current `LayerKVPool` can serve the turn; no promotion needed.
+    NotNeeded,
+    /// Multi-sequence `SsdKvPool` is active (already active or just promoted
+    /// preserving all live peers).
+    Active,
+    /// Promotion is needed, but a peer is currently paused mid-layer in a
+    /// resumable prefill chunk; defer until the next step boundary.
+    Defer,
+}
+
 pub trait HybridSchedulerBackend: PagedBackend + Sized {
     type FamilyCommand: FamilyCommand<Self>;
     type RestoreTicket;
@@ -503,6 +517,17 @@ pub trait HybridSchedulerBackend: PagedBackend + Sized {
     /// when another turn is admitted.
     fn scheduler_whole_prompt_prefill(&self, _prompt_tokens: u32, _cached_prefix: u32) -> bool {
         false
+    }
+    /// Sequence-aware variant of [`Self::scheduler_whole_prompt_prefill`]:
+    /// defaults to delegating to `scheduler_whole_prompt_prefill(prompt_tokens, cached_prefix)`
+    /// so backends that do not inspect `seq_id` keep identical behavior.
+    fn scheduler_whole_prompt_prefill_for(
+        &self,
+        _seq_id: SeqId,
+        prompt_tokens: u32,
+        cached_prefix: u32,
+    ) -> bool {
+        self.scheduler_whole_prompt_prefill(prompt_tokens, cached_prefix)
     }
 
     fn paged_adapter(&self) -> Option<&PagedKVCacheAdapter>;
@@ -690,15 +715,65 @@ pub trait HybridSchedulerBackend: PagedBackend + Sized {
     fn planned_turn_window(&self, _speculative: bool) -> Option<u32> {
         None
     }
-    /// Whether this backend can route over-physical-RAM turns to an exclusive
+    /// Whether a backend can route over-physical-RAM turns to an exclusive
     /// SSD-backed KV swap pool.
     fn supports_exclusive_ssd_kv(&self) -> bool {
         false
     }
-    /// Whether an exclusive SSD-backed KV pool is currently active (temporarily
-    /// replacing the multi-lane `LayerKVPool`).
+    /// Whether this backend supports scheduled multi-sequence execution on
+    /// `SsdKvPool` without serializing turns behind an exclusive barrier.
+    fn supports_scheduled_ssd_kv(&self) -> bool {
+        false
+    }
+    /// Maximum concurrent active lanes allowed while `SsdKvPool` is active,
+    /// bounded by `hot_slots_per_layer / (topk + max_write_blocks)` so hot-slot
+    /// pinning can never deadlock. `None` imposes no extra cap.
+    fn ssd_kv_max_active_lanes(&self) -> Option<usize> {
+        None
+    }
+    /// Promote `LayerKVPool -> SsdKvPool` at a step boundary when a scheduled
+    /// turn outgrows physical KV RAM (or `force_promote` is set due to
+    /// aggregate capacity pressure), migrating all live peers without eviction.
+    fn prepare_scheduled_ssd_kv_for_turn(
+        &mut self,
+        _seq_id: SeqId,
+        _prompt_tokens: usize,
+        _explicit_max_new: Option<i32>,
+        _force_promote: bool,
+    ) -> Result<ScheduledSsdKvPromotion> {
+        Ok(ScheduledSsdKvPromotion::NotNeeded)
+    }
+    /// Whether an SSD-backed KV pool is currently active (or paged restore is
+    /// still pending after teardown).
     fn has_active_ssd_kv(&self) -> bool {
         false
+    }
+    /// Extra live sequence IDs held by the backend's KV store (such as
+    /// `SsdKvPool`) when `paged_adapter()` is `None`, so idle-owner eviction
+    /// discovers and reclaims every reclaimable sequence.
+    fn extra_live_kv_seq_ids(&self) -> Vec<SeqId> {
+        Vec::new()
+    }
+    /// Return the missing scheduler-block count (`missing_slabs * 32`) needed
+    /// for `growths` (`(seq_id, target_tokens)`) on an active multi-sequence
+    /// `SsdKvPool`, or `0` when inactive or enough free slabs exist.
+    fn ensure_scheduled_ssd_slab_room(&mut self, _growths: &[(SeqId, usize)]) -> usize {
+        0
+    }
+    /// Whether `error` represents a recoverable KV capacity / slab-pool refusal
+    /// (in addition to `LayerKVPool`'s `is_paged_allocation_blocked` strings).
+    fn is_kv_capacity_error(&self, error: &Error) -> bool {
+        is_paged_allocation_blocked(&error.reason)
+    }
+    /// Tear down any poisoned `SsdKvPool` (e.g. latched non-OOM GPU sync fault),
+    /// restore a healthy `LayerKVPool`, and queue any affected sibling `SeqId`s
+    /// for [`Self::take_invalidated_ssd_kv_seqs`].
+    fn recover_poisoned_ssd_kv_if_needed(&mut self) {}
+    /// Drain any `SeqId`s whose live KV/recurrent state was invalidated by a
+    /// poisoned `SsdKvPool` teardown, failed post-drop SSD promotion, or idle
+    /// media eviction before promotion.
+    fn take_invalidated_ssd_kv_seqs(&mut self) -> Vec<SeqId> {
+        Vec::new()
     }
     /// Whether a newly tokenized turn must fall back to the exclusive barrier
     /// lane so it can run on (or migrate to) the SSD-backed KV pool.
@@ -3641,6 +3716,16 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
         Self::end_row(turn, row)
     }
 
+    fn fail_row(
+        &self,
+        turn: &mut TurnState<ScheduledTurn<B::PrefixState>>,
+        row: &engine::scheduler::StepRow,
+        error: Error,
+    ) -> RowStepResult {
+        turn.payload.allocation_failed |= self.inner.is_kv_capacity_error(&error);
+        Self::fail(turn, row, error)
+    }
+
     fn end_row(
         turn: &mut TurnState<ScheduledTurn<B::PrefixState>>,
         row: &engine::scheduler::StepRow,
@@ -3728,7 +3813,10 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             ));
         }
         if let Err(error) = self.inner.activate_paged_seq(row.seq_id) {
-            return Ok((Self::fail(turn, row, error), 0));
+            if self.inner.is_kv_capacity_error(&error) {
+                return Ok((Self::blocked(row), 0));
+            }
+            return Ok((self.fail_row(turn, row, error), 0));
         }
         self.inner
             .set_turn_cancel_flag(turn.cancelled.as_ref().map(Arc::clone));
@@ -3835,7 +3923,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                     row_io_wait,
                 ));
             }
-            Err(error) if is_paged_allocation_blocked(&error.reason) => {
+            Err(error) if self.inner.is_kv_capacity_error(&error) => {
                 turn.payload.profiler.end_prefill();
                 return Ok((Self::blocked(row), row_io_wait));
             }
@@ -3847,7 +3935,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 if failed_slice_vacates(turn, &error) {
                     return Ok((Self::end_row(turn, row), row_io_wait));
                 }
-                return Ok((Self::fail(turn, row, error), row_io_wait));
+                return Ok((self.fail_row(turn, row, error), row_io_wait));
             }
         };
         turn.payload.profiler.end_prefill();
@@ -4441,7 +4529,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                     ))
                 })?;
             let next = match (&logits, row.batch_index) {
-                (Err(error), Some(_)) if is_paged_allocation_blocked(&error.reason) => {
+                (Err(error), Some(_)) if self.inner.is_kv_capacity_error(error) => {
                     let rolled_back = turn.payload.generated_tokens.pop();
                     debug_assert_eq!(rolled_back, Some(row.token_id));
                     if rolled_back.is_some()
@@ -4455,7 +4543,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 (Err(error), Some(_)) => {
                     results.push((
                         row.plan_index,
-                        Self::fail(turn, planned, Error::from_reason(error.reason.clone())),
+                        self.fail_row(turn, planned, Error::from_reason(error.reason.clone())),
                     ));
                     continue;
                 }
@@ -5286,7 +5374,7 @@ fn plan_prefill_breaks_impl<B: HybridSchedulerBackend>(
     prompt_tokens: u32,
     extra_breaks: Vec<u32>,
 ) -> PrefillBreakPlan {
-    let whole = inner.scheduler_whole_prompt_prefill(prompt_tokens, cached_prefix);
+    let whole = inner.scheduler_whole_prompt_prefill_for(seq_id, prompt_tokens, cached_prefix);
     if let Some(ends) = inner.scheduler_prefill_ends(seq_id, prompt_tokens, cached_prefix)
         && ends.last() == Some(&prompt_tokens)
         && ends.first().is_some_and(|&end| end > cached_prefix)
@@ -5526,7 +5614,24 @@ fn one_sampling_row_impl(distribution: MxArray) -> Result<MxArray> {
 /// pinned to whole slices while it was the only one gives them up once
 /// another opens, and the newcomer's prefill rows wait for the slice in
 /// flight, not for the whole prompt.
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn repin_whole_prefills<'a, B: HybridSchedulerBackend, P: 'a>(
+    inner: &B,
+    turns: impl Iterator<Item = &'a mut TurnState<P>>,
+) {
+    repin_whole_prefills_impl(inner, turns);
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn repin_whole_prefills<'a, B: HybridSchedulerBackend, P: 'a>(
+    inner: &B,
+    turns: impl Iterator<Item = &'a mut TurnState<P>>,
+) {
+    repin_whole_prefills_impl(inner, turns);
+}
+
+fn repin_whole_prefills_impl<'a, B: HybridSchedulerBackend, P: 'a>(
     inner: &B,
     turns: impl Iterator<Item = &'a mut TurnState<P>>,
 ) {
@@ -5545,6 +5650,31 @@ pub(crate) fn repin_whole_prefills<'a, B: HybridSchedulerBackend, P: 'a>(
             turn.prompt_tokens,
             extra_breaks,
         );
+        turn.pinned_prefill_breaks = plan.breaks;
+        turn.whole_prompt_prefill = plan.whole;
+        turn.exact_prefill_breaks = plan.exact;
+    }
+}
+
+fn promote_lone_whole_prefill<'a, B: HybridSchedulerBackend, P: 'a>(
+    inner: &B,
+    coalesce_breaks: &HashMap<SeqId, BTreeMap<u32, u32>>,
+    turns: impl Iterator<Item = &'a mut TurnState<P>>,
+) {
+    for turn in turns {
+        if turn.whole_prompt_prefill
+            || turn.exact_prefill_breaks
+            || turn.num_computed_tokens != 0
+            || turn.prompt_tokens == 0
+            || !matches!(turn.status, TurnStatus::Waiting | TurnStatus::Running)
+            || coalesce_breaks.contains_key(&turn.seq_id)
+        {
+            continue;
+        }
+        if !inner.scheduler_whole_prompt_prefill_for(turn.seq_id, turn.prompt_tokens, 0) {
+            continue;
+        }
+        let plan = plan_prefill_breaks(inner, turn.seq_id, 0, turn.prompt_tokens, Vec::new());
         turn.pinned_prefill_breaks = plan.breaks;
         turn.whole_prompt_prefill = plan.whole;
         turn.exact_prefill_breaks = plan.exact;
@@ -5889,7 +6019,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         concurrent_demand: bool,
         cached_queued: Option<&Queued<B::FamilyCommand>>,
     ) -> bool {
-        if self.inner.has_active_ssd_kv() {
+        if self.inner.has_active_ssd_kv() && !self.inner.supports_scheduled_ssd_kv() {
             return true;
         }
         if Self::chat_config(command).is_some_and(|config| {
@@ -6069,6 +6199,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         }
         self.owner_sequences.remove(owner_id);
         self.owner_states.remove(owner_id);
+        self.reconcile_ssd_kv_recovery();
         Ok(())
     }
 
@@ -6336,7 +6467,11 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 .is_some_and(|images| !images.is_empty())
         });
         let cached_media_fallback = has_images && self.inner.supports_scheduled_cached_media();
-        let keep_fallback = cached_media_fallback || self.inner.supports_exclusive_ssd_kv();
+        let seq_is_media =
+            kind == engine::session::TurnKind::Continue && !self.inner.seq_preemptible(seq_id);
+        let keep_fallback = cached_media_fallback
+            || (self.inner.supports_exclusive_ssd_kv()
+                && (!self.inner.supports_scheduled_ssd_kv() || has_images || seq_is_media));
         let fallback_config = keep_fallback.then(|| config.clone());
         let owner_state = self.owner_states.entry(owner_id.clone()).or_default();
         self.inner.install_owner_state(seq_id, owner_state);
@@ -6367,11 +6502,18 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             config,
             arrival,
         });
-        if self.inner.turn_requires_exclusive_ssd_kv(
-            seq_id,
-            admitted.tokens.len() as u32,
-            explicit_max_new,
-        ) {
+        let media_turn_needs_exclusive_ssd = self.inner.supports_exclusive_ssd_kv()
+            && (!admitted.plan.context_media.is_empty()
+                || !admitted.images.is_empty()
+                || !admitted.audio.is_empty()
+                || (admitted.plan.is_delta && !self.inner.seq_preemptible(seq_id)));
+        if (!self.inner.supports_scheduled_ssd_kv() || media_turn_needs_exclusive_ssd)
+            && self.inner.turn_requires_exclusive_ssd_kv(
+                seq_id,
+                admitted.tokens.len() as u32,
+                explicit_max_new,
+            )
+        {
             self.inner.clear_scheduled_media_spec(seq_id);
             if newly_assigned {
                 self.owner_sequences.remove(&owner_id);
@@ -6818,6 +6960,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         if let Some(adapter) = self.inner.paged_adapter() {
             candidates.extend(adapter.live_seq_ids());
         }
+        candidates.extend(self.inner.extra_live_kv_seq_ids());
         candidates.sort_unstable();
         candidates.dedup();
         candidates.retain(|&candidate| {
@@ -7128,8 +7271,24 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 }
             }
         }
+        let had_active_ssd_kv = self.inner.has_active_ssd_kv();
+        let preempted_seq = preempted.as_ref().map(|p| p.turn.seq_id);
+        let preempted_had_kv = preempted_seq
+            .is_some_and(|seq_id| self.inner.scheduler_materialized_blocks(seq_id) > 0);
+        let preempted_had_recurrent =
+            preempted_seq.is_some_and(|seq_id| self.inner.has_scheduled_recurrent(seq_id));
+        let free_blocks_before_completed = had_active_ssd_kv
+            .then(|| {
+                self.inner
+                    .scheduler_cache_snapshot()
+                    .ok()
+                    .flatten()
+                    .map(|snapshot| snapshot.blocks.free_blocks)
+            })
+            .flatten();
+        let mut invalidated_during_settle = HashSet::new();
         for turn in completed {
-            self.finish_completed(turn);
+            invalidated_during_settle.extend(self.finish_completed_impl(turn));
         }
         if ledger {
             return self.settle_blocked(blocked, progressed, &planned);
@@ -7141,13 +7300,64 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         let Some(mut preempted) = preempted else {
             return true;
         };
+        let seq_id = preempted.turn.seq_id;
+        let preempted_state_lost = |state: &Self, invalidated: &HashSet<SeqId>| {
+            invalidated.contains(&seq_id)
+                || (had_active_ssd_kv && !state.inner.has_active_ssd_kv())
+                || (preempted_had_kv && state.inner.scheduler_materialized_blocks(seq_id) == 0)
+                || (preempted_had_recurrent && !state.inner.has_scheduled_recurrent(seq_id))
+        };
+        // Never reinstate a detached turn in place if completing a sibling or
+        // tearing down a poisoned `SsdKvPool` destroyed its live KV/recurrent
+        // state: rewind it through preemption replay so it rebuilds from prompt
+        // context on the recovered pool.
+        if preempted_state_lost(self, &invalidated_during_settle) {
+            self.rewind_invalidated_turn(preempted.turn);
+            return false;
+        }
         if self.inner.scheduler_books_on_demand() {
             // Its caches stay resident until handle_preempted releases them.
             preempted.turn.block_reservation_active = true;
             preempted.turn.recurrent_state_reservation_active = true;
-            if self.reclaim_idle_owners(preempted.turn.seq_id) {
+            let completed_freed_ssd_slabs = free_blocks_before_completed.is_some_and(|before| {
+                self.inner.has_active_ssd_kv()
+                    && self
+                        .inner
+                        .scheduler_cache_snapshot()
+                        .ok()
+                        .flatten()
+                        .is_some_and(|after| after.blocks.free_blocks > before)
+            });
+            if completed_freed_ssd_slabs {
                 self.scheduler.reinstate_running(preempted.turn);
                 return false;
+            }
+            let reclaimed = self.reclaim_idle_owners(seq_id);
+            invalidated_during_settle.extend(self.take_and_reconcile_ssd_kv_recovery());
+            if preempted_state_lost(self, &invalidated_during_settle) {
+                self.rewind_invalidated_turn(preempted.turn);
+                return false;
+            }
+            if reclaimed {
+                self.scheduler.reinstate_running(preempted.turn);
+                return false;
+            }
+            if self.inner.supports_scheduled_ssd_kv()
+                && !self.inner.has_active_ssd_kv()
+                && !self.scheduler.has_non_preemptible_live_turn()
+            {
+                let promo = self
+                    .inner
+                    .prepare_scheduled_ssd_kv_for_turn(seq_id, 0, None, true);
+                invalidated_during_settle.extend(self.take_and_reconcile_ssd_kv_recovery());
+                if preempted_state_lost(self, &invalidated_during_settle) {
+                    self.rewind_invalidated_turn(preempted.turn);
+                    return false;
+                }
+                if matches!(promo, Ok(ScheduledSsdKvPromotion::Active)) {
+                    self.scheduler.reinstate_running(preempted.turn);
+                    return false;
+                }
             }
         }
         self.handle_preempted(*preempted);
@@ -7985,9 +8195,163 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         Admitted::Wait
     }
 
+    /// Compute per-row SSD KV target token lengths for `plan`:
+    /// - `row_min_targets[i]`: `Some(target_tokens)` for row `i` if that row
+    ///   will write to `SsdKvPool` (minimum 1 token for non-terminal decode,
+    ///   full slice for prefill), or `None` if already denied, cancelled, or
+    ///   ending before forward (EOS / max-length / repetition cutoff).
+    /// - `full_growths`: `(seq_id, full_target)` pairs including speculative
+    ///   draft allowance for proactive idle-owner reclamation.
+    /// - `min_growths`: `(seq_id, min_target)` pairs for minimal forward
+    ///   progress.
+    #[allow(clippy::type_complexity)]
+    fn planned_ssd_kv_growths(
+        &mut self,
+        plan: &StepPlan,
+        claims: &StepClaims,
+    ) -> (Vec<Option<usize>>, Vec<(SeqId, usize)>, Vec<(SeqId, usize)>) {
+        let mut row_min_targets = vec![None; plan.rows.len()];
+        let mut full_growths = Vec::with_capacity(plan.rows.len());
+        let mut min_growths = Vec::with_capacity(plan.rows.len());
+        for (idx, (row, grant)) in plan.rows.iter().zip(&claims.grants).enumerate() {
+            if grant.is_some() || row.cancel_snapshot {
+                continue;
+            }
+            match row.kind {
+                StepKind::Prefill => {
+                    let target = row.token_start.saturating_add(row.num_tokens) as usize;
+                    row_min_targets[idx] = Some(target);
+                    full_growths.push((row.seq_id, target));
+                    min_growths.push((row.seq_id, target));
+                }
+                StepKind::Decode => {
+                    let Some(turn) = self.scheduler.running_turn_mut(row.seq_id) else {
+                        continue;
+                    };
+                    // Match `prepare_decode_rows` / `execute_speculative_rows`:
+                    // a decode row whose un-emitted anchor triggers EOS,
+                    // max-length, or repetition cutoff terminates before
+                    // forwarding and allocates zero KV.
+                    if Self::pending_ends_turn(turn) {
+                        continue;
+                    }
+                    let min_target = row.token_start.saturating_add(1) as usize;
+                    let full_target = row.token_start.saturating_add(row.num_tokens) as usize;
+                    row_min_targets[idx] = Some(min_target);
+                    full_growths.push((row.seq_id, full_target));
+                    min_growths.push((row.seq_id, min_target));
+                }
+            }
+        }
+        (row_min_targets, full_growths, min_growths)
+    }
+
+    /// Rewind a live `Running` or `Waiting` turn whose backing KV/recurrent
+    /// state was invalidated by a poisoned `SsdKvPool` teardown or failed
+    /// post-drop SSD promotion, cleanly installing preemption replay so it
+    /// re-prefills on the recovered `LayerKVPool` instead of hitting an empty
+    /// block table.
+    fn rewind_invalidated_turn(&mut self, mut turn: TurnState<ScheduledTurn<B::PrefixState>>) {
+        let seq_id = turn.seq_id;
+        let held_blocks = turn.block_materialized_blocks;
+        self.inner.release_scheduled_recurrent_for(seq_id);
+        self.inner.release_scheduled_speculation(seq_id);
+        if !turn.preemptible {
+            self.fail_preempted(
+                turn,
+                format!(
+                    "{} live KV cache was invalidated during pool recovery for non-preemptible turn",
+                    B::SCHEDULER_NAME
+                ),
+            );
+            return;
+        }
+        let prompt_tokens = turn.payload.prompt_tokens.clone();
+        let replay = match install_preemption_replay(
+            &mut turn,
+            &prompt_tokens,
+            self.inner.scheduler_prefill_slice_tokens(),
+        ) {
+            Ok(replay) => {
+                let plan =
+                    plan_prefill_breaks(&self.inner, seq_id, 0, turn.prompt_tokens, Vec::new());
+                turn.pinned_prefill_breaks = plan.breaks;
+                turn.whole_prompt_prefill = plan.whole;
+                turn.exact_prefill_breaks = plan.exact;
+                replay
+            }
+            Err(error) => {
+                self.fail_preempted(turn, error);
+                return;
+            }
+        };
+        if self.judge_policy() == JudgePolicy::Ledger {
+            turn.payload.cell = None;
+            turn.payload.draft_lane = None;
+            turn.resume_target = 0;
+        } else if self.inner.scheduler_books_on_demand() && !self.inner.reclaims_in_order() {
+            self.book_resume(
+                &mut turn,
+                replay.tokens.len() as u32,
+                false,
+                held_blocks,
+                !replay.suppress_sample,
+            );
+        }
+        turn.payload.preemption_replay = Some(replay);
+        self.scheduler
+            .record_preemption_mode(PreemptionMode::Recompute);
+        self.scheduler.prepend_preempted(turn);
+    }
+
+    /// Recover any poisoned `SsdKvPool` and reconcile every invalidated `SeqId`
+    /// (rewinding live peers into preemption replay and dropping parked idle
+    /// owners' live-table timestamps back to history-only). Returns the
+    /// deduplicated list of invalidated sequence IDs.
+    fn take_and_reconcile_ssd_kv_recovery(&mut self) -> Vec<SeqId> {
+        self.inner.recover_poisoned_ssd_kv_if_needed();
+        let invalidated = self.inner.take_invalidated_ssd_kv_seqs();
+        self.reconcile_invalidated_ssd_kv_seqs(invalidated)
+    }
+
+    fn reconcile_invalidated_ssd_kv_seqs(&mut self, invalidated: Vec<SeqId>) -> Vec<SeqId> {
+        if invalidated.is_empty() {
+            return Vec::new();
+        }
+        let mut seen = HashSet::with_capacity(invalidated.len());
+        let mut deduped = Vec::with_capacity(invalidated.len());
+        for seq_id in invalidated {
+            if !seen.insert(seq_id) {
+                continue;
+            }
+            deduped.push(seq_id);
+            self.owner_last_used.remove(&seq_id);
+            if let Some(turn) = self.scheduler.preempt_running(seq_id) {
+                self.rewind_invalidated_turn(turn);
+                continue;
+            }
+            let is_waiting_non_preempted = self
+                .scheduler
+                .turns()
+                .any(|turn| turn.seq_id == seq_id && turn.status != TurnStatus::Preempted);
+            if is_waiting_non_preempted && let Some(turn) = self.scheduler.take_waiting(seq_id) {
+                if self.pending_restores.remove(&seq_id).is_some() {
+                    self.restore_landed();
+                }
+                self.rewind_invalidated_turn(turn);
+            }
+        }
+        deduped
+    }
+
+    fn reconcile_ssd_kv_recovery(&mut self) {
+        let _ = self.take_and_reconcile_ssd_kv_recovery();
+    }
+
     /// One scheduler step: the plan, its rows' claims, then the granted
     /// rows run.
     fn step(&mut self) -> std::result::Result<Action<B>, SchedulerError<Error>> {
+        let had_active_ssd_kv = self.inner.has_active_ssd_kv();
         let (plan, claims) = match self.plan_and_claim()? {
             Ok(planned) => planned,
             Err(action) => return Ok(action),
@@ -7997,6 +8361,80 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             return Err(SchedulerError::Executor(Error::from_reason(reason)));
         }
         let policy = self.judge_policy();
+        let mut invalidated_during_step_prep = self.inner.take_invalidated_ssd_kv_seqs();
+        let mut ssd_slab_plan: Option<(Vec<Option<usize>>, Vec<(SeqId, usize)>)> = None;
+        if self.inner.has_active_ssd_kv() {
+            let (row_min_targets, full_growths, min_growths) =
+                self.planned_ssd_kv_growths(&plan, &claims);
+            while self.inner.ensure_scheduled_ssd_slab_room(&full_growths) > 0 {
+                if !self.reclaim_idle_owners(SeqId::MAX) {
+                    break;
+                }
+                invalidated_during_step_prep.extend(self.inner.take_invalidated_ssd_kv_seqs());
+                if !self.inner.has_active_ssd_kv() {
+                    break;
+                }
+            }
+            invalidated_during_step_prep.extend(self.inner.take_invalidated_ssd_kv_seqs());
+            ssd_slab_plan = Some((row_min_targets, min_growths));
+        }
+        let ssd_pool_lost = had_active_ssd_kv && !self.inner.has_active_ssd_kv();
+        let affects_plan_or_pool = ssd_pool_lost
+            || invalidated_during_step_prep.iter().any(|seq| {
+                plan.rows.iter().any(|row| row.seq_id == *seq) || self.scheduler.contains_seq(*seq)
+            });
+        if affects_plan_or_pool {
+            // Releasing an idle owner (during `claim_step_rows` or the SSD slab
+            // reclaim loop) detected a poisoned `SsdKvPool` and tore it down to
+            // an empty replacement `LayerKVPool`. Abort this stale claimed plan
+            // WITHOUT executing any forward pass, drop its claims, rewind every
+            // affected peer, and let the next tick plan fresh on the recovered
+            // pool.
+            drop(claims);
+            if self.scratch {
+                self.scratch_steps.pop();
+            }
+            self.pass_work = PassWork::default();
+            self.worked_lanes.clear();
+            if ssd_pool_lost {
+                invalidated_during_step_prep.extend(plan.rows.iter().map(|row| row.seq_id));
+            }
+            self.reconcile_invalidated_ssd_kv_seqs(invalidated_during_step_prep);
+            return Ok(SchedulerAction::Idle);
+        }
+        if !invalidated_during_step_prep.is_empty() {
+            self.reconcile_invalidated_ssd_kv_seqs(invalidated_during_step_prep);
+        }
+        let effective_grants = if self.inner.has_active_ssd_kv()
+            && let Some((row_min_targets, min_growths)) = ssd_slab_plan
+            && self.inner.ensure_scheduled_ssd_slab_room(&min_growths) > 0
+        {
+            // Keep terminal, cancelled, and zero-slab-growth rows granted so
+            // they settle cleanly (potentially freeing slabs!) while denying
+            // only rows whose minimal growth exceeds available free slabs.
+            let slab_denial = Denial {
+                blocks: Some(BlockRefusal::default()),
+                ..Denial::default()
+            };
+            let mut grants = claims.grants.clone();
+            let mut accepted: Vec<(SeqId, usize)> = Vec::with_capacity(plan.rows.len());
+            for (idx, (row, min_target)) in plan.rows.iter().zip(&row_min_targets).enumerate() {
+                if grants[idx].is_some() {
+                    continue;
+                }
+                let Some(target) = *min_target else {
+                    continue;
+                };
+                accepted.push((row.seq_id, target));
+                if self.inner.ensure_scheduled_ssd_slab_room(&accepted) > 0 {
+                    accepted.pop();
+                    grants[idx] = Some(slab_denial);
+                }
+            }
+            Some(grants)
+        } else {
+            None
+        };
         // The step's batched forward is the engine's own (Splash's engine
         // claim); each row's work is its request's (`HybridStepExecutor`).
         let model = self.inner.memory_model();
@@ -8006,8 +8444,9 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         });
         let _engine_scope = engine.as_ref().map(|claim| Scope::enter(claim.claim()));
         let mut executor = self.inner.step_executor();
+        let grants = effective_grants.as_deref().unwrap_or(&claims.grants);
         self.scheduler
-            .finish_step(plan, &claims.grants, &mut executor, policy)
+            .finish_step(plan, grants, &mut executor, policy)
     }
 
     /// The step's plan without the rows whose wait has not reached its
@@ -8875,6 +9314,9 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
     /// `Engine::judge` fails a lone lane). Other families book the whole
     /// turn and keep the preempt-and-resume path.
     fn handle_blocked_alone(&mut self, seq_id: SeqId) {
+        if !self.scheduler.running().iter().any(|t| t.seq_id == seq_id) {
+            return;
+        }
         if !self.inner.scheduler_books_on_demand() {
             if self.inner.seq_preemptible(seq_id) {
                 if let Some(turn) = self.scheduler.preempt_running(seq_id) {
@@ -8886,6 +9328,11 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 return;
             }
             if self.reclaim_idle_owners(seq_id) {
+                self.reconcile_ssd_kv_recovery();
+                return;
+            }
+            self.reconcile_ssd_kv_recovery();
+            if !self.scheduler.running().iter().any(|t| t.seq_id == seq_id) {
                 return;
             }
             let error = self.capacity_exhausted(seq_id);
@@ -8894,11 +9341,39 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             }
             return;
         }
-        if self.reclaim_idle_owners(seq_id) {
+        let reclaimed = self.reclaim_idle_owners(seq_id);
+        self.reconcile_ssd_kv_recovery();
+        if reclaimed || !self.scheduler.running().iter().any(|t| t.seq_id == seq_id) {
             return;
         }
+        if self.inner.supports_scheduled_ssd_kv()
+            && !self.inner.has_active_ssd_kv()
+            && !self.scheduler.has_non_preemptible_live_turn()
+        {
+            let promo = self
+                .inner
+                .prepare_scheduled_ssd_kv_for_turn(seq_id, 0, None, true);
+            self.reconcile_ssd_kv_recovery();
+            if matches!(promo, Ok(ScheduledSsdKvPromotion::Active)) {
+                return;
+            }
+            if let Err(error) = promo {
+                if let Some(turn) = self
+                    .scheduler
+                    .take_running(seq_id)
+                    .or_else(|| self.scheduler.take_waiting(seq_id))
+                {
+                    self.fail_preempted(turn, error.reason);
+                }
+                return;
+            }
+        }
         let error = self.capacity_exhausted(seq_id);
-        if let Some(turn) = self.scheduler.take_running(seq_id) {
+        if let Some(turn) = self
+            .scheduler
+            .take_running(seq_id)
+            .or_else(|| self.scheduler.take_waiting(seq_id))
+        {
             self.fail_preempted(turn, error.reason.clone());
         }
     }
@@ -10865,7 +11340,67 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 return self.fallback_prepared_exclusive(prepared);
             }
         }
-        let cache_snapshot = match self.inner.scheduler_cache_snapshot() {
+        self.reconcile_ssd_kv_recovery();
+        let text_only_for_ssd = prepared.fallback_cmd.is_none()
+            && prepared.admitted.plan.context_media.is_empty()
+            && prepared.admitted.images.is_empty()
+            && prepared.admitted.audio.is_empty()
+            && (!prepared.admitted.plan.is_delta || self.inner.seq_preemptible(prepared.seq_id));
+        let explicit_max_new = prepared.admitted.config.explicit_max_new_tokens();
+        if self.inner.supports_scheduled_ssd_kv()
+            && !self.inner.has_active_ssd_kv()
+            && text_only_for_ssd
+        {
+            let needs_ssd_now = self.inner.turn_requires_exclusive_ssd_kv(
+                prepared.seq_id,
+                prepared.admitted.tokens.len() as u32,
+                explicit_max_new,
+            );
+            if self.scheduler.has_non_preemptible_live_turn() {
+                if needs_ssd_now {
+                    prepared.held = true;
+                    self.defer_admission(&mut prepared);
+                    return AdmitPreparedOutcome::Deferred(prepared, Waiting::SlotMemory);
+                }
+            } else {
+                if needs_ssd_now
+                    && !prepared.admitted.plan.is_delta
+                    && !self.scheduler.contains_seq(prepared.seq_id)
+                    && !self.inner.seq_preemptible(prepared.seq_id)
+                {
+                    let _ = self.release_owner(prepared.seq_id);
+                }
+                let promo = self.inner.prepare_scheduled_ssd_kv_for_turn(
+                    prepared.seq_id,
+                    prepared.admitted.tokens.len(),
+                    explicit_max_new,
+                    false,
+                );
+                self.reconcile_ssd_kv_recovery();
+                match promo {
+                    Ok(ScheduledSsdKvPromotion::NotNeeded | ScheduledSsdKvPromotion::Active) => {}
+                    Ok(ScheduledSsdKvPromotion::Defer) => {
+                        return AdmitPreparedOutcome::Deferred(prepared, Waiting::SlotMemory);
+                    }
+                    Err(error) => {
+                        self.cleanup_rejected_prepared(&mut prepared);
+                        prepared
+                            .response
+                            .send_error(error, prepared.cancelled.as_ref());
+                        return AdmitPreparedOutcome::Finished;
+                    }
+                }
+            }
+        }
+        if self.inner.has_active_ssd_kv()
+            && self.scheduler.waiting_len() + self.scheduler.running_len()
+                >= self.effective_max_num_seqs()
+        {
+            prepared.held = true;
+            self.defer_admission(&mut prepared);
+            return AdmitPreparedOutcome::Deferred(prepared, Waiting::SlotLane);
+        }
+        let mut cache_snapshot = match self.inner.scheduler_cache_snapshot() {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 self.cleanup_rejected_prepared(&mut prepared);
@@ -10889,13 +11424,72 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         if cache_snapshot.as_ref().is_some_and(|snapshot| {
             exceeds_max_pool_ceiling(snapshot, prepared.reservation_blocks, pool_state_bytes)
         }) {
-            self.cleanup_rejected_prepared(&mut prepared);
-            let max_total_blocks = cache_snapshot.map_or(0, |snapshot| snapshot.max_total_blocks);
-            prepared.response.send_error(
-                Self::context_length_exceeded_max(prepared.reservation_blocks, max_total_blocks),
-                prepared.cancelled.as_ref(),
-            );
-            return AdmitPreparedOutcome::Finished;
+            if !self.inner.has_active_ssd_kv()
+                && self.inner.supports_scheduled_ssd_kv()
+                && text_only_for_ssd
+                && !self.scheduler.has_non_preemptible_live_turn()
+            {
+                if !prepared.admitted.plan.is_delta
+                    && !self.scheduler.contains_seq(prepared.seq_id)
+                    && !self.inner.seq_preemptible(prepared.seq_id)
+                {
+                    let _ = self.release_owner(prepared.seq_id);
+                }
+                let promo = self.inner.prepare_scheduled_ssd_kv_for_turn(
+                    prepared.seq_id,
+                    prepared.admitted.tokens.len(),
+                    explicit_max_new,
+                    true,
+                );
+                self.reconcile_ssd_kv_recovery();
+                match promo {
+                    Ok(ScheduledSsdKvPromotion::Active) => {
+                        if self.scheduler.waiting_len() + self.scheduler.running_len()
+                            >= self.effective_max_num_seqs()
+                        {
+                            prepared.held = true;
+                            self.defer_admission(&mut prepared);
+                            return AdmitPreparedOutcome::Deferred(prepared, Waiting::SlotLane);
+                        }
+                        cache_snapshot = match self.inner.scheduler_cache_snapshot() {
+                            Ok(snapshot) => snapshot,
+                            Err(error) => {
+                                self.cleanup_rejected_prepared(&mut prepared);
+                                prepared
+                                    .response
+                                    .send_error(error, prepared.cancelled.as_ref());
+                                return AdmitPreparedOutcome::Finished;
+                            }
+                        };
+                    }
+                    Ok(ScheduledSsdKvPromotion::Defer) => {
+                        return AdmitPreparedOutcome::Deferred(prepared, Waiting::SlotMemory);
+                    }
+                    Ok(ScheduledSsdKvPromotion::NotNeeded) => {}
+                    Err(error) => {
+                        self.cleanup_rejected_prepared(&mut prepared);
+                        prepared
+                            .response
+                            .send_error(error, prepared.cancelled.as_ref());
+                        return AdmitPreparedOutcome::Finished;
+                    }
+                }
+            }
+            if cache_snapshot.as_ref().is_some_and(|snapshot| {
+                exceeds_max_pool_ceiling(snapshot, prepared.reservation_blocks, pool_state_bytes)
+            }) {
+                self.cleanup_rejected_prepared(&mut prepared);
+                let max_total_blocks =
+                    cache_snapshot.map_or(0, |snapshot| snapshot.max_total_blocks);
+                prepared.response.send_error(
+                    Self::context_length_exceeded_max(
+                        prepared.reservation_blocks,
+                        max_total_blocks,
+                    ),
+                    prepared.cancelled.as_ref(),
+                );
+                return AdmitPreparedOutcome::Finished;
+            }
         }
         // At most one live non-preemptible lane at a time: a lone
         // non-preemptible lane (e.g. a cached-image turn) can always preempt
@@ -11007,7 +11601,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                         cache_salt: prepared.admitted.params.cache_salt,
                         contended: self.scheduler.has_live_turns(),
                     });
-            let reserved = self.try_reserve_reclaiming_idle_for_admission_impl(
+            let mut reserved = self.try_reserve_reclaiming_idle_for_admission_impl(
                 prepared.seq_id,
                 charge,
                 candidate_state_bytes,
@@ -11019,6 +11613,85 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 cached_media_check,
                 progress.as_ref(),
             );
+            let try_ssd_aggregate_promote = !self.inner.has_active_ssd_kv()
+                && self.inner.supports_scheduled_ssd_kv()
+                && text_only_for_ssd
+                && !self.scheduler.has_non_preemptible_live_turn()
+                && matches!(
+                    &reserved,
+                    Ok(plan)
+                        if matches!(plan.outcome, MemoryReserveOutcome::Reject { .. })
+                            || (matches!(plan.outcome, MemoryReserveOutcome::Defer)
+                                && !plan.reclaimed_state
+                                && self.scheduler.has_live_turns()
+                                && snapshot
+                                    .blocks
+                                    .total_blocks
+                                    .saturating_sub(snapshot.blocks.free_blocks)
+                                    .saturating_sub(snapshot.blocks.reclaimable_blocks)
+                                    .saturating_add(charge)
+                                    > snapshot.max_total_blocks)
+                );
+            if try_ssd_aggregate_promote {
+                if !prepared.admitted.plan.is_delta
+                    && !self.scheduler.contains_seq(prepared.seq_id)
+                    && !self.inner.seq_preemptible(prepared.seq_id)
+                {
+                    let _ = self.release_owner(prepared.seq_id);
+                }
+                let promo = self.inner.prepare_scheduled_ssd_kv_for_turn(
+                    prepared.seq_id,
+                    prepared.admitted.tokens.len(),
+                    explicit_max_new,
+                    true,
+                );
+                self.reconcile_ssd_kv_recovery();
+                match promo {
+                    Ok(ScheduledSsdKvPromotion::Active) => {
+                        if self.scheduler.waiting_len() + self.scheduler.running_len()
+                            >= self.effective_max_num_seqs()
+                        {
+                            prepared.held = true;
+                            self.defer_admission(&mut prepared);
+                            return AdmitPreparedOutcome::Deferred(prepared, Waiting::SlotLane);
+                        }
+                        if let Some(ssd_snapshot) = match self.inner.scheduler_cache_snapshot() {
+                            Ok(s) => s,
+                            Err(error) => {
+                                self.cleanup_rejected_prepared(&mut prepared);
+                                prepared
+                                    .response
+                                    .send_error(error, prepared.cancelled.as_ref());
+                                return AdmitPreparedOutcome::Finished;
+                            }
+                        } {
+                            reserved = self.try_reserve_reclaiming_idle_for_admission_impl(
+                                prepared.seq_id,
+                                prepared.reservation_blocks,
+                                candidate_state_bytes,
+                                state_candidate_bytes,
+                                ssd_snapshot,
+                                true,
+                                0,
+                                None,
+                                None,
+                                progress.as_ref(),
+                            );
+                        }
+                    }
+                    Ok(ScheduledSsdKvPromotion::Defer) => {
+                        return AdmitPreparedOutcome::Deferred(prepared, Waiting::SlotMemory);
+                    }
+                    Ok(ScheduledSsdKvPromotion::NotNeeded) => {}
+                    Err(error) => {
+                        self.cleanup_rejected_prepared(&mut prepared);
+                        prepared
+                            .response
+                            .send_error(error, prepared.cancelled.as_ref());
+                        return AdmitPreparedOutcome::Finished;
+                    }
+                }
+            }
             match reserved {
                 Ok(plan) => match plan.outcome {
                     MemoryReserveOutcome::Admitted => {
@@ -11212,6 +11885,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 self.inner.release_scheduled_speculation(seq_id);
                 self.inner.scheduled_turn_closed(seq_id);
                 self.inner.set_turn_cancel_flag(None);
+                self.reconcile_ssd_kv_recovery();
                 let oom = self.prefix_gpu_oom(&error);
                 let error = match oom.clone() {
                     Some(reason) => Error::from_reason(reason),
@@ -11220,7 +11894,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                         Some(Ok(())) => {
                             return AdmitPreparedOutcome::Deferred(prepared, Waiting::SlotMemory);
                         }
-                        None if is_paged_allocation_blocked(&error.reason)
+                        None if self.inner.is_kv_capacity_error(&error)
                             && self.scheduler.has_live_turns() =>
                         {
                             return AdmitPreparedOutcome::Deferred(prepared, Waiting::SlotMemory);
@@ -12140,13 +12814,87 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             }
             return;
         }
-        let cache_snapshot = match self.inner.scheduler_cache_snapshot() {
+        let mut cache_snapshot = match self.inner.scheduler_cache_snapshot() {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 self.fail_preempted(turn, error.reason.clone());
                 return;
             }
         };
+        if self.inner.supports_scheduled_ssd_kv()
+            && !self.inner.has_active_ssd_kv()
+            && turn.preemptible
+        {
+            let replay_len = turn
+                .payload
+                .preemption_replay
+                .as_ref()
+                .map_or(turn.num_tokens as usize, |replay| replay.tokens.len());
+            let explicit_max_new = turn.payload.config.explicit_max_new_tokens().map(|limit| {
+                let emitted =
+                    i32::try_from(turn.payload.generated_tokens.len()).unwrap_or(i32::MAX);
+                limit.saturating_sub(emitted).max(0)
+            });
+            let replay_blocks = u32::try_from(replay_len.div_ceil(turn.block_size.max(1) as usize))
+                .unwrap_or(u32::MAX);
+            let pool_state_bytes = if ledger {
+                0
+            } else {
+                turn.recurrent_state_bytes
+            };
+            let exceeds_ceiling = cache_snapshot.as_ref().is_some_and(|snapshot| {
+                exceeds_max_pool_ceiling(
+                    snapshot,
+                    turn.block_reservation_total.max(replay_blocks),
+                    pool_state_bytes,
+                )
+            });
+            let needs_ssd_now = exceeds_ceiling
+                || self.inner.turn_requires_exclusive_ssd_kv(
+                    turn.seq_id,
+                    u32::try_from(replay_len).unwrap_or(u32::MAX),
+                    explicit_max_new,
+                );
+            if needs_ssd_now {
+                if self.scheduler.has_non_preemptible_live_turn() {
+                    self.scheduler.prepend_preempted(turn);
+                    return;
+                }
+                let promo = self.inner.prepare_scheduled_ssd_kv_for_turn(
+                    turn.seq_id,
+                    replay_len,
+                    explicit_max_new,
+                    exceeds_ceiling,
+                );
+                self.reconcile_ssd_kv_recovery();
+                match promo {
+                    Ok(ScheduledSsdKvPromotion::Active) => {
+                        if self.scheduler.waiting_len() + self.scheduler.running_len()
+                            >= self.effective_max_num_seqs()
+                        {
+                            self.scheduler.prepend_preempted(turn);
+                            return;
+                        }
+                        cache_snapshot = match self.inner.scheduler_cache_snapshot() {
+                            Ok(snapshot) => snapshot,
+                            Err(error) => {
+                                self.fail_preempted(turn, error.reason.clone());
+                                return;
+                            }
+                        };
+                    }
+                    Ok(ScheduledSsdKvPromotion::Defer) => {
+                        self.scheduler.prepend_preempted(turn);
+                        return;
+                    }
+                    Ok(ScheduledSsdKvPromotion::NotNeeded) => {}
+                    Err(error) => {
+                        self.fail_preempted(turn, error.reason.clone());
+                        return;
+                    }
+                }
+            }
+        }
         let mut cell = None;
         if ledger {
             match self.resume_cell(&mut turn) {
@@ -12301,6 +13049,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 let _ = self.inner.release_scheduled_cache(turn.seq_id);
                 self.inner.release_scheduled_recurrent_for(turn.seq_id);
                 self.inner.release_scheduled_speculation(turn.seq_id);
+                self.reconcile_ssd_kv_recovery();
                 if let Some(oom) = self.prefix_gpu_oom(&error) {
                     self.fail_preempted(turn, oom);
                     self.recover_if_gpu_oom();
@@ -12310,7 +13059,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 match self.prefix_refused(seq_id, &mut turn.resource_wait, true) {
                     Some(Err(failed)) => self.fail_preempted(turn, failed.reason.clone()),
                     Some(Ok(())) => self.scheduler.prepend_preempted(turn),
-                    None if is_paged_allocation_blocked(&error.reason) => {
+                    None if self.inner.is_kv_capacity_error(&error) => {
                         self.scheduler.prepend_preempted(turn);
                     }
                     None => self.fail_preempted(turn, error.reason.clone()),
@@ -12401,16 +13150,24 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
 
     #[cfg(not(feature = "test-hooks"))]
     fn finish_completed(&mut self, turn: TurnState<ScheduledTurn<B::PrefixState>>) {
-        self.finish_completed_impl(turn);
+        let _ = self.finish_completed_impl(turn);
     }
 
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn finish_completed(&mut self, turn: TurnState<ScheduledTurn<B::PrefixState>>) {
-        self.finish_completed_impl(turn);
+        let _ = self.finish_completed_impl(turn);
     }
 
-    fn finish_completed_impl(&mut self, mut turn: TurnState<ScheduledTurn<B::PrefixState>>) {
+    fn finish_completed_impl(
+        &mut self,
+        turn: TurnState<ScheduledTurn<B::PrefixState>>,
+    ) -> Vec<SeqId> {
+        self.finish_completed_body(turn);
+        self.take_and_reconcile_ssd_kv_recovery()
+    }
+
+    fn finish_completed_body(&mut self, mut turn: TurnState<ScheduledTurn<B::PrefixState>>) {
         // What the turn's end publishes is its request's.
         let claim = turn.payload.claim.take();
         let _request = claim.as_ref().map(|claim| Scope::enter(claim.claim()));
@@ -12418,6 +13175,11 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         self.shared_coalesce_breaks.remove(&turn.seq_id);
         self.inner.clear_scheduled_media_spec(turn.seq_id);
         self.inner.scheduled_turn_closed(turn.seq_id);
+        promote_lone_whole_prefill(
+            &self.inner,
+            &self.shared_coalesce_breaks,
+            self.scheduler.turns_mut(),
+        );
         // Splash `Engine::release`: a lane, or a suspended request, gives its
         // memory back and the waits retry; only a lane ends the failure.
         if self.inner.reclaims_in_order() {
@@ -12462,6 +13224,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 self.inner.install_owner_state(turn.seq_id, owner_state);
             }
             if let Err(error) = self.inner.activate_paged_seq(turn.seq_id) {
+                let _ = self.inner.release_scheduled_cache(turn.seq_id);
                 self.inner.release_scheduled_recurrent_for(turn.seq_id);
                 self.inner.release_scheduled_speculation(turn.seq_id);
                 self.inner.set_turn_cancel_flag(None);
@@ -12742,6 +13505,17 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         self.retry_held_impl(wired)
     }
 
+    fn effective_max_num_seqs(&self) -> usize {
+        let cap = self.scheduler.max_num_seqs();
+        if self.inner.has_active_ssd_kv()
+            && let Some(ssd_cap) = self.inner.ssd_kv_max_active_lanes()
+        {
+            cap.min(ssd_cap.max(1))
+        } else {
+            cap
+        }
+    }
+
     fn retry_held_impl(&mut self, mut wired: Option<&mut crate::stream::WiredUse>) -> bool {
         let mut deferred = false;
         for _ in 0..self.held.len() {
@@ -12750,7 +13524,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             };
             if deferred
                 || self.scheduler.waiting_len() + self.scheduler.running_len()
-                    >= self.scheduler.max_num_seqs()
+                    >= self.effective_max_num_seqs()
                 || !self.prefix_unit_allowed()
             {
                 self.held.push_back(prepared);
@@ -13025,7 +13799,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                             continue;
                         }
                         if self.scheduler.waiting_len() + self.scheduler.running_len()
-                            >= self.scheduler.max_num_seqs()
+                            >= self.effective_max_num_seqs()
                         {
                             wait = PendingWait::LanesOrHeld;
                             break;
@@ -13106,7 +13880,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                             || requires_barrier;
                         if !will_enqueue_exclusive {
                             if self.scheduler.waiting_len() + self.scheduler.running_len()
-                                >= self.scheduler.max_num_seqs()
+                                >= self.effective_max_num_seqs()
                             {
                                 wait = PendingWait::LanesOrHeld;
                                 break;
@@ -13377,6 +14151,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             }
         }
         self.recover_if_gpu_oom();
+        self.reconcile_ssd_kv_recovery();
         if may_resume_preempted {
             self.refresh_wanted_chains();
             self.try_resume_preempted();

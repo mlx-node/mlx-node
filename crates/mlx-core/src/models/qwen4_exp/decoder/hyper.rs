@@ -593,6 +593,29 @@ impl Decoder {
         )
     }
 
+    /// Mix residual stream `x` (`[1, M, 4H]`) through layer `i`'s attention
+    /// hyper-connection with `inject = false` (no injection gate computed),
+    /// used by opt-in `L - 3` SSD KV lookahead.
+    pub(super) fn hyper_attn_mix_only(&mut self, x: &MxArray, i: usize) -> Result<MxArray> {
+        let rows = x.shape_at(1)?;
+        if let Some(hc) = self.layer_keys_for(i).map(|k| k.attn_hc.clone()) {
+            let (mixed, _) = if rows > 1 && self.verification.is_some() {
+                self.hyper_rows_by_keys(x, &hc, false, None)?
+            } else {
+                self.hyper_with_norm_by_keys(x, &hc, false, None)?
+            };
+            return Ok(mixed);
+        }
+        let hf = format!("layers.{i}.attn_hyper_connection");
+        let gg = format!("blk.{i}.hc_attn");
+        let (mixed, _) = if rows > 1 && self.verification.is_some() {
+            self.hyper_rows(x, &hf, &gg, false, None)?
+        } else {
+            self.hyper_with_norm(x, &hf, &gg, false, None)?
+        };
+        Ok(mixed)
+    }
+
     pub(super) fn hyper_with_norm_mlp(
         &mut self,
         x: &MxArray,

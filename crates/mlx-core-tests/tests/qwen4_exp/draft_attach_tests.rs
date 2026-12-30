@@ -1162,3 +1162,247 @@ fn a_drafted_turn_reports_its_cycles() {
         "the proposals kept: {accepted} against {kept_known} (+ up to {last} in the last cycle)"
     );
 }
+
+/// Runtime tap tail-slicing in both `HiddenTaps::finish` and `push_bounded_taps`
+/// caps retained GPU tap rows whenever they exceed `keep + MAX_PREFILL_CHUNK`
+/// (dropping oversized backing buffers via `deep_copy`), preserves exact row
+/// offsets and BF16 tail values, honors `skip_before_row` for interior prefix
+/// checkpoints, and never tail-slices normal `<= MAX_PREFILL_CHUNK` chunks or
+/// speculative verify passes (e.g. 8-row verify with `keep = 7`).
+#[test]
+fn runtime_tap_tail_slicing_caps_retained_rows_and_preserves_offsets_and_values() {
+    use mlx_core::array::DType;
+    use mlx_core::models::qwen4_exp::decoder::TappedRows;
+    use mlx_core::models::qwen4_exp::decoder::draft_cycle::push_bounded_taps_for_test;
+    use mlx_core::models::qwen4_exp::decoder::hidden_taps::{HiddenTaps, TapMode};
+
+    const H: usize = 8;
+    let make_rows = |start_row: usize, rows: usize, layer_tag: usize| -> MxArray {
+        let mut data = Vec::with_capacity(rows * H);
+        for r in 0..rows {
+            let row_id = start_row + r;
+            for d in 0..H {
+                data.push((layer_tag * 10_000 + row_id * 16 + d) as f32);
+            }
+        }
+        let arr = MxArray::from_float32(&data, &[1, rows as i64, H as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        MxArray::eval_arrays(&[&arr]).unwrap();
+        arr
+    };
+
+    // 1. Single oversized 4096-row NextAttnMix pass with `keep = 2047`
+    //    (`4096 > 2047 + MAX_PREFILL_CHUNK(1024) = 3071`):
+    //    `HiddenTaps::finish` slices to `[2049, 4096)` (2047 rows) and drops
+    //    the `running` clones so `held_bytes` equals the 2047-row pass only.
+    let tap_layers = [1usize, 8, 16, 24, 32];
+    let mut taps = HiddenTaps::new_with_mode(&tap_layers, 40, TapMode::NextAttnMix).unwrap();
+    taps.keep_rows_for_test(Some(2047));
+    taps.begin();
+    let full_src: Vec<MxArray> = tap_layers
+        .iter()
+        .enumerate()
+        .map(|(slot, _)| make_rows(0, 4096, slot + 1))
+        .collect();
+    for (&layer, arr) in tap_layers.iter().zip(&full_src) {
+        taps.tap_mix(layer + 1, arr).unwrap();
+    }
+    taps.finish(0).unwrap();
+    let expected_bytes = (tap_layers.len() * 2047 * H * 2) as u64;
+    assert_eq!(taps.passes_bytes_for_test(), expected_bytes);
+    assert_eq!(
+        taps.held_bytes_for_test(),
+        expected_bytes,
+        "multi-row finish must clear running clones so oversized 4096-row buffers are not pinned"
+    );
+    let taken = taps.take();
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].first, 2049);
+    assert_eq!(taken[0].rows().unwrap(), 2047);
+    for (got, src) in taken[0].hidden.iter().zip(&full_src) {
+        let want = src.slice_axis(1, 2049, 4096).unwrap();
+        assert_same_bits(got, &want, "HiddenTaps::finish 4096->2047 tail");
+    }
+
+    // 2. Multi-pass accumulation (`[0, 2000)` then `[2000, 3200)`) with `keep = 2047`:
+    //    pass 0 (`2000 <= 3071`) stays evaluated and untrimmed; when pass 1 finishes
+    //    (`end = 3200 > 3071`, `floor = 1153`), oldest pass `[0, 2000)` is trimmed
+    //    to `[1153, 2000)` (847 rows) and asynchronously evaluated while `[2000, 3200)`
+    //    stays whole (1200 rows), total retained = 2047 == keep.
+    let mut multi = HiddenTaps::new_with_mode(&[1, 8], 40, TapMode::NextAttnMix).unwrap();
+    multi.keep_rows_for_test(Some(2047));
+    let p0_multi = [make_rows(0, 2000, 1), make_rows(0, 2000, 2)];
+    multi.begin();
+    multi.tap_mix(2, &p0_multi[0]).unwrap();
+    multi.tap_mix(9, &p0_multi[1]).unwrap();
+    multi.finish(0).unwrap();
+    let p1_multi = [make_rows(2000, 1200, 1), make_rows(2000, 1200, 2)];
+    multi.begin();
+    multi.tap_mix(2, &p1_multi[0]).unwrap();
+    multi.tap_mix(9, &p1_multi[1]).unwrap();
+    multi.finish(2000).unwrap();
+    mlx_core::array::synchronize();
+    let passes = multi.take();
+    assert_eq!(passes.len(), 2);
+    assert_eq!((passes[0].first, passes[0].rows().unwrap()), (1153, 847));
+    assert_eq!((passes[1].first, passes[1].rows().unwrap()), (2000, 1200));
+    assert_eq!(
+        passes[0].rows().unwrap() + passes[1].rows().unwrap(),
+        2047,
+        "retained rows across passes must equal keep"
+    );
+    assert!(
+        passes[0].hidden.iter().all(MxArray::is_available),
+        "trimmed earlier pass must be asynchronously evaluated and available after sync"
+    );
+    for (slot, (got, src)) in passes[0].hidden.iter().zip(&p0_multi).enumerate() {
+        let want = src.slice_axis(1, 1153, 2000).unwrap();
+        assert_same_bits(got, &want, &format!("multi-pass oldest trim slot {slot}"));
+    }
+    for (slot, (got, src)) in passes[1].hidden.iter().zip(&p1_multi).enumerate() {
+        assert_same_bits(got, src, &format!("multi-pass newest slot {slot}"));
+    }
+
+    // 3. Interior checkpoint preservation via `skip_before_row`:
+    //    When `skip_before_row = Some(100)` on a 4096-row pass with `keep = 2047`
+    //    (e.g. interior prefix checkpoint at row 2147), `HiddenTaps::finish` keeps
+    //    `[100, 4096)` (3996 rows) so the interior checkpoint captures `[100, 2147)`,
+    //    and `push_bounded_taps(..., 2047)` then trims `pending_taps` (`3996 > 3071`)
+    //    down to `[2049, 4096)` (2047 rows).
+    let mut interior = HiddenTaps::new_with_mode(&[1, 8], 40, TapMode::NextAttnMix).unwrap();
+    interior.keep_rows_for_test(Some(2047));
+    interior.set_skip_before_row_for_test(Some(100));
+    interior.begin();
+    interior.tap_mix(2, &full_src[0]).unwrap();
+    interior.tap_mix(9, &full_src[1]).unwrap();
+    interior.finish(0).unwrap();
+    let int_passes = interior.take();
+    assert_eq!(int_passes.len(), 1);
+    assert_eq!(
+        (int_passes[0].first, int_passes[0].rows().unwrap()),
+        (100, 3996)
+    );
+    for (slot, (got, src)) in int_passes[0].hidden.iter().zip(&full_src[..2]).enumerate() {
+        let want = src.slice_axis(1, 100, 4096).unwrap();
+        assert_same_bits(got, &want, &format!("interior finish slot {slot}"));
+    }
+    let mut pending = Vec::new();
+    push_bounded_taps_for_test(&mut pending, int_passes, 2047);
+    assert_eq!(pending.len(), 1);
+    assert_eq!((pending[0].first, pending[0].rows().unwrap()), (2049, 2047));
+    for (slot, (got, src)) in pending[0].hidden.iter().zip(&full_src[..2]).enumerate() {
+        let want = src.slice_axis(1, 2049, 4096).unwrap();
+        assert_same_bits(
+            got,
+            &want,
+            &format!("push_bounded_taps interior trim {slot}"),
+        );
+    }
+
+    // 4. `push_bounded_taps` directly on an oversized 4096-row pass (`keep = 2047`)
+    //    and on stale-pass drop + oldest-pass tail-slice above `keep + MAX_PREFILL_CHUNK`.
+    let mut pending_4096 = Vec::new();
+    push_bounded_taps_for_test(
+        &mut pending_4096,
+        vec![TappedRows {
+            first: 0,
+            hidden: full_src.clone(),
+        }],
+        2047,
+    );
+    assert_eq!(pending_4096.len(), 1);
+    assert_eq!(pending_4096[0].first, 2049);
+    assert_eq!(pending_4096[0].rows().unwrap(), 2047);
+    for (got, src) in pending_4096[0].hidden.iter().zip(&full_src) {
+        let want = src.slice_axis(1, 2049, 4096).unwrap();
+        assert_same_bits(got, &want, "push_bounded_taps 4096->2047 tail");
+    }
+
+    // `keep = 1000` (`max_retained = 2024`), passes `[0, 500)`, `[500, 2000)`, `[2000, 2600)`:
+    // `end = 2600`, `floor = 1600` -> `[0, 500)` dropped, surviving span `2600 - 500 = 2100 > 2024`
+    // -> `[500, 2000)` trimmed to `[1600, 2000)` (400 rows), `[2000, 2600)` kept (600 rows).
+    let mut pending_multi = Vec::new();
+    let a = make_rows(0, 500, 3);
+    let b = make_rows(500, 1500, 3);
+    let c = make_rows(2000, 600, 3);
+    push_bounded_taps_for_test(
+        &mut pending_multi,
+        vec![
+            TappedRows {
+                first: 0,
+                hidden: vec![a],
+            },
+            TappedRows {
+                first: 500,
+                hidden: vec![b.clone()],
+            },
+            TappedRows {
+                first: 2000,
+                hidden: vec![c.clone()],
+            },
+        ],
+        1000,
+    );
+    assert_eq!(pending_multi.len(), 2);
+    assert_eq!(
+        (pending_multi[0].first, pending_multi[0].rows().unwrap()),
+        (1600, 400)
+    );
+    assert_eq!(
+        (pending_multi[1].first, pending_multi[1].rows().unwrap()),
+        (2000, 600)
+    );
+    assert_same_bits(
+        &pending_multi[0].hidden[0],
+        &b.slice_axis(1, 1100, 1500).unwrap(),
+        "push_bounded_taps multi-pass oldest tail",
+    );
+    assert_same_bits(
+        &pending_multi[1].hidden[0],
+        &c,
+        "push_bounded_taps multi-pass newest",
+    );
+
+    // 5. Regression: speculative 8-row verify pass (`181..189`) and normal `<= MAX_PREFILL_CHUNK`
+    //    (32-row) chunk with a small `sliding_window = 8` draft (`keep = 7`) are NEVER
+    //    tail-sliced, keeping anchor row `181` intact for verify rollback/commit.
+    let mut small_ring = HiddenTaps::new_with_mode(&[1, 8], 40, TapMode::NextAttnMix).unwrap();
+    small_ring.keep_rows_for_test(Some(7));
+    let verify_8 = [make_rows(181, 8, 4), make_rows(181, 8, 5)];
+    small_ring.begin();
+    small_ring.tap_mix(2, &verify_8[0]).unwrap();
+    small_ring.tap_mix(9, &verify_8[1]).unwrap();
+    small_ring.finish(181).unwrap();
+    let v_passes = small_ring.take();
+    assert_eq!(v_passes.len(), 1);
+    assert_eq!(
+        (v_passes[0].first, v_passes[0].rows().unwrap()),
+        (181, 8),
+        "8-row verify pass with keep = 7 must never drop anchor row 181"
+    );
+    assert_same_bits(&v_passes[0].hidden[0], &verify_8[0], "verify 8-row intact");
+
+    let mut pending_verify = Vec::new();
+    push_bounded_taps_for_test(&mut pending_verify, v_passes, 7);
+    assert_eq!(pending_verify.len(), 1);
+    assert_eq!(
+        (pending_verify[0].first, pending_verify[0].rows().unwrap()),
+        (181, 8),
+        "push_bounded_taps must leave 8-row pass with keep = 7 untouched"
+    );
+
+    let chunk_32 = [make_rows(128, 32, 6), make_rows(128, 32, 7)];
+    small_ring.begin();
+    small_ring.tap_mix(2, &chunk_32[0]).unwrap();
+    small_ring.tap_mix(9, &chunk_32[1]).unwrap();
+    small_ring.finish(128).unwrap();
+    let c32_passes = small_ring.take();
+    assert_eq!(c32_passes.len(), 1);
+    assert_eq!(
+        (c32_passes[0].first, c32_passes[0].rows().unwrap()),
+        (128, 32),
+        "<= MAX_PREFILL_CHUNK 32-row chunk with keep = 7 must preserve chunk boundary"
+    );
+}

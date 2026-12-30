@@ -1375,6 +1375,12 @@ struct Cursor<Seg> {
     segments: usize,
     broken: bool,
     closed: bool,
+    /// `true` once a closed cursor has completed a checked `source.begin(...)`
+    /// GPU synchronization after `close(seq)`, guaranteeing every KV block
+    /// written by that finished turn is visible in `StorageModeShared` host
+    /// memory so subsequent `poll_landings` calls can pin remaining batches
+    /// off-thread with `skip_begin = true` (zero GPU sync).
+    synced_after_close: bool,
 }
 
 /// Maximum entries kept in [`PrefixDisk::negative_intact_cache`] so long
@@ -1486,6 +1492,7 @@ pub struct PrefixDisk<C: PrefixCodec> {
     lane: Lane,
     points: VecDeque<Point>,
     owed: Vec<Owed>,
+    last_judged_writer_seq: u64,
     work_queued_since_plan: bool,
     closing_by: Option<Instant>,
     /// Memoized positive [`Self::chain_ssd_intact`] verdicts keyed by
@@ -1602,6 +1609,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             lane,
             points: VecDeque::new(),
             owed: Vec::new(),
+            last_judged_writer_seq: 0,
             work_queued_since_plan: false,
             closing_by: None,
             intact_cache: RefCell::new((0, HashSet::new())),
@@ -1886,9 +1894,36 @@ impl<C: PrefixCodec> PrefixDisk<C> {
 
     pub(crate) fn reset(&mut self) {
         self.cursors.clear();
+        self.last_judged_writer_seq = 0;
         self.intact_cache.get_mut().1.clear();
         self.negative_intact_cache.get_mut().clear();
         self.skip_once = true;
+    }
+
+    pub(crate) fn is_persistent(&self) -> bool {
+        self.persistent
+    }
+
+    pub(crate) fn owes_seq(&self, seq: SeqId) -> bool {
+        self.owes(seq)
+    }
+
+    /// Extend `keep` with every hot KV block hash belonging to any unbroken
+    /// open cursor or closed cursor that still owes blocks to the SSD tier.
+    pub(crate) fn extend_active_cursor_hot_hashes(&self, keep: &mut HashSet<u64>) {
+        for (&seq, cursor) in &self.cursors {
+            if !cursor.broken && (!cursor.closed || self.owes(seq)) {
+                keep.extend(cursor.hot.iter().copied());
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn cursor_synced_after_close(&self, seq: SeqId) -> bool {
+        self.cursors
+            .get(&seq)
+            .is_some_and(|cursor| cursor.synced_after_close)
     }
 
     /// Arm or clear a model-thread wake at `at` even when the disk has no
@@ -2270,6 +2305,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                         segments: 0,
                         broken: false,
                         closed: true,
+                        synced_after_close: begun,
                     },
                 );
             }
@@ -2828,6 +2864,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                 segments,
                 broken: false,
                 closed: false,
+                synced_after_close: false,
             },
         );
     }
@@ -2882,11 +2919,15 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         head: bool,
     ) {
         if let Some(cursor) = self.cursors.get_mut(&seq) {
-            cursor.registered = cursor.registered.max(row);
+            if row > cursor.registered {
+                cursor.registered = row;
+                cursor.synced_after_close = false;
+            }
             if let Some(segments) = segments
                 && segments.len() > cursor.pending.len()
             {
                 cursor.pending = segments.to_vec();
+                cursor.synced_after_close = false;
             }
         }
         let Some(id) = replay else {
@@ -3069,6 +3110,9 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                         return;
                     }
                     begun = true;
+                    if cursor.closed {
+                        cursor.synced_after_close = true;
+                    }
                 }
                 if use_shared_pin && pinned < max_pinned {
                     let Some(pinned_src) = source.pin_shared_block(i, cursor.hot[i]) else {
@@ -3216,8 +3260,11 @@ impl<C: PrefixCodec> PrefixDisk<C> {
     }
 
     pub(crate) fn close(&mut self, seq: SeqId) {
-        if let Some(cursor) = self.cursors.get_mut(&seq) {
+        if let Some(cursor) = self.cursors.get_mut(&seq)
+            && !cursor.closed
+        {
             cursor.closed = true;
+            cursor.synced_after_close = false;
         }
     }
 
@@ -3242,6 +3289,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         if !force && self.has_read_waiters() {
             return;
         }
+        let use_shared_pin = source.supports_shared_pin();
         let owing: Vec<SeqId> = self
             .cursors
             .keys()
@@ -3249,7 +3297,28 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             .filter(|&seq| self.owes(seq))
             .collect();
         for seq in owing {
-            self.top_up_inner(seq, source, force, false);
+            let skip_begin = use_shared_pin
+                && self
+                    .cursors
+                    .get(&seq)
+                    .is_some_and(|c| c.closed && c.synced_after_close);
+            self.top_up_inner(seq, source, force, skip_begin);
+            // If a closed cursor on a shared-pin pool hit `max_pinned` or
+            // `queue_bytes` backpressure before `top_up_inner` called
+            // `source.begin`, synchronize once here (on turn close / idle pass)
+            // so subsequent `poll_landings` calls can pin its remaining blocks
+            // off-thread with zero GPU sync.
+            if use_shared_pin
+                && self.closer.tier.is_open()
+                && self.copying()
+                && self.owes(seq)
+                && let Some(cursor) = self.cursors.get_mut(&seq)
+                && cursor.closed
+                && !cursor.synced_after_close
+                && source.begin(&cursor.lineage)
+            {
+                cursor.synced_after_close = true;
+            }
         }
         let open = self.closer.tier.is_open() && self.copying();
         let done: Vec<SeqId> = self
@@ -3281,13 +3350,22 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         landed
     }
 
-    /// Non-blocking tick during active CUDA turns: drain completed background
+    /// Non-blocking tick during active turns: drain completed background
     /// landings and evictions (plus honour shutdown close flushes) without
-    /// running `top_up_all`, avoiding mid-decode GPU `synchronize()` + D2H KV
-    /// block copy stalls. When a prior state write lands and returns
-    /// `self.lane.staging`, immediately run `judge_owed` and dispatch at most
-    /// one already-due (e.g., expedited) queued state so back-to-back turn
-    /// closes never leave a completed turn's checkpoint stranded until idle.
+    /// running `top_up_all` on open cursors, avoiding mid-decode GPU
+    /// `synchronize()` + D2H KV block copy stalls.
+    ///
+    /// On `StorageModeShared` (`source.supports_shared_pin()`), closed cursors
+    /// that already completed a post-close GPU sync (`synced_after_close`) are
+    /// drained via `top_up_inner(..., force=false, skip_begin=true)` (zero GPU
+    /// sync and zero D2H memcpy on the model thread — only `incref` up to
+    /// `max_pinned_blocks` and hand off to the parker thread) and cleaned up
+    /// once `!self.owes(seq)`.
+    ///
+    /// When a state write lands, a closed cursor progresses, or the cold block
+    /// writer advances while `self.owed` is non-empty, runs `judge_owed`,
+    /// dispatches already-due queued states if staging is free, and refreshes
+    /// the parker plan.
     pub(crate) fn poll_landings(
         &mut self,
         store: &mut HybridStateStore<C::StoreState>,
@@ -3299,13 +3377,75 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             return landed;
         }
         self.take_evictions(store);
-        if landed {
-            let now = Instant::now();
+        let mut cursor_progressed = false;
+        if source.supports_shared_pin() && !self.has_read_waiters() {
+            let open = self.closer.tier.is_open() && self.copying();
+            if open {
+                let closed_synced_owing: Vec<SeqId> = self
+                    .cursors
+                    .iter()
+                    .filter(|&(&seq, cursor)| {
+                        cursor.closed && cursor.synced_after_close && self.owes(seq)
+                    })
+                    .map(|(&seq, _)| seq)
+                    .collect();
+                if !closed_synced_owing.is_empty() {
+                    let queue_bytes = self.queue_bytes();
+                    let max_pinned = source.max_pinned_blocks();
+                    let (item_bytes, pinned_blocks) = {
+                        let slot = self.parker.lock();
+                        (slot.item_bytes, slot.pinned_blocks)
+                    };
+                    if item_bytes < queue_bytes {
+                        for seq in closed_synced_owing {
+                            let needs_pin = self.cursors.get(&seq).is_some_and(|c| {
+                                let target = (c.registered / C::BLOCK_ROWS).min(c.cold.len());
+                                c.blocks < target
+                            });
+                            if needs_pin && pinned_blocks >= max_pinned {
+                                continue;
+                            }
+                            let before = self
+                                .cursors
+                                .get(&seq)
+                                .map(|c| (c.blocks, c.segments, c.broken));
+                            self.top_up_inner(seq, source, false, true);
+                            let after = self
+                                .cursors
+                                .get(&seq)
+                                .map(|c| (c.blocks, c.segments, c.broken));
+                            if after != before {
+                                cursor_progressed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let done: Vec<SeqId> = self
+                .cursors
+                .iter()
+                .filter(|(_, cursor)| cursor.closed && cursor.synced_after_close)
+                .map(|(&seq, _)| seq)
+                .filter(|&seq| !open || !self.owes(seq))
+                .collect();
+            for seq in done {
+                self.cursors.remove(&seq);
+                cursor_progressed = true;
+            }
+        }
+        let now = Instant::now();
+        let writer_progressed = !self.owed.is_empty()
+            && self.manager.block_writer_completed_seq() != self.last_judged_writer_seq;
+        let periodic_owed = !self.owed.is_empty() && now >= self.step_after;
+        if landed || cursor_progressed || writer_progressed || periodic_owed {
             self.judge_owed(store, now);
             if self.lane.staging.is_some()
                 && self.points.front().is_some_and(|point| point.due <= now)
             {
                 self.due_points(store, now);
+            }
+            if cursor_progressed || periodic_owed {
+                self.step_after = now + STEP_TOP_UP;
             }
             self.store_plan();
         }
@@ -3504,6 +3644,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         let (parker_idle, pending_objects) = {
             let mut slot = self.parker.lock();
             let completed_seq = self.manager.block_writer_completed_seq();
+            self.last_judged_writer_seq = completed_seq;
             slot.prune_offered_blocks(completed_seq);
             let idle = slot.item_bytes == 0 && slot.offering_block.is_none();
             let mut pending_objects = HashSet::new();
@@ -6615,6 +6756,179 @@ mod tests {
         assert!(
             disk.manager
                 .contains_in(&state_key, ColdGroup::DFlash2State)
+        );
+
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poll_landings_drains_closed_synced_shared_cursor_with_zero_begin_calls() {
+        use super::{PagedKVCacheAdapter, PinnedBlockSource, PoolBlocks};
+        use mlx_paged_attn::{
+            BlockAllocator, LayerKVPool, PagedAttentionConfig, metal::MetalDtype,
+        };
+
+        struct CountingSharedPoolBlocks<'a> {
+            inner: PoolBlocks<'a>,
+            begin_calls: usize,
+        }
+
+        impl Blocks for CountingSharedPoolBlocks<'_> {
+            fn begin(&mut self, lineage: &[u32]) -> bool {
+                self.begin_calls += 1;
+                self.inner.begin(lineage)
+            }
+
+            fn block(&mut self, _: usize, _: u64) -> Option<Vec<ColdLayerBlock>> {
+                panic!(
+                    "StorageModeShared poll_landings must never fall back to synchronous D2H block copy"
+                );
+            }
+
+            fn supports_shared_pin(&self) -> bool {
+                self.inner.supports_shared_pin()
+            }
+
+            fn max_pinned_blocks(&self) -> usize {
+                self.inner.max_pinned_blocks()
+            }
+
+            fn pin_shared_block(&mut self, i: usize, hot: u64) -> Option<PinnedBlockSource> {
+                self.inner.pin_shared_block(i, hot)
+            }
+
+            fn is_hot(&self, hot: u64) -> bool {
+                self.inner.is_hot(hot)
+            }
+        }
+
+        let pool_cfg = PagedAttentionConfig {
+            block_size: DummyCodec::BLOCK_ROWS as u32,
+            num_kv_heads: 1,
+            head_size: 8,
+            num_layers: 1,
+            gpu_memory_mb: 16,
+            max_seq_len: Some(64),
+            max_batch_size: Some(2),
+        };
+        // 8 blocks -> `max_pinned_blocks = (8 / 4).max(1) = 2`, forcing a
+        // 6-block closed cursor to drain across 3 batches.
+        let Ok(pool) = LayerKVPool::new(pool_cfg, 8, 8, MetalDtype::BFloat16) else {
+            return;
+        };
+        if !pool.is_all_shared() {
+            return;
+        }
+        let allocator = Arc::new(std::sync::Mutex::new(BlockAllocator::new(
+            8,
+            8,
+            DummyCodec::BLOCK_ROWS as u32,
+        )));
+        let mut adapter =
+            PagedKVCacheAdapter::new(allocator, Arc::new(pool), DummyCodec::BLOCK_ROWS as u32)
+                .unwrap();
+
+        let total_blocks = 6usize;
+        let tokens: Vec<u32> = (0..(total_blocks * DummyCodec::BLOCK_ROWS) as u32)
+            .map(|i| 10 + i)
+            .collect();
+        let extra_keys: Vec<Vec<u64>> = vec![Vec::new(); total_blocks];
+
+        adapter.begin_request(1).unwrap();
+        adapter.reserve_rows(tokens.len() as u32).unwrap();
+        adapter.record_tokens(&tokens).unwrap();
+        let mut store: HybridStateStore<DummyState> =
+            HybridStateStore::new(DummyCodec::BLOCK_ROWS as u32);
+        let lineage = Lineage {
+            tokens: &tokens,
+            extra_keys: &extra_keys,
+            salt: 0,
+        };
+        let hot = store.compute_chain(lineage);
+        assert_eq!(hot.len(), total_blocks);
+        let reg = adapter
+            .register_committed_blocks_with_chain(tokens.len(), &extra_keys, 0, &hot)
+            .unwrap();
+        assert!(reg.is_registered());
+
+        let id = store
+            .insert(lineage, DummyState(42), StateClass::Ordinary)
+            .unwrap()
+            .id;
+
+        let dir = temp_dir("poll-landings-closed-synced");
+        let mut disk = open_unit_disk(&dir, "0123456789abcdef0123456789abcdef");
+        // Hold parker briefly so `step_now` hits `max_pinned = 2` on batch 1.
+        disk.parker.lock().hold = true;
+
+        disk.start_inner(1, &tokens, &extra_keys, &hot, 0, DummyCodec::BLOCK_ROWS);
+        disk.published_with_head_inner(&store, 1, tokens.len(), None, Some(id), false);
+        disk.expedite_point(id);
+        disk.close(1);
+
+        // Open sibling cursor 2 (remains open; must NOT be synced or drained by poll_landings).
+        let open_tokens: Vec<u32> = (0..(2 * DummyCodec::BLOCK_ROWS) as u32)
+            .map(|i| 1000 + i)
+            .collect();
+        let open_extra = vec![Vec::new(); 2];
+        let open_hot = vec![0xAAAA_0001, 0xAAAA_0002];
+        disk.start_inner(
+            2,
+            &open_tokens,
+            &open_extra,
+            &open_hot,
+            0,
+            DummyCodec::BLOCK_ROWS,
+        );
+        disk.published_with_head_inner(&store, 2, open_tokens.len(), None, None, false);
+
+        let mut source = CountingSharedPoolBlocks {
+            inner: PoolBlocks(&mut adapter),
+            begin_calls: 0,
+        };
+        // One turn-close `step_now` syncs seq 1 and pins only the first 2 blocks.
+        disk.step_now_inner(&mut store, &mut source);
+        let begin_after_close = source.begin_calls;
+        assert!(
+            begin_after_close >= 1,
+            "turn-close step_now must call begin()"
+        );
+        assert_eq!(disk.cursors.get(&1).unwrap().blocks, 2);
+        assert!(disk.cursors.get(&1).unwrap().synced_after_close);
+        assert!(!disk.cursors.get(&2).unwrap().closed);
+        assert!(!disk.cursors.get(&2).unwrap().synced_after_close);
+
+        // Release parker and drive ONLY `poll_landings`: must drain blocks 2..6
+        // and settle `chain_owed = false` with ZERO additional `source.begin()` calls.
+        disk.parker.lock().hold = false;
+        disk.parker.wake.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut settled = false;
+        while Instant::now() < deadline {
+            disk.poll_landings(&mut store, &mut source);
+            if !disk.cursors.contains_key(&1)
+                && store
+                    .get(id)
+                    .and_then(|e| e.disk())
+                    .is_some_and(|c| c.landed && !c.chain_owed)
+            {
+                settled = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            settled,
+            "poll_landings must drain remaining closed-cursor blocks and settle chain_owed = false"
+        );
+        assert_eq!(
+            source.begin_calls, begin_after_close,
+            "poll_landings must perform ZERO additional source.begin() GPU syncs"
+        );
+        assert!(
+            disk.cursors.contains_key(&2) && !disk.cursors.get(&2).unwrap().closed,
+            "open sibling cursor 2 must remain untouched by closed-cursor poll_landings drain"
         );
 
         drop(disk);

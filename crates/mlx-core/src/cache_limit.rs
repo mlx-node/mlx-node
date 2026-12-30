@@ -222,6 +222,10 @@ mod internal {
         pub(super) bytes: u64,
         pub(super) staging_bytes: u64,
         pub(super) live_reader: Option<super::LivePoolBytesReader>,
+        /// Optional ownership token matching the attaching pool (`0` = untagged)
+        /// so teardown handoff never clobbers a replacement pool's live reader
+        /// when a `PoolCacheLimitGuard` id is reused.
+        pub(super) live_reader_token: u64,
     }
 
     impl PoolEntry {
@@ -230,6 +234,7 @@ mod internal {
                 bytes: bytes.saturating_add(staging_bytes),
                 staging_bytes,
                 live_reader: None,
+                live_reader_token: 0,
             }
         }
 
@@ -256,6 +261,10 @@ mod internal {
         /// Private paged-KV pools allocate outside MLX's freelist counters but
         /// consume the same unified-memory working-set budget.
         pub(super) pools: HashMap<u64, PoolEntry>,
+        /// Weak live-byte counters handed off by torn-down pools whose
+        /// underlying Metal buffers are still retained by surviving external
+        /// MLX views across teardown or `PoolCacheLimitGuard` reuse.
+        pub(super) orphaned_live_bytes: Vec<std::sync::Weak<std::sync::atomic::AtomicU64>>,
         /// Turn-scoped ceilings owned by active decode loops.
         pub decode_limits: HashMap<u64, u64>,
         pub limit: AppliedCacheLimit,
@@ -271,16 +280,33 @@ mod internal {
     }
 
     impl CoordState {
+        pub(super) fn sum_orphaned_live_bytes(&self) -> u64 {
+            self.orphaned_live_bytes
+                .iter()
+                .filter_map(|w| w.upgrade())
+                .map(|b| b.load(std::sync::atomic::Ordering::Acquire))
+                .fold(0u64, u64::saturating_add)
+        }
+
+        pub(super) fn prune_orphaned_live_bytes(&mut self) {
+            self.orphaned_live_bytes.retain(|w| {
+                w.upgrade()
+                    .is_some_and(|b| b.load(std::sync::atomic::Ordering::Acquire) > 0)
+            });
+        }
+
         pub(super) fn sum_pools(&self) -> u64 {
             self.sum_pools_excluding(None)
         }
 
         pub(super) fn sum_pools_excluding(&self, exclude_id: Option<u64>) -> u64 {
-            self.pools
+            let live_entries = self
+                .pools
                 .iter()
                 .filter(|&(&id, _)| Some(id) != exclude_id)
                 .map(|(_, entry)| entry.effective_bytes())
-                .fold(0u64, u64::saturating_add)
+                .fold(0u64, u64::saturating_add);
+            live_entries.saturating_add(self.sum_orphaned_live_bytes())
         }
 
         pub fn cache_ceiling(&self) -> Option<usize> {
@@ -405,6 +431,7 @@ impl CacheLimitCoordinator {
                 next_id: 1,
                 profiles: HashMap::new(),
                 pools: HashMap::new(),
+                orphaned_live_bytes: Vec::new(),
                 decode_limits: HashMap::new(),
                 limit: AppliedCacheLimit::default(),
                 last_recomputed_pools_sum: None,
@@ -472,6 +499,7 @@ impl CacheLimitCoordinator {
         mut state: std::sync::MutexGuard<'_, CoordState>,
         log_level: ApplyLogLevel,
     ) {
+        state.prune_orphaned_live_bytes();
         self.recompute(&mut state, log_level);
         drop(state);
         #[cfg(any(test, feature = "test-hooks"))]
@@ -601,6 +629,20 @@ impl CacheLimitCoordinator {
         state.sum_pools_excluding(exclude_id)
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn registered_pool_entry_bytes(&self, id: u64) -> Option<u64> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pools.get(&id).map(PoolEntry::effective_bytes)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn orphaned_live_pool_bytes(&self) -> u64 {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.sum_orphaned_live_bytes()
+    }
+
     /// Register `pool_bytes` only if the live pool sum is still `expected_total`.
     /// `None` means another load reserved in between; the caller should resize.
     pub fn try_register_pool_if_total_eq(
@@ -660,15 +702,62 @@ impl CacheLimitCoordinator {
     /// returning `None` once dropped so the coordinator never keeps a pool
     /// alive past model unload.
     pub fn set_pool_live_reader(&self, id: u64, reader: Option<LivePoolBytesReader>) {
+        self.set_pool_live_reader_with_token(id, 0, reader);
+    }
+
+    /// Same as [`Self::set_pool_live_reader`], tagging the attached reader with
+    /// an owner `token` so [`Self::handoff_orphaned_pool_bytes`] can detach it
+    /// on teardown without clobbering a replacement pool on guard reuse.
+    pub(crate) fn set_pool_live_reader_with_token(
+        &self,
+        id: u64,
+        token: u64,
+        reader: Option<LivePoolBytesReader>,
+    ) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = state.pools.get_mut(&id) else {
             return;
         };
         let prev = entry.bytes;
         entry.live_reader = reader;
+        entry.live_reader_token = token;
         let now = entry.effective_bytes();
         if now != prev {
             entry.bytes = now;
+            self.finish_pool_mutation(state, ApplyLogLevel::Info);
+        }
+    }
+
+    /// Hand off a weak live-byte counter for Metal buffers still retained by
+    /// surviving external MLX views when the owning pool tears down, detaching
+    /// the pool's reader from `guard_id` (if still owned by `token`) so bytes
+    /// remain charged across guard reuse and guard drop without double-counting.
+    pub(crate) fn handoff_orphaned_pool_bytes(
+        &self,
+        guard_id: u64,
+        token: u64,
+        weak_bytes: std::sync::Weak<std::sync::atomic::AtomicU64>,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut changed = false;
+        if let Some(entry) = state.pools.get_mut(&guard_id)
+            && entry.live_reader_token == token
+        {
+            entry.live_reader = None;
+            entry.live_reader_token = 0;
+            if entry.bytes != entry.staging_bytes {
+                entry.bytes = entry.staging_bytes;
+                changed = true;
+            }
+        }
+        if weak_bytes
+            .upgrade()
+            .is_some_and(|b| b.load(std::sync::atomic::Ordering::Acquire) > 0)
+        {
+            state.orphaned_live_bytes.push(weak_bytes);
+            changed = true;
+        }
+        if changed {
             self.finish_pool_mutation(state, ApplyLogLevel::Info);
         }
     }
@@ -693,6 +782,7 @@ impl CacheLimitCoordinator {
                     Some(live) => (live.saturating_add(entry.staging_bytes), false),
                     None => {
                         entry.live_reader = None;
+                        entry.live_reader_token = 0;
                         (new_total, true)
                     }
                 },

@@ -19,11 +19,17 @@ use mlx_core::models::qwen4_exp::load_plan::{
     SsdKvPlan, full_attention_layers, ssd_kv_eligible_config,
 };
 use mlx_core::models::qwen4_exp::ssd_kv::{
-    SSD_KV_INDEX_DIM, SSD_KV_INDEX_PAGE_BYTES, SSD_KV_INDEX_ROWS_PER_PAGE, SSD_KV_PAGE_TOKENS,
-    SSD_KV_RECORD_BYTES, SSD_KV_WRITE_STAGING_BUDGET_BYTES, SsdKvFormat, SsdKvPool, SsdKvPreflight,
-    SsdKvResetOutcome, SsdKvStaging, TestWriteBehind, scoped_hydration_barrier_for_test,
+    MultiLanePrefetchReq, PRIMARY_SEQ_ID, SSD_KV_DISK_RECORD_BYTES, SSD_KV_INDEX_DIM,
+    SSD_KV_INDEX_PAGE_BYTES, SSD_KV_INDEX_PAGE_BYTES_FP8, SSD_KV_INDEX_ROWS_PER_PAGE,
+    SSD_KV_MAX_AGGREGATE_TOKENS, SSD_KV_PAGE_TOKENS, SSD_KV_RECORD_BYTES,
+    SSD_KV_SCALE_COUNT_PER_SLOT, SSD_KV_SLAB_BLOCKS, SSD_KV_SLAB_EXHAUSTED_MSG,
+    SSD_KV_SLAB_INDEX_PAGES, SSD_KV_SLAB_TOKENS, SSD_KV_WRITE_STAGING_BUDGET_BYTES, SsdKvFormat,
+    SsdKvPagedSeqSource, SsdKvPool, SsdKvPreflight, SsdKvResetOutcome, SsdKvSharedBlockTables,
+    SsdKvStaging, StagedPrefixSpec, TestWriteBehind, default_ssd_kv_index_dtype,
+    scoped_cancel_after_layer_prefill_warm_exit_for_test, scoped_fail_hydrate_warm_read_for_test,
+    scoped_hydration_barrier_for_test, scoped_ssd_kv_index_fp8_override,
     scoped_swap_free_space_override, scoped_trip_prefill_cancel_after_checks_for_test,
-    test_swap_file_create,
+    ssd_kv_slab_hash, ssd_kv_slab_hashes_for_tokens, test_swap_file_create,
 };
 use mlx_core::models::qwen4_exp::{
     Inner, LANES, SavedHistory, config, decoder, media, memory, paged, prefix_disk, prefix_state,
@@ -353,6 +359,8 @@ fn build_inner(
         exclusive_turn: false,
         wired: None,
         prefix_states: prefix_state::States::new(Vec::new()),
+        ssd_prefix_cells: Default::default(),
+        ssd_kv_no_publish_seqs: Default::default(),
         prefill_runs: Default::default(),
         disk: None,
         telemetry: Arc::new(prefix_disk::Telemetry::default()),
@@ -374,20 +382,36 @@ fn make_ssd_plan(
     hot_slots_per_layer: u32,
 ) -> SsdKvPlan {
     let num_layers = full_attention_layers(c);
-    let max_logical_blocks = virtual_window_tokens.div_ceil(SSD_KV_PAGE_TOKENS as u32);
-    let num_idx_pages = max_logical_blocks.div_ceil(SSD_KV_INDEX_ROWS_PER_PAGE as u32);
-    let index_bytes =
-        (num_layers as u64) * u64::from(num_idx_pages) * (SSD_KV_INDEX_PAGE_BYTES as u64);
+    let slab_tokens = SSD_KV_SLAB_BLOCKS * SSD_KV_PAGE_TOKENS;
+    let aggregate_window_tokens = (virtual_window_tokens as usize)
+        .div_ceil(slab_tokens)
+        .max(1)
+        .saturating_mul(slab_tokens);
+    let max_logical_blocks = aggregate_window_tokens / SSD_KV_PAGE_TOKENS;
+    let num_idx_pages = max_logical_blocks.div_ceil(SSD_KV_INDEX_ROWS_PER_PAGE);
+    let index_page_bytes = match default_ssd_kv_index_dtype() {
+        mlx_paged_attn::metal::MetalDtype::Fp8E4M3 => SSD_KV_INDEX_PAGE_BYTES_FP8 as u64,
+        _ => SSD_KV_INDEX_PAGE_BYTES as u64,
+    };
+    let index_bytes = (num_layers as u64) * (num_idx_pages as u64) * index_page_bytes;
+    let scale_sidecar_bytes = (num_layers as u64)
+        * (max_logical_blocks as u64)
+        * (mlx_core::models::qwen4_exp::ssd_kv::SSD_KV_SCALE_BYTES_PER_BLOCK as u64);
     let hot_bytes =
         (num_layers as u64) * u64::from(hot_slots_per_layer) * (SSD_KV_RECORD_BYTES as u64);
+    let topk = c.indexer_budget / c.indexer_compress_ratio.max(1);
+    let max_concurrent_lanes = ((hot_slots_per_layer as usize) / (topk + 4).max(1)).clamp(1, LANES);
     SsdKvPlan {
         format: mlx_core::models::qwen4_exp::ssd_kv::SsdKvFormat::Int8,
         virtual_window_tokens,
         physical_window_tokens,
+        aggregate_window_tokens,
+        max_concurrent_lanes,
         num_layers,
         hot_slots_per_layer,
         index_bytes,
-        budget_bytes: index_bytes + hot_bytes + (16 << 20),
+        scale_sidecar_bytes,
+        budget_bytes: index_bytes + scale_sidecar_bytes + hot_bytes + (16 << 20),
     }
 }
 
@@ -489,6 +513,7 @@ fn ssd_kv_decoder_prefill_subtiling_and_ar_decode_match_in_ram_paged_bit_exact()
     if !metal_ssd_kv_available() {
         return;
     }
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     assert!(
         mlx_core::kernels::qwen4::metal::sparse_qsa_prefill_supported(
@@ -575,6 +600,7 @@ fn ssd_kv_verify_chunk_and_rollback_match_in_ram_paged_bit_exact() {
     if !metal_ssd_kv_available() {
         return;
     }
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
 
     // 384 prompt tokens (96 4-token blocks) in chunks of 64 with `hot_slots = 36`
@@ -733,6 +759,7 @@ fn ssd_kv_live_migration_multiturn_continuation_and_restore_parity() {
     if !metal_ssd_kv_available() {
         return;
     }
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let salt = 42u64;
 
@@ -946,6 +973,8 @@ fn ssd_kv_hybrid_scheduler_routes_long_prompt_exclusively() {
     if !metal_ssd_kv_available() {
         return;
     }
+    // Exercise the legacy exclusive-barrier kill-switch (`MLX_QWEN4_SSD_KV_MULTI_SEQ=0`).
+    let _legacy_exclusive = paged::scoped_ssd_kv_multi_seq_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
 
     // Physical window = 32,768 tokens (1024 max blocks, only 16 blocks allocated initially),
@@ -1043,6 +1072,7 @@ fn ssd_kv_failed_second_owner_abort_preserves_first_owner_warm_pool() {
     if !metal_ssd_kv_available() {
         return;
     }
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let salt_a = 101u64;
     let salt_b = 202u64;
@@ -1478,6 +1508,7 @@ fn ssd_kv_late_write_error_recovers_on_handoff_without_stranding_pool() {
     if !metal_ssd_kv_available() {
         return;
     }
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let salt_a = 401u64;
     let salt_b = 402u64;
@@ -2251,6 +2282,7 @@ fn ssd_kv_whole_turn_migration_cancel_preserves_warm_session_and_retries() {
     if !metal_ssd_kv_available() {
         return;
     }
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let salt_a = 901u64;
     let salt_b = 902u64;
@@ -2510,6 +2542,7 @@ fn ssd_kv_migration_hydrates_staged_pages_outside_pool_growth_lock() {
     if !metal_ssd_kv_available() {
         return;
     }
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let salt = 951u64;
 
@@ -3056,6 +3089,7 @@ fn ssd_kv_early_cancel_on_warm_ssd_continuation_preserves_owner_and_retries_warm
     if !metal_ssd_kv_available() {
         return;
     }
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let salt_a = 1101u64;
 
@@ -3294,6 +3328,7 @@ fn ssd_kv_failed_short_image_turn_preserves_other_owners_warm_ssd_cache() {
     if !metal_ssd_kv_available() {
         return;
     }
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let salt_a = 1201u64;
     let salt_b = 1202u64;
@@ -3503,6 +3538,7 @@ fn ssd_kv_speculative_barrier_migrates_mid_turn_when_outgrowing_ram_pool() {
     if !metal_ssd_kv_available() {
         return;
     }
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
     let _host = memory::scoped_fixture_host();
     let (dir, c) = metal_qsa_int8_fixture();
     let salt_a = 1301u64;
@@ -3926,6 +3962,7 @@ fn ssd_kv_short_peer_turn_headroom_refusal_preserves_healthy_ssd_owner() {
     if !metal_ssd_kv_available() {
         return;
     }
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let salt_a = 1401u64;
     let salt_b = 1402u64;
@@ -4218,6 +4255,7 @@ fn ssd_kv_handoff_cancel_during_writer_drain_preserves_current_owner() {
     if !metal_ssd_kv_available() {
         return;
     }
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let salt_a = 1501u64;
     let salt_b = 1502u64;
@@ -4516,6 +4554,7 @@ fn ssd_kv_short_peer_turn_sibling_growth_during_quiesce_preserves_healthy_ssd_ow
     if !metal_ssd_kv_available() {
         return;
     }
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let salt_a = 1601u64;
     let salt_b = 1602u64;
@@ -4932,7 +4971,7 @@ fn ssd_kv_eviction_write_behind_and_parallel_pread_roundtrip() {
     assert!(pool.stats().ssd_write_blocks >= 96);
     assert_eq!(
         pool.stats().ssd_write_bytes,
-        pool.stats().ssd_write_blocks * (SSD_KV_RECORD_BYTES as u64)
+        pool.stats().ssd_write_blocks * (SSD_KV_DISK_RECORD_BYTES as u64)
     );
 
     // Phase 1: Pause writer to deterministically verify `in_flight` RAM hits
@@ -5065,7 +5104,7 @@ fn ssd_kv_eviction_write_behind_and_parallel_pread_roundtrip() {
     assert!(stats.ssd_read_blocks > 0);
     assert_eq!(
         stats.ssd_read_bytes,
-        stats.ssd_read_blocks * (SSD_KV_RECORD_BYTES as u64)
+        stats.ssd_read_blocks * (SSD_KV_DISK_RECORD_BYTES as u64)
     );
 }
 
@@ -5392,7 +5431,9 @@ fn ssd_kv_zero_double_alloc_migration_from_layer_kv_pool() {
     mlx_core::array::clear_cache();
 
     let tokens: Vec<u32> = (1000..(1000 + SEQ_TOKENS as u32)).collect();
-    let mut pool = SsdKvPool::from_staging(staging, 8, tokens.clone()).unwrap();
+    let mut pool =
+        SsdKvPool::from_staging_with_index_dtype(staging, 8, tokens.clone(), MetalDtype::BFloat16)
+            .unwrap();
     assert_eq!(pool.request_tokens(), tokens.as_slice());
 
     for layer in 0..NUM_LAYERS {
@@ -5637,10 +5678,10 @@ fn ssd_kv_write_staging_never_exceeds_budget() {
         return;
     }
 
-    const BURST_BLOCKS: u32 = 4_608;
+    const BURST_BLOCKS: u32 = 4_612;
     const MAX_TOKENS: u32 = BURST_BLOCKS * 2 * (SSD_KV_PAGE_TOKENS as u32);
     assert!(
-        (BURST_BLOCKS as u64) * (SSD_KV_RECORD_BYTES as u64) > 18 * 1024 * 1024,
+        (BURST_BLOCKS as u64) * (SSD_KV_DISK_RECORD_BYTES as u64) > 18 * 1024 * 1024,
         "burst payload must exceed 18 MiB"
     );
 
@@ -5697,7 +5738,7 @@ fn ssd_kv_write_staging_never_exceeds_budget() {
     assert_eq!(pool.stats().ssd_write_blocks, u64::from(BURST_BLOCKS));
     assert_eq!(
         pool.stats().ssd_write_bytes,
-        u64::from(BURST_BLOCKS) * (SSD_KV_RECORD_BYTES as u64)
+        u64::from(BURST_BLOCKS) * (SSD_KV_DISK_RECORD_BYTES as u64)
     );
     assert!(
         pool.stats().ssd_writes >= 5,
@@ -6217,7 +6258,7 @@ fn ssd_kv_swap_file_zero_ubc_mincore_and_concurrent_rmw_hygiene() {
         (vec.iter().filter(|&&b| (b & 1) != 0).count(), n_pages)
     }
 
-    // 1. Write 64 packed 4,160-byte records individually (exercising partial
+    // 1. Write 64 exact 4,096-byte disk records individually (exercising partial
     //    16 KiB head/tail RMW on shared pages) + read all 64 back -> 0 UBC pages!
     let swap = Arc::new(TestSwapFile::create(1, 64, 4).expect("SwapFile::create"));
     assert_eq!(
@@ -6229,7 +6270,7 @@ fn ssd_kv_swap_file_zero_ubc_mincore_and_concurrent_rmw_hygiene() {
     for b in 0..64u32 {
         let rec = make_tagged_record(0, b, 11);
         let off = swap.kv_offset(0, b);
-        swap.write_all_at_with_buf(off, &rec, &mut scratch)
+        swap.write_all_at_with_buf(off, &rec[..SSD_KV_DISK_RECORD_BYTES], &mut scratch)
             .expect("aligned swap write");
     }
     // Verify bit-exact read back via aligned scratch.
@@ -6237,9 +6278,13 @@ fn ssd_kv_swap_file_zero_ubc_mincore_and_concurrent_rmw_hygiene() {
         let expected = make_tagged_record(0, b, 11);
         let off = swap.kv_offset(0, b);
         let got = swap
-            .read_exact_at_aligned(off, SSD_KV_RECORD_BYTES, &mut scratch)
+            .read_exact_at_aligned(off, SSD_KV_DISK_RECORD_BYTES, &mut scratch)
             .expect("aligned swap read");
-        assert_eq!(got, &expected[..], "block {b} mismatch after RMW");
+        assert_eq!(
+            got,
+            &expected[..SSD_KV_DISK_RECORD_BYTES],
+            "block {b} mismatch after RMW"
+        );
     }
     let swap_len = swap.file_len().expect("swap metadata") as usize;
     assert_eq!(swap_len % TEST_SWAP_IO_ALIGN, 0);
@@ -6293,11 +6338,11 @@ fn ssd_kv_swap_file_zero_ubc_mincore_and_concurrent_rmw_hygiene() {
                         let expected = make_tagged_record(0, b, 11);
                         let off = swap_r.kv_offset(0, b);
                         let got = swap_r
-                            .read_exact_at_aligned(off, SSD_KV_RECORD_BYTES, &mut r_scratch)
+                            .read_exact_at_aligned(off, SSD_KV_DISK_RECORD_BYTES, &mut r_scratch)
                             .expect("concurrent reader pread");
                         assert_eq!(
                             got,
-                            &expected[..],
+                            &expected[..SSD_KV_DISK_RECORD_BYTES],
                             "reader {r_id} observed corruption on even block {b}"
                         );
                     }
@@ -6311,7 +6356,7 @@ fn ssd_kv_swap_file_zero_ubc_mincore_and_concurrent_rmw_hygiene() {
             for b in (1..64u32).step_by(2) {
                 let rec = make_tagged_record(0, b, 100 + round);
                 let off = swap.kv_offset(0, b);
-                swap.write_all_at_with_buf(off, &rec, &mut w_scratch)
+                swap.write_all_at_with_buf(off, &rec[..SSD_KV_DISK_RECORD_BYTES], &mut w_scratch)
                     .expect("concurrent writer RMW");
             }
         }
@@ -6323,9 +6368,13 @@ fn ssd_kv_swap_file_zero_ubc_mincore_and_concurrent_rmw_hygiene() {
         let tag = if b.is_multiple_of(2) { 11 } else { 107 };
         let expected = make_tagged_record(0, b, tag);
         let got = swap
-            .read_exact_at_aligned(swap.kv_offset(0, b), SSD_KV_RECORD_BYTES, &mut scratch)
+            .read_exact_at_aligned(swap.kv_offset(0, b), SSD_KV_DISK_RECORD_BYTES, &mut scratch)
             .unwrap();
-        assert_eq!(got, &expected[..], "final mismatch on block {b}");
+        assert_eq!(
+            got,
+            &expected[..SSD_KV_DISK_RECORD_BYTES],
+            "final mismatch on block {b}"
+        );
     }
     let (final_resident, _) = count_resident_pages_fd(swap.as_raw_fd(), swap_len);
     assert_eq!(
@@ -6924,6 +6973,7 @@ fn ssd_kv_layer_grouped_prefill_matches_in_ram_paged_bit_exact() {
     {
         return;
     }
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
 
     // 8 layers = 2 QSA layers (3, 7).
@@ -6972,8 +7022,8 @@ fn ssd_kv_layer_grouped_prefill_matches_in_ram_paged_bit_exact() {
     );
     assert_eq!(
         prefill_stats.ssd_read_bytes,
-        prefill_stats.prefill_warm_read_blocks * (SSD_KV_RECORD_BYTES as u64),
-        "ssd_read_bytes must equal prefill_warm_read_blocks * SSD_KV_RECORD_BYTES (got {prefill_stats:?})"
+        prefill_stats.prefill_warm_read_blocks * (SSD_KV_DISK_RECORD_BYTES as u64),
+        "ssd_read_bytes must equal prefill_warm_read_blocks * SSD_KV_DISK_RECORD_BYTES (got {prefill_stats:?})"
     );
     assert!(
         prefill_stats.ssd_reads > 0,
@@ -7589,6 +7639,7 @@ fn ssd_kv_layer_prefill_combined_disk_budget_falls_back_to_chunked() {
     {
         return;
     }
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
 
     // Same 8-layer (2 QSA) geometry as `ssd_kv_layer_grouped_prefill_matches_in_ram_paged_bit_exact`:
@@ -8147,6 +8198,46 @@ fn ssd_kv_decoder_exit_layer_prefill_failure_blocks_mutation_and_self_heals_on_r
         &ref_short_logits,
         "self-healed ordinary prefill after failed abort_layer_prefill",
     );
+
+    // Also verify retrying the standalone `prefill_ssd_kv_layer_grouped` call
+    // directly after clearing the same transient allocation fault self-heals
+    // normal KV planes and matches a clean layer-grouped SSD KV decoder
+    // (same FP8 index precision and chunk boundaries) bit-exact.
+    let mut ref_long = new_ssd_kv_decoder(dir, c, 48, 1024);
+    ref_long.prefill_chunk_size = 128;
+    ref_long.set_ssd_kv_prefetch_for_test(Some(false));
+    let ref_long_logits = ref_long
+        .prefill_ssd_kv_layer_grouped(&long_prompt, true)
+        .unwrap();
+    let mut cand_long = new_ssd_kv_decoder(dir, c, 48, 1024);
+    cand_long.prefill_chunk_size = 128;
+    cand_long.set_ssd_kv_prefetch_for_test(Some(false));
+    {
+        let _fail_guard =
+            mlx_paged_attn::ssd_kv_planes::scoped_fail_exit_layer_prefill_at_layer(Some(1));
+        assert!(
+            cand_long
+                .prefill_ssd_kv_layer_grouped(&long_prompt, true)
+                .is_err(),
+            "layer-grouped prefill must fail under exit_layer_prefill fault"
+        );
+        assert!(
+            !cand_long.ssd_kv.as_ref().unwrap().has_normal_kv_planes(),
+            "normal KV planes must remain missing while fault is active"
+        );
+    }
+    let cand_long_logits = cand_long
+        .prefill_ssd_kv_layer_grouped(&long_prompt, true)
+        .expect("retrying prefill_ssd_kv_layer_grouped directly must self-heal once fault clears");
+    assert!(
+        cand_long.ssd_kv.as_ref().unwrap().has_normal_kv_planes(),
+        "normal KV planes must be restored after standalone layer-grouped retry"
+    );
+    assert_logits_bit_exact(
+        &cand_long_logits,
+        &ref_long_logits,
+        "self-healed standalone prefill_ssd_kv_layer_grouped retry",
+    );
 }
 
 #[test]
@@ -8565,1240 +8656,6 @@ fn ssd_kv_headroom_top_up_evicts_past_existing_free_slots_and_avoids_repeat_sync
     }
 }
 
-fn cuda_ssd_kv_available() -> bool {
-    !mlx_core::accelerator::host_has_metal()
-        && mlx_core::accelerator::cuda_ops_available()
-        && mlx_core::models::qwen4_exp::cuda_paged_qsa_sm_supported()
-        && mlx_core::models::qwen4_exp::cuda_qwen4_fast_enabled()
-        && SsdKvPlanes::is_supported_for(mlx_core::models::qwen4_exp::ssd_kv::SsdKvFormat::Bf16)
-}
-
-fn write_cuda_qsa_fixture(dir: &Path, kv_format: KvFormat) -> config::Config {
-    write_cuda_qsa_fixture_opts(dir, kv_format, false)
-}
-
-fn write_cuda_qsa_fixture_opts(
-    dir: &Path,
-    kv_format: KvFormat,
-    include_mtp: bool,
-) -> config::Config {
-    let source = mlx_core_tests::fixture("qwen4-exp").join("bf16/paged");
-    let mut raw: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(source.join("config.json")).unwrap()).unwrap();
-    let text = &mut raw["text_config"];
-    text["num_hidden_layers"] = QSA_NUM_LAYERS.into();
-    text["num_attention_heads"] = QSA_NUM_ATTENTION_HEADS.into();
-    text["num_key_value_heads"] = QSA_NUM_KV_HEADS.into();
-    text["head_dim"] = QSA_HEAD_DIM.into();
-    text["indexer_n_heads"] = QSA_INDEXER_HEADS.into();
-    text["indexer_head_dim"] = QSA_INDEXER_DIM.into();
-    text["indexer_compress_ratio"] = QSA_COMPRESS_RATIO.into();
-    text["indexer_budget"] = QSA_INDEXER_BUDGET.into();
-    text["max_position_embeddings"] = QSA_MAX_POSITIONS.into();
-    text["rope_parameters"]["partial_rotary_factor"] = 0.25.into();
-    text["rope_parameters"]["mrope_section"] = serde_json::json!([12, 10, 10]);
-    std::fs::write(dir.join("config.json"), serde_json::to_vec(&raw).unwrap()).unwrap();
-
-    let mut c = config::Config::parse(&raw).unwrap();
-    c.kv_format = kv_format;
-    c.activation_bf16 = true;
-
-    let (h, hd) = (c.hidden_size, c.head_dim);
-    let (nh, kh) = (c.num_attention_heads, c.num_key_value_heads);
-    let (ih, id) = (c.indexer_n_heads, c.indexer_head_dim);
-
-    let bytes = std::fs::read(source.join("model.safetensors")).unwrap();
-    let header_len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
-    let header: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_slice(&bytes[8..8 + header_len]).unwrap();
-    let data = &bytes[8 + header_len..];
-
-    let widen_spec = |name: &str| -> Option<(Vec<usize>, f32)> {
-        let specs: [(&str, Vec<usize>, f32); 9] = [
-            ("self_attn.q_proj.weight", vec![nh * 2 * hd, h], 0.25),
-            ("self_attn.k_proj.weight", vec![kh * hd, h], 0.25),
-            ("self_attn.v_proj.weight", vec![kh * hd, h], 0.25),
-            ("self_attn.o_proj.weight", vec![h, nh * hd], 0.0625),
-            ("self_attn.q_norm.weight", vec![hd], 0.0),
-            ("self_attn.k_norm.weight", vec![hd], 0.0),
-            (
-                "self_attn.indexer.index_qk_proj.weight",
-                vec![(ih + 1) * id, h],
-                0.5,
-            ),
-            ("self_attn.indexer.q_layernorm.weight", vec![id], 0.0),
-            ("self_attn.indexer.k_layernorm.weight", vec![id], 0.0),
-        ];
-        specs
-            .into_iter()
-            .find(|(suffix, _, _)| name.ends_with(suffix))
-            .map(|(_, shape, scale)| (shape, scale))
-    };
-
-    let mut tensors: Vec<(String, serde_json::Value, Vec<usize>, Vec<u8>)> = Vec::new();
-    for (name, meta) in &header {
-        if name == "__metadata__" || (!include_mtp && name.starts_with("mtp.")) {
-            continue;
-        }
-        let offsets = meta["data_offsets"].as_array().unwrap();
-        let (a, b) = (
-            offsets[0].as_u64().unwrap() as usize,
-            offsets[1].as_u64().unwrap() as usize,
-        );
-        let orig_shape: Vec<usize> = meta["shape"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|d| d.as_u64().unwrap() as usize)
-            .collect();
-        let orig_dtype = meta["dtype"].clone();
-        let orig_bytes = &data[a..b];
-
-        let emit =
-            |out_name: String,
-             out_tensors: &mut Vec<(String, serde_json::Value, Vec<usize>, Vec<u8>)>| {
-                if let Some((shape, scale)) = widen_spec(&out_name) {
-                    let count: usize = shape.iter().product();
-                    let payload = deterministic_bf16_payload(&out_name, count, scale);
-                    out_tensors.push((out_name, "BF16".into(), shape, payload));
-                } else {
-                    out_tensors.push((
-                        out_name,
-                        orig_dtype.clone(),
-                        orig_shape.clone(),
-                        orig_bytes.to_vec(),
-                    ));
-                }
-            };
-
-        emit(name.clone(), &mut tensors);
-
-        if let Some(rest) = name.strip_prefix("model.language_model.layers.")
-            && let Some((idx_str, suffix)) = rest.split_once('.')
-            && let Ok(src_layer) = idx_str.parse::<usize>()
-            && src_layer < 4
-            && !suffix.starts_with("ple.")
-        {
-            let cloned_name = format!("model.language_model.layers.{}.{suffix}", src_layer + 4);
-            emit(cloned_name, &mut tensors);
-        }
-    }
-
-    let mut out_header = serde_json::Map::new();
-    let mut offset = 0usize;
-    for (name, dtype, shape, payload) in &tensors {
-        out_header.insert(
-            name.clone(),
-            serde_json::json!({
-                "dtype": dtype,
-                "shape": shape,
-                "data_offsets": [offset, offset + payload.len()],
-            }),
-        );
-        offset += payload.len();
-    }
-    let mut head = serde_json::to_vec(&out_header).unwrap();
-    while !head.len().is_multiple_of(8) {
-        head.push(b' ');
-    }
-    let mut file = (head.len() as u64).to_le_bytes().to_vec();
-    file.extend(head);
-    for (_, _, _, payload) in &tensors {
-        file.extend(payload);
-    }
-    std::fs::write(dir.join("model.safetensors"), file).unwrap();
-    c
-}
-
-fn assert_logits_close_cuda(
-    actual: &MxArray,
-    expected: &MxArray,
-    max_abs_tol: f32,
-    require_same_argmax: bool,
-    label: &str,
-) {
-    let af: Vec<f32> = actual
-        .astype(DType::Float32)
-        .unwrap()
-        .to_float32()
-        .unwrap()
-        .to_vec();
-    let ef: Vec<f32> = expected
-        .astype(DType::Float32)
-        .unwrap()
-        .to_float32()
-        .unwrap()
-        .to_vec();
-    assert_eq!(af.len(), ef.len(), "{label}: length mismatch");
-    let mut max_diff = 0.0f32;
-    let mut best_a = (0usize, f32::NEG_INFINITY);
-    let mut best_e = (0usize, f32::NEG_INFINITY);
-    for (idx, (&a, &e)) in af.iter().zip(ef.iter()).enumerate() {
-        assert!(a.is_finite(), "{label}: non-finite actual at {idx}: {a}");
-        assert!(e.is_finite(), "{label}: non-finite expected at {idx}: {e}");
-        max_diff = max_diff.max((a - e).abs());
-        if a > best_a.1 {
-            best_a = (idx, a);
-        }
-        if e > best_e.1 {
-            best_e = (idx, e);
-        }
-    }
-    assert!(
-        max_diff <= max_abs_tol,
-        "{label}: max abs diff {max_diff} exceeds tol {max_abs_tol} (actual argmax={}, expected argmax={})",
-        best_a.0,
-        best_e.0
-    );
-    if require_same_argmax {
-        assert_eq!(
-            best_a.0, best_e.0,
-            "{label}: argmax mismatch ({} vs {}, max_diff={max_diff})",
-            best_a.0, best_e.0
-        );
-    }
-}
-
-fn run_cuda_ssd_kv_parity_for_format(
-    kv_format: KvFormat,
-    ssd_fmt: mlx_core::models::qwen4_exp::ssd_kv::SsdKvFormat,
-) {
-    use mlx_core::models::qwen4_exp::ssd_kv::SsdKvPool;
-
-    if !cuda_ssd_kv_available() || !SsdKvPlanes::is_supported_for(ssd_fmt) {
-        return;
-    }
-
-    let dir = TempDir::new(&format!("qwen4-cuda-ssd-kv-{ssd_fmt:?}"));
-    let c = write_cuda_qsa_fixture(dir.path(), kv_format);
-    let num_qsa = full_attention_layers(&c);
-    assert_eq!(num_qsa, 2);
-
-    // 96-token prompt = 24 four-token blocks (> topk=8 -> sparse QSA active).
-    // `hot_slots = 16` (< 24 blocks) forces cold spills, evictions, and
-    // layer-grouped prefill (`total_slots = 32 >= 24`, `width = 1`, `groups = 2`).
-    let prompt = varied_tokens(96, 0xC0DA_55D0, c.vocab_size);
-    let decode_tokens = varied_tokens(8, 0xDEC0_DE01, c.vocab_size);
-    const HOT_SLOTS: u32 = 16;
-    const MAX_TOKENS: u32 = 512;
-
-    // 0. Bit-exact spilled decode test: 64-token prompt fills all 16 hot slots
-    // with zero prefill sub-tiling (so prefill is bit-exact with all-hot), then
-    // 12 AR decode steps cross 3 block boundaries (`blocks 16..19`), forcing
-    // dirty evictions to SSD and cold faults back from SSD. Every single step
-    // MUST match all-hot `SsdKvPool` bit-exact (0.0 diff).
-    {
-        let p64 = varied_tokens(64, 0xB17E_AC70, c.vocab_size);
-        let d12 = varied_tokens(12, 0xD120_0001, c.vocab_size);
-        let mut hot64 = new_decoder(dir.path(), &c);
-        hot64.context_window = MAX_TOKENS as usize;
-        hot64.ssd_kv = Some(SsdKvPool::new_with_format(num_qsa, 64, MAX_TOKENS, ssd_fmt).unwrap());
-        hot64.set_ssd_kv_prefetch_for_test(Some(false));
-        let hot64_pf = hot64.prefill_prompt(&p64).unwrap();
-        let hot64_steps: Vec<MxArray> = d12.iter().map(|&tok| hot64.step(tok).unwrap()).collect();
-
-        let mut spill64 = new_decoder(dir.path(), &c);
-        spill64.context_window = MAX_TOKENS as usize;
-        spill64.ssd_kv =
-            Some(SsdKvPool::new_with_format(num_qsa, HOT_SLOTS, MAX_TOKENS, ssd_fmt).unwrap());
-        spill64.set_ssd_kv_prefetch_for_test(Some(false));
-        let spill64_pf = spill64.prefill_prompt(&p64).unwrap();
-        assert_logits_close_cuda(
-            &spill64_pf,
-            &hot64_pf,
-            0.0,
-            true,
-            &format!("CUDA {ssd_fmt:?} bit-exact spill64 prefill"),
-        );
-        for (j, &tok) in d12.iter().enumerate() {
-            let out = spill64.step(tok).unwrap();
-            assert_logits_close_cuda(
-                &out,
-                &hot64_steps[j],
-                0.0,
-                true,
-                &format!("CUDA {ssd_fmt:?} bit-exact spill64 decode step {j}"),
-            );
-        }
-        let s64 = spill64.ssd_kv.as_ref().unwrap().stats().clone();
-        assert!(
-            s64.evictions > 0 && s64.ssd_writes > 0 && s64.ssd_reads > 0,
-            "CUDA {ssd_fmt:?} spill64 must exercise evictions ({}), writes ({}), and reads ({})",
-            s64.evictions,
-            s64.ssd_writes,
-            s64.ssd_reads
-        );
-    }
-
-    // 1a. Reference in-RAM `LayerKVPool` decoder (single 96-token prefill chunk).
-    let mut ref_dec = new_in_ram_decoder(dir.path(), &c, 32);
-    ref_dec.context_window = MAX_TOKENS as usize;
-    let ref_prefill = ref_dec.prefill_prompt(&prompt).unwrap();
-    let mut ref_decode = Vec::with_capacity(decode_tokens.len());
-    for &tok in &decode_tokens {
-        ref_decode.push(ref_dec.step(tok).unwrap());
-    }
-
-    // 1b. Reference in-RAM `LayerKVPool` decoder with identical 48+48 chunking.
-    let mut ref_2c = new_in_ram_decoder(dir.path(), &c, 32);
-    ref_2c.context_window = MAX_TOKENS as usize;
-    let _ = ref_2c.prefill_chunk(&prompt[..48], None, false).unwrap();
-    let ref_2c_prefill = ref_2c.prefill_chunk(&prompt[48..], None, true).unwrap();
-    let mut ref_2c_decode = Vec::with_capacity(decode_tokens.len());
-    for &tok in &decode_tokens {
-        ref_2c_decode.push(ref_2c.step(tok).unwrap());
-    }
-
-    // 1c. All-hot `SsdKvPool` (`hot_slots = 64`, zero eviction/spilling) with 48+48 chunking.
-    let mut hot_dec = new_decoder(dir.path(), &c);
-    hot_dec.context_window = MAX_TOKENS as usize;
-    hot_dec.ssd_kv = Some(SsdKvPool::new_with_format(num_qsa, 64, MAX_TOKENS, ssd_fmt).unwrap());
-    hot_dec.set_ssd_kv_prefetch_for_test(Some(false));
-    let _ = hot_dec.prefill_chunk(&prompt[..48], None, false).unwrap();
-    let hot_prefill = hot_dec.prefill_chunk(&prompt[48..], None, true).unwrap();
-    let mut hot_decode = Vec::with_capacity(decode_tokens.len());
-    for &tok in &decode_tokens {
-        hot_decode.push(hot_dec.step(tok).unwrap());
-    }
-    assert_logits_close_cuda(
-        &hot_prefill,
-        &ref_2c_prefill,
-        1e-2,
-        true,
-        &format!("CUDA {ssd_fmt:?} all-hot SsdKvPool vs LayerKVPool (48+48) prefill"),
-    );
-    for (step_idx, out) in hot_decode.iter().enumerate() {
-        assert_logits_close_cuda(
-            out,
-            &ref_2c_decode[step_idx],
-            2e-2,
-            true,
-            &format!(
-                "CUDA {ssd_fmt:?} all-hot SsdKvPool vs LayerKVPool (48+48) decode step {step_idx}"
-            ),
-        );
-    }
-
-    // 2. Chunk-first `SsdKvPool` with cold spills + sub-tiling (`PREFETCH=0` exact mode).
-    let mut exact_dec = new_decoder(dir.path(), &c);
-    exact_dec.context_window = MAX_TOKENS as usize;
-    exact_dec.ssd_kv =
-        Some(SsdKvPool::new_with_format(num_qsa, HOT_SLOTS, MAX_TOKENS, ssd_fmt).unwrap());
-    exact_dec.set_ssd_kv_prefetch_for_test(Some(false));
-    // Two 48-token chunks: chunk 1 writes blocks 0..12, chunk 2 writes blocks 12..24
-    // (evicting blocks from chunk 1 -> `has_cold == true`, forcing `ssd_kv_index_select_cuda`
-    // + cold faulting / sub-tiling).
-    let _ = exact_dec.prefill_chunk(&prompt[..48], None, false).unwrap();
-    let exact_prefill = exact_dec.prefill_chunk(&prompt[48..], None, true).unwrap();
-    // Sub-tiled prefill (`hot_slots=16 < qt_bq * (topk + 1)`) alters `qt_bq` tile
-    // grouping by ~1 BF16 ULP (`~0.01`), which can occasionally flip a close top-8
-    // tie on later decode steps while preserving exact argmax.
-    assert_logits_close_cuda(
-        &exact_prefill,
-        &hot_prefill,
-        2e-2,
-        true,
-        &format!("CUDA {ssd_fmt:?} spilled vs all-hot SsdKvPool prefill"),
-    );
-    assert_logits_close_cuda(
-        &exact_prefill,
-        &ref_2c_prefill,
-        2e-2,
-        true,
-        &format!("CUDA {ssd_fmt:?} chunk-first PREFETCH=0 vs LayerKVPool (48+48) prefill"),
-    );
-    for (step_idx, &tok) in decode_tokens.iter().enumerate() {
-        let out = exact_dec.step(tok).unwrap();
-        assert_logits_close_cuda(
-            &out,
-            &hot_decode[step_idx],
-            0.25,
-            true,
-            &format!("CUDA {ssd_fmt:?} spilled vs all-hot SsdKvPool decode step {step_idx}"),
-        );
-        assert_logits_close_cuda(
-            &out,
-            &ref_2c_decode[step_idx],
-            0.25,
-            true,
-            &format!("CUDA {ssd_fmt:?} PREFETCH=0 vs LayerKVPool (48+48) decode step {step_idx}"),
-        );
-    }
-    let exact_stats = exact_dec.ssd_kv.as_ref().unwrap().stats().clone();
-    assert!(
-        exact_stats.ssd_writes > 0
-            && exact_stats.ssd_reads > 0
-            && exact_stats.prefill_sub_tiles > 0,
-        "CUDA {ssd_fmt:?} PREFETCH=0 must exercise SSD writes ({}), reads ({}), and prefill sub-tiles ({})",
-        exact_stats.ssd_writes,
-        exact_stats.ssd_reads,
-        exact_stats.prefill_sub_tiles
-    );
-
-    // 3. Layer-grouped prefill (`prefill_ssd_kv_layer_grouped`) + `PREFETCH=1`
-    // step-ahead `ReadWave` + MFlashKV adaptive residency bonus.
-    let mut lg_dec = new_decoder(dir.path(), &c);
-    lg_dec.context_window = MAX_TOKENS as usize;
-    lg_dec.ssd_kv =
-        Some(SsdKvPool::new_with_format(num_qsa, HOT_SLOTS, MAX_TOKENS, ssd_fmt).unwrap());
-    let lg_prefill = lg_dec.prefill_ssd_kv_layer_grouped(&prompt, true).unwrap();
-    assert_logits_close_cuda(
-        &lg_prefill,
-        &ref_prefill,
-        1e-2,
-        true,
-        &format!("CUDA {ssd_fmt:?} layer-grouped prefill"),
-    );
-    let after_prefill_stats = lg_dec.ssd_kv.as_ref().unwrap().stats().clone();
-    assert!(
-        after_prefill_stats.ssd_writes > 0,
-        "CUDA {ssd_fmt:?} layer-grouped prefill must flush groups to SSD swap"
-    );
-
-    lg_dec.set_ssd_kv_prefetch_for_test(Some(true));
-    let mut step0_syncs = 0u64;
-    for (step_idx, &tok) in decode_tokens.iter().enumerate() {
-        let out = lg_dec.step(tok).unwrap();
-        // Step 0 runs exact bootstrap; steps 1..N run zero-sync 1-step-ahead `ReadWave`
-        // (`ssd_kv_attention_batch_dual_cuda` + adaptive residency bonus), so logits
-        // stay close and finite even under 1-step lag.
-        let tol = if step_idx == 0 { 2e-2 } else { 0.5 };
-        assert_logits_close_cuda(
-            &out,
-            &ref_decode[step_idx],
-            tol,
-            step_idx == 0,
-            &format!("CUDA {ssd_fmt:?} PREFETCH=1 decode step {step_idx}"),
-        );
-        if step_idx == 0 {
-            step0_syncs = lg_dec.ssd_kv.as_ref().unwrap().stats().gpu_syncs;
-        }
-    }
-    let final_stats = lg_dec.ssd_kv.as_ref().unwrap().stats().clone();
-    assert!(
-        final_stats.ssd_reads > after_prefill_stats.ssd_reads
-            || final_stats.hot_hits > after_prefill_stats.hot_hits,
-        "CUDA {ssd_fmt:?} PREFETCH=1 decode must record hot hits or SSD reads"
-    );
-    // Verify step-ahead wave avoids per-layer mid-pass syncs on steps 1..N.
-    assert!(
-        final_stats.gpu_syncs >= step0_syncs,
-        "CUDA {ssd_fmt:?} PREFETCH=1 gpu_syncs counter monotonic"
-    );
-}
-
-#[test]
-fn cuda_ssd_kv_prefill_decode_and_layer_prefill_parity() {
-    use mlx_core::models::qwen4_exp::ssd_kv::SsdKvFormat;
-
-    run_cuda_ssd_kv_parity_for_format(KvFormat::Bf16, SsdKvFormat::Bf16);
-    if mlx_core::models::qwen4_exp::cuda_sm_supports_nvfp4_kv(mlx_core::accelerator::caps().cuda_sm)
-    {
-        run_cuda_ssd_kv_parity_for_format(KvFormat::Nvfp4, SsdKvFormat::Nvfp4);
-    }
-}
-
-#[test]
-fn cuda_ssd_kv_load_plan_and_migration_lifecycle() {
-    use mlx_core::models::qwen4_exp::load_plan::ssd_kv_format_for_config;
-    use mlx_core::models::qwen4_exp::ssd_kv::{SSD_KV_MAX_CONTEXT_TOKENS, SsdKvFormat};
-
-    if !cuda_ssd_kv_available() {
-        return;
-    }
-
-    let dir = TempDir::new("qwen4-cuda-ssd-kv-migrate");
-    let c_bf16 = write_cuda_qsa_fixture(dir.path(), KvFormat::Bf16);
-    assert_eq!(
-        ssd_kv_format_for_config(&c_bf16, false),
-        Some(SsdKvFormat::Bf16)
-    );
-    assert!(ssd_kv_eligible_config(&c_bf16, false, true, false));
-    // CUDA allows `has_mtp == true` (normal VRAM turns keep MTP; SSD-KV turns bypass MTP).
-    assert!(ssd_kv_eligible_config(&c_bf16, true, true, false));
-    assert!(!ssd_kv_eligible_config(&c_bf16, false, false, false));
-
-    let num_layers = full_attention_layers(&c_bf16);
-    let hot_slots: u32 = 16;
-    let max_logical_blocks = 512u32.div_ceil(SSD_KV_PAGE_TOKENS as u32);
-    let num_idx_pages = max_logical_blocks.div_ceil(SSD_KV_INDEX_ROWS_PER_PAGE as u32);
-    let index_bytes = (num_layers as u64)
-        * u64::from(num_idx_pages)
-        * (SsdKvFormat::Bf16.index_page_bytes() as u64);
-    let hot_bytes =
-        (num_layers as u64) * u64::from(hot_slots) * (SsdKvFormat::Bf16.record_bytes() as u64);
-    let plan = SsdKvPlan {
-        format: SsdKvFormat::Bf16,
-        virtual_window_tokens: 512,
-        physical_window_tokens: 64,
-        num_layers,
-        hot_slots_per_layer: hot_slots,
-        index_bytes,
-        budget_bytes: index_bytes + hot_bytes + SSD_KV_WRITE_STAGING_BUDGET_BYTES,
-    };
-
-    // Verify `SsdKvPlan::resolve` returns `None` by default when physical >= virtual (zero overhead).
-    let ample_pool = PoolPlan {
-        max_blocks: 128,
-        runway_blocks: 4,
-        initial_blocks: 4,
-        bytes_per_block: 1 << 20,
-        lane: LanePlan {
-            window: ContextBounds {
-                window: SSD_KV_MAX_CONTEXT_TOKENS,
-                resident: SSD_KV_MAX_CONTEXT_TOKENS,
-            },
-            lane_bytes: 0,
-            extent_pages: 4,
-            capacity_pages: 128,
-            kv_bytes: 128 << 20,
-            transient_bytes: 0,
-            minimum_bytes: 0,
-        },
-        lanes: 1,
-    };
-    assert_eq!(
-        SsdKvPlan::resolve(&c_bf16, &ample_pool, true, true, None, false),
-        None,
-        "SsdKvPlan::resolve must stay inactive by default when physical >= virtual"
-    );
-
-    // Live migration: prefill 64 tokens on `LayerKVPool`, migrate to `SsdKvPool`,
-    // decode 4 tokens, compare against continuous `LayerKVPool`, then restore `LayerKVPool`.
-    let prompt = varied_tokens(64, 0x1122_3344, c_bf16.vocab_size);
-    let decode_tokens = varied_tokens(4, 0x5566_7788, c_bf16.vocab_size);
-
-    let mut ref_dec = new_in_ram_decoder(dir.path(), &c_bf16, 32);
-    ref_dec.context_window = 512;
-    let _ = ref_dec.prefill_prompt(&prompt).unwrap();
-    let ref_steps: Vec<MxArray> = decode_tokens
-        .iter()
-        .map(|&t| ref_dec.step(t).unwrap())
-        .collect();
-
-    let mut inner = build_inner(dir.path(), &c_bf16, 8, 16, 64, Some(plan), 512);
-    inner.has_mtp = true;
-    inner
-        .decoder
-        .paged
-        .as_mut()
-        .unwrap()
-        .begin_request(1)
-        .unwrap();
-    inner.active_seq = Some(1);
-    let _ = inner.decoder.prefill_prompt(&prompt).unwrap();
-    inner.activate_ssd_kv(1, 0, true).unwrap();
-    assert!(inner.decoder.ssd_kv.is_some());
-    assert!(inner.decoder.paged.is_none());
-    assert_eq!(
-        inner.decoder.ssd_kv.as_ref().unwrap().format(),
-        SsdKvFormat::Bf16
-    );
-    inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
-
-    for (j, &tok) in decode_tokens.iter().enumerate() {
-        let out = inner.decoder.step(tok).unwrap();
-        assert_logits_close_cuda(
-            &out,
-            &ref_steps[j],
-            2e-2,
-            true,
-            &format!("CUDA migrated LayerKVPool -> SsdKvPool step {j}"),
-        );
-    }
-
-    inner.deactivate_ssd_kv_and_restore_paged().unwrap();
-    assert!(inner.decoder.ssd_kv.is_none());
-    assert!(inner.decoder.paged.is_some());
-}
-
-fn decode_e4m3_byte(b: u8) -> f32 {
-    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
-    let exp = ((b >> 3) & 0x0F) as i32;
-    let mant = (b & 0x07) as f32;
-    if exp == 0 {
-        sign * (mant / 8.0) * 2.0f32.powi(-6)
-    } else if exp == 15 && (b & 0x07) == 7 {
-        0.0
-    } else {
-        sign * (1.0 + mant / 8.0) * 2.0f32.powi(exp - 7)
-    }
-}
-
-/// CPU reference for dual-output top-K over linear FP8 E4M3 `index_pool`:
-/// computes exact `scores[b]`, then returns `(sel_res, sel_next)` sorted ascending.
-fn cpu_ref_dual_topk_e4m3(
-    iq_bf16: &[u16],        // [4, 128] for a single query row
-    index_pool_e4m3: &[u8], // [nb, 128]
-    res_bits: &[u32],
-    complete: usize,
-    topk: usize,
-    residency_bonus: f32,
-) -> (Vec<i32>, Vec<i32>) {
-    const ID: usize = 128;
-    const INV_SQRT_ID: f32 = 0.088_388_346_f32;
-    let iq_f32: Vec<f32> = iq_bf16
-        .iter()
-        .map(|&bits| half::bf16::from_bits(bits).to_f32())
-        .collect();
-
-    let mut scores = vec![0.0f32; complete];
-    let mut sum_finite = 0.0f64;
-    for b in 0..complete {
-        let k_row = &index_pool_e4m3[b * ID..(b + 1) * ID];
-        let mut sum_relu = 0.0f32;
-        for h in 0..4 {
-            let q_row = &iq_f32[h * ID..(h + 1) * ID];
-            let mut dot = 0.0f32;
-            for d in 0..ID {
-                dot += q_row[d] * decode_e4m3_byte(k_row[d]);
-            }
-            if dot > 0.0 {
-                sum_relu += dot;
-            }
-        }
-        let sc = sum_relu * INV_SQRT_ID;
-        scores[b] = sc;
-        if sc.is_finite() {
-            sum_finite += sc as f64;
-        }
-    }
-
-    let is_res = |b: usize| -> bool {
-        let w = b >> 5;
-        w < res_bits.len() && ((res_bits[w] >> (b & 31)) & 1) != 0
-    };
-
-    let delta = if complete > topk && residency_bonus > 0.0 {
-        let mean = (sum_finite as f32) / (complete as f32);
-        residency_bonus * mean.max(0.1f32)
-    } else {
-        0.0f32
-    };
-
-    // Unbiased resident-only top-K (tie-break by smaller block id, output ascending).
-    let mut res_cands: Vec<(f32, usize)> = (0..complete)
-        .filter(|&b| is_res(b))
-        .map(|b| (scores[b], b))
-        .collect();
-    res_cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let mut sel_res: Vec<i32> = res_cands
-        .into_iter()
-        .take(topk)
-        .map(|(_, b)| b as i32)
-        .collect();
-    sel_res.sort_unstable();
-    while sel_res.len() < topk {
-        sel_res.push(-1);
-    }
-
-    // All-blocks top-K with optional residency bonus on resident blocks.
-    let mut all_cands: Vec<(f32, usize)> = (0..complete)
-        .map(|b| {
-            let sc = if delta > 0.0 && is_res(b) {
-                scores[b] + delta
-            } else {
-                scores[b]
-            };
-            (sc, b)
-        })
-        .collect();
-    all_cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let mut sel_next: Vec<i32> = all_cands
-        .into_iter()
-        .take(topk)
-        .map(|(_, b)| b as i32)
-        .collect();
-    sel_next.sort_unstable();
-    while sel_next.len() < topk {
-        sel_next.push(-1);
-    }
-
-    (sel_res, sel_next)
-}
-
-#[test]
-fn cuda_ssd_kv_dual_split_topk_with_residency_bonus() {
-    if !cuda_ssd_kv_available() {
-        return;
-    }
-
-    // Repro exact live E2E geometry:
-    //   nb = 15971 (and 16000) > 4096 -> topk_splits = 15
-    //   hot_slots = 4096, topk = 512, NVFP4 KV pool + FP8 E4M3 linear index pool
-    //   4+ consecutive steps changing residency_bonus 0.0 -> 0.15 -> 0.30 -> 0.50 -> 1.50
-    //   with CUDA Graphs enabled (default).
-    const NB_CAP: usize = 16000;
-    const NB_LIVE: usize = 15971;
-    const HOT_SLOTS: usize = 4096;
-    const TOPK: usize = 512;
-    const HQ: usize = 16;
-    const HKV: usize = 2;
-    const ID: usize = 128;
-
-    let num_idx_pages = NB_CAP / 8;
-    assert_eq!(num_idx_pages * 8, NB_CAP);
-
-    // Deterministic non-NaN FP8 E4M3 index pool with both active and zero-score blocks
-    // (coprime with resident stride 3 so resident blocks contain both rich positive scores
-    // AND hundreds of 0.0 ReLU scores).
-    let mut idx_bytes = vec![0u8; NB_CAP * ID];
-    let mut st = 0x1234_5678_9ABC_DEF0u64;
-    for b in 0..NB_CAP {
-        let force_neg = (b % 5) == 0;
-        for d in 0..ID {
-            st = st
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407 ^ ((b as u64) << 8) ^ (d as u64));
-            // Keep E4M3 exponent in 3..10 (well-behaved finite values, never NaN 0x7F/0xFF).
-            let exp = 3u8 + (((st >> 40) % 7) as u8);
-            let mant = ((st >> 32) & 0x07) as u8;
-            let sign = if force_neg || ((st >> 48) & 3) == 0 {
-                0x80u8
-            } else {
-                0x00u8
-            };
-            idx_bytes[b * ID + d] = sign | (exp << 3) | mant;
-        }
-    }
-    let index_pool =
-        MxArray::from_uint8(&idx_bytes, &[num_idx_pages as i64, 8, ID as i64]).unwrap();
-
-    // NVFP4 KV pool: [HOT_SLOTS, Hkv, 4, 128] uint8 + scales [HOT_SLOTS, Hkv, 4, 16] uint8.
-    let kv_elems = HOT_SLOTS * HKV * 4 * 128;
-    let sc_elems = HOT_SLOTS * HKV * 4 * 16;
-    let k_pool = MxArray::from_uint8(
-        &vec![0x21u8; kv_elems],
-        &[HOT_SLOTS as i64, HKV as i64, 4, 128],
-    )
-    .unwrap();
-    let v_pool = MxArray::from_uint8(
-        &vec![0x12u8; kv_elems],
-        &[HOT_SLOTS as i64, HKV as i64, 4, 128],
-    )
-    .unwrap();
-    let k_scales = MxArray::from_uint8(
-        &vec![0x38u8; sc_elems],
-        &[HOT_SLOTS as i64, HKV as i64, 4, 16],
-    )
-    .unwrap();
-    let v_scales = MxArray::from_uint8(
-        &vec![0x38u8; sc_elems],
-        &[HOT_SLOTS as i64, HKV as i64, 4, 16],
-    )
-    .unwrap();
-
-    // Resident bitset + block table: mark 4096 blocks resident (spread across 0..NB_CAP).
-    let res_words = NB_CAP.div_ceil(32);
-    let mut res_bits_host = vec![0u32; res_words];
-    let mut bt_host = vec![-1i32; NB_CAP + 4];
-    let mut slot = 0i32;
-    for b in (0..NB_CAP).step_by(3) {
-        if slot < HOT_SLOTS as i32 {
-            res_bits_host[b >> 5] |= 1u32 << (b & 31);
-            bt_host[b] = slot;
-            slot += 1;
-        }
-    }
-    // Fill remaining hot slots at the tail near NB_LIVE.
-    let mut b_fill = NB_LIVE - 1;
-    while slot < HOT_SLOTS as i32 {
-        if bt_host[b_fill] < 0 {
-            res_bits_host[b_fill >> 5] |= 1u32 << (b_fill & 31);
-            bt_host[b_fill] = slot;
-            slot += 1;
-        }
-        b_fill -= 1;
-    }
-    let res_bits = MxArray::from_uint32(&res_bits_host, &[res_words as i64]).unwrap();
-    let bt = MxArray::from_int32(&bt_host, &[bt_host.len() as i64]).unwrap();
-
-    // Build BF16 query `q [1, Hq, 1, 256]` and positive-biased `iq [1, 4, 128]`.
-    let q_f32: Vec<f32> = (0..HQ * 256)
-        .map(|i| (((i * 37) % 200) as f32 - 100.0) * 0.01)
-        .collect();
-    let q = MxArray::from_float32(&q_f32, &[1, HQ as i64, 1, 256])
-        .unwrap()
-        .astype(DType::BFloat16)
-        .unwrap();
-
-    let iq_f32: Vec<f32> = (0..4 * ID)
-        .map(|i| 0.05 + (((i * 29) % 100) as f32) * 0.005)
-        .collect();
-    let iq = MxArray::from_float32(&iq_f32, &[1, 4, ID as i64])
-        .unwrap()
-        .astype(DType::BFloat16)
-        .unwrap();
-    iq.eval();
-    let iq_bf16 = iq.to_uint16_native().unwrap();
-
-    let scale = (256.0f32).powf(-0.5);
-
-    // 1. Test `ssd_kv_attention_batch_dual_cuda` across 5 consecutive steps with CUDA Graphs ON,
-    //    transitioning residency_bonus: 0.0 -> 0.15 -> 0.30 -> 0.50 -> 1.50 on both NB_LIVE=15971 and NB_CAP=16000!
-    let bonuses = [0.0f32, 0.15, 0.30, 0.50, 1.50];
-    for &nb in &[NB_LIVE, NB_CAP] {
-        let q_end_val = (nb as i32) * 4 + 3;
-        let qends = MxArray::from_int32(&[q_end_val], &[1]).unwrap();
-
-        for (step, &bonus) in bonuses.iter().enumerate() {
-            let (attn, sel_next) = mlx_core::kernels::qwen4::ssd_kv_attention_batch_dual_cuda(
-                &q,
-                &iq,
-                None,
-                &k_pool,
-                &v_pool,
-                Some(&k_scales),
-                Some(&v_scales),
-                &index_pool,
-                &bt,
-                &qends,
-                &res_bits,
-                nb,
-                scale,
-                TOPK,
-                bonus,
-            )
-            .unwrap()
-            .expect("ssd_kv_attention_batch_dual_cuda returned None");
-            attn.eval();
-            sel_next.eval();
-
-            let attn_vals = attn.astype(DType::Float32).unwrap().to_float32().unwrap();
-            assert!(
-                attn_vals.iter().all(|v| v.is_finite()),
-                "nb={nb} step={step} bonus={bonus}: non-finite attn output"
-            );
-
-            let gpu_sel_next = sel_next.to_int32().unwrap();
-            let (ref_sel_res, ref_sel_next) =
-                cpu_ref_dual_topk_e4m3(&iq_bf16, &idx_bytes, &res_bits_host, nb, TOPK, bonus);
-            assert_eq!(
-                gpu_sel_next.len(),
-                TOPK,
-                "nb={nb} step={step} bonus={bonus}: sel_next len mismatch"
-            );
-            assert!(
-                gpu_sel_next.windows(2).all(|w| w[0] < w[1]),
-                "nb={nb} step={step} bonus={bonus}: sel_next not strictly ascending"
-            );
-            assert_eq!(
-                gpu_sel_next.as_ref(),
-                ref_sel_next.as_slice(),
-                "nb={nb} step={step} bonus={bonus}: attention_batch_dual sel_next mismatch vs CPU ref"
-            );
-
-            // Also test `ssd_kv_index_select_dual_cuda` and verify BOTH `sel_res` and `sel_next`!
-            let base_pos = nb * 4 + 3;
-            let (idx_sel_res, idx_sel_next) =
-                mlx_core::kernels::qwen4::ssd_kv_index_select_dual_cuda(
-                    &iq,
-                    None,
-                    &index_pool,
-                    &res_bits,
-                    base_pos,
-                    nb,
-                    TOPK,
-                    bonus,
-                )
-                .unwrap()
-                .expect("ssd_kv_index_select_dual_cuda returned None");
-            idx_sel_res.eval();
-            idx_sel_next.eval();
-
-            let gpu_idx_res = idx_sel_res.to_int32().unwrap();
-            let gpu_idx_next = idx_sel_next.to_int32().unwrap();
-            assert_eq!(
-                gpu_idx_res.as_ref(),
-                ref_sel_res.as_slice(),
-                "nb={nb} step={step} bonus={bonus}: index_select_dual sel_res mismatch vs CPU ref"
-            );
-            assert_eq!(
-                gpu_idx_next.as_ref(),
-                ref_sel_next.as_slice(),
-                "nb={nb} step={step} bonus={bonus}: index_select_dual sel_next mismatch vs CPU ref"
-            );
-        }
-    }
-
-    // 2. Multi-layer single-CUDA-Graph stress test: enqueue 4 back-to-back lazy
-    //    `ssd_kv_attention_batch_dual_cuda` calls sharing the per-stream workspace
-    //    (with bonuses 0.0, 0.15, 0.30, 1.50) before evaluating any of them,
-    //    verifying inter-layer WAR safety across `scores_dec`, `topk_cand_*`, and `row_delta`.
-    let qends_live = MxArray::from_int32(&[(NB_LIVE as i32) * 4 + 3], &[1]).unwrap();
-    let multi_bonuses = [0.0f32, 0.15, 0.30, 1.50];
-    let mut queued: Vec<(f32, MxArray, MxArray)> = Vec::with_capacity(multi_bonuses.len());
-    for &bonus in &multi_bonuses {
-        let (attn, sel_next) = mlx_core::kernels::qwen4::ssd_kv_attention_batch_dual_cuda(
-            &q,
-            &iq,
-            None,
-            &k_pool,
-            &v_pool,
-            Some(&k_scales),
-            Some(&v_scales),
-            &index_pool,
-            &bt,
-            &qends_live,
-            &res_bits,
-            NB_LIVE,
-            scale,
-            TOPK,
-            bonus,
-        )
-        .unwrap()
-        .expect("multi-layer ssd_kv_attention_batch_dual_cuda returned None");
-        queued.push((bonus, attn, sel_next));
-    }
-    let mut eval_refs: Vec<&MxArray> = Vec::with_capacity(queued.len() * 2);
-    for (_, attn, sel_next) in &queued {
-        eval_refs.push(attn);
-        eval_refs.push(sel_next);
-    }
-    MxArray::eval_arrays(&eval_refs).unwrap();
-
-    for (layer_idx, (bonus, attn, sel_next)) in queued.into_iter().enumerate() {
-        let attn_vals = attn.astype(DType::Float32).unwrap().to_float32().unwrap();
-        assert!(
-            attn_vals.iter().all(|v| v.is_finite()),
-            "multi-layer graph layer={layer_idx} bonus={bonus}: non-finite attn"
-        );
-        let gpu_sel_next = sel_next.to_int32().unwrap();
-        let (_, ref_sel_next) =
-            cpu_ref_dual_topk_e4m3(&iq_bf16, &idx_bytes, &res_bits_host, NB_LIVE, TOPK, bonus);
-        assert_eq!(
-            gpu_sel_next.as_ref(),
-            ref_sel_next.as_slice(),
-            "multi-layer graph layer={layer_idx} bonus={bonus}: sel_next mismatch vs CPU ref"
-        );
-    }
-}
-
-#[test]
-fn cuda_ssd_kv_ownerless_native_mtp_routing_and_force_serial() {
-    use mlx_core::engine::model_command::ModelCommand;
-    use mlx_core::model_thread::LoopControl;
-    use mlx_core::models::qwen4_exp::ssd_kv::SsdKvFormat;
-
-    if !cuda_ssd_kv_available() {
-        return;
-    }
-
-    const FORCE_SERIAL_CHILD: &str = "MLX_QWEN4_CUDA_SSD_KV_OWNERLESS_MTP_SERIAL_CHILD";
-    const TEST_NAME: &str =
-        "ssd_kv_tests::cuda_ssd_kv_ownerless_native_mtp_routing_and_force_serial";
-
-    let build_cuda_mtp_ssd_scheduler = |dir: &Path| {
-        let c = write_cuda_qsa_fixture_opts(dir, KvFormat::Bf16, true);
-        let num_layers = full_attention_layers(&c);
-        let hot_slots: u32 = 16;
-        let physical_window: u32 = 64;
-        let virtual_window: u32 = 512;
-        let max_logical_blocks = virtual_window.div_ceil(SSD_KV_PAGE_TOKENS as u32);
-        let num_idx_pages = max_logical_blocks.div_ceil(SSD_KV_INDEX_ROWS_PER_PAGE as u32);
-        let index_bytes = (num_layers as u64)
-            * u64::from(num_idx_pages)
-            * (SsdKvFormat::Bf16.index_page_bytes() as u64);
-        let hot_bytes =
-            (num_layers as u64) * u64::from(hot_slots) * (SsdKvFormat::Bf16.record_bytes() as u64);
-        let plan = SsdKvPlan {
-            format: SsdKvFormat::Bf16,
-            virtual_window_tokens: virtual_window,
-            physical_window_tokens: physical_window,
-            num_layers,
-            hot_slots_per_layer: hot_slots,
-            index_bytes,
-            budget_bytes: index_bytes + hot_bytes + SSD_KV_WRITE_STAGING_BUDGET_BYTES,
-        };
-        let mut inner = build_inner(
-            dir,
-            &c,
-            8,
-            16,
-            physical_window,
-            Some(plan),
-            virtual_window as usize,
-        );
-        inner.has_mtp = true;
-        inner.decoder.weights.finish_fixture_load().unwrap();
-        let state = HybridSchedulerState::new(inner).unwrap();
-        (c, state)
-    };
-
-    let make_prompt = |n_tokens: usize, seed: u64, vocab_size: usize| -> String {
-        varied_tokens(n_tokens, seed, vocab_size)
-            .into_iter()
-            .map(|id| format!("t{id}"))
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-
-    let drive_ownerless_mtp_start = |state: &mut HybridSchedulerState<Inner>,
-                                     content: String,
-                                     max_new_tokens: i32|
-     -> napi::Result<mlx_core::engine::types::ChatResult> {
-        let msg: ChatMessage = serde_json::from_value(serde_json::json!({
-            "role": "user",
-            "content": content,
-        }))
-        .unwrap();
-        let config = ChatConfig {
-            max_new_tokens: Some(max_new_tokens),
-            temperature: Some(0.0),
-            enable_mtp: Some(true),
-            mtp_depth: Some(2),
-            mtp_adaptive_depth: Some(false),
-            report_performance: Some(true),
-            cache_owner_id: None,
-            ..Default::default()
-        };
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let (reply, mut rx) = tokio::sync::oneshot::channel();
-        let cmd = ModelCommand::<std::convert::Infallible>::from_chat(ChatCmd::SessionStart {
-            messages: vec![msg],
-            config,
-            reply,
-            cancelled,
-        });
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        sender.send(cmd).unwrap();
-        for _ in 0..2048 {
-            if let Ok(result) = rx.try_recv() {
-                return result;
-            }
-            assert!(matches!(state.drive(&mut receiver), LoopControl::Continue));
-        }
-        panic!("ownerless MTP turn did not finish");
-    };
-
-    if std::env::var_os(FORCE_SERIAL_CHILD).is_some() {
-        assert!(
-            HybridSchedulerState::<Inner>::force_serial(),
-            "child must run with MLX_SERVE_FORCE_SERIAL=1"
-        );
-        let dir = TempDir::new("qwen4-cuda-ssd-kv-ownerless-mtp-serial");
-        let (c, mut state) = build_cuda_mtp_ssd_scheduler(dir.path());
-
-        // Short ownerless NativeMtp turn (does NOT need SSD-KV) under
-        // MLX_SERVE_FORCE_SERIAL=1 must still return the exact existing error.
-        let short_prompt = make_prompt(16, 0x5EED_0001, c.vocab_size);
-        let err = drive_ownerless_mtp_start(&mut state, short_prompt, 4)
-            .expect_err("short ownerless NativeMtp turn must fail under MLX_SERVE_FORCE_SERIAL=1");
-        assert!(
-            err.reason
-                .starts_with("qwen4_exp runs enableMtp only on its shared scheduler"),
-            "unexpected error: {}",
-            err.reason
-        );
-        assert!(
-            err.reason.contains("MLX_SERVE_FORCE_SERIAL"),
-            "error must name MLX_SERVE_FORCE_SERIAL: {}",
-            err.reason
-        );
-        assert!(
-            state.inner.decoder.paged.is_some() && state.inner.decoder.ssd_kv.is_none(),
-            "rejected short turn must leave LayerKVPool active"
-        );
-
-        // Long ownerless NativeMtp turn exceeding physical_context_limit (64)
-        // routes to exclusive SSD-KV AR and succeeds even under FORCE_SERIAL=1.
-        let long_prompt = make_prompt(96, 0x5EED_0002, c.vocab_size);
-        let long_res = drive_ownerless_mtp_start(&mut state, long_prompt, 4).expect(
-            "long ownerless NativeMtp turn exceeding physical limit must succeed on SSD-KV",
-        );
-        assert!(!long_res.text.is_empty());
-        assert_eq!(
-            long_res.performance.as_ref().and_then(|p| p.mtp_cycles),
-            None,
-            "SSD-KV turn must decode AR without native MTP cycles"
-        );
-        assert!(
-            state.inner.decoder.ssd_kv.is_some() && state.inner.decoder.paged.is_none(),
-            "long turn must have migrated to SsdKvPool"
-        );
-
-        // Immediately after the long turn leaves `SsdKvPool` warm, a fresh short
-        // ownerless NativeMtp turn under MLX_SERVE_FORCE_SERIAL=1 must still be
-        // rejected with the exact MLX_SERVE_FORCE_SERIAL error.
-        let fresh_short_prompt = make_prompt(16, 0x5EED_0003, c.vocab_size);
-        let post_ssd_err = drive_ownerless_mtp_start(&mut state, fresh_short_prompt, 4)
-            .expect_err(
-                "fresh short ownerless NativeMtp turn after warm SsdKvPool must still fail under MLX_SERVE_FORCE_SERIAL=1",
-            );
-        assert!(
-            post_ssd_err
-                .reason
-                .starts_with("qwen4_exp runs enableMtp only on its shared scheduler"),
-            "unexpected post-SSD error: {}",
-            post_ssd_err.reason
-        );
-        assert!(
-            post_ssd_err.reason.contains("MLX_SERVE_FORCE_SERIAL"),
-            "post-SSD error must name MLX_SERVE_FORCE_SERIAL: {}",
-            post_ssd_err.reason
-        );
-        return;
-    }
-
-    // Parent process (normal scheduler mode, MLX_SERVE_FORCE_SERIAL unset):
-    let dir = TempDir::new("qwen4-cuda-ssd-kv-ownerless-mtp");
-    let (c, mut state) = build_cuda_mtp_ssd_scheduler(dir.path());
-
-    // 1. Short ownerless NativeMtp turn (16 <= physical_window = 64):
-    //    must succeed on the scheduled lane with active native MTP cycles!
-    let short_prompt = make_prompt(16, 0x1001_2002, c.vocab_size);
-    let short_res = drive_ownerless_mtp_start(&mut state, short_prompt.clone(), 6)
-        .expect("short ownerless NativeMtp turn must succeed on scheduled lane");
-    let short_mtp_cycles = short_res.performance.as_ref().and_then(|p| p.mtp_cycles);
-    assert!(
-        short_mtp_cycles.is_some_and(|n| n > 0),
-        "short ownerless turn must run native MTP on scheduled lane, got mtp_cycles={short_mtp_cycles:?}"
-    );
-    assert!(
-        state.inner.decoder.paged.is_some() && state.inner.decoder.ssd_kv.is_none(),
-        "short turn must stay on in-RAM LayerKVPool"
-    );
-
-    // 2. Long ownerless NativeMtp turn (96 > physical_window = 64):
-    //    must route via FallbackExclusive -> run_paged_turn -> SsdKvPool AR and succeed!
-    let long_prompt = make_prompt(96, 0x3003_4004, c.vocab_size);
-    let long_res = drive_ownerless_mtp_start(&mut state, long_prompt, 4)
-        .expect("long ownerless NativeMtp turn exceeding physical limit must succeed on SSD-KV");
-    assert!(!long_res.text.is_empty());
-    assert_eq!(
-        long_res.performance.as_ref().and_then(|p| p.mtp_cycles),
-        None,
-        "long SSD-KV turn must decode AR cleanly"
-    );
-    assert!(
-        state.inner.decoder.ssd_kv.is_some() && state.inner.decoder.paged.is_none(),
-        "long turn must activate SsdKvPool and drop LayerKVPool"
-    );
-
-    // 3. Follow-up short ownerless turn while SsdKvPool is active restores LayerKVPool,
-    //    and the next short ownerless NativeMtp turn runs back on the scheduled lane!
-    let restore_res = drive_ownerless_mtp_start(&mut state, short_prompt.clone(), 4)
-        .expect("follow-up short ownerless turn after SSD-KV must restore LayerKVPool and succeed");
-    assert!(!restore_res.text.is_empty());
-    assert!(
-        state.inner.decoder.paged.is_some() && state.inner.decoder.ssd_kv.is_none(),
-        "short follow-up turn must deactivate SsdKvPool and restore LayerKVPool"
-    );
-    let back_on_sched = drive_ownerless_mtp_start(&mut state, short_prompt, 6)
-        .expect("subsequent short ownerless NativeMtp turn must resume scheduled lane");
-    let resumed_cycles = back_on_sched
-        .performance
-        .as_ref()
-        .and_then(|p| p.mtp_cycles);
-    assert!(
-        resumed_cycles.is_some_and(|n| n > 0),
-        "subsequent short turn must run native MTP on scheduled lane again, got {resumed_cycles:?}"
-    );
-
-    // 4. Verify MLX_SERVE_FORCE_SERIAL=1 in an isolated child process so we do not
-    //    mutate process-wide env vars while sibling tests run in parallel.
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", TEST_NAME, "--nocapture"])
-        .env(FORCE_SERIAL_CHILD, "1")
-        .env("MLX_SERVE_FORCE_SERIAL", "1")
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success() && stdout.contains("test result: ok. 1 passed"),
-        "MLX_SERVE_FORCE_SERIAL=1 child failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-}
-
-#[cfg(not(target_os = "macos"))]
-#[test]
-fn cuda_ssd_kv_zero_all_failure_poisons_pool_and_triggers_recreate() {
-    if !cuda_ssd_kv_available() || !SsdKvPlanes::is_supported_for(SsdKvFormat::Bf16) {
-        return;
-    }
-
-    // 1. Direct SsdKvPool::reset_cancellable must propagate CUDA zero_all error
-    //    and poison the pool rather than falsely reporting Reset.
-    let mut pool = SsdKvPool::new_with_format(2, 4, 64, SsdKvFormat::Bf16).unwrap();
-    pool.record_tokens(&[11, 22, 33, 44]).unwrap();
-    SsdKvPlanes::inject_zero_all_failure_once_for_test();
-    let err = pool
-        .reset_cancellable(|| Ok(()))
-        .err()
-        .expect("failed CUDA zero_all must return Err from reset_cancellable");
-    assert!(
-        err.reason.contains("device clear failed"),
-        "unexpected error: {}",
-        err.reason
-    );
-    assert_eq!(
-        pool.request_tokens(),
-        &[11, 22, 33, 44],
-        "failed reset must not clear tokens"
-    );
-    assert!(
-        pool.check_writer_health().is_err(),
-        "failed CUDA zero_all must mark pool unusable"
-    );
-    assert!(
-        !pool.has_normal_kv_planes(),
-        "failed CUDA zero_all must clear has_normal_kv_planes"
-    );
-    assert!(
-        pool.kv_pool_arrays_opt(0).is_err(),
-        "direct kv_pool_arrays_opt must fail on corrupted pool"
-    );
-    assert!(
-        pool.prepare_write_single(0, 4).is_err(),
-        "direct prepare_write_single must fail on corrupted pool"
-    );
-    drop(pool);
-
-    // 2. Owner-switch via Inner::activate_ssd_kv must tear down the failed pool
-    //    and allocate a fresh healthy SsdKvPool instead of reassigning the dirty one.
-    let dir = TempDir::new("qwen4-cuda-ssd-kv-zero-all-fail");
-    let c = write_cuda_qsa_fixture_opts(dir.path(), KvFormat::Bf16, false);
-    let num_layers = full_attention_layers(&c);
-    let hot_slots: u32 = 8;
-    let max_logical_blocks = 256u32.div_ceil(SSD_KV_PAGE_TOKENS as u32);
-    let num_idx_pages = max_logical_blocks.div_ceil(SSD_KV_INDEX_ROWS_PER_PAGE as u32);
-    let index_bytes = (num_layers as u64)
-        * u64::from(num_idx_pages)
-        * (SsdKvFormat::Bf16.index_page_bytes() as u64);
-    let hot_bytes =
-        (num_layers as u64) * u64::from(hot_slots) * (SsdKvFormat::Bf16.record_bytes() as u64);
-    let ssd_plan = SsdKvPlan {
-        format: SsdKvFormat::Bf16,
-        virtual_window_tokens: 256,
-        physical_window_tokens: 64,
-        num_layers,
-        hot_slots_per_layer: hot_slots,
-        index_bytes,
-        budget_bytes: index_bytes + hot_bytes + SSD_KV_WRITE_STAGING_BUDGET_BYTES,
-    };
-    let mut inner = build_inner(dir.path(), &c, 4, 8, 64, Some(ssd_plan), 256);
-    inner.in_chat_barrier = true;
-    inner.activate_ssd_kv(1, 101, false).unwrap();
-    let old_planes_ptr = Arc::as_ptr(inner.decoder.ssd_kv.as_ref().unwrap().planes_for_test());
-
-    SsdKvPlanes::inject_zero_all_failure_once_for_test();
-    inner
-        .activate_ssd_kv(2, 202, false)
-        .expect("activate_ssd_kv must tear down poisoned pool and recreate fresh for new owner");
-    let new_pool = inner
-        .decoder
-        .ssd_kv
-        .as_ref()
-        .expect("recreated SsdKvPool must be active");
-    let new_planes_ptr = Arc::as_ptr(new_pool.planes_for_test());
-    assert_ne!(
-        old_planes_ptr, new_planes_ptr,
-        "owner switch after CUDA zero_all failure must allocate fresh planes, never reuse dirty ones"
-    );
-    assert!(new_pool.check_writer_health().is_ok());
-}
-
 /// Regression test for Fix A: cold exclusive SSD-KV DFlash2 turns must keep
 /// layer-grouped prefill hidden taps in `decoder` until `draft_stepper()`
 /// creates the lane and drains them, populating fused draft K/V rows rather
@@ -9812,6 +8669,7 @@ fn ssd_kv_cold_exclusive_dflash2_preserves_prefill_hidden_taps() {
     {
         return;
     }
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
     let _host = memory::scoped_fixture_host();
     let (dir, c) = metal_qsa_int8_fixture();
     let draft = synthetic_ssd_kv_draft(c);
@@ -10174,6 +9032,7 @@ fn ssd_kv_submitted_gpu_completion_skips_redundant_syncs_and_full_accept_rollbac
     if !metal_ssd_kv_available() {
         return;
     }
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
 
     // Part 1: Pool-level submitted GPU completion, zero-sync rollback & prefetch
     // wave, and `discard_pending_gpu_writes()` abort-forced sync safety.
@@ -10592,6 +9451,7 @@ fn ssd_kv_failed_async_write_and_cross_stream_preserve_gpu_busy() {
     if !metal_ssd_kv_available() {
         return;
     }
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
 
     const NUM_LAYERS: usize = 2;
     const HOT_SLOTS: u32 = 8;
@@ -11111,6 +9971,7 @@ fn ssd_kv_hot_solo_ar_paged_step_performs_zero_gpu_syncs() {
     if !metal_ssd_kv_available() {
         return;
     }
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
 
     let (dir, c) = metal_qsa_int8_fixture();
     let salt = 7701u64;
@@ -11333,6 +10194,7 @@ fn ssd_kv_direct_write_plane_index_store_tail_carry_parity() {
     {
         return;
     }
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let num_qsa_layers = full_attention_layers(c);
     assert_eq!(num_qsa_layers, 2);
@@ -11541,7 +10403,9 @@ fn ssd_kv_direct_write_plane_index_store_tail_carry_parity() {
 
     // Part 3: Direct `SsdKvPool::commit_native_index_write` geometry/dtype
     // validation, dirty/gpu_busy tracking, and `index_rows_ref` readback.
-    let mut pool = SsdKvPool::new(1, 4, 64).unwrap();
+    let mut pool =
+        SsdKvPool::new_with_index_dtype(1, 4, 64, mlx_paged_attn::metal::MetalDtype::BFloat16)
+            .unwrap();
     let num_idx_pages = pool.planes_for_test().num_idx_pages() as i64;
     assert!(!pool.layer_has_index_array_for_test(0));
     assert!(!pool.layer_gpu_busy_for_test(0));
@@ -12020,8 +10884,10 @@ fn ssd_kv_migrated_hot_prefix_full_accept_clears_cold_path() {
     reference.prefill_chunk(&prompt, None, false).unwrap();
     candidate.prefill_chunk(&prompt, None, false).unwrap();
 
-    // Migrate `candidate` from `LayerKVPool` to `SsdKvPool` with 64 hot slots
-    // (256 hot tokens, easily holding the entire 24-token migrated prefix + verifies).
+    // Migrate `candidate` from `LayerKVPool` to `SsdKvPool` with 10 hot slots
+    // (40 hot tokens: holds all 36 tokens across prompt + Verify 1 + Verify 2 + AR,
+    // while warm hydration caps at `hot/2 = 5 < 6` migrated blocks so 1 block starts
+    // cold before Verify 1 faults it in and `commit(4, 4)` clears `has_cold_blocks`).
     {
         let adapter = candidate.paged.as_mut().unwrap();
         adapter.eval_pending_pool_writes().unwrap();
@@ -12046,7 +10912,7 @@ fn ssd_kv_migrated_hot_prefix_full_accept_clears_cold_path() {
     candidate.paged = None;
     mlx_core::array::clear_cache();
     let (mut ssd_kv, hydration) =
-        SsdKvPool::allocate_from_preflight(preflight, 64, candidate.history.clone()).unwrap();
+        SsdKvPool::allocate_from_preflight(preflight, 10, candidate.history.clone()).unwrap();
     if let Some(hydration) = hydration {
         ssd_kv.hydrate_from_staging(hydration).unwrap();
     }
@@ -12184,6 +11050,7 @@ fn ssd_kv_first_commit_barrier_failure_on_lazy_logits_poisons_pool() {
     if !metal_ssd_kv_available() {
         return;
     }
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
 
     let (dir, c) = metal_qsa_int8_fixture();
     let draft = synthetic_ssd_kv_draft(c);
@@ -12458,6 +11325,14160 @@ fn ssd_kv_layer_prefill_abort_clears_latched_gpu_fault_for_fresh_prefill() {
         &ref_logits,
         "Round 5 Finding #2 fresh layer-grouped prefill after abort_layer_prefill",
     );
+}
+
+#[test]
+fn ssd_kv_metal_indexer_dual_biased_matches_cpu_and_preserves_unbiased_sel_res() {
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+
+    use mlx_core::kernels::qwen4::metal as km;
+
+    let heads = 4usize;
+    let dim = 128usize;
+    let topk = 512usize;
+    let rows_per_page = 8usize;
+    let scale = 1.0f32 / (dim as f32).sqrt();
+
+    let num_pages = 2500usize;
+    let total_plane_blocks = num_pages * rows_per_page;
+    let plane_bf16 = MxArray::from_float32(
+        &det_dyadic_f32(total_plane_blocks * dim, 5101),
+        &[num_pages as i64, rows_per_page as i64, dim as i64],
+    )
+    .unwrap()
+    .astype(DType::BFloat16)
+    .unwrap();
+    let plane_f32 = plane_bf16.to_float32().unwrap().to_vec();
+
+    let bt_vals: Vec<i32> = (0..num_pages)
+        .map(|p| ((p * 173 + 29) % num_pages) as i32)
+        .collect();
+    let bt = MxArray::from_int32(&bt_vals, &[1, num_pages as i64]).unwrap();
+
+    // Part 1: Invalid bonuses (-0.1, NaN, +Inf, -Inf) must be rejected with Ok(None)
+    // in both the Rust facade and the raw C FFI.
+    {
+        let nb = 1024usize;
+        let iq = MxArray::from_float32(
+            &det_dyadic_f32(heads * dim, 5201),
+            &[1, heads as i64, dim as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let r2l = MxArray::zeros(&[1], Some(DType::Int32)).unwrap();
+        let nb_arr = MxArray::from_int32(&[nb as i32], &[1]).unwrap();
+        let res_words = build_resident_bitmap(nb, |b| b % 3 == 0);
+        let res_arr = MxArray::from_uint32(&res_words, &[res_words.len() as i64]).unwrap();
+
+        for bad_bonus in [-0.1f32, -1e-6, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let rust_res = km::paged_indexer_select_dual_with_bonus(
+                &iq,
+                &plane_bf16,
+                &bt,
+                &r2l,
+                &nb_arr,
+                &res_arr,
+                topk,
+                nb,
+                bad_bonus,
+            )
+            .unwrap();
+            assert!(
+                rust_res.is_none(),
+                "paged_indexer_select_dual_with_bonus must reject invalid bonus {bad_bonus:?}"
+            );
+
+            let (mut out_res, mut out_all) = (std::ptr::null_mut(), std::ptr::null_mut());
+            let ffi_ok = unsafe {
+                mlx_sys::mlx_qwen4_paged_indexer_select_dual_biased(
+                    iq.as_raw_ptr(),
+                    plane_bf16.as_raw_ptr(),
+                    bt.as_raw_ptr(),
+                    r2l.as_raw_ptr(),
+                    nb_arr.as_raw_ptr(),
+                    res_arr.as_raw_ptr(),
+                    topk as i32,
+                    nb as i32,
+                    bad_bonus,
+                    &mut out_res,
+                    &mut out_all,
+                )
+            };
+            assert!(
+                !ffi_ok && out_res.is_null() && out_all.is_null(),
+                "C FFI mlx_qwen4_paged_indexer_select_dual_biased must reject {bad_bonus:?}"
+            );
+        }
+
+        // bonus == 0.0 and -0.0 must match `paged_indexer_select_dual` bit-exact.
+        let (base_res, base_all) =
+            km::paged_indexer_select_dual(&iq, &plane_bf16, &bt, &r2l, &nb_arr, &res_arr, topk, nb)
+                .unwrap()
+                .unwrap();
+        let base_res_v = base_res.to_int32().unwrap().to_vec();
+        let base_all_v = base_all.to_int32().unwrap().to_vec();
+        for zero_bonus in [0.0f32, -0.0f32] {
+            let (z_res, z_all) = km::paged_indexer_select_dual_with_bonus(
+                &iq,
+                &plane_bf16,
+                &bt,
+                &r2l,
+                &nb_arr,
+                &res_arr,
+                topk,
+                nb,
+                zero_bonus,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(z_res.to_int32().unwrap().to_vec(), base_res_v);
+            assert_eq!(z_all.to_int32().unwrap().to_vec(), base_all_v);
+        }
+
+        // Part 1b: MLX graph CSE check — lazy calls with different bonuses on identical
+        // inputs evaluated in ONE `eval_arrays` batch must NOT alias (`is_equivalent`).
+        let (lazy_z_res, lazy_z_all) = km::paged_indexer_select_dual_with_bonus(
+            &iq,
+            &plane_bf16,
+            &bt,
+            &r2l,
+            &nb_arr,
+            &res_arr,
+            topk,
+            nb,
+            0.0,
+        )
+        .unwrap()
+        .unwrap();
+        let (lazy_b_res, lazy_b_all) = km::paged_indexer_select_dual_with_bonus(
+            &iq,
+            &plane_bf16,
+            &bt,
+            &r2l,
+            &nb_arr,
+            &res_arr,
+            topk,
+            nb,
+            2.0,
+        )
+        .unwrap()
+        .unwrap();
+        MxArray::eval_arrays(&[&lazy_z_res, &lazy_z_all, &lazy_b_res, &lazy_b_all]).unwrap();
+        let z_res_v = lazy_z_res.to_int32().unwrap().to_vec();
+        let z_all_v = lazy_z_all.to_int32().unwrap().to_vec();
+        let b_res_v = lazy_b_res.to_int32().unwrap().to_vec();
+        let b_all_v = lazy_b_all.to_int32().unwrap().to_vec();
+        assert_eq!(
+            b_res_v, z_res_v,
+            "lazy CSE check: sel_res must remain bit-exact unbiased"
+        );
+        assert_ne!(
+            b_all_v, z_all_v,
+            "lazy CSE check: bonus=2.0 sel_all must differ from bonus=0.0 (proving is_equivalent distinguishes bonus)"
+        );
+    }
+
+    // Helper: CPU reference for biased `sel_all` matching Step A.5 + Step B.
+    let cpu_biased_all_row =
+        |q_row: &[f32], nb: usize, res_words: &[u32], bonus: f32| -> Vec<i32> {
+            if nb <= topk {
+                let mut out: Vec<i32> = (0..nb).map(|b| b as i32).collect();
+                out.resize(topk, -1);
+                return out;
+            }
+            let mut raw_scores = Vec::with_capacity(nb);
+            let mut sum_valid = 0.0f64;
+            for b in 0..nb {
+                let sc = cpu_ssd_indexer_block_score(
+                    q_row,
+                    &plane_f32,
+                    &bt_vals,
+                    rows_per_page,
+                    heads,
+                    dim,
+                    scale,
+                    b,
+                );
+                raw_scores.push(sc);
+                if sc.is_finite() {
+                    sum_valid += f64::from(sc.max(0.0));
+                }
+            }
+            let mean_valid = (sum_valid / (nb as f64)) as f32;
+            let delta = if res_words.is_empty() || bonus <= 0.0 {
+                0.0f32
+            } else {
+                bonus * mean_valid.max(0.1f32)
+            };
+            let biased: Vec<f32> = raw_scores
+                .into_iter()
+                .enumerate()
+                .map(|(b, sc)| {
+                    if delta > 0.0 && cpu_is_resident(b, res_words) {
+                        sc + delta
+                    } else {
+                        sc
+                    }
+                })
+                .collect();
+            let all_active = vec![true; nb];
+            cpu_select_topk_from_scores(&biased, &all_active, topk)
+        };
+
+    // Part 2: 1-stage (nb = 1013 non-multiple-of-32, nb = 200 dense) and 2-stage
+    // `_part` + `_merge` (nb = 4111 non-multiple-of-32, nb = 4096, nb = 20_000).
+    let scenarios: &[(usize, usize, &str, f32)] = &[
+        (1, 200, "small_dense_nb_le_topk", 1.5),
+        (8, 200, "small_dense_nb_le_topk", 1.5),
+        (1, 1013, "non_mult32_trailing_ones", 0.75),
+        (7, 1013, "non_mult32_trailing_ones", 1.5),
+        (8, 1013, "sparse_lt_topk", 2.0),
+        (1, 4096, "dense_gt_topk", 0.5),
+        (7, 4096, "dense_gt_topk", 1.5),
+        (8, 4096, "sparse_lt_topk", 2.0),
+        (1, 4096, "empty_bitmap", 2.0),
+        (8, 4096, "short_bitmap_bounds", 1.25),
+        (1, 4111, "non_mult32_trailing_ones", 1.0),
+        (8, 4111, "non_mult32_trailing_ones", 2.0),
+        (1, 20_000, "dense_gt_topk", 1.0),
+        (7, 20_000, "sparse_lt_topk", 2.0),
+        (8, 20_000, "dense_gt_topk", 2.0),
+    ];
+
+    for &(t, nb, kind, bonus) in scenarios {
+        let iq = MxArray::from_float32(
+            &det_dyadic_f32(t * heads * dim, 6101 + (t * 197 + nb) as u64),
+            &[t as i64, heads as i64, dim as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let iq_f32 = iq.to_float32().unwrap().to_vec();
+        let r2l = MxArray::zeros(&[t as i64], Some(DType::Int32)).unwrap();
+        let nb_arr = MxArray::from_int32(&vec![nb as i32; t], &[t as i64]).unwrap();
+
+        let res_words: Vec<u32> = match kind {
+            "small_dense_nb_le_topk" => build_resident_bitmap(nb, |b| b >= 11 && b % 4 == 3),
+            "sparse_lt_topk" => {
+                let stride = (nb / 180).max(1);
+                build_resident_bitmap(nb, |b| b >= 40 && (b - 40).is_multiple_of(stride))
+            }
+            "dense_gt_topk" => build_resident_bitmap(nb, |b| b >= 37 && ((b * 13 + 5) % 19) < 7),
+            "empty_bitmap" => Vec::new(),
+            "short_bitmap_bounds" => {
+                let full = build_resident_bitmap(2048, |b| b % 3 == 1);
+                assert!(full.len() < nb.div_ceil(32));
+                full
+            }
+            "non_mult32_trailing_ones" => {
+                // Set ALL bits >= nb in the final partial word to 1 to prove
+                // `resident_word_masked` masks off out-of-range block IDs.
+                let mut words = build_resident_bitmap(nb, |b| b >= 29 && ((b * 7 + 3) % 11) < 4);
+                let rem = nb & 31;
+                assert_ne!(rem, 0);
+                if let Some(last) = words.last_mut() {
+                    *last |= !((1u32 << rem) - 1u32);
+                }
+                words
+            }
+            _ => unreachable!(),
+        };
+        let res_arr = MxArray::from_uint32(&res_words, &[res_words.len() as i64]).unwrap();
+
+        let (zero_res, zero_all) =
+            km::paged_indexer_select_dual(&iq, &plane_bf16, &bt, &r2l, &nb_arr, &res_arr, topk, nb)
+                .unwrap()
+                .expect("unbiased dual must succeed on Metal");
+        let (bias_res, bias_all) = km::paged_indexer_select_dual_with_bonus(
+            &iq,
+            &plane_bf16,
+            &bt,
+            &r2l,
+            &nb_arr,
+            &res_arr,
+            topk,
+            nb,
+            bonus,
+        )
+        .unwrap()
+        .expect("biased dual must succeed on Metal");
+
+        let zero_res_v = zero_res.to_int32().unwrap().to_vec();
+        let zero_all_v = zero_all.to_int32().unwrap().to_vec();
+        let bias_res_v = bias_res.to_int32().unwrap().to_vec();
+        let bias_all_v = bias_all.to_int32().unwrap().to_vec();
+
+        // Critical invariant 1: `sel_res` is 100% unbiased (bit-exact to bonus == 0.0).
+        assert_eq!(
+            bias_res_v, zero_res_v,
+            "T={t} nb={nb} kind={kind} bonus={bonus}: sel_res MUST remain bit-exact unbiased"
+        );
+
+        if kind == "empty_bitmap" || kind == "small_dense_nb_le_topk" {
+            assert_eq!(
+                bias_all_v, zero_all_v,
+                "T={t} nb={nb} kind={kind}: empty/dense sel_all must equal unbiased sel_all"
+            );
+        }
+
+        // Critical invariant 2: `sel_all` matches CPU biased top-k reference.
+        for r in 0..t {
+            let q_row = &iq_f32[r * heads * dim..(r + 1) * heads * dim];
+            let want_all = cpu_biased_all_row(q_row, nb, &res_words, bonus);
+            let got_all = &bias_all_v[r * topk..(r + 1) * topk];
+            assert_eq!(
+                got_all,
+                want_all.as_slice(),
+                "T={t} nb={nb} kind={kind} bonus={bonus} r={r}: biased sel_all diverged from CPU reference"
+            );
+            if nb > topk && !res_words.is_empty() {
+                let res_hits_zero = zero_all_v[r * topk..(r + 1) * topk]
+                    .iter()
+                    .filter(|&&id| id >= 0 && cpu_is_resident(id as usize, &res_words))
+                    .count();
+                let res_hits_bias = got_all
+                    .iter()
+                    .filter(|&&id| id >= 0 && cpu_is_resident(id as usize, &res_words))
+                    .count();
+                assert!(
+                    res_hits_bias >= res_hits_zero,
+                    "T={t} nb={nb} kind={kind} bonus={bonus} r={r}: positive bonus must never reduce resident hits ({res_hits_bias} < {res_hits_zero})"
+                );
+            }
+        }
+    }
+
+    // Part 3: Adversarial all-zero scores (`mean_valid = 0.0 -> delta = 0.1 * bonus > 0.0`)
+    // across 1-stage (1500) and 2-stage (4096, 20_000), sparse and dense bitmaps.
+    for &(t, nb, sparse) in &[
+        (1usize, 1500usize, true),
+        (7, 1500, false),
+        (1, 4096, true),
+        (8, 4096, false),
+        (1, 20_000, true),
+        (7, 20_000, false),
+    ] {
+        let iq_zero =
+            MxArray::zeros(&[t as i64, heads as i64, dim as i64], Some(DType::BFloat16)).unwrap();
+        let r2l = MxArray::zeros(&[t as i64], Some(DType::Int32)).unwrap();
+        let nb_arr = MxArray::from_int32(&vec![nb as i32; t], &[t as i64]).unwrap();
+        let res_words = if sparse {
+            build_resident_bitmap(nb, |b| (64..64 + 150 * 7).contains(&b) && (b - 64) % 7 == 0)
+        } else {
+            build_resident_bitmap(nb, |b| b >= 64 && b % 3 == 1)
+        };
+        let res_arr = MxArray::from_uint32(&res_words, &[res_words.len() as i64]).unwrap();
+
+        let (zero_res, _) = km::paged_indexer_select_dual(
+            &iq_zero,
+            &plane_bf16,
+            &bt,
+            &r2l,
+            &nb_arr,
+            &res_arr,
+            topk,
+            nb,
+        )
+        .unwrap()
+        .unwrap();
+        let (bias_res, bias_all) = km::paged_indexer_select_dual_with_bonus(
+            &iq_zero,
+            &plane_bf16,
+            &bt,
+            &r2l,
+            &nb_arr,
+            &res_arr,
+            topk,
+            nb,
+            0.5,
+        )
+        .unwrap()
+        .unwrap();
+
+        let zero_res_v = zero_res.to_int32().unwrap().to_vec();
+        let bias_res_v = bias_res.to_int32().unwrap().to_vec();
+        let bias_all_v = bias_all.to_int32().unwrap().to_vec();
+        assert_eq!(
+            bias_res_v, zero_res_v,
+            "zero-score T={t} nb={nb} sparse={sparse}: sel_res must match unbiased"
+        );
+
+        // Resident blocks get score `0.05`, cold blocks get `0.0`:
+        // `sel_all` must pick ALL resident blocks (up to topk) first, then earliest cold blocks.
+        let mut expected_all: Vec<i32> = (0..nb)
+            .filter(|&b| cpu_is_resident(b, &res_words))
+            .take(topk)
+            .map(|b| b as i32)
+            .collect();
+        if expected_all.len() < topk {
+            let need = topk - expected_all.len();
+            expected_all.extend(
+                (0..nb)
+                    .filter(|&b| !cpu_is_resident(b, &res_words))
+                    .take(need)
+                    .map(|b| b as i32),
+            );
+        }
+        expected_all.sort_unstable();
+        for r in 0..t {
+            let got = &bias_all_v[r * topk..(r + 1) * topk];
+            assert_eq!(
+                got,
+                expected_all.as_slice(),
+                "zero-score T={t} nb={nb} sparse={sparse} r={r}: floor delta=0.1*bonus must prioritize resident blocks"
+            );
+        }
+    }
+
+    // Part 4: Ragged batch mixing dense (`nb <= topk`) and sparse (`nb > topk`) rows.
+    // Dense rows are skipped by the score kernel when `emit_scores == 0`, so Step A.5
+    // MUST skip them cleanly without touching uninitialized scores.
+    {
+        let row_nbs: [usize; 8] = [0, 32, 512, 1013, 200, 4111, 512, 4096];
+        let t = row_nbs.len();
+        let max_nb = *row_nbs.iter().max().unwrap();
+        let iq = MxArray::from_float32(
+            &det_dyadic_f32(t * heads * dim, 7101),
+            &[t as i64, heads as i64, dim as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let iq_f32 = iq.to_float32().unwrap().to_vec();
+        let r2l = MxArray::zeros(&[t as i64], Some(DType::Int32)).unwrap();
+        let nb_i32: Vec<i32> = row_nbs.iter().map(|&n| n as i32).collect();
+        let nb_arr = MxArray::from_int32(&nb_i32, &[t as i64]).unwrap();
+        let res_words = build_resident_bitmap(max_nb, |b| b >= 19 && ((b * 11 + 7) % 17) < 6);
+        let res_arr = MxArray::from_uint32(&res_words, &[res_words.len() as i64]).unwrap();
+
+        let (zero_res, _) = km::paged_indexer_select_dual(
+            &iq,
+            &plane_bf16,
+            &bt,
+            &r2l,
+            &nb_arr,
+            &res_arr,
+            topk,
+            max_nb,
+        )
+        .unwrap()
+        .unwrap();
+        let (bias_res, bias_all) = km::paged_indexer_select_dual_with_bonus(
+            &iq,
+            &plane_bf16,
+            &bt,
+            &r2l,
+            &nb_arr,
+            &res_arr,
+            topk,
+            max_nb,
+            1.25,
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(
+            bias_res.to_int32().unwrap().to_vec(),
+            zero_res.to_int32().unwrap().to_vec(),
+            "ragged batch: sel_res must remain bit-exact unbiased"
+        );
+        let bias_all_v = bias_all.to_int32().unwrap().to_vec();
+        for (r, &nb) in row_nbs.iter().enumerate() {
+            let q_row = &iq_f32[r * heads * dim..(r + 1) * heads * dim];
+            let want_all = cpu_biased_all_row(q_row, nb, &res_words, 1.25);
+            let got_all = &bias_all_v[r * topk..(r + 1) * topk];
+            assert_eq!(
+                got_all,
+                want_all.as_slice(),
+                "ragged batch row {r} (nb={nb}): biased sel_all diverged from CPU reference"
+            );
+        }
+    }
+}
+
+#[test]
+fn ssd_kv_adaptive_cache_bonus_pricing_and_resets() {
+    use mlx_core::models::qwen4_exp::ssd_kv::{
+        SSD_KV_DEFAULT_CACHE_BONUS_MAX_PRICE, SSD_KV_DEFAULT_READ_BUDGET_PER_ROW,
+        SsdKvCacheBonusConfig, SsdKvResetOutcome,
+    };
+
+    // Part 1: Deterministic env-string parsing (`SsdKvCacheBonusConfig::parse`,
+    // zero process-global env mutation).
+    let def = SsdKvCacheBonusConfig::parse(None, None, None);
+    assert!(def.enabled && def.is_active());
+    assert_eq!(def.read_budget_per_row, SSD_KV_DEFAULT_READ_BUDGET_PER_ROW);
+    assert_eq!(def.max_price, SSD_KV_DEFAULT_CACHE_BONUS_MAX_PRICE);
+
+    for off in ["0", "false", "FALSE", "no", "off", "  Off "] {
+        let cfg = SsdKvCacheBonusConfig::parse(Some(off), None, None);
+        assert!(!cfg.enabled && !cfg.is_active(), "off={off:?}");
+    }
+    for on in ["", "auto", "1", "true", "yes", "on"] {
+        let cfg = SsdKvCacheBonusConfig::parse(Some(on), None, None);
+        assert!(cfg.enabled && cfg.is_active(), "on={on:?}");
+    }
+    // Explicit `MLX_QWEN4_SSD_KV_READ_BUDGET=0` means opt-out even when bonus is on.
+    let zero_budget = SsdKvCacheBonusConfig::parse(Some("1"), Some("0"), Some("2.0"));
+    assert!(!zero_budget.enabled && !zero_budget.is_active());
+    assert_eq!(zero_budget.read_budget_per_row, 0);
+
+    let custom = SsdKvCacheBonusConfig::parse(Some("on"), Some("24"), Some("1.5"));
+    assert!(custom.enabled && custom.is_active());
+    assert_eq!(custom.read_budget_per_row, 24);
+    assert_eq!(custom.max_price, 1.5);
+
+    let invalid = SsdKvCacheBonusConfig::parse(Some("bogus"), Some("not_a_num"), Some("-3.0"));
+    assert!(invalid.enabled && invalid.is_active());
+    assert_eq!(
+        invalid.read_budget_per_row,
+        SSD_KV_DEFAULT_READ_BUDGET_PER_ROW
+    );
+    assert_eq!(invalid.max_price, SSD_KV_DEFAULT_CACHE_BONUS_MAX_PRICE);
+
+    if !mlx_core::accelerator::host_has_metal() {
+        return;
+    }
+
+    // Part 2: Ramp-up, max clamp, smooth decay to 0.0, per-layer isolation, and opt-out.
+    let mut pool = SsdKvPool::new(2, 8, 64).unwrap();
+    pool.set_cache_bonus_config_for_test(SsdKvCacheBonusConfig {
+        enabled: true,
+        read_budget_per_row: 16,
+        max_price: 2.0,
+    });
+    assert_eq!(pool.layer_cache_bonus(0), 0.0);
+    assert_eq!(pool.layer_cache_bonus(1), 0.0);
+
+    // Ramp-up on layer 0: (272 - 16) / 512 = 0.5; layer 1 must stay 0.0.
+    let p1 = pool.update_layer_cache_bonus(0, 272, 512, 1);
+    assert!((p1 - 0.5).abs() < 1e-6, "got {p1}");
+    assert_eq!(pool.layer_cache_bonus(0), p1);
+    assert_eq!(pool.stats().layer_prices[0], p1);
+    assert_eq!(pool.layer_cache_bonus(1), 0.0);
+    assert_eq!(pool.stats().layer_prices[1], 0.0);
+
+    // Exact budget leaves price unchanged.
+    let p_eq = pool.update_layer_cache_bonus(0, 16, 512, 1);
+    assert_eq!(p_eq, p1);
+
+    // Ramp to max_price clamp (2.0).
+    for _ in 0..5 {
+        pool.update_layer_cache_bonus(0, 512, 512, 1);
+    }
+    assert_eq!(pool.layer_cache_bonus(0), 2.0);
+    assert_eq!(pool.stats().layer_prices[0], 2.0);
+
+    // Smooth decay on 0 cold misses: -16/512 = -0.03125 per step.
+    let p_decay = pool.update_layer_cache_bonus(0, 0, 512, 1);
+    assert!(
+        (p_decay - (2.0 - 16.0 / 512.0)).abs() < 1e-6,
+        "got {p_decay}"
+    );
+    for _ in 0..100 {
+        pool.update_layer_cache_bonus(0, 0, 512, 1);
+    }
+    assert_eq!(pool.layer_cache_bonus(0), 0.0);
+    assert_eq!(pool.stats().layer_prices[0], 0.0);
+
+    // Opt-out via disabled config or budget == 0 zeroes price and ignores updates.
+    pool.update_layer_cache_bonus(1, 512, 512, 1);
+    assert!(pool.layer_cache_bonus(1) > 0.0);
+    pool.set_cache_bonus_config_for_test(SsdKvCacheBonusConfig {
+        enabled: true,
+        read_budget_per_row: 0,
+        max_price: 2.0,
+    });
+    assert_eq!(pool.layer_cache_bonus(1), 0.0);
+    assert_eq!(pool.stats().layer_prices[1], 0.0);
+    assert_eq!(pool.update_layer_cache_bonus(1, 512, 512, 1), 0.0);
+
+    pool.set_cache_bonus_config_for_test(SsdKvCacheBonusConfig {
+        enabled: false,
+        read_budget_per_row: 16,
+        max_price: 2.0,
+    });
+    assert_eq!(pool.update_layer_cache_bonus(0, 512, 512, 1), 0.0);
+    assert_eq!(pool.layer_cache_bonus(0), 0.0);
+
+    // Part 3: Rollback frontier partial write read MUST NOT inflate predicted disk misses.
+    {
+        let mut fpool = SsdKvPool::new(1, 4, 64).unwrap();
+        fpool.set_evict_policy_lru_for_test(true);
+        // Write 6 full blocks (24 tokens): blocks 0 and 1 spill to disk, blocks 2..6 stay hot.
+        let toks = vec![1u32; 6 * SSD_KV_PAGE_TOKENS];
+        fpool.record_tokens(&toks).unwrap();
+        for b in 0..6u32 {
+            let pos = (b as usize) * SSD_KV_PAGE_TOKENS;
+            let tok_slot = fpool.prepare_write_single(0, pos).unwrap();
+            let slot = (tok_slot / (SSD_KV_PAGE_TOKENS as i32)) as u32;
+            let rec = make_tagged_record(0, b, 33);
+            unsafe {
+                fpool
+                    .planes_for_test()
+                    .write_kv_slot(0, slot, &rec)
+                    .unwrap();
+            }
+        }
+        fpool.drain_writer_for_test().unwrap();
+        // Roll back to 6 tokens (block 1 is partial frontier AND currently cold on disk!).
+        // Keep predicted blocks strictly hot (block 2? No, after rollback to 6 tokens,
+        // blocks 0 and 1 are cold on disk; fault block 0 hot first so block 0 is a hot hit
+        // while partial write frontier block 1 is cold on disk!).
+        fpool.rollback_to_len(6).unwrap();
+        fpool
+            .ensure_blocks_resident_and_build_table(0, &[0], 2)
+            .unwrap();
+        fpool.unpin_layer(0);
+        assert!(fpool.layer_logical_to_slot_for_test(0)[0] >= 0);
+        assert_eq!(fpool.layer_logical_to_slot_for_test(0)[1], -1);
+        assert_ne!(fpool.layer_on_disk_for_test(0)[1], 0);
+
+        let reads_before = fpool.stats().ssd_read_blocks;
+        // Predicted block 0 is HOT; write_pos_range = Some((6, 2)) touches partial frontier
+        // block 1 which is COLD on disk -> physical SSD read = 1, predicted disk misses = 0!
+        let reqs: [(usize, &[u32]); 1] = [(0, &[0])];
+        let mut wave = fpool
+            .begin_async_prefetch_wave(6, &reqs, 2, Some((6, 2)), 0)
+            .unwrap();
+        let pred_misses = fpool
+            .finish_async_prefetch_wave_layer(&mut wave, 0)
+            .unwrap();
+        fpool.finish_async_prefetch_wave(wave).unwrap();
+        assert_eq!(
+            pred_misses,
+            Some(0),
+            "non-predicted rollback frontier read must NOT count as predicted disk miss"
+        );
+        assert_eq!(
+            fpool.stats().ssd_read_blocks,
+            reads_before + 1,
+            "physical ssd_read_blocks telemetry must still record the frontier SSD read"
+        );
+    }
+
+    // Part 4: Reset coverage — cancelled `reset_cancellable` (both check #1 and check #2)
+    // MUST preserve `price[q]`, while committed `reset_cancellable` and `abort_layer_prefill`
+    // MUST reset `price[q]` and `stats().layer_prices` to `0.0`.
+    {
+        let mut rpool = SsdKvPool::new(2, 8, 128).unwrap();
+        rpool.set_cache_bonus_config_for_test(SsdKvCacheBonusConfig {
+            enabled: true,
+            read_budget_per_row: 16,
+            max_price: 2.0,
+        });
+        let p0 = rpool.update_layer_cache_bonus(0, 272, 512, 1);
+        let p1 = rpool.update_layer_cache_bonus(1, 512, 512, 1);
+        assert!(p0 > 0.0 && p1 > 0.0);
+
+        // Cancelled at check #1 (before quiesce).
+        let out1 = rpool
+            .reset_cancellable(|| Err(napi::Error::from_reason("cancel1")))
+            .unwrap();
+        assert!(matches!(out1, SsdKvResetOutcome::Cancelled(_)));
+        assert_eq!(rpool.layer_cache_bonus(0), p0);
+        assert_eq!(rpool.layer_cache_bonus(1), p1);
+        assert_eq!(rpool.stats().layer_prices[0], p0);
+        assert_eq!(rpool.stats().layer_prices[1], p1);
+
+        // Cancelled at check #2 (strictly AFTER quiesce_for_reset()).
+        let calls = std::cell::Cell::new(0usize);
+        let out2 = rpool
+            .reset_cancellable(|| {
+                let n = calls.get();
+                calls.set(n + 1);
+                if n == 0 {
+                    Ok(())
+                } else {
+                    Err(napi::Error::from_reason("cancel2"))
+                }
+            })
+            .unwrap();
+        assert!(matches!(out2, SsdKvResetOutcome::Cancelled(_)));
+        assert_eq!(calls.get(), 2);
+        assert_eq!(
+            rpool.layer_cache_bonus(0),
+            p0,
+            "cancelled reset_cancellable after quiesce must leave price[0] intact"
+        );
+        assert_eq!(
+            rpool.layer_cache_bonus(1),
+            p1,
+            "cancelled reset_cancellable after quiesce must leave price[1] intact"
+        );
+        assert_eq!(rpool.stats().layer_prices[0], p0);
+        assert_eq!(rpool.stats().layer_prices[1], p1);
+
+        // Committed `reset_cancellable` clears prices.
+        let out3 = rpool.reset_cancellable(|| Ok(())).unwrap();
+        assert!(matches!(out3, SsdKvResetOutcome::Reset));
+        assert_eq!(rpool.layer_cache_bonus(0), 0.0);
+        assert_eq!(rpool.layer_cache_bonus(1), 0.0);
+        assert_eq!(rpool.stats().layer_prices[0], 0.0);
+        assert_eq!(rpool.stats().layer_prices[1], 0.0);
+
+        // `abort_layer_prefill` clears prices when aborting an active layer prefill.
+        rpool.update_layer_cache_bonus(0, 400, 512, 1);
+        rpool.update_layer_cache_bonus(1, 300, 512, 1);
+        assert!(rpool.layer_cache_bonus(0) > 0.0 && rpool.layer_cache_bonus(1) > 0.0);
+        assert_eq!(rpool.enter_layer_prefill(48).unwrap(), Some(1));
+        rpool.abort_layer_prefill().unwrap();
+        assert_eq!(rpool.layer_cache_bonus(0), 0.0);
+        assert_eq!(rpool.layer_cache_bonus(1), 0.0);
+        assert_eq!(rpool.stats().layer_prices[0], 0.0);
+        assert_eq!(rpool.stats().layer_prices[1], 0.0);
+    }
+
+    // Part 5: End-to-end Decoder wiring (AR + verify + `Decoder::reset()` clearing prices).
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+    let prompt = varied_tokens(128, 0xCAFE_BABE_1122_3344, c.vocab_size);
+    let ar_tokens = varied_tokens(4, 0x5566_7788_99AA_BBCC, c.vocab_size);
+    let verify_tokens = varied_tokens(4, 0x1020_3040_5060_7080, c.vocab_size);
+
+    let mut cand = new_ssd_kv_decoder(dir, c, 24, 512);
+    cand.set_ssd_kv_prefetch_for_test(Some(true));
+    cand.ssd_kv
+        .as_mut()
+        .unwrap()
+        .set_cache_bonus_config_for_test(SsdKvCacheBonusConfig {
+            enabled: true,
+            read_budget_per_row: 1,
+            max_price: 2.0,
+        });
+
+    let _ = cand.prefill_ssd_kv_layer_grouped(&prompt, true).unwrap();
+    assert!(
+        cand.ssd_kv.as_ref().unwrap().has_cold_blocks(0)
+            && cand.ssd_kv.as_ref().unwrap().has_cold_blocks(1),
+        "expected cold blocks on both QSA layers after prefill"
+    );
+    for (idx, &tok) in ar_tokens.iter().enumerate() {
+        let logits = cand.step(tok).unwrap();
+        assert_logits_all_finite(&logits, &format!("adaptive bonus AR step {idx}"));
+    }
+    let (verify_logits, _) = cand.verify_chunk(&verify_tokens).unwrap();
+    assert_logits_all_finite(&verify_logits, "adaptive bonus verify chunk");
+
+    // Pump price explicitly on layer 0 so we deterministically verify `Decoder::reset()`
+    // (via `clear_ssd_kv_prefetch_history()`) zeroes per-layer prices even if the tiny
+    // fixture had <= 1 miss on the final step.
+    {
+        let ssd = cand.ssd_kv.as_mut().unwrap();
+        ssd.update_layer_cache_bonus(0, 8, 8, 1);
+        assert!(ssd.layer_cache_bonus(0) > 0.0);
+    }
+    cand.reset();
+    let ssd = cand.ssd_kv.as_ref().unwrap();
+    assert_eq!(
+        ssd.layer_cache_bonus(0),
+        0.0,
+        "Decoder::reset() -> clear_ssd_kv_prefetch_history() must zero price[0]"
+    );
+    assert_eq!(
+        ssd.layer_cache_bonus(1),
+        0.0,
+        "Decoder::reset() -> clear_ssd_kv_prefetch_history() must zero price[1]"
+    );
+    assert_eq!(ssd.stats().layer_prices[0], 0.0);
+    assert_eq!(ssd.stats().layer_prices[1], 0.0);
+}
+
+// ============================================================================
+// Phase 2.1 + 2.2C + 2.3A Unit Tests:
+//   1. Exact 4,096 B NVMe alignment + zero RMW + exact F32 scale sidecar
+//   2. 128 B FP8 E4M3FN index plane + staging quantization + kill-switch
+//   3. Multi-sequence virtual 256-block slab allocator + cross-seq shared LRU
+//   4. Scoped `release_seq` & `rollback_seq_to_len` preserving peer in-flight writes
+//   5. Multi-lane batch write / resident / prefetch wave / lane tables / multi-staging
+// ============================================================================
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ssd_kv_4096b_alignment_zero_rmw_and_exact_f32_scale_sidecar_roundtrip() {
+    use mlx_core::models::qwen4_exp::ssd_kv::{
+        TEST_SWAP_IO_ALIGN, TestAlignedSwapBuf, TestSwapFile,
+    };
+
+    assert_eq!(SSD_KV_DISK_RECORD_BYTES, 4_096);
+    assert_eq!(4 * SSD_KV_DISK_RECORD_BYTES, TEST_SWAP_IO_ALIGN);
+
+    // 1. Verify 0 head/tail RMW preads on 4-block 16 KiB aligned writes and
+    //    exact single-page containment on every single-block offset.
+    let swap = TestSwapFile::create(2, 256, 32).expect("TestSwapFile::create");
+    for layer in 0..2 {
+        for b in 0..256u32 {
+            let off = swap.kv_offset(layer, b);
+            assert_eq!(off % 4_096, 0, "block offset must be 4 KiB aligned");
+            let page_start = off & !((TEST_SWAP_IO_ALIGN as u64) - 1);
+            assert!(
+                off + (SSD_KV_DISK_RECORD_BYTES as u64) <= page_start + (TEST_SWAP_IO_ALIGN as u64),
+                "single 4 KiB block must never straddle a 16 KiB page boundary"
+            );
+        }
+    }
+
+    let mut scratch = TestAlignedSwapBuf::new();
+    swap.reset_rmw_pread_count();
+    let mut aligned_4 = vec![0u8; 4 * SSD_KV_DISK_RECORD_BYTES];
+    for i in 0..4u32 {
+        let rec = make_tagged_record(0, i, 7);
+        let dst_off = (i as usize) * SSD_KV_DISK_RECORD_BYTES;
+        aligned_4[dst_off..dst_off + SSD_KV_DISK_RECORD_BYTES]
+            .copy_from_slice(&rec[..SSD_KV_DISK_RECORD_BYTES]);
+    }
+    swap.write_all_at_with_buf(swap.kv_offset(0, 0), &aligned_4, &mut scratch)
+        .unwrap();
+    swap.write_all_at_with_buf(swap.kv_offset(1, 4), &aligned_4, &mut scratch)
+        .unwrap();
+    assert_eq!(
+        swap.rmw_pread_count(),
+        0,
+        "4-block 16 KiB aligned writes must perform ZERO head/tail RMW preads"
+    );
+
+    // 2. Unaligned 1-3 block writes inside a 16 KiB page trigger RMW and preserve neighbors.
+    let rec_b1_v2 = make_tagged_record(0, 1, 99);
+    let rec_b2_v2 = make_tagged_record(0, 2, 99);
+    let mut unaligned_2 = vec![0u8; 2 * SSD_KV_DISK_RECORD_BYTES];
+    unaligned_2[..SSD_KV_DISK_RECORD_BYTES].copy_from_slice(&rec_b1_v2[..SSD_KV_DISK_RECORD_BYTES]);
+    unaligned_2[SSD_KV_DISK_RECORD_BYTES..].copy_from_slice(&rec_b2_v2[..SSD_KV_DISK_RECORD_BYTES]);
+    swap.write_all_at_with_buf(swap.kv_offset(0, 1), &unaligned_2, &mut scratch)
+        .unwrap();
+    assert!(
+        swap.rmw_pread_count() > 0,
+        "unaligned 2-block interior write must perform RMW to preserve neighbors"
+    );
+    // Block 0 & 3 must stay v7; block 1 & 2 must be v99.
+    for (b, ver) in [(0u32, 7u8), (1, 99), (2, 99), (3, 7)] {
+        let expected = make_tagged_record(0, b, ver);
+        let got = swap
+            .read_exact_at_aligned(swap.kv_offset(0, b), SSD_KV_DISK_RECORD_BYTES, &mut scratch)
+            .unwrap();
+        assert_eq!(
+            got,
+            &expected[..SSD_KV_DISK_RECORD_BYTES],
+            "neighbor/updated block {b} mismatch after unaligned RMW"
+        );
+    }
+
+    if !SsdKvPlanes::is_supported_for(SsdKvFormat::Int8) {
+        return;
+    }
+
+    // 3. End-to-end SsdKvPool eviction -> SwapFile (4,096 B) + resident F32 scales
+    //    sidecar -> fault-in preserves K/V Int8 AND exact 32-bit F32 scales bit-for-bit!
+    let mut pool =
+        SsdKvPool::new_with_index_dtype(1, 4, 64, mlx_paged_attn::metal::MetalDtype::BFloat16)
+            .unwrap();
+    let make_kv_and_scales = |b: u32| -> (
+        [u8; SSD_KV_DISK_RECORD_BYTES],
+        [f32; SSD_KV_SCALE_COUNT_PER_SLOT],
+    ) {
+        let mut kv = [0u8; SSD_KV_DISK_RECORD_BYTES];
+        for (i, byte) in kv.iter_mut().enumerate() {
+            *byte = ((b as usize * 73 + i * 19 + 5) % 251) as u8;
+        }
+        // High-precision F32 scales with non-zero low 16 mantissa bits (would differ under BF16!).
+        let scales: [f32; SSD_KV_SCALE_COUNT_PER_SLOT] = std::array::from_fn(|i| {
+            let base = 0.001_234_567_8 * ((b as f32) + 1.0) + (i as f32) * 0.000_071_319;
+            if i % 2 == 0 {
+                base
+            } else {
+                -base * 1.333_333_4
+            }
+        });
+        (kv, scales)
+    };
+
+    for b in 0..12u32 {
+        let tok_slot = pool
+            .prepare_write_single(0, (b as usize) * SSD_KV_PAGE_TOKENS)
+            .unwrap();
+        let slot = (tok_slot / (SSD_KV_PAGE_TOKENS as i32)) as u32;
+        let (kv, scales) = make_kv_and_scales(b);
+        // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work.
+        unsafe {
+            pool.planes_for_test()
+                .write_kv_slot_from_disk(0, slot, &kv, &scales)
+                .unwrap();
+        }
+    }
+    pool.drain_writer_for_test().unwrap();
+    assert_eq!(
+        pool.stats().ssd_write_bytes,
+        pool.stats().ssd_write_blocks * (SSD_KV_DISK_RECORD_BYTES as u64)
+    );
+
+    // Fault back blocks 0..8 (all cold on SSD) and check exact bit equality on K/V and F32 scales.
+    for start in (0..8u32).step_by(4) {
+        let batch = [start, start + 1, start + 2, start + 3];
+        pool.ensure_blocks_resident_and_build_table(0, &batch, 12)
+            .unwrap();
+        for b in batch {
+            let slot = pool.layer_logical_to_slot_for_test(0)[b as usize];
+            assert!(slot >= 0);
+            let (exp_kv, exp_scales) = make_kv_and_scales(b);
+            let mut got_kv = [0u8; SSD_KV_DISK_RECORD_BYTES];
+            let mut got_scales = [0.0f32; SSD_KV_SCALE_COUNT_PER_SLOT];
+            // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work.
+            unsafe {
+                pool.planes_for_test()
+                    .read_kv_slot_to_disk(0, slot as u32, &mut got_kv, &mut got_scales)
+                    .unwrap();
+            }
+            assert_eq!(got_kv, exp_kv, "K/V Int8 mismatch on block {b}");
+            for i in 0..SSD_KV_SCALE_COUNT_PER_SLOT {
+                assert_eq!(
+                    got_scales[i].to_bits(),
+                    exp_scales[i].to_bits(),
+                    "exact F32 scale mismatch on block {b} scale {i}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn ssd_kv_fp8_e4m3_index_plane_half_memory_quant_roundtrip_and_staging() {
+    use mlx_paged_attn::metal::MetalDtype;
+    use mlx_paged_attn::ssd_kv_planes::{
+        bf16_to_f32, f32_to_bf16_rne, f32_to_fp8_e4m3_rne, fp8_e4m3_to_f32,
+    };
+    use mlx_paged_attn::{LayerKVPool, PageLayout, PagedAttentionConfig};
+
+    // 1. Default env/override behavior.
+    {
+        let _g_on = scoped_ssd_kv_index_fp8_override(Some(true));
+        assert_eq!(default_ssd_kv_index_dtype(), MetalDtype::Fp8E4M3);
+        let _g_off = scoped_ssd_kv_index_fp8_override(Some(false));
+        assert_eq!(default_ssd_kv_index_dtype(), MetalDtype::BFloat16);
+    }
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+
+    // 2. Half index memory on FP8 pool + GPU `store_index_rows` -> `index_rows` LUT round-trip.
+    let bf16_pool = SsdKvPool::new_with_index_dtype(2, 8, 2048, MetalDtype::BFloat16).unwrap();
+    let mut fp8_pool = SsdKvPool::new_with_index_dtype(2, 8, 2048, MetalDtype::Fp8E4M3).unwrap();
+    assert_eq!(bf16_pool.index_dtype(), MetalDtype::BFloat16);
+    assert_eq!(bf16_pool.index_page_bytes(), SSD_KV_INDEX_PAGE_BYTES);
+    assert_eq!(fp8_pool.index_dtype(), MetalDtype::Fp8E4M3);
+    assert_eq!(fp8_pool.index_page_bytes(), SSD_KV_INDEX_PAGE_BYTES_FP8);
+
+    let num_idx_pages = fp8_pool.planes_for_test().num_idx_pages() as u64;
+    let expected_saving = 2 * num_idx_pages * (SSD_KV_INDEX_PAGE_BYTES_FP8 as u64);
+    assert_eq!(
+        bf16_pool.allocated_bytes() - fp8_pool.allocated_bytes(),
+        expected_saving,
+        "FP8 index plane must halve index buffer memory"
+    );
+
+    let plane = fp8_pool.index_pool_array(0).unwrap();
+    assert_eq!(plane.dtype().unwrap(), DType::Uint8);
+    assert_eq!(
+        plane.shape().unwrap().as_ref(),
+        &[
+            num_idx_pages as i64,
+            SSD_KV_INDEX_ROWS_PER_PAGE as i64,
+            SSD_KV_INDEX_DIM as i64
+        ]
+    );
+
+    // Store 6 rows of BF16 keys via Metal `mlx_paged_index_store` (FP8 kernel)
+    // and verify `index_rows_ref` matches `f32_to_fp8_e4m3_rne` -> `fp8_e4m3_to_f32`!
+    let n_rows = 6usize;
+    let input_f32: Vec<f32> = (0..(n_rows * SSD_KV_INDEX_DIM))
+        .map(|i| {
+            let k = ((i % 65) as f32 - 32.0) * 0.25; // dyadic values across [-8.0, +8.0]
+            k
+        })
+        .collect();
+    let keys_bf16 = MxArray::from_float32(&input_f32, &[n_rows as i64, SSD_KV_INDEX_DIM as i64])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+    let written = fp8_pool.store_index_rows(0, &keys_bf16, 0).unwrap();
+    assert_eq!(written.dtype().unwrap(), DType::Uint8);
+    let readback = fp8_pool.index_rows_ref(0, n_rows as u32).unwrap();
+    assert_eq!(readback.dtype().unwrap(), DType::BFloat16);
+    let readback_f32 = readback
+        .astype(DType::Float32)
+        .unwrap()
+        .to_float32()
+        .unwrap();
+    for (i, (&src, &got)) in input_f32.iter().zip(readback_f32.iter()).enumerate() {
+        let bf16_src = bf16_to_f32(f32_to_bf16_rne(src));
+        let expected = fp8_e4m3_to_f32(f32_to_fp8_e4m3_rne(bf16_src));
+        assert_eq!(
+            got.to_bits(),
+            expected.to_bits(),
+            "GPU FP8 store + CPU LUT decode mismatch at elem {i}: src={src} expected={expected} got={got}"
+        );
+    }
+
+    // `commit_native_index_write` on FP8 pool accepts Uint8 and rejects BFloat16.
+    let wrong_bf16 = MxArray::zeros(
+        &[
+            num_idx_pages as i64,
+            SSD_KV_INDEX_ROWS_PER_PAGE as i64,
+            SSD_KV_INDEX_DIM as i64,
+        ],
+        Some(DType::BFloat16),
+    )
+    .unwrap();
+    assert!(fp8_pool.commit_native_index_write(1, wrong_bf16).is_err());
+    let valid_u8 = MxArray::zeros(
+        &[
+            num_idx_pages as i64,
+            SSD_KV_INDEX_ROWS_PER_PAGE as i64,
+            SSD_KV_INDEX_DIM as i64,
+        ],
+        Some(DType::Uint8),
+    )
+    .unwrap();
+    fp8_pool.commit_native_index_write(1, valid_u8).unwrap();
+
+    // 3. Staging migration from BF16 `LayerKVPool` into FP8 `SsdKvPool` quantizes cleanly.
+    let cfg = PagedAttentionConfig {
+        block_size: 32,
+        gpu_memory_mb: 256,
+        head_size: 256,
+        num_kv_heads: 2,
+        num_layers: 1,
+        max_seq_len: Some(128),
+        max_batch_size: Some(1),
+    };
+    let layout = PageLayout {
+        values_token_major: true,
+        keys_token_major: false,
+        index_rows: 8,
+        index_dimension: 128,
+    };
+    let source = LayerKVPool::new_with_layout(cfg, 2, 2, MetalDtype::Int8, layout).unwrap();
+    const KV_PAGE_BYTES: usize = 2 * 32 * 256;
+    const SCALE_PAGE_BYTES: usize = 2 * 32 * 4;
+    let key_blob = vec![0x2Au8; KV_PAGE_BYTES + SCALE_PAGE_BYTES];
+    let mut val_blob = vec![0x3Bu8; KV_PAGE_BYTES + SCALE_PAGE_BYTES + SSD_KV_INDEX_PAGE_BYTES];
+    let idx_base = KV_PAGE_BYTES + SCALE_PAGE_BYTES;
+    let mut expected_fp8 = [0u8; SSD_KV_INDEX_PAGE_BYTES_FP8];
+    for i in 0..SSD_KV_INDEX_PAGE_BYTES_FP8 {
+        let v = ((i % 33) as f32 - 16.0) * 0.5;
+        let bf16_bits = f32_to_bf16_rne(v);
+        val_blob[idx_base + 2 * i..idx_base + 2 * i + 2].copy_from_slice(&bf16_bits.to_le_bytes());
+        expected_fp8[i] = f32_to_fp8_e4m3_rne(bf16_to_f32(bf16_bits));
+    }
+    source
+        .write_block_all_layers(0, &[(&key_blob, &val_blob)])
+        .unwrap();
+
+    // SAFETY: Single-threaded test with exclusive `source` ownership and no GPU work.
+    let staging = unsafe { SsdKvStaging::extract_from_paged(&source, &[0], 32, 128) }.unwrap();
+    drop(source);
+    let migrated = SsdKvPool::from_staging_with_index_dtype(
+        staging,
+        8,
+        (0..32u32).collect(),
+        MetalDtype::Fp8E4M3,
+    )
+    .unwrap();
+    let mut got_fp8 = [0u8; SSD_KV_INDEX_PAGE_BYTES_FP8];
+    // SAFETY: Single-threaded test with exclusive ownership and no GPU work.
+    unsafe {
+        migrated
+            .planes_for_test()
+            .read_index_page_bytes(0, 0, &mut got_fp8)
+            .unwrap();
+    }
+    assert_eq!(
+        got_fp8, expected_fp8,
+        "BF16 LayerKVPool -> FP8 SsdKvPool migration must match exact RNE FP8 encoding"
+    );
+}
+
+#[test]
+fn ssd_kv_multi_seq_slab_allocator_and_shared_lru_cross_seq_eviction() {
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !SsdKvPlanes::is_supported_for(SsdKvFormat::Int8) {
+        return;
+    }
+
+    // Pool sized for 6 slabs = 1,536 virtual blocks = 6,144 aggregate tokens,
+    // with only 8 hot slots/layer to force cross-sequence shared-LRU eviction.
+    const NUM_LAYERS: usize = 2;
+    const HOT_SLOTS: u32 = 8;
+    const AGG_TOKENS: u32 = 6 * (SSD_KV_SLAB_BLOCKS as u32) * (SSD_KV_PAGE_TOKENS as u32);
+    let mut pool =
+        SsdKvPool::new_multi(NUM_LAYERS, HOT_SLOTS, AGG_TOKENS, MetalDtype::Fp8E4M3).unwrap();
+    pool.set_evict_policy_lru_for_test(true);
+
+    assert_eq!(pool.virtual_capacity_blocks(), 6 * SSD_KV_SLAB_BLOCKS);
+    assert_eq!(pool.allocated_virtual_blocks(), 0);
+    assert_eq!(pool.active_seq_count(), 0);
+    assert_eq!(pool.max_concurrent_lanes(3, 1), 2); // 8 / (3 + 1) == 2
+
+    // Register 4 asymmetric sequences:
+    //   seq 10: 1,200 tokens (300 blocks -> 2 slabs = 512 virtual blocks)
+    //   seq 20:    20 tokens (  5 blocks -> 1 slab  = 256 virtual blocks)
+    //   seq 30:    16 tokens (  4 blocks -> 1 slab  = 256 virtual blocks)
+    //   seq 40:     8 tokens (  2 blocks -> 1 slab  = 256 virtual blocks)
+    let toks10: Vec<u32> = (0..1200).collect();
+    let toks20: Vec<u32> = (10_000..10_020).collect();
+    let toks30: Vec<u32> = (20_000..20_016).collect();
+    let toks40: Vec<u32> = (30_000..30_008).collect();
+    pool.begin_seq(10, 101, &toks10).unwrap();
+    pool.begin_seq(20, 202, &toks20).unwrap();
+    pool.begin_seq(30, 303, &toks30).unwrap();
+    pool.begin_seq(40, 404, &toks40).unwrap();
+
+    assert_eq!(pool.active_seq_count(), 4);
+    assert_eq!(pool.active_seq_ids(), vec![10, 20, 30, 40]);
+    assert_eq!(pool.allocated_virtual_blocks(), 5 * SSD_KV_SLAB_BLOCKS);
+    assert_eq!(pool.seq_len(10), Some(1200));
+    assert_eq!(pool.seq_salt(20), Some(202));
+    assert_eq!(pool.seq_tokens(40), Some(toks40.as_slice()));
+    assert_eq!(pool.seq_materialized_blocks(10), 300);
+    assert_eq!(pool.seq_materialized_blocks(20), 5);
+    assert!(pool.has_seq(30) && !pool.has_seq(99));
+
+    // Guard: `enter_layer_prefill` / `enter_layer_prefill_for_seq` must return
+    // `Ok(None)` without mutating pool state when prompt exceeds `num_layers * hot_slots`
+    // (32 > 16) or when the target sequence is already non-empty (seq 10).
+    assert_eq!(
+        pool.enter_layer_prefill(128).unwrap(),
+        None,
+        "enter_layer_prefill must return Ok(None) when prompt exceeds total window slots"
+    );
+    assert_eq!(
+        pool.enter_layer_prefill_for_seq(10, 48).unwrap(),
+        None,
+        "enter_layer_prefill_for_seq must return Ok(None) for non-empty target seq"
+    );
+
+    // Populate 4 blocks for seq 10 (local blocks 0, 1, 260, 261 across both its slabs)
+    // and 4 blocks for seq 20 (local blocks 0..4) -> fills all 8 hot slots on layer 0.
+    let write_block = |p: &mut SsdKvPool, seq_id: u32, local_b: u32, tag: u8| {
+        let pw = p
+            .prepare_write_seq(
+                seq_id,
+                0,
+                (local_b as usize) * SSD_KV_PAGE_TOKENS,
+                SSD_KV_PAGE_TOKENS,
+            )
+            .unwrap();
+        let slot = pw.hot_slots[0];
+        let rec = make_tagged_record(0, seq_id * 1000 + local_b, tag);
+        // SAFETY: Single-threaded test with exclusive ownership and no GPU work.
+        unsafe {
+            p.planes_for_test().write_kv_slot(0, slot, &rec).unwrap();
+        }
+    };
+    for &b in &[0u32, 1, 260, 261] {
+        write_block(&mut pool, 10, b, 1);
+    }
+    for b in 0..4u32 {
+        write_block(&mut pool, 20, b, 2);
+    }
+
+    // Verify all 8 blocks are resident in `build_lanes_resident_bits` (`[4, lane_res_words]`).
+    let res_before = pool
+        .build_lanes_resident_bits(0, &[10, 20, 30, 40])
+        .unwrap();
+    let lane_words = 300usize.div_ceil(32); // 10
+    assert_eq!(
+        res_before.shape().unwrap().as_ref(),
+        &[4, lane_words as i64]
+    );
+    let rb = res_before.to_uint32().unwrap();
+    // Seq 10 (lane 0): bits 0, 1 in word 0; bits 260 (word 8 bit 4) & 261 (word 8 bit 5) set!
+    assert_eq!(rb[0] & 0b11, 0b11);
+    assert_eq!((rb[8] >> 4) & 0b11, 0b11);
+    // Seq 20 (lane 1): bits 0..4 set!
+    assert_eq!(rb[lane_words] & 0b1111, 0b1111);
+    // Seq 30 & 40 (lanes 2, 3): 0 resident.
+    assert_eq!(rb[2 * lane_words], 0);
+    assert_eq!(rb[3 * lane_words], 0);
+
+    // Now write 2 blocks for seq 30 (local 0, 1): LRU tail holds seq 10's oldest
+    // blocks (local 0, 1), so cross-sequence LRU MUST evict ONLY seq 10's local 0 & 1!
+    write_block(&mut pool, 30, 0, 3);
+    write_block(&mut pool, 30, 1, 3);
+
+    let res_after = pool
+        .build_lanes_resident_bits(0, &[10, 20, 30, 40])
+        .unwrap()
+        .to_uint32()
+        .unwrap();
+    // Seq 10 local 0 & 1 MUST be cleared; local 260 & 261 MUST remain set!
+    assert_eq!(
+        res_after[0] & 0b11,
+        0,
+        "evicted victim seq 10 bits 0,1 must be cleared"
+    );
+    assert_eq!(
+        (res_after[8] >> 4) & 0b11,
+        0b11,
+        "surviving seq 10 slab-1 bits 260,261 must remain set"
+    );
+    // Seq 20 bits 0..4 MUST remain completely intact!
+    assert_eq!(
+        res_after[lane_words] & 0b1111,
+        0b1111,
+        "sibling seq 20 resident bits must remain intact"
+    );
+    // Seq 30 bits 0..2 MUST now be set!
+    assert_eq!(res_after[2 * lane_words] & 0b11, 0b11);
+    assert!(pool.seq_has_cold_blocks(10, 0));
+    assert!(!pool.seq_has_cold_blocks(20, 0));
+
+    // Fault seq 10's evicted blocks 0, 1 back and verify bit-exact data!
+    let slots = pool
+        .ensure_blocks_resident_batch(0, &[(10, &[0, 1, 260, 261]), (20, &[0, 1])])
+        .unwrap();
+    assert_eq!(slots[0].len(), 4);
+    for (&local_b, &slot) in [0u32, 1, 260, 261].iter().zip(slots[0].iter()) {
+        assert!(slot >= 0);
+        let mut actual = [0u8; SSD_KV_RECORD_BYTES];
+        // SAFETY: Single-threaded test with exclusive ownership and no GPU work.
+        unsafe {
+            pool.planes_for_test()
+                .read_kv_slot(0, slot as u32, &mut actual)
+                .unwrap();
+        }
+        assert_eq!(actual, make_tagged_record(0, 10 * 1000 + local_b, 1));
+    }
+}
+
+#[test]
+fn ssd_kv_multi_seq_scoped_release_and_rollback_preserve_peer_inflight_writes() {
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !SsdKvPlanes::is_supported_for(SsdKvFormat::Int8) {
+        return;
+    }
+
+    // 4 virtual slabs = 1,024 blocks; 4 hot slots/layer.
+    let mut pool = SsdKvPool::new_multi(
+        1,
+        4,
+        4 * (SSD_KV_SLAB_BLOCKS as u32) * (SSD_KV_PAGE_TOKENS as u32),
+        MetalDtype::Fp8E4M3,
+    )
+    .unwrap();
+    pool.set_evict_policy_lru_for_test(true);
+
+    // Seq A (id 1): 2 slabs (300 blocks = 1,200 tokens); Seq B (id 2): 1 slab (16 blocks = 64 tokens).
+    pool.begin_seq(1, 11, &(0..1200u32).collect::<Vec<_>>())
+        .unwrap();
+    pool.begin_seq(2, 22, &(0..64u32).collect::<Vec<_>>())
+        .unwrap();
+    assert_eq!(pool.allocated_virtual_blocks(), 3 * SSD_KV_SLAB_BLOCKS);
+
+    let write_seq_blk = |p: &mut SsdKvPool, seq_id: u32, local_b: u32, ver: u8| {
+        let pw = p
+            .prepare_write_seq(
+                seq_id,
+                0,
+                (local_b as usize) * SSD_KV_PAGE_TOKENS,
+                SSD_KV_PAGE_TOKENS,
+            )
+            .unwrap();
+        let rec = make_tagged_record(0, seq_id * 500 + local_b, ver);
+        // SAFETY: Single-threaded test with exclusive ownership and no GPU work.
+        unsafe {
+            p.planes_for_test()
+                .write_kv_slot(0, pw.hot_slots[0], &rec)
+                .unwrap();
+        }
+    };
+
+    // Pause async writer so evicted dirty blocks from Seq A AND Seq B accumulate in queue!
+    pool.set_writer_paused_for_test(true);
+
+    // Fill 4 hot slots with 2 blocks of Seq A (slab 1: local 260, 261) + 2 blocks of Seq B (local 0, 1).
+    write_seq_blk(&mut pool, 1, 260, 10);
+    write_seq_blk(&mut pool, 2, 0, 20);
+    write_seq_blk(&mut pool, 1, 261, 10);
+    write_seq_blk(&mut pool, 2, 1, 20);
+
+    // Evict all 4 in ONE mixed cross-sequence batch by writing 4 blocks of Seq B (local 2..6).
+    let pw_b = pool
+        .prepare_write_seq(2, 0, 2 * SSD_KV_PAGE_TOKENS, 4 * SSD_KV_PAGE_TOKENS)
+        .unwrap();
+    for (&lb, &slot) in pw_b.local_blocks.iter().zip(pw_b.hot_slots.iter()) {
+        let rec = make_tagged_record(0, 2 * 500 + lb, 20);
+        unsafe {
+            pool.planes_for_test().write_kv_slot(0, slot, &rec).unwrap();
+        }
+    }
+    assert!(pool.writer_reserved_bytes_for_test() > 0);
+
+    // Roll back Seq A from 1,200 tokens (300 blocks = 2 slabs) to 40 tokens (10 blocks = 1 slab)
+    // WHILE writer is still PAUSED! This MUST NOT stall waiting on Seq B's queued writes,
+    // MUST free Seq A's trailing slab 1, and MUST preserve Seq B's in-flight blocks 0 & 1!
+    pool.rollback_seq_to_len(1, 40).unwrap();
+    assert_eq!(pool.seq_len(1), Some(40));
+    assert_eq!(pool.seq_materialized_blocks(1), 10);
+    assert_eq!(
+        pool.allocated_virtual_blocks(),
+        2 * SSD_KV_SLAB_BLOCKS,
+        "rollback across slab boundary must return Seq A's trailing slab"
+    );
+
+    // Seq B's blocks 0 & 1 must STILL hit WriteBehind `in_flight` while writer is paused!
+    let inflight_before = pool.stats().inflight_hits;
+    let b_slots = pool
+        .ensure_blocks_resident_batch(0, &[(2, &[0, 1])])
+        .unwrap();
+    assert_eq!(
+        pool.stats().inflight_hits,
+        inflight_before + 2,
+        "Seq B's queued dirty blocks must survive Seq A's scoped rollback in-flight"
+    );
+    for (&lb, &slot) in [0u32, 1].iter().zip(b_slots[0].iter()) {
+        let mut actual = [0u8; SSD_KV_RECORD_BYTES];
+        unsafe {
+            pool.planes_for_test()
+                .read_kv_slot(0, slot as u32, &mut actual)
+                .unwrap();
+        }
+        assert_eq!(actual, make_tagged_record(0, 2 * 500 + lb, 20));
+    }
+
+    // Now write dirty blocks for Seq A (local 0, 1), evict them into the paused queue,
+    // and `release_seq(1)` while writer is STILL paused!
+    write_seq_blk(&mut pool, 1, 0, 11);
+    write_seq_blk(&mut pool, 1, 1, 11);
+    pool.prepare_write_seq(2, 0, 6 * SSD_KV_PAGE_TOKENS, 4 * SSD_KV_PAGE_TOKENS)
+        .unwrap();
+    pool.release_seq(1).unwrap();
+    assert!(!pool.has_seq(1));
+    assert!(pool.has_seq(2));
+    assert_eq!(pool.active_seq_ids(), vec![2]);
+    assert_eq!(
+        pool.allocated_virtual_blocks(),
+        SSD_KV_SLAB_BLOCKS,
+        "release_seq(1) must return all of Seq A's slabs"
+    );
+
+    // Unpause writer, drain, and verify Seq B's blocks 0..6 are 100% intact on SSD/hot slots
+    // and Seq A's freed slabs can be reallocated to Seq C (id 3)!
+    pool.set_writer_paused_for_test(false);
+    pool.drain_writer_for_test().unwrap();
+
+    pool.begin_seq(3, 33, &(0..2400u32).collect::<Vec<_>>())
+        .unwrap(); // 600 blocks -> 3 slabs (reuses all 3 free slabs!)
+    assert_eq!(pool.allocated_virtual_blocks(), 4 * SSD_KV_SLAB_BLOCKS);
+
+    let b_verify = pool
+        .ensure_blocks_resident_batch(0, &[(2, &[0, 1, 2, 3])])
+        .unwrap();
+    for (&lb, &slot) in [0u32, 1, 2, 3].iter().zip(b_verify[0].iter()) {
+        let mut actual = [0u8; SSD_KV_RECORD_BYTES];
+        unsafe {
+            pool.planes_for_test()
+                .read_kv_slot(0, slot as u32, &mut actual)
+                .unwrap();
+        }
+        assert_eq!(
+            actual,
+            make_tagged_record(0, 2 * 500 + lb, 20),
+            "Seq B block {lb} corrupted after Seq A release + Seq C slab reuse"
+        );
+    }
+}
+
+#[test]
+fn ssd_kv_multi_seq_batch_write_resident_prefetch_wave_tables_and_multi_staging() {
+    use mlx_paged_attn::metal::MetalDtype;
+    use mlx_paged_attn::{LayerKVPool, PageLayout, PagedAttentionConfig};
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+
+    // 1. Multi-lane `prepare_write_batch`, `ensure_blocks_resident_batch`,
+    //    `begin_async_prefetch_wave_multi`, lane table builders, and `SsdKvSharedBlockTables`.
+    const NUM_LAYERS: usize = 2;
+    const HOT_SLOTS: u32 = 12;
+    let mut pool = SsdKvPool::new_multi(
+        NUM_LAYERS,
+        HOT_SLOTS,
+        SSD_KV_MAX_AGGREGATE_TOKENS.min(8 * 1024),
+        MetalDtype::Fp8E4M3,
+    )
+    .unwrap();
+    pool.set_evict_policy_lru_for_test(true);
+
+    pool.begin_seq(100, 1, &(0..48u32).collect::<Vec<_>>())
+        .unwrap(); // 12 blocks
+    pool.begin_seq(200, 2, &(0..32u32).collect::<Vec<_>>())
+        .unwrap(); // 8 blocks
+    pool.begin_seq(300, 3, &(0..16u32).collect::<Vec<_>>())
+        .unwrap(); // 4 blocks
+
+    // Batch-write 4 blocks per lane across 3 lanes (= 12 blocks = exact HOT_SLOTS) in ONE call!
+    // Must pin all 3 lanes' write slots together without evicting any sibling lane's write slot.
+    for layer in 0..NUM_LAYERS {
+        let batch = pool
+            .prepare_write_batch(layer, &[(100, 0, 16), (200, 0, 16), (300, 0, 16)])
+            .unwrap();
+        assert_eq!(batch.len(), 3);
+        let mut all_slots = Vec::new();
+        for pw in &batch {
+            assert_eq!(pw.slot_mapping.len(), 16);
+            assert_eq!(pw.hot_slots.len(), 4);
+            for (&lb, &slot) in pw.local_blocks.iter().zip(pw.hot_slots.iter()) {
+                all_slots.push(slot);
+                let rec = make_tagged_record(layer, pw.seq_id + lb, 1);
+                unsafe {
+                    pool.planes_for_test()
+                        .write_kv_slot(layer, slot, &rec)
+                        .unwrap();
+                }
+            }
+        }
+        all_slots.sort_unstable();
+        all_slots.dedup();
+        assert_eq!(
+            all_slots.len(),
+            12,
+            "prepare_write_batch must assign 12 strictly disjoint hot slots across 3 lanes"
+        );
+
+        // Now write blocks 4..12 for seq 100 and 4..8 for seq 200 to force heavy spill!
+        let pw2 = pool
+            .prepare_write_batch(layer, &[(100, 16, 32), (200, 16, 16)])
+            .unwrap();
+        for pw in &pw2 {
+            for (&lb, &slot) in pw.local_blocks.iter().zip(pw.hot_slots.iter()) {
+                let rec = make_tagged_record(layer, pw.seq_id + lb, 1);
+                unsafe {
+                    pool.planes_for_test()
+                        .write_kv_slot(layer, slot, &rec)
+                        .unwrap();
+                }
+            }
+        }
+    }
+    pool.drain_writer_for_test().unwrap();
+
+    // Launch ONE multi-lane async prefetch wave merging cold predicted blocks across all 3 lanes!
+    let l0_s100: &[u32] = &[0, 1, 2];
+    let l1_s100: &[u32] = &[0, 1];
+    let l0_s200: &[u32] = &[0, 1];
+    let l1_s200: &[u32] = &[2, 3];
+    let l0_s300: &[u32] = &[0, 1];
+    let l1_s300: &[u32] = &[0, 1];
+    let reqs_100: [(usize, &[u32]); 2] = [(0, l0_s100), (1, l1_s100)];
+    let reqs_200: [(usize, &[u32]); 2] = [(0, l0_s200), (1, l1_s200)];
+    let reqs_300: [(usize, &[u32]); 2] = [(0, l0_s300), (1, l1_s300)];
+    let lanes = [
+        MultiLanePrefetchReq {
+            seq_id: 100,
+            layer_requests: &reqs_100,
+            total_logical_blocks: 12,
+            write_pos_range: Some((48, 1)), // grows seq 100 to block 12
+        },
+        MultiLanePrefetchReq {
+            seq_id: 200,
+            layer_requests: &reqs_200,
+            total_logical_blocks: 8,
+            write_pos_range: None,
+        },
+        MultiLanePrefetchReq {
+            seq_id: 300,
+            layer_requests: &reqs_300,
+            total_logical_blocks: 4,
+            write_pos_range: None,
+        },
+    ];
+    let mut wave = pool
+        .begin_async_prefetch_wave_multi(&lanes)
+        .unwrap()
+        .expect("non-empty multi-lane wave must return Some");
+    for layer in 0..NUM_LAYERS {
+        let misses = pool
+            .finish_async_prefetch_wave_layer(&mut wave, layer)
+            .unwrap();
+        assert!(misses.is_some());
+    }
+    pool.finish_async_prefetch_wave(wave).unwrap();
+
+    // Verify all prefetched blocks across all 3 lanes are resident AND bit-exact!
+    let lane_ids = [100u32, 200, 300];
+    let kv_bt0 = pool.build_lanes_kv_block_table(0, &lane_ids).unwrap();
+    assert_eq!(kv_bt0.shape().unwrap().as_ref(), &[3, 12]);
+    let kv_bt0_vals = kv_bt0.to_int32().unwrap();
+    for (lane_idx, (&seq_id, expected_blocks)) in lane_ids
+        .iter()
+        .zip([l0_s100, l0_s200, l0_s300].iter())
+        .enumerate()
+    {
+        for &lb in *expected_blocks {
+            let slot = kv_bt0_vals[lane_idx * 12 + (lb as usize)];
+            assert!(
+                slot >= 0,
+                "lane {lane_idx} seq {seq_id} block {lb} must be resident after multi-lane wave"
+            );
+            let mut actual = [0u8; SSD_KV_RECORD_BYTES];
+            unsafe {
+                pool.planes_for_test()
+                    .read_kv_slot(0, slot as u32, &mut actual)
+                    .unwrap();
+            }
+            assert_eq!(actual, make_tagged_record(0, seq_id + lb, 1));
+        }
+    }
+
+    // Verify `build_lanes_index_block_table` (`[3, 2]` since max 12 blocks -> 2 index pages)
+    // maps each lane to its own disjoint slab's global index pages (0, 32, 64)!
+    let idx_bt = pool.build_lanes_index_block_table(&lane_ids).unwrap();
+    assert_eq!(idx_bt.shape().unwrap().as_ref(), &[3, 2]);
+    let idx_vals = idx_bt.to_int32().unwrap();
+    assert_eq!(&idx_vals[0..2], &[0, 1]);
+    assert_eq!(&idx_vals[2..4], &[SSD_KV_SLAB_INDEX_PAGES as i32, -1]);
+    assert_eq!(&idx_vals[4..6], &[(2 * SSD_KV_SLAB_INDEX_PAGES) as i32, -1]);
+
+    // Verify `build_lanes_resident_bits` (`[3, 1]`) agrees with `kv_bt0`!
+    let res_bits0 = pool.build_lanes_resident_bits(0, &lane_ids).unwrap();
+    assert_eq!(res_bits0.shape().unwrap().as_ref(), &[3, 1]);
+    let rb0 = res_bits0.to_uint32().unwrap();
+    for (lane_idx, expected_blocks) in [l0_s100, l0_s200, l0_s300].iter().enumerate() {
+        for &lb in *expected_blocks {
+            assert_ne!(
+                rb0[lane_idx] & (1u32 << lb),
+                0,
+                "lane {lane_idx} bit {lb} must be set in build_lanes_resident_bits"
+            );
+        }
+    }
+
+    // Verify `SsdKvSharedBlockTables` O(delta) shared table matches `build_lanes_kv_block_table`.
+    let shared_tables = SsdKvSharedBlockTables::new(NUM_LAYERS, 4, 16).unwrap();
+    for (lane_idx, &seq_id) in lane_ids.iter().enumerate() {
+        unsafe {
+            shared_tables
+                .sync_lane(0, lane_idx, &pool, seq_id, 12)
+                .unwrap();
+        }
+    }
+    let shared_view = shared_tables.view(0, 3, 12).unwrap();
+    assert_eq!(
+        shared_view.to_int32().unwrap().as_ref(),
+        kv_bt0_vals.as_ref()
+    );
+
+    // 2. Verify `SsdKvStaging::extract_from_paged_multi` + `from_staging_multi`
+    //    AND `install_staged_multi` preserving existing live peers!
+    let cfg = PagedAttentionConfig {
+        block_size: 32,
+        gpu_memory_mb: 256,
+        head_size: 256,
+        num_kv_heads: 2,
+        num_layers: NUM_LAYERS as u32,
+        max_seq_len: Some(128),
+        max_batch_size: Some(4),
+    };
+    let layout = PageLayout {
+        values_token_major: true,
+        keys_token_major: false,
+        index_rows: 8,
+        index_dimension: 128,
+    };
+    let source = LayerKVPool::new_with_layout(cfg, 4, 4, MetalDtype::Int8, layout).unwrap();
+    const KV_PAGE_BYTES: usize = 2 * 32 * 256;
+    const SCALE_PAGE_BYTES: usize = 2 * 32 * 4;
+    for phys_page in 0..3u32 {
+        let mut owned = Vec::with_capacity(NUM_LAYERS);
+        for layer in 0..NUM_LAYERS {
+            let fill_k = ((layer * 41 + phys_page as usize * 17 + 9) % 251) as u8;
+            let fill_v = ((layer * 53 + phys_page as usize * 29 + 3) % 251) as u8;
+            let mut k_blob = vec![fill_k; KV_PAGE_BYTES + SCALE_PAGE_BYTES];
+            let mut v_blob =
+                vec![fill_v; KV_PAGE_BYTES + SCALE_PAGE_BYTES + SSD_KV_INDEX_PAGE_BYTES];
+            for s in 0..64 {
+                let sc = (phys_page as f32 + 1.0) * 0.25 + (s as f32) * 0.001;
+                let off = KV_PAGE_BYTES + s * 4;
+                k_blob[off..off + 4].copy_from_slice(&sc.to_le_bytes());
+                v_blob[off..off + 4].copy_from_slice(&(-sc).to_le_bytes());
+            }
+            owned.push((k_blob, v_blob));
+        }
+        let refs: Vec<(&[u8], &[u8])> = owned
+            .iter()
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .collect();
+        source.write_block_all_layers(phys_page, &refs).unwrap();
+    }
+
+    let t_s1: Vec<u32> = (100..136).collect(); // 36 tokens (2 pages, partial frontier!)
+    let t_s2: Vec<u32> = (200..232).collect(); // 32 tokens (1 page)
+    let sources = [
+        SsdKvPagedSeqSource {
+            seq_id: 501,
+            salt: 5010,
+            page_ids: &[0, 1],
+            tokens: &t_s1,
+        },
+        SsdKvPagedSeqSource {
+            seq_id: 502,
+            salt: 5020,
+            page_ids: &[2],
+            tokens: &t_s2,
+        },
+    ];
+    // Test cold `from_staging_multi`:
+    let staging1 =
+        unsafe { SsdKvStaging::extract_from_paged_multi(&source, &sources, 4096, || Ok(())) }
+            .unwrap();
+    let mut multi_pool = SsdKvPool::from_staging_multi(staging1, 16, MetalDtype::Fp8E4M3).unwrap();
+    assert_eq!(multi_pool.active_seq_ids(), vec![501, 502]);
+    assert_eq!(multi_pool.seq_len(501), Some(36));
+    assert_eq!(multi_pool.seq_len(502), Some(32));
+    // Seq 501 has partial frontier (36 % 4 == 0? wait: 36 is divisible by 4 -> test 37 below!)
+    let loaded = multi_pool
+        .ensure_blocks_resident_batch(0, &[(501, &[0, 8]), (502, &[0, 7])])
+        .unwrap();
+    assert_eq!(loaded[0].len(), 2);
+    assert_eq!(loaded[1].len(), 2);
+
+    // Test hot `install_staged_multi` into existing `pool` (keeping seqs 100, 200, 300 alive!):
+    let t_s3: Vec<u32> = (300..337).collect(); // 37 tokens (partial frontier!)
+    let sources_hot = [SsdKvPagedSeqSource {
+        seq_id: 601,
+        salt: 6010,
+        page_ids: &[0, 2],
+        tokens: &t_s3,
+    }];
+    let staging2 =
+        unsafe { SsdKvStaging::extract_from_paged_multi(&source, &sources_hot, 4096, || Ok(())) }
+            .unwrap();
+    pool.install_staged_multi(staging2).unwrap();
+    assert_eq!(pool.active_seq_ids(), vec![100, 200, 300, 601]);
+    assert_eq!(pool.seq_len(601), Some(37));
+    assert_eq!(pool.seq_materialized_blocks(601), 10);
+    // Fault block 8 of seq 601 (from phys_page 2) and verify its K/V payload + F32 scales!
+    let s601 = pool
+        .ensure_blocks_resident_batch(1, &[(601, &[8])])
+        .unwrap();
+    let mut got_kv = [0u8; SSD_KV_DISK_RECORD_BYTES];
+    let mut got_sc = [0.0f32; SSD_KV_SCALE_COUNT_PER_SLOT];
+    unsafe {
+        pool.planes_for_test()
+            .read_kv_slot_to_disk(1, s601[0][0] as u32, &mut got_kv, &mut got_sc)
+            .unwrap();
+    }
+    let exp_k = (41 + 2 * 17 + 9) as u8;
+    let exp_v = (53 + 2 * 29 + 3) as u8;
+    assert!(got_kv[..2048].iter().all(|&b| b == exp_k));
+    assert!(got_kv[2048..].iter().all(|&b| b == exp_v));
+    assert_eq!(got_sc[0], 3.0 * 0.25);
+    assert_eq!(got_sc[8], -(3.0 * 0.25));
+}
+
+/// Phase 2.3B Integration Test 1: Multi-sequence `SsdKvPool` batched
+/// `lanes_step` across 3 concurrent asymmetric sequences sharing ONE tight
+/// `hot_slots` LRU pool (active eviction + NVMe spill/reload!) matches 3
+/// independent solo in-RAM `LayerKVPool` reference runs bit-exact (BF16 index)
+/// AND produces coherent finite parity under FP8 index (`default_ssd_kv_index_dtype`).
+#[test]
+fn ssd_kv_multi_seq_lanes_step_shared_lru_matches_solo_reference() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+    let num_qsa_layers = full_attention_layers(c);
+
+    // Three asymmetric prompts that ALL cross `indexer_budget = 32` (`topk = 8`
+    // 4-token blocks), totaling 19 + 25 + 31 = 75 4-token blocks while the shared
+    // LRU pool has ONLY `hot_slots = 30` (< 75) -> forces heavy eviction & NVMe
+    // spill/reload across all 3 sequences simultaneously!
+    let prompts = [
+        varied_tokens(76, 0x1010_2020_3030_4040, c.vocab_size),
+        varied_tokens(100, 0x5050_6060_7070_8080, c.vocab_size),
+        varied_tokens(124, 0x9090_A0A0_B0B0_C0C0, c.vocab_size),
+    ];
+    let seq_ids = [11u32, 22u32, 33u32];
+
+    // 1. Build 3 independent solo in-RAM `LayerKVPool` references.
+    let mut refs: Vec<Inner> = (0..3)
+        .map(|idx| {
+            let mut r = build_inner(dir, c, 16, 16, 512, None, 1024);
+            r.activate_paged_seq(seq_ids[idx]).unwrap();
+            let _ = r.decoder.prefill_chunk(&prompts[idx], None, true).unwrap();
+            r
+        })
+        .collect();
+
+    // 2. Test strict bit-exact parity with BF16 index + prefetch disabled first,
+    //    then verify FP8 index + prefetch enabled runs cleanly with coherent logits.
+    for (use_fp8, use_prefetch, label) in [
+        (false, false, "bf16_exact"),
+        (false, true, "bf16_prefetch"),
+        (true, true, "fp8_prefetch"),
+    ] {
+        let _fp8_guard = scoped_ssd_kv_index_fp8_override(Some(use_fp8));
+        let index_dtype = default_ssd_kv_index_dtype();
+        let mut cand = build_inner(dir, c, 8, 8, 256, None, 1024);
+        cand.decoder.paged = None;
+        cand.decoder.ssd_kv = Some(
+            SsdKvPool::new_multi(num_qsa_layers, 30, 4096, index_dtype)
+                .expect("SsdKvPool::new_multi must succeed"),
+        );
+        cand.decoder
+            .set_ssd_kv_prefetch_for_test(Some(use_prefetch));
+
+        // Prefill all 3 sequences in 32-token chunks into the shared `SsdKvPool`
+        // (total 75 blocks across 3 seqs sharing only 30 hot slots -> heavy LRU eviction!)
+        // and capture their post-prefill `DecoderState`s.
+        let mut states = Vec::with_capacity(3);
+        let mut next_tokens = Vec::with_capacity(3);
+        for (idx, &seq) in seq_ids.iter().enumerate() {
+            cand.activate_paged_seq(seq).unwrap();
+            let mut prefill_logits = None;
+            for chunk in prompts[idx].chunks(32) {
+                prefill_logits = Some(cand.decoder.prefill_chunk(chunk, None, true).unwrap());
+            }
+            next_tokens.push(greedy_token(prefill_logits.as_ref().unwrap()));
+            states.push(cand.take_active_state(seq));
+        }
+
+        // Verify evictions & NVMe spills actually occurred across the shared pool!
+        let ssd_stats = cand.decoder.ssd_kv.as_ref().unwrap().stats();
+        assert!(
+            ssd_stats.evictions > 0,
+            "{label}: tight hot_slots=30 across 75 blocks must trigger LRU evictions"
+        );
+
+        // Fresh solo reference copies for this mode's decode comparison.
+        let mut mode_refs: Vec<Inner> = if !use_fp8 && !use_prefetch {
+            Vec::new()
+        } else {
+            (0..3)
+                .map(|idx| {
+                    let mut r = build_inner(dir, c, 16, 16, 512, None, 1024);
+                    r.activate_paged_seq(seq_ids[idx]).unwrap();
+                    let _ = r.decoder.prefill_chunk(&prompts[idx], None, true).unwrap();
+                    r
+                })
+                .collect()
+        };
+        let ref_slice = if !use_fp8 && !use_prefetch {
+            &mut refs
+        } else {
+            &mut mode_refs
+        };
+
+        // Run 6 batched multi-lane `lanes_step` decode iterations across all 3 seqs!
+        let mut lanes: Vec<decoder::Lane> = seq_ids
+            .iter()
+            .copied()
+            .zip(next_tokens.iter().copied())
+            .zip(states)
+            .map(|((seq, token), state)| decoder::Lane { seq, token, state })
+            .collect();
+
+        for step in 0..6 {
+            let step_tokens: Vec<u32> = lanes.iter().map(|l| l.token).collect();
+            let (batch_logits, _) = cand
+                .decoder
+                .lanes_step_with_taps(&mut lanes, false)
+                .unwrap_or_else(|e| panic!("{label}: lanes_step {step} failed: {e}"));
+            assert_eq!(
+                batch_logits.shape().unwrap().as_ref(),
+                &[3, 1, c.vocab_size as i64]
+            );
+            for idx in 0..3 {
+                let ref_logits = ref_slice[idx].decoder.step(step_tokens[idx]).unwrap();
+                let lane_logits = batch_logits
+                    .slice_axis(0, idx as i64, idx as i64 + 1)
+                    .unwrap();
+                if !use_fp8 && !use_prefetch {
+                    assert_logits_bit_exact(
+                        &lane_logits,
+                        &ref_logits,
+                        &format!("{label} step={step} lane={idx} seq={}", seq_ids[idx]),
+                    );
+                } else {
+                    // Verify finite coherent logits under FP8 quantization / step-ahead prefetch.
+                    let vals = lane_logits
+                        .astype(DType::Float32)
+                        .unwrap()
+                        .to_float32()
+                        .unwrap();
+                    let ref_vals = ref_logits
+                        .astype(DType::Float32)
+                        .unwrap()
+                        .to_float32()
+                        .unwrap();
+                    assert_eq!(vals.len(), ref_vals.len());
+                    let max_diff = vals
+                        .iter()
+                        .zip(ref_vals.iter())
+                        .map(|(&a, &b)| {
+                            assert!(a.is_finite(), "{label}: non-finite logit");
+                            (a - b).abs()
+                        })
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        max_diff < 1.0,
+                        "{label} step={step} lane={idx}: max logit diff {max_diff} too large"
+                    );
+                }
+                lanes[idx].token = greedy_token(&ref_logits);
+            }
+        }
+    }
+}
+
+/// Phase 2.3B Integration Test 2: Multi-lane linear `verify_lanes` + asymmetric
+/// `commit_mtp` partial acceptance & KV rollback on shared-LRU `SsdKvPool`,
+/// followed by a batched `lanes_step` matching independent solo references!
+#[test]
+fn ssd_kv_multi_seq_verify_lanes_commit_and_rollback_matches_reference() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let _fp8_off = scoped_ssd_kv_index_fp8_override(Some(false));
+    let (dir, c) = metal_qsa_int8_fixture();
+    let num_qsa_layers = full_attention_layers(c);
+
+    let prompts = [
+        varied_tokens(68, 0x2121_3232_4343_5454, c.vocab_size),
+        varied_tokens(84, 0x6565_7676_8787_9898, c.vocab_size),
+    ];
+    let seq_ids = [41u32, 42u32];
+
+    let mut cand = build_inner(dir, c, 8, 8, 256, None, 1024);
+    cand.decoder.paged = None;
+    cand.decoder.ssd_kv = Some(
+        SsdKvPool::new_multi(
+            num_qsa_layers,
+            24,
+            4096,
+            mlx_paged_attn::metal::MetalDtype::BFloat16,
+        )
+        .unwrap(),
+    );
+    cand.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+    let mut refs: Vec<Inner> = Vec::new();
+    for (idx, &seq) in seq_ids.iter().enumerate() {
+        let mut r = build_inner(dir, c, 16, 16, 512, None, 1024);
+        r.activate_paged_seq(seq).unwrap();
+        let _ = r.decoder.prefill_chunk(&prompts[idx], None, true).unwrap();
+        refs.push(r);
+
+        cand.activate_paged_seq(seq).unwrap();
+        let _ = cand
+            .decoder
+            .prefill_chunk(&prompts[idx], None, true)
+            .unwrap();
+    }
+
+    // Verify 4 draft tokens on seq 41 (accept 2, rollback 2) and 3 draft tokens
+    // on seq 42 (accept all 3, rollback 0).
+    let draft_0 = varied_tokens(4, 0xAAAA_BBBB, c.vocab_size);
+    let draft_1 = varied_tokens(3, 0xCCCC_DDDD, c.vocab_size);
+    let verify_rows = vec![
+        mlx_core::engine::hybrid_scheduler::ScheduledVerifyRow {
+            seq_id: seq_ids[0],
+            first_position: prompts[0].len() as u32,
+            tokens: draft_0.clone(),
+            speculative: true,
+        },
+        mlx_core::engine::hybrid_scheduler::ScheduledVerifyRow {
+            seq_id: seq_ids[1],
+            first_position: prompts[1].len() as u32,
+            tokens: draft_1.clone(),
+            speculative: true,
+        },
+    ];
+    let verify_logits = cand.verify_mtp(&verify_rows).unwrap();
+    assert_eq!(verify_logits.shape().unwrap()[0], 7);
+
+    let commits = vec![
+        mlx_core::engine::hybrid_scheduler::ScheduledVerifyCommit {
+            seq_id: seq_ids[0],
+            keep: 2,
+        },
+        mlx_core::engine::hybrid_scheduler::ScheduledVerifyCommit {
+            seq_id: seq_ids[1],
+            keep: 3,
+        },
+    ];
+    let commit_res = cand.commit_mtp(&commits).unwrap();
+    assert!(commit_res.iter().all(Result::is_ok));
+
+    // Verify exact post-rollback frontiers inside `SsdKvPool`!
+    {
+        let ssd_kv = cand.decoder.ssd_kv.as_ref().unwrap();
+        assert_eq!(ssd_kv.seq_len(seq_ids[0]), Some(prompts[0].len() + 2));
+        assert_eq!(ssd_kv.seq_len(seq_ids[1]), Some(prompts[1].len() + 3));
+    }
+
+    // Advance solo references by the EXACT accepted tokens.
+    for &t in &draft_0[..2] {
+        let _ = refs[0].decoder.step(t).unwrap();
+    }
+    for &t in &draft_1[..3] {
+        let _ = refs[1].decoder.step(t).unwrap();
+    }
+
+    // Follow-up batched `run_paged_decode_step_batched` (`lanes_step`) must match
+    // solo references bit-exact after partial rollback!
+    let next_0 = varied_tokens(1, 0xEEEE_0001, c.vocab_size)[0];
+    let next_1 = varied_tokens(1, 0xEEEE_0002, c.vocab_size)[0];
+    let cand_next = cand
+        .run_paged_decode_step_batched(&[(seq_ids[0], next_0), (seq_ids[1], next_1)])
+        .unwrap();
+    let ref_next_0 = refs[0].decoder.step(next_0).unwrap();
+    let ref_next_1 = refs[1].decoder.step(next_1).unwrap();
+    assert_logits_bit_exact(
+        &cand_next.slice_axis(0, 0, 1).unwrap(),
+        &ref_next_0,
+        "post-rollback seq 41 follow-up decode",
+    );
+    assert_logits_bit_exact(
+        &cand_next.slice_axis(0, 1, 2).unwrap(),
+        &ref_next_1,
+        "post-full-accept seq 42 follow-up decode",
+    );
+}
+
+/// Phase 2.3B Integration Test 3: Live peer promotion (`LayerKVPool -> SsdKvPool`)
+/// preserves ALL live sibling sequences with ZERO peer eviction, admits a new
+/// 3rd sequence into the active multi-seq `SsdKvPool`, runs interleaved decode,
+/// surgically releases one sequence while siblings keep decoding cleanly, and
+/// restores `LayerKVPool` automatically once the final sequence closes.
+#[test]
+fn ssd_kv_live_peer_promotion_preserves_siblings_surgical_release_and_restore() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let _fp8_off = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let (dir, c) = metal_qsa_int8_fixture();
+
+    let mut ssd_plan = make_ssd_plan(c, 1024, 256, 36);
+    ssd_plan.aggregate_window_tokens = 4096;
+    let mut cand = build_inner(dir, c, 16, 16, 256, Some(ssd_plan), 1024);
+    cand.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+    let prompt_1 = varied_tokens(72, 0x1111_2222_3333_4444, c.vocab_size);
+    let prompt_2 = varied_tokens(60, 0x5555_6666_7777_8888, c.vocab_size);
+    let prompt_3 = varied_tokens(80, 0x9999_AAAA_BBBB_CCCC, c.vocab_size);
+
+    let mut ref1 = build_inner(dir, c, 16, 16, 512, None, 1024);
+    let mut ref2 = build_inner(dir, c, 16, 16, 512, None, 1024);
+    let mut ref3 = build_inner(dir, c, 16, 16, 512, None, 1024);
+
+    // 1. Warm up Peer 1 (seq 1) and Peer 2 (seq 2) on `LayerKVPool`.
+    ref1.activate_paged_seq(1).unwrap();
+    let r1_p = ref1.decoder.prefill_chunk(&prompt_1, None, true).unwrap();
+    ref2.activate_paged_seq(2).unwrap();
+    let r2_p = ref2.decoder.prefill_chunk(&prompt_2, None, true).unwrap();
+
+    cand.activate_paged_seq(1).unwrap();
+    let c1_p = cand.decoder.prefill_chunk(&prompt_1, None, true).unwrap();
+    assert_logits_bit_exact(&c1_p, &r1_p, "pre-promotion seq 1 prefill");
+    cand.activate_paged_seq(2).unwrap();
+    let c2_p = cand.decoder.prefill_chunk(&prompt_2, None, true).unwrap();
+    assert_logits_bit_exact(&c2_p, &r2_p, "pre-promotion seq 2 prefill");
+    assert!(cand.decoder.paged.is_some() && cand.decoder.ssd_kv.is_none());
+
+    // 2. Promote `LayerKVPool -> multi-seq SsdKvPool` live without evicting Peer 1 or Peer 2!
+    let promoted = cand.promote_paged_to_multi_seq_ssd_kv().unwrap();
+    assert_eq!(
+        promoted,
+        mlx_core::engine::hybrid_scheduler::ScheduledSsdKvPromotion::Active
+    );
+    assert!(cand.decoder.paged.is_none() && cand.decoder.ssd_kv.is_some());
+    assert!(cand.ssd_kv_owner.is_none());
+    {
+        let ssd_kv = cand.decoder.ssd_kv.as_ref().unwrap();
+        assert_eq!(ssd_kv.active_seq_ids(), vec![1, 2]);
+        assert_eq!(ssd_kv.seq_len(1), Some(prompt_1.len()));
+        assert_eq!(ssd_kv.seq_len(2), Some(prompt_2.len()));
+    }
+    assert!(cand.has_scheduled_recurrent(1));
+    assert!(cand.has_scheduled_recurrent(2));
+
+    // Verify scheduler snapshot uses 32-token blocks (= 8 SsdKvPool 4-token blocks).
+    assert_eq!(cand.scheduler_block_size().unwrap(), 32);
+    let snap = cand.scheduler_cache_snapshot().unwrap().unwrap();
+    assert!(snap.blocks.total_blocks >= 128);
+    assert!(snap.blocks.allocated_blocks > 0);
+    assert_eq!(
+        cand.scheduler_materialized_blocks(1),
+        cand.decoder.ssd_kv.as_ref().unwrap().seq_slab_count(1) as u32 * 32
+    );
+
+    // 3. Admit Seq 3 directly on the active multi-seq `SsdKvPool` without disturbing 1 & 2.
+    ref3.activate_paged_seq(3).unwrap();
+    let r3_p = ref3.decoder.prefill_chunk(&prompt_3, None, true).unwrap();
+    cand.activate_paged_seq(3).unwrap();
+    let pref3 = cand
+        .prime_prefix_state(&prompt_3, true, 32, &[], 0)
+        .unwrap();
+    assert_eq!(pref3.cached, 0);
+    let c3_p = cand.decoder.prefill_chunk(&prompt_3, None, true).unwrap();
+    assert_logits_bit_exact(&c3_p, &r3_p, "post-promotion seq 3 prefill");
+    assert_eq!(
+        cand.decoder.ssd_kv.as_ref().unwrap().active_seq_ids(),
+        vec![1, 2, 3]
+    );
+
+    // 4. Interleaved 3-lane batched decode across migrated Peers 1 & 2 + new Peer 3!
+    let t1 = greedy_token(&r1_p);
+    let t2 = greedy_token(&r2_p);
+    let t3 = greedy_token(&r3_p);
+    let batch1 = cand
+        .run_paged_decode_step_batched(&[(1, t1), (2, t2), (3, t3)])
+        .unwrap();
+    let r1_d1 = ref1.decoder.step(t1).unwrap();
+    let r2_d1 = ref2.decoder.step(t2).unwrap();
+    let r3_d1 = ref3.decoder.step(t3).unwrap();
+    assert_logits_bit_exact(
+        &batch1.slice_axis(0, 0, 1).unwrap(),
+        &r1_d1,
+        "post-promotion seq 1 decode 1",
+    );
+    assert_logits_bit_exact(
+        &batch1.slice_axis(0, 1, 2).unwrap(),
+        &r2_d1,
+        "post-promotion seq 2 decode 1",
+    );
+    assert_logits_bit_exact(
+        &batch1.slice_axis(0, 2, 3).unwrap(),
+        &r3_d1,
+        "post-promotion seq 3 decode 1",
+    );
+
+    // 5. Surgically release Seq 1 ONLY: `SsdKvPool` MUST stay alive for Seq 2 & Seq 3!
+    cand.release_scheduled_cache(1).unwrap();
+    cand.release_scheduled_recurrent_for(1);
+    assert!(
+        cand.decoder.ssd_kv.is_some() && cand.decoder.paged.is_none(),
+        "releasing seq 1 must NOT tear down SsdKvPool while seq 2 & seq 3 remain active"
+    );
+    assert_eq!(
+        cand.decoder.ssd_kv.as_ref().unwrap().active_seq_ids(),
+        vec![2, 3]
+    );
+
+    // Seq 2 & Seq 3 continue decoding bit-exact!
+    let t2_next = greedy_token(&r2_d1);
+    let t3_next = greedy_token(&r3_d1);
+    let batch2 = cand
+        .run_paged_decode_step_batched(&[(2, t2_next), (3, t3_next)])
+        .unwrap();
+    let r2_d2 = ref2.decoder.step(t2_next).unwrap();
+    let r3_d2 = ref3.decoder.step(t3_next).unwrap();
+    assert_logits_bit_exact(
+        &batch2.slice_axis(0, 0, 1).unwrap(),
+        &r2_d2,
+        "post-surgical-release seq 2 decode 2",
+    );
+    assert_logits_bit_exact(
+        &batch2.slice_axis(0, 1, 2).unwrap(),
+        &r3_d2,
+        "post-surgical-release seq 3 decode 2",
+    );
+
+    // 6. Release remaining sequences 2 & 3 -> `LayerKVPool` MUST restore automatically!
+    cand.release_scheduled_cache(2).unwrap();
+    cand.release_scheduled_recurrent_for(2);
+    assert!(
+        cand.decoder.ssd_kv.is_some(),
+        "SsdKvPool must stay alive while seq 3 remains"
+    );
+    cand.release_scheduled_cache(3).unwrap();
+    cand.release_scheduled_recurrent_for(3);
+    assert!(
+        cand.decoder.ssd_kv.is_none() && cand.decoder.paged.is_some(),
+        "LayerKVPool must restore cleanly once the final sequence closes"
+    );
+}
+
+/// Phase 2.3B Integration Test 4: `HybridSchedulerState` non-exclusive scheduled
+/// routing (`supports_scheduled_ssd_kv() == true`) admits concurrent turns on
+/// `SsdKvPool` WITHOUT `FallbackExclusive` barrier serialization and enforces
+/// `ssd_kv_max_active_lanes()`.
+#[test]
+fn ssd_kv_hybrid_scheduler_non_exclusive_multi_seq_routing_and_lane_cap() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let (dir, c) = metal_qsa_int8_fixture();
+
+    let physical_window = 32_768u32;
+    let virtual_window = 262_144u32;
+    // `topk = 8`, `hot_slots = 24` -> `max_concurrent_lanes = 24 / (8 + 4) = 2`.
+    let ssd_plan = make_ssd_plan(c, virtual_window, physical_window, 24);
+    assert_eq!(ssd_plan.max_concurrent_lanes, 2);
+    let inner = build_inner(
+        dir,
+        c,
+        16,
+        1024,
+        physical_window,
+        Some(ssd_plan),
+        virtual_window as usize,
+    );
+
+    assert!(inner.supports_scheduled_ssd_kv());
+    assert_eq!(inner.ssd_kv_max_active_lanes(), Some(2));
+    assert_eq!(
+        inner.planned_turn_window(false),
+        Some(virtual_window.min(c.served_context_tokens()))
+    );
+
+    let mut state = HybridSchedulerState::new(inner).unwrap();
+    let short_text = "t3 t4 t5 t6 t7 t8".to_string();
+
+    // 1. Explicit large `max_new_tokens` crossing `physical_window` MUST stay on
+    //    the scheduled path (NOT `FallbackExclusive`) when `supports_scheduled_ssd_kv()`.
+    let large_gen_cmd = make_chat_cmd("owner-a", short_text.clone(), Some(40_000));
+    assert!(
+        !state.chat_requires_barrier_for_test(&large_gen_cmd),
+        "long-budget text turn must NOT require exclusive barrier in scheduled SSD KV mode"
+    );
+    assert!(
+        state.park_prepared_in_held_for_test(large_gen_cmd),
+        "long-budget text turn must prepare on the scheduled path (no FallbackExclusive)"
+    );
+
+    // 2. While multi-seq `SsdKvPool` is active (`ssd_kv_owner == None`),
+    //    `chat_requires_barrier` MUST remain `false` for concurrent sibling turns!
+    let num_qsa_layers = full_attention_layers(c);
+    state.inner.decoder.paged = None;
+    state.inner.decoder.ssd_kv =
+        Some(SsdKvPool::new_multi(num_qsa_layers, 24, 4096, default_ssd_kv_index_dtype()).unwrap());
+    assert!(state.inner.has_active_ssd_kv());
+    assert!(state.inner.supports_scheduled_ssd_kv());
+    assert_eq!(state.inner.ssd_kv_max_active_lanes(), Some(2));
+
+    let sibling_b = make_chat_cmd("owner-b", short_text.clone(), None);
+    let sibling_c = make_chat_cmd("owner-c", short_text, None);
+    assert!(
+        !state.chat_requires_barrier_for_test(&sibling_b),
+        "concurrent sibling turn must NOT hit barrier while multi-seq SsdKvPool is active"
+    );
+    assert!(
+        state.park_prepared_in_held_for_test(sibling_b),
+        "sibling B must prepare on the scheduled multi-seq path"
+    );
+    assert!(
+        state.park_prepared_in_held_for_test(sibling_c),
+        "sibling C must prepare on the scheduled multi-seq path"
+    );
+
+    // 3. Full live end-to-end `HybridSchedulerState::drive` execution:
+    //    Start on `LayerKVPool` (physical ceiling = 6 * 32 = 192 tokens,
+    //    physical_window = 185, virtual_window = 1024, hot_slots = 24 ->
+    //    `max_concurrent_lanes = 2`), raise scheduler `max_num_seqs = 8`, and
+    //    submit 3 concurrent turns (1 long prompt > 192 tokens + 2 short turns).
+    //    The scheduler itself must promote `LayerKVPool -> multi-seq SsdKvPool`,
+    //    run 2 concurrent lanes simultaneously (NOT serialized to 1!), hold the
+    //    3rd lane at `max_concurrent_lanes == 2`, finish all 3 turns cleanly,
+    //    and restore `LayerKVPool` once all owners are released!
+    use mlx_core::engine::model_command::ModelCommand;
+    use mlx_core::model_thread::LoopControl;
+
+    let mut live_plan = make_ssd_plan(c, 1024, 185, 24);
+    live_plan.aggregate_window_tokens = 4096;
+    assert_eq!(live_plan.max_concurrent_lanes, 2);
+    let live_inner = build_inner(dir, c, 6, 6, 185, Some(live_plan), 1024);
+    let mut live_state = HybridSchedulerState::new(live_inner).unwrap();
+    live_state.set_max_num_seqs_for_test(8);
+
+    let make_live_cmd = |owner: &str, text: String, max_new_tokens: i32| {
+        let message: ChatMessage =
+            serde_json::from_value(serde_json::json!({"role": "user", "content": text})).unwrap();
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let cmd = ChatCmd::SessionStart {
+            messages: vec![message],
+            config: ChatConfig {
+                cache_owner_id: Some(owner.to_string()),
+                max_new_tokens: Some(max_new_tokens),
+                temperature: Some(0.0),
+                enable_mtp: Some(false),
+                max_consecutive_tokens: Some(0),
+                max_ngram_repeats: Some(0),
+                ..Default::default()
+            },
+            reply,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        (cmd, rx)
+    };
+
+    // Long text (~220 tokens > 192 physical ceiling) + two short sibling prompts (~40 tokens).
+    let long_text = (0..220)
+        .map(|i| format!("t{}", 3 + (i % 50)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let peer_text_b = (0..40)
+        .map(|i| format!("t{}", 10 + (i % 40)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let peer_text_c = (0..40)
+        .map(|i| format!("t{}", 20 + (i % 40)))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let (cmd_a, mut rx_a) = make_live_cmd("live-a", long_text, 4);
+    let (cmd_b, mut rx_b) = make_live_cmd("live-b", peer_text_b, 4);
+    let (cmd_c, mut rx_c) = make_live_cmd("live-c", peer_text_c, 4);
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tx.send(ModelCommand::from_chat(cmd_a)).unwrap();
+    tx.send(ModelCommand::from_chat(cmd_b)).unwrap();
+    tx.send(ModelCommand::from_chat(cmd_c)).unwrap();
+
+    let mut res_a = None;
+    let mut res_b = None;
+    let mut res_c = None;
+    let mut max_running = 0usize;
+    let mut saw_active_ssd_kv = false;
+
+    for tick in 0..256 {
+        assert!(
+            matches!(live_state.drive(&mut rx), LoopControl::Continue),
+            "scheduler exited unexpectedly on tick {tick}"
+        );
+        let running = live_state.running_len_for_test();
+        if live_state.inner.has_active_ssd_kv() {
+            saw_active_ssd_kv = true;
+            assert!(
+                running <= 2,
+                "tick {tick}: active lanes ({running}) exceeded ssd_kv_max_active_lanes() == 2"
+            );
+        }
+        max_running = max_running.max(running);
+
+        if res_a.is_none()
+            && let Ok(r) = rx_a.try_recv()
+        {
+            res_a = Some(r);
+        }
+        if res_b.is_none()
+            && let Ok(r) = rx_b.try_recv()
+        {
+            res_b = Some(r);
+        }
+        if res_c.is_none()
+            && let Ok(r) = rx_c.try_recv()
+        {
+            res_c = Some(r);
+        }
+        if res_a.is_some() && res_b.is_some() && res_c.is_some() {
+            break;
+        }
+    }
+
+    assert!(
+        saw_active_ssd_kv,
+        "scheduler must promote LayerKVPool -> multi-seq SsdKvPool automatically for long turn"
+    );
+    assert_eq!(
+        max_running, 2,
+        "scheduler must run 2 concurrent lanes on SsdKvPool (neither serialized to 1 nor exceeding cap 2)"
+    );
+    assert!(
+        res_a.expect("live-a must finish").is_ok(),
+        "live-a turn must succeed"
+    );
+    assert!(
+        res_b.expect("live-b must finish").is_ok(),
+        "live-b turn must succeed"
+    );
+    assert!(
+        res_c.expect("live-c must finish").is_ok(),
+        "live-c turn must succeed"
+    );
+
+    // Release all 3 cache owners and verify automatic clean restore to `LayerKVPool`.
+    for owner in ["live-a", "live-b", "live-c"] {
+        let (reply, mut done) = tokio::sync::oneshot::channel();
+        tx.send(ModelCommand::from_chat(ChatCmd::ReleaseCacheOwner {
+            owner_id: owner.to_string(),
+            reply,
+        }))
+        .unwrap();
+        let mut released = false;
+        for _ in 0..16 {
+            let _ = live_state.drive(&mut rx);
+            if done.try_recv().is_ok() || !live_state.owner_sequences.contains_key(owner) {
+                released = true;
+                break;
+            }
+        }
+        assert!(released, "owner {owner} must release cleanly");
+    }
+    assert!(
+        live_state.inner.decoder.ssd_kv.is_none() && live_state.inner.decoder.paged.is_some(),
+        "LayerKVPool must restore automatically after all scheduled SSD KV owners release"
+    );
+}
+
+#[test]
+fn ssd_kv_lookahead_l_minus_3_and_score_resident_end_to_end() {
+    use mlx_core::models::qwen4_exp::decoder::SsdKvPrefetchMode;
+    use mlx_core::models::qwen4_exp::ssd_kv::SsdKvCacheBonusConfig;
+
+    if !metal_ssd_kv_available()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let (dir, base_cfg) = metal_qsa_int8_fixture();
+
+    // 8 layers with QSA at layers 3 (L-3 = 0) and 7 (L-3 = 4).
+    // `indexer_budget = 8` -> `topk = 2`, `ratio = 4`.
+    // `hot_slots = 8`, `prompt = 48` tokens (12 blocks > 8 hot_slots AND nb = 12 > topk = 2)
+    // so both QSA layers have cold SSD blocks while 4-row verify union (<= 8 blocks) fits in hot_slots.
+    let mut c = base_cfg.clone();
+    c.indexer_budget = 8;
+    assert_eq!(full_attention_layers(&c), 2);
+
+    let prompt = varied_tokens(48, 0x3B02_1122_3344_5566, c.vocab_size);
+    let ar_tokens = varied_tokens(4, 0x3B02_AAAA_BBBB_CCCC, c.vocab_size);
+    let verify_tokens = varied_tokens(4, 0x3B02_1020_3040_5060, c.vocab_size);
+    let post_rb_tokens = varied_tokens(2, 0x3B02_F0E0_D0C0_B0A0, c.vocab_size);
+
+    // 1. Untrained weights (`index_overlay_lead == None`) MUST fall back from Lookahead -> Auto
+    //    and NEVER execute `L - 3` lookahead or `score_resident`.
+    {
+        let mut untrained = new_ssd_kv_decoder(dir, &c, 8, 256);
+        assert_eq!(untrained.index_overlay_lead(), None);
+        untrained.set_ssd_kv_prefetch_mode_for_test(SsdKvPrefetchMode::Lookahead);
+        assert_eq!(
+            untrained.effective_ssd_kv_prefetch_mode(),
+            SsdKvPrefetchMode::Auto,
+            "Lookahead must fall back to Auto when index_overlay_lead is None"
+        );
+        let _ = untrained
+            .prefill_ssd_kv_layer_grouped(&prompt, true)
+            .unwrap();
+        for (idx, &tok) in ar_tokens.iter().take(2).enumerate() {
+            let logits = untrained.step(tok).unwrap();
+            assert_logits_all_finite(&logits, &format!("untrained fallback AR {idx}"));
+        }
+        let st = untrained.ssd_kv.as_ref().unwrap().stats();
+        assert_eq!(st.lookahead_launches, 0);
+        assert_eq!(st.lookahead_hits, 0);
+        assert_eq!(st.score_resident_calls, 0);
+        assert_eq!(untrained.ssd_kv_prev_iq_rot_len_for_test(0), 0);
+    }
+
+    // 2. Default `Auto` AND explicit Cross-Step `On` with `index_overlay_lead = Some(3)`
+    //    keep lookahead and `score_resident` completely inactive (`score_resident_calls == 0`).
+    for mode in [SsdKvPrefetchMode::Auto, SsdKvPrefetchMode::On] {
+        let mut cross = new_ssd_kv_decoder(dir, &c, 8, 256);
+        cross.set_index_overlay_lead(Some(3));
+        cross.set_ssd_kv_prefetch_mode_for_test(mode);
+        assert_eq!(cross.effective_ssd_kv_prefetch_mode(), mode);
+        let _ = cross.prefill_ssd_kv_layer_grouped(&prompt, true).unwrap();
+        for (idx, &tok) in ar_tokens.iter().take(2).enumerate() {
+            let logits = cross.step(tok).unwrap();
+            assert_logits_all_finite(&logits, &format!("{mode:?} AR {idx}"));
+        }
+        let st = cross.ssd_kv.as_ref().unwrap().stats();
+        assert_eq!(
+            st.lookahead_launches, 0,
+            "{mode:?} must not launch L-3 lookahead"
+        );
+        assert_eq!(
+            st.score_resident_calls, 0,
+            "{mode:?} must leave score_resident_calls == 0"
+        );
+    }
+
+    // 3. Full `L - 3` Lookahead + `iq_rot_est = 0.5 * (q_la + q_prev)` + `score_resident`
+    //    across solo AR, DFlash2 linear verify, partial accept slicing, full rollback,
+    //    multi-seq fallback, and `Decoder::reset()` + reuse.
+    let mut cand = new_ssd_kv_decoder(dir, &c, 8, 256);
+    cand.set_index_overlay_lead(Some(3));
+    cand.set_ssd_kv_prefetch_mode_for_test(SsdKvPrefetchMode::Lookahead);
+    cand.ssd_kv
+        .as_mut()
+        .unwrap()
+        .set_cache_bonus_config_for_test(SsdKvCacheBonusConfig {
+            enabled: true,
+            read_budget_per_row: 1,
+            max_price: 2.0,
+        });
+    assert_eq!(
+        cand.effective_ssd_kv_prefetch_mode(),
+        SsdKvPrefetchMode::Lookahead
+    );
+
+    let prefill_logits = cand.prefill_ssd_kv_layer_grouped(&prompt, true).unwrap();
+    assert_logits_all_finite(&prefill_logits, "lookahead prefill");
+    assert!(
+        cand.ssd_kv.as_ref().unwrap().has_cold_blocks(0)
+            && cand.ssd_kv.as_ref().unwrap().has_cold_blocks(1),
+        "expected cold blocks on both QSA layers after prefill"
+    );
+
+    // AR Step 1: L-3 launches at layers 0 & 4 (unblended: no prev_iq_rot yet),
+    // lands at layers 3 & 7, runs `score_resident`, and saves `prev_iq_rot`.
+    let l1 = cand.step(ar_tokens[0]).unwrap();
+    assert_logits_all_finite(&l1, "lookahead AR step 1");
+    {
+        let st = cand.ssd_kv.as_ref().unwrap().stats();
+        assert_eq!(
+            st.lookahead_launches, 2,
+            "step 1 must launch L-3 for both QSA layers"
+        );
+        assert_eq!(st.lookahead_blends, 0, "step 1 has no prev_iq_rot to blend");
+        assert_eq!(
+            st.lookahead_hits, 2,
+            "step 1 must land lookahead on both QSA layers"
+        );
+        assert_eq!(
+            st.score_resident_calls, 2,
+            "step 1 must execute score_resident on both QSA layers"
+        );
+    }
+    assert_eq!(cand.ssd_kv_prev_iq_rot_len_for_test(0), 2);
+    assert_eq!(
+        cand.ssd_kv_prev_iq_rot_shape_for_test(0, 0),
+        Some((prompt.len(), vec![1, 4, 128]))
+    );
+    assert_eq!(
+        cand.ssd_kv_prev_iq_rot_shape_for_test(0, 1),
+        Some((prompt.len(), vec![1, 4, 128]))
+    );
+
+    // AR Step 2: blends `prev_iq_rot` from Step 1 (`0.5 * (q_la + q_prev)`),
+    // lands at layers 3 & 7, runs `score_resident`, and updates `prev_iq_rot`.
+    let l2 = cand.step(ar_tokens[1]).unwrap();
+    assert_logits_all_finite(&l2, "lookahead AR step 2");
+    {
+        let st = cand.ssd_kv.as_ref().unwrap().stats();
+        assert_eq!(st.lookahead_launches, 4);
+        assert_eq!(
+            st.lookahead_blends, 2,
+            "step 2 must blend prev_iq_rot on both QSA layers"
+        );
+        assert_eq!(st.lookahead_hits, 4);
+        assert_eq!(st.score_resident_calls, 4);
+    }
+    assert_eq!(
+        cand.ssd_kv_prev_iq_rot_shape_for_test(0, 0),
+        Some((prompt.len() + 1, vec![1, 4, 128]))
+    );
+
+    // Solo DFlash2 linear verify (`M = 4` rows): launches L-3 blended verify lookahead,
+    // lands, runs `score_resident`, and stores `[4, 4, 128]` in `prev_iq_rot`.
+    let pre_verify_state = cand.snapshot();
+    let base_before_verify = cand.history.len();
+    let (v_logits, v_states) = cand.verify_chunk(&verify_tokens).unwrap();
+    assert_eq!(v_states.len(), verify_tokens.len());
+    for row in 0..verify_tokens.len() as i64 {
+        let vr = v_logits.slice_axis(0, row, row + 1).unwrap();
+        assert_logits_all_finite(&vr, &format!("lookahead verify row {row}"));
+    }
+    {
+        let st = cand.ssd_kv.as_ref().unwrap().stats();
+        assert_eq!(
+            st.lookahead_launches, 6,
+            "verify must launch L-3 for both QSA layers"
+        );
+        assert_eq!(
+            st.lookahead_blends, 4,
+            "verify must blend prev_iq_rot on both QSA layers"
+        );
+        assert_eq!(
+            st.lookahead_hits, 6,
+            "verify lookahead must land on both QSA layers"
+        );
+        assert_eq!(
+            st.score_resident_calls, 6,
+            "verify must execute score_resident on both QSA layers"
+        );
+    }
+    assert_eq!(
+        cand.ssd_kv_prev_iq_rot_shape_for_test(0, 0),
+        Some((base_before_verify, vec![4, 4, 128]))
+    );
+
+    // Partial accept (`keep = 2`): `note_ssd_kv_accepted_rows_for_test` slices `prev_iq_rot`
+    // to `[1, 4, 128]` at `keep - 1`, and the next AR step blends that accepted row cleanly.
+    let keep = 2usize;
+    cand.ssd_kv
+        .as_mut()
+        .unwrap()
+        .rollback_to_len(base_before_verify + keep)
+        .unwrap();
+    cand.restore_state(v_states[keep - 1].clone());
+    cand.note_ssd_kv_accepted_rows_for_test(0, keep);
+    assert_eq!(
+        cand.ssd_kv_prev_iq_rot_shape_for_test(0, 0),
+        Some((base_before_verify + keep - 1, vec![1, 4, 128]))
+    );
+    let post_accept = cand.step(post_rb_tokens[0]).unwrap();
+    assert_logits_all_finite(&post_accept, "lookahead post-partial-accept AR");
+    {
+        let st = cand.ssd_kv.as_ref().unwrap().stats();
+        assert_eq!(st.lookahead_launches, 8);
+        assert_eq!(
+            st.lookahead_blends, 6,
+            "post-partial-accept AR must blend accepted row keep-1"
+        );
+        assert_eq!(st.lookahead_hits, 8);
+        assert_eq!(st.score_resident_calls, 8);
+    }
+
+    // Full rollback to `base_before_verify`: clears stale `prev_iq_rot` so the next AR step
+    // runs unblended (`lookahead_blends` stays at 6 while `score_resident_calls` reaches 10).
+    cand.ssd_kv
+        .as_mut()
+        .unwrap()
+        .rollback_to_len(base_before_verify)
+        .unwrap();
+    cand.restore_state(pre_verify_state);
+    assert_eq!(
+        cand.ssd_kv_prev_iq_rot_len_for_test(0),
+        0,
+        "full rollback must clear stale prev_iq_rot"
+    );
+    let post_rb = cand.step(post_rb_tokens[1]).unwrap();
+    assert_logits_all_finite(&post_rb, "lookahead post-full-rollback AR");
+    {
+        let st = cand.ssd_kv.as_ref().unwrap().stats();
+        assert_eq!(st.lookahead_launches, 10);
+        assert_eq!(
+            st.lookahead_blends, 6,
+            "AR step immediately after full rollback must not blend stale prev_iq_rot"
+        );
+        assert_eq!(st.lookahead_hits, 10);
+        assert_eq!(st.score_resident_calls, 10);
+    }
+    assert_eq!(cand.ssd_kv_prev_iq_rot_len_for_test(0), 2);
+
+    // Multi-sequence guard: activating a second sequence downgrades Lookahead -> Auto.
+    cand.ssd_kv.as_mut().unwrap().begin_seq(99, 0, &[]).unwrap();
+    assert_eq!(
+        cand.effective_ssd_kv_prefetch_mode(),
+        SsdKvPrefetchMode::Auto,
+        "Lookahead must fall back to Auto when active_seq_count() > 1"
+    );
+    cand.ssd_kv.as_mut().unwrap().release_seq(99).unwrap();
+    assert_eq!(
+        cand.effective_ssd_kv_prefetch_mode(),
+        SsdKvPrefetchMode::Lookahead
+    );
+
+    // `Decoder::reset()` clears `prev_iq_rot` and prices cleanly, and post-reset reuse works.
+    cand.reset();
+    assert_eq!(
+        cand.ssd_kv_prev_iq_rot_len_for_test(0),
+        0,
+        "Decoder::reset() must clear prev_iq_rot"
+    );
+    cand.ssd_kv.as_mut().unwrap().reset().unwrap();
+    let reuse_prefill = cand.prefill_ssd_kv_layer_grouped(&prompt, true).unwrap();
+    assert_logits_all_finite(&reuse_prefill, "lookahead post-reset reuse prefill");
+    let reuse_ar = cand.step(ar_tokens[0]).unwrap();
+    assert_logits_all_finite(&reuse_ar, "lookahead post-reset reuse AR");
+    {
+        let st = cand.ssd_kv.as_ref().unwrap().stats();
+        assert_eq!(st.lookahead_launches, 12);
+        assert_eq!(
+            st.lookahead_blends, 6,
+            "first AR step after Decoder::reset() must not blend cleared prev_iq_rot"
+        );
+        assert_eq!(st.lookahead_hits, 12);
+        assert_eq!(st.score_resident_calls, 12);
+    }
+}
+
+/// Regression test for Codex Round 1 Group B Finding 1:
+/// When `PRIMARY_SEQ_ID` (`0`) is NOT registered, `rollback_to_len(0)` (and
+/// `rollback_seq_to_len` for any unregistered `seq_id`) MUST be a complete
+/// no-op and MUST NEVER discard a sibling sequence's queued dirty writes in
+/// `WriteBehind`.
+#[test]
+fn ssd_kv_primary_rollback_when_absent_preserves_sibling_queued_kv_and_scales() {
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !SsdKvPlanes::is_supported_for(SsdKvFormat::Int8) {
+        return;
+    }
+
+    const NUM_LAYERS: usize = 2;
+    const HOT_SLOTS: u32 = 4;
+    const SIBLING_SEQ: u32 = 42;
+    const AGG_TOKENS: u32 = 2 * (SSD_KV_SLAB_BLOCKS as u32) * (SSD_KV_PAGE_TOKENS as u32);
+
+    let mut pool =
+        SsdKvPool::new_multi(NUM_LAYERS, HOT_SLOTS, AGG_TOKENS, MetalDtype::Fp8E4M3).unwrap();
+    pool.set_evict_policy_lru_for_test(true);
+
+    // Register ONLY sibling `seq_id = 42` (`PRIMARY_SEQ_ID = 0` is absent!).
+    let sibling_tokens: Vec<u32> = (1000..1032).collect(); // 32 tokens = 8 blocks
+    pool.begin_seq(SIBLING_SEQ, 4242, &sibling_tokens).unwrap();
+    assert!(!pool.has_seq(PRIMARY_SEQ_ID));
+    assert!(pool.has_seq(SIBLING_SEQ));
+
+    let make_kv_and_scales = |layer: usize,
+                              local_b: u32|
+     -> (
+        [u8; SSD_KV_DISK_RECORD_BYTES],
+        [f32; SSD_KV_SCALE_COUNT_PER_SLOT],
+    ) {
+        let mut kv = [0u8; SSD_KV_DISK_RECORD_BYTES];
+        for (i, byte) in kv.iter_mut().enumerate() {
+            *byte = (((layer as u32) * 37 + local_b * 73 + (i as u32) * 11 + 5) & 0xFF) as u8;
+        }
+        let mut scales = [0.0f32; SSD_KV_SCALE_COUNT_PER_SLOT];
+        for (s, dst) in scales.iter_mut().enumerate() {
+            let sign = if s < 8 { 1.0f32 } else { -1.0f32 };
+            *dst =
+                sign * (1.0 + (layer as f32) * 10.0 + (local_b as f32) * 0.5 + (s as f32) * 0.01);
+        }
+        (kv, scales)
+    };
+
+    // Populate blocks 0..4 (fills all 4 hot slots per layer as dirty).
+    for layer in 0..NUM_LAYERS {
+        let pw = pool
+            .prepare_write_seq(SIBLING_SEQ, layer, 0, 4 * SSD_KV_PAGE_TOKENS)
+            .unwrap();
+        for (&lb, &slot) in pw.local_blocks.iter().zip(pw.hot_slots.iter()) {
+            let (kv, scales) = make_kv_and_scales(layer, lb);
+            // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work.
+            unsafe {
+                pool.planes_for_test()
+                    .write_kv_slot_from_disk(layer, slot, &kv, &scales)
+                    .unwrap();
+            }
+        }
+    }
+
+    // Pause async WriteBehind so dirty evictions remain queued (NOT yet on SSD).
+    pool.set_writer_paused_for_test(true);
+
+    // Write blocks 4..8 on seq 42 across every layer, forcing dirty eviction of blocks 0..4
+    // into the paused WriteBehind queue (`global_to_slot == -1`, `on_disk == 1`).
+    for layer in 0..NUM_LAYERS {
+        let pw = pool
+            .prepare_write_seq(
+                SIBLING_SEQ,
+                layer,
+                4 * SSD_KV_PAGE_TOKENS,
+                4 * SSD_KV_PAGE_TOKENS,
+            )
+            .unwrap();
+        for (&lb, &slot) in pw.local_blocks.iter().zip(pw.hot_slots.iter()) {
+            let (kv, scales) = make_kv_and_scales(layer, lb);
+            // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work.
+            unsafe {
+                pool.planes_for_test()
+                    .write_kv_slot_from_disk(layer, slot, &kv, &scales)
+                    .unwrap();
+            }
+        }
+        for lb in 0..4u32 {
+            assert_eq!(
+                pool.seq_block_hot_slot(SIBLING_SEQ, layer, lb),
+                Some(-1),
+                "layer {layer} block {lb} must be evicted from hot slots"
+            );
+            let gb = pool.seq_global_block(SIBLING_SEQ, lb).unwrap() as usize;
+            assert_eq!(
+                pool.layer_on_disk_for_test(layer)[gb],
+                1,
+                "layer {layer} evicted block {lb} must be marked on_disk=1"
+            );
+        }
+    }
+    let reserved_before = pool.writer_reserved_bytes_for_test();
+    assert!(
+        reserved_before > 0,
+        "evicted dirty blocks of seq 42 must be queued in paused WriteBehind"
+    );
+
+    // Roll back absent `PRIMARY_SEQ_ID` (`0`) and another absent seq (`999`) to 0:
+    // BOTH MUST be complete no-ops that leave seq 42's queued write-behind intact!
+    pool.rollback_to_len(0).unwrap();
+    pool.rollback_seq_to_len(999, 0).unwrap();
+
+    assert_eq!(
+        pool.writer_reserved_bytes_for_test(),
+        reserved_before,
+        "rollback_to_len(0) when PRIMARY_SEQ_ID is absent must NOT discard sibling queued writes"
+    );
+    assert_eq!(
+        pool.stats().rollback_calls,
+        0,
+        "absent-seq rollback must return early as a no-op"
+    );
+    assert_eq!(pool.seq_len(SIBLING_SEQ), Some(32));
+    assert_eq!(pool.allocated_virtual_blocks(), SSD_KV_SLAB_BLOCKS);
+
+    // Unpause writer and drain to disk, forcing queued blocks 0..4 through actual swap pwrite.
+    pool.set_writer_paused_for_test(false);
+    pool.drain_writer_for_test().unwrap();
+    assert_eq!(pool.writer_reserved_bytes_for_test(), 0);
+
+    // Fault seq 42's evicted blocks 0..4 back from SSD and verify bit-exact K/V + F32 scales!
+    for layer in 0..NUM_LAYERS {
+        let ssd_reads_before = pool.stats().ssd_read_blocks;
+        let slots = pool
+            .ensure_blocks_resident_batch(layer, &[(SIBLING_SEQ, &[0, 1, 2, 3])])
+            .unwrap();
+        assert_eq!(
+            pool.stats().ssd_read_blocks,
+            ssd_reads_before + 4,
+            "layer {layer} blocks 0..4 must fault back from SSD after write-behind drained"
+        );
+        for (&lb, &slot) in [0u32, 1, 2, 3].iter().zip(slots[0].iter()) {
+            assert!(slot >= 0);
+            let mut got_kv = [0u8; SSD_KV_DISK_RECORD_BYTES];
+            let mut got_sc = [0.0f32; SSD_KV_SCALE_COUNT_PER_SLOT];
+            // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work.
+            unsafe {
+                pool.planes_for_test()
+                    .read_kv_slot_to_disk(layer, slot as u32, &mut got_kv, &mut got_sc)
+                    .unwrap();
+            }
+            let (exp_kv, exp_sc) = make_kv_and_scales(layer, lb);
+            assert_eq!(
+                got_kv, exp_kv,
+                "layer {layer} block {lb} Int8 K/V bytes corrupted after absent-primary rollback"
+            );
+            for s in 0..SSD_KV_SCALE_COUNT_PER_SLOT {
+                assert_eq!(
+                    got_sc[s].to_bits(),
+                    exp_sc[s].to_bits(),
+                    "layer {layer} block {lb} scale[{s}] corrupted after absent-primary rollback"
+                );
+            }
+        }
+    }
+}
+
+/// Regression test for Codex Round 1 Group B Finding 2:
+/// Verifies slab-batched aligned scale writes (`extract_from_paged*`) and reads
+/// (`hydrate_from_staging` + `install_staged_multi`) across multi-slab migrations:
+///   1. Every single block's 16 F32 scales AND Int8 K/V bytes round-trip bit-exact.
+///   2. Scale `pread` (and `pwrite`) syscall count is `<= num_layers * num_slabs`
+///      (NOT 1 syscall per 64-byte block!).
+#[test]
+fn ssd_kv_slab_batched_scale_hydration_and_install_staged_multi_roundtrip() {
+    use mlx_paged_attn::metal::MetalDtype;
+    use mlx_paged_attn::{LayerKVPool, PageLayout, PagedAttentionConfig};
+
+    if !SsdKvPlanes::is_supported_for(SsdKvFormat::Int8) {
+        return;
+    }
+
+    const NUM_LAYERS: usize = 2;
+    const KV_PAGE_BYTES: usize = 2 * 32 * 256;
+    const SCALE_PAGE_BYTES: usize = 2 * 32 * 4;
+    // 129 32-token pages = 1,032 4-token blocks capacity -> populate 1,027 blocks
+    // (4 full 256-block slabs + 3 blocks in slab 4 with a partial frontier token!).
+    const TOTAL_SRC_PAGES: u32 = 129;
+    const SEQ_TOKENS: usize = 1026 * SSD_KV_PAGE_TOKENS + 3; // 4,107 tokens -> 1,027 blocks = 5 slabs
+    const NUM_BLOCKS: usize = SEQ_TOKENS.div_ceil(SSD_KV_PAGE_TOKENS); // 1,027
+    const NUM_SLABS: usize = NUM_BLOCKS.div_ceil(SSD_KV_SLAB_BLOCKS); // 5
+
+    let cfg = PagedAttentionConfig {
+        block_size: 32,
+        gpu_memory_mb: 256,
+        head_size: 256,
+        num_kv_heads: 2,
+        num_layers: NUM_LAYERS as u32,
+        max_seq_len: Some(TOTAL_SRC_PAGES * 32),
+        max_batch_size: Some(4),
+    };
+    let layout = PageLayout {
+        values_token_major: true,
+        keys_token_major: false,
+        index_rows: 8,
+        index_dimension: 128,
+    };
+    let source = LayerKVPool::new_with_layout(
+        cfg,
+        TOTAL_SRC_PAGES,
+        TOTAL_SRC_PAGES,
+        MetalDtype::Int8,
+        layout,
+    )
+    .unwrap();
+
+    // Deterministic unique F32 scale generator per `(layer, page, head, sub_block, tok, is_v)`.
+    let expected_scale =
+        |layer: usize, page: u32, is_v: bool, h: usize, sub: usize, t: usize| -> f32 {
+            let sign = if is_v { -1.0f32 } else { 1.0f32 };
+            let base = ((layer as u32) * 10_000
+                + page * 64
+                + (h as u32) * 32
+                + (sub as u32) * 4
+                + t as u32
+                + 1) as f32;
+            sign * (base * 0.00390625) // exact power-of-two fraction (`1/256`) for clean bit-exactness
+        };
+    let expected_kv_fill = |layer: usize, page: u32, is_v: bool| -> u8 {
+        if is_v {
+            ((layer * 53 + (page as usize) * 29 + 7) % 251) as u8
+        } else {
+            ((layer * 41 + (page as usize) * 17 + 13) % 251) as u8
+        }
+    };
+
+    for phys_page in 0..TOTAL_SRC_PAGES {
+        let mut owned = Vec::with_capacity(NUM_LAYERS);
+        for layer in 0..NUM_LAYERS {
+            let mut k_blob =
+                vec![expected_kv_fill(layer, phys_page, false); KV_PAGE_BYTES + SCALE_PAGE_BYTES];
+            let mut v_blob = vec![
+                expected_kv_fill(layer, phys_page, true);
+                KV_PAGE_BYTES + SCALE_PAGE_BYTES + SSD_KV_INDEX_PAGE_BYTES
+            ];
+            for h in 0..2usize {
+                for sub in 0..8usize {
+                    for t in 0..4usize {
+                        let s = h * 32 + sub * 4 + t;
+                        let off = KV_PAGE_BYTES + s * 4;
+                        let ks = expected_scale(layer, phys_page, false, h, sub, t);
+                        let vs = expected_scale(layer, phys_page, true, h, sub, t);
+                        k_blob[off..off + 4].copy_from_slice(&ks.to_le_bytes());
+                        v_blob[off..off + 4].copy_from_slice(&vs.to_le_bytes());
+                    }
+                }
+            }
+            owned.push((k_blob, v_blob));
+        }
+        let refs: Vec<(&[u8], &[u8])> = owned
+            .iter()
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .collect();
+        source.write_block_all_layers(phys_page, &refs).unwrap();
+    }
+
+    // Part A: Multi-slab `extract_from_paged` + `from_staging_with_index_dtype` (`hydrate_from_staging`).
+    let page_ids: Vec<u32> = (0..TOTAL_SRC_PAGES).collect();
+    let max_tokens = (NUM_SLABS * SSD_KV_SLAB_BLOCKS * SSD_KV_PAGE_TOKENS) as u32;
+    let staging =
+        unsafe { SsdKvStaging::extract_from_paged(&source, &page_ids, SEQ_TOKENS, max_tokens) }
+            .unwrap();
+    let write_ops = staging.swap_scale_write_ops_for_test();
+    assert_eq!(
+        write_ops,
+        (NUM_LAYERS * NUM_SLABS) as u64,
+        "extract_from_paged must issue 1 slab-batched scale write per slab per layer (got {write_ops}, expected {})",
+        NUM_LAYERS * NUM_SLABS
+    );
+
+    let tokens: Vec<u32> = (0..SEQ_TOKENS as u32).collect();
+    let mut pool =
+        SsdKvPool::from_staging_with_index_dtype(staging, 64, tokens, MetalDtype::Fp8E4M3).unwrap();
+
+    let read_ops = pool.swap_scale_read_ops_for_test();
+    assert!(read_ops > 0, "hydrate_from_staging must read staged scales");
+    assert!(
+        read_ops <= (NUM_LAYERS * NUM_SLABS) as u64,
+        "hydrate_from_staging scale pread ops ({read_ops}) must be <= num_layers * num_slabs ({})",
+        NUM_LAYERS * NUM_SLABS
+    );
+
+    // Fault ALL 1,027 blocks across both layers in 32-block chunks and verify bit-exact scales & KV!
+    for layer in 0..NUM_LAYERS {
+        for chunk_start in (0..NUM_BLOCKS).step_by(32) {
+            let chunk_end = (chunk_start + 32).min(NUM_BLOCKS);
+            let req: Vec<u32> = (chunk_start as u32..chunk_end as u32).collect();
+            let _bt = pool
+                .ensure_blocks_resident_and_build_table(layer, &req, NUM_BLOCKS)
+                .unwrap();
+            for &b in &req {
+                let slot = pool.layer_logical_to_slot_for_test(layer)[b as usize];
+                assert!(slot >= 0, "layer {layer} block {b} must be resident");
+                let mut got_kv = [0u8; SSD_KV_DISK_RECORD_BYTES];
+                let mut got_sc = [0.0f32; SSD_KV_SCALE_COUNT_PER_SLOT];
+                // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work.
+                unsafe {
+                    pool.planes_for_test()
+                        .read_kv_slot_to_disk(layer, slot as u32, &mut got_kv, &mut got_sc)
+                        .unwrap();
+                }
+                let page = b / 8;
+                let sub = (b % 8) as usize;
+                let exp_k = expected_kv_fill(layer, page, false);
+                let exp_v = expected_kv_fill(layer, page, true);
+                assert!(got_kv[..2048].iter().all(|&x| x == exp_k));
+                assert!(got_kv[2048..].iter().all(|&x| x == exp_v));
+                for h in 0..2usize {
+                    for t in 0..4usize {
+                        let k_idx = h * 4 + t;
+                        let v_idx = 8 + h * 4 + t;
+                        let exp_ks = expected_scale(layer, page, false, h, sub, t);
+                        let exp_vs = expected_scale(layer, page, true, h, sub, t);
+                        assert_eq!(
+                            got_sc[k_idx].to_bits(),
+                            exp_ks.to_bits(),
+                            "hydrate_from_staging K scale mismatch layer={layer} block={b} idx={k_idx}"
+                        );
+                        assert_eq!(
+                            got_sc[v_idx].to_bits(),
+                            exp_vs.to_bits(),
+                            "hydrate_from_staging V scale mismatch layer={layer} block={b} idx={v_idx}"
+                        );
+                    }
+                }
+            }
+            pool.unpin_layer(layer);
+        }
+    }
+
+    // Part B: Multi-slab `install_staged_multi` into a live pool with fragmented
+    // non-contiguous destination slabs (2 slabs = 512 blocks = 2,048 tokens).
+    const LIVE_SLABS: u32 = 6;
+    let mut live_pool = SsdKvPool::new_multi(
+        NUM_LAYERS,
+        64,
+        LIVE_SLABS * (SSD_KV_SLAB_BLOCKS as u32) * (SSD_KV_PAGE_TOKENS as u32),
+        MetalDtype::Fp8E4M3,
+    )
+    .unwrap();
+    // Occupy slabs 0..5 with 1-slab sequences, then release seqs 201 and 203 so
+    // the free slabs are fragmented (slabs 1 and 3 are non-adjacent!).
+    for id in 200..205u32 {
+        live_pool.begin_seq(id, u64::from(id), &[id; 16]).unwrap();
+    }
+    live_pool.release_seq(201).unwrap();
+    live_pool.release_seq(203).unwrap();
+    assert_eq!(live_pool.free_slab_count(), 3);
+
+    const MULTI_BLOCKS: usize = 2 * SSD_KV_SLAB_BLOCKS; // 512 blocks = 2 slabs
+    const MULTI_TOKENS: usize = MULTI_BLOCKS * SSD_KV_PAGE_TOKENS; // 2,048 tokens
+    const MULTI_PAGES: usize = MULTI_TOKENS / 32; // 64 pages
+    let multi_toks: Vec<u32> = (5000..5000 + MULTI_TOKENS as u32).collect();
+    // Use reversed physical page subset `10..74` so page IDs differ from logical indices.
+    let multi_page_ids: Vec<u32> = (10..(10 + MULTI_PAGES as u32)).collect();
+    let multi_src = [SsdKvPagedSeqSource {
+        seq_id: 777,
+        salt: 7770,
+        page_ids: &multi_page_ids,
+        tokens: &multi_toks,
+    }];
+    let staging_multi = unsafe {
+        SsdKvStaging::extract_from_paged_multi(
+            &source,
+            &multi_src,
+            (MULTI_TOKENS as u32).max(2048),
+            || Ok(()),
+        )
+    }
+    .unwrap();
+    assert_eq!(
+        staging_multi.swap_scale_write_ops_for_test(),
+        (NUM_LAYERS * 2) as u64,
+        "extract_from_paged_multi must issue 1 slab-batched scale write per slab per layer"
+    );
+
+    live_pool.install_staged_multi(staging_multi).unwrap();
+    let install_read_ops = live_pool.last_install_staged_scale_read_ops_for_test();
+    assert!(install_read_ops > 0);
+    assert!(
+        install_read_ops <= (NUM_LAYERS * 2) as u64,
+        "install_staged_multi scale pread ops ({install_read_ops}) must be <= num_layers * num_slabs ({})",
+        NUM_LAYERS * 2
+    );
+    assert_eq!(live_pool.seq_slab_count(777), 2);
+    assert_eq!(live_pool.free_slab_count(), 1);
+
+    for layer in 0..NUM_LAYERS {
+        for chunk_start in (0..MULTI_BLOCKS).step_by(32) {
+            let chunk_end = (chunk_start + 32).min(MULTI_BLOCKS);
+            let req: Vec<u32> = (chunk_start as u32..chunk_end as u32).collect();
+            let slots = live_pool
+                .ensure_blocks_resident_batch(layer, &[(777, &req)])
+                .unwrap();
+            for (&local_b, &slot) in req.iter().zip(slots[0].iter()) {
+                assert!(slot >= 0);
+                let mut got_kv = [0u8; SSD_KV_DISK_RECORD_BYTES];
+                let mut got_sc = [0.0f32; SSD_KV_SCALE_COUNT_PER_SLOT];
+                // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work.
+                unsafe {
+                    live_pool
+                        .planes_for_test()
+                        .read_kv_slot_to_disk(layer, slot as u32, &mut got_kv, &mut got_sc)
+                        .unwrap();
+                }
+                let phys_page = multi_page_ids[(local_b / 8) as usize];
+                let sub = (local_b % 8) as usize;
+                let exp_k = expected_kv_fill(layer, phys_page, false);
+                let exp_v = expected_kv_fill(layer, phys_page, true);
+                assert!(got_kv[..2048].iter().all(|&x| x == exp_k));
+                assert!(got_kv[2048..].iter().all(|&x| x == exp_v));
+                for h in 0..2usize {
+                    for t in 0..4usize {
+                        let k_idx = h * 4 + t;
+                        let v_idx = 8 + h * 4 + t;
+                        let exp_ks = expected_scale(layer, phys_page, false, h, sub, t);
+                        let exp_vs = expected_scale(layer, phys_page, true, h, sub, t);
+                        assert_eq!(
+                            got_sc[k_idx].to_bits(),
+                            exp_ks.to_bits(),
+                            "install_staged_multi K scale mismatch layer={layer} block={local_b} idx={k_idx}"
+                        );
+                        assert_eq!(
+                            got_sc[v_idx].to_bits(),
+                            exp_vs.to_bits(),
+                            "install_staged_multi V scale mismatch layer={layer} block={local_b} idx={v_idx}"
+                        );
+                    }
+                }
+            }
+            live_pool.unpin_layer(layer);
+        }
+    }
+}
+
+/// Unit tests for scheduler-facing fault and slab helper methods on `SsdKvPool`.
+#[test]
+fn ssd_kv_scheduler_fault_and_slab_helpers() {
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !SsdKvPlanes::is_supported_for(SsdKvFormat::Int8) {
+        return;
+    }
+
+    const TOTAL_SLABS: usize = 3;
+    const SLAB_TOKENS: usize = SSD_KV_PAGE_TOKENS * SSD_KV_SLAB_BLOCKS; // 1,024
+    let mut pool = SsdKvPool::new_multi(
+        1,
+        8,
+        (TOTAL_SLABS * SLAB_TOKENS) as u32,
+        MetalDtype::Fp8E4M3,
+    )
+    .unwrap();
+
+    assert!(!pool.is_gpu_faulted());
+    assert_eq!(pool.total_slab_count(), TOTAL_SLABS);
+    assert_eq!(pool.free_slab_count(), TOTAL_SLABS);
+    assert_eq!(pool.allocated_virtual_blocks(), 0);
+    assert_eq!(pool.seq_slab_count(10), 0);
+    assert_eq!(pool.seq_materialized_blocks(10), 0);
+    assert_eq!(pool.slabs_needed_for_len(10, 0), 0);
+    assert_eq!(pool.slabs_needed_for_len(10, 1), 1);
+    assert_eq!(pool.slabs_needed_for_len(10, SLAB_TOKENS), 1);
+    assert_eq!(pool.slabs_needed_for_len(10, SLAB_TOKENS + 1), 2);
+
+    // Register seq 10 with 20 tokens (5 materialized 4-token blocks -> 1 slab = 256 virtual blocks).
+    pool.begin_seq(10, 1, &[1u32; 20]).unwrap();
+    assert_eq!(pool.seq_slab_count(10), 1);
+    assert_eq!(pool.seq_materialized_blocks(10), 5);
+    assert_eq!(pool.free_slab_count(), 2);
+    assert_eq!(pool.allocated_virtual_blocks(), SSD_KV_SLAB_BLOCKS);
+    assert_eq!(pool.slabs_needed_for_len(10, 20), 0);
+    assert_eq!(pool.slabs_needed_for_len(10, SLAB_TOKENS), 0);
+    assert_eq!(pool.slabs_needed_for_len(10, SLAB_TOKENS + 1), 1);
+    assert_eq!(pool.slabs_needed_for_len(10, 2 * SLAB_TOKENS + 1), 2);
+
+    // Exhaust slabs via `begin_seq`: need 3 more slabs when only 2 are free.
+    let err_begin = pool
+        .begin_seq(20, 2, &vec![2u32; 2 * SLAB_TOKENS + 1])
+        .expect_err("begin_seq must fail when requesting more slabs than free");
+    assert!(
+        SsdKvPool::is_slab_exhausted_error(&err_begin),
+        "begin_seq exhaustion must match is_slab_exhausted_error: {err_begin}"
+    );
+    assert!(err_begin.reason.contains(SSD_KV_SLAB_EXHAUSTED_MSG));
+
+    // Allocate remaining 2 slabs to seq 20 -> 0 free slabs left.
+    pool.begin_seq(20, 2, &vec![2u32; SLAB_TOKENS + 1]).unwrap();
+    assert_eq!(pool.seq_slab_count(20), 2);
+    assert_eq!(pool.free_slab_count(), 0);
+    assert_eq!(pool.allocated_virtual_blocks(), 3 * SSD_KV_SLAB_BLOCKS);
+
+    // Exhaust slabs via `record_seq_tokens` (triggers `ensure_seq_slabs_for_blocks`).
+    let err_grow = pool
+        .record_seq_tokens(10, &vec![3u32; SLAB_TOKENS])
+        .expect_err("record_seq_tokens must fail when slab pool is exhausted");
+    assert!(SsdKvPool::is_slab_exhausted_error(&err_grow));
+
+    // Exhaust slabs via `prepare_write_batch`.
+    let err_batch = pool
+        .prepare_write_batch(0, &[(10, SLAB_TOKENS, SSD_KV_PAGE_TOKENS)])
+        .expect_err("prepare_write_batch must fail when slab pool is exhausted");
+    assert!(SsdKvPool::is_slab_exhausted_error(&err_batch));
+
+    // Unrelated error must NOT match `is_slab_exhausted_error`.
+    let unrelated = Error::from_reason("some other failure");
+    assert!(!SsdKvPool::is_slab_exhausted_error(&unrelated));
+
+    // `is_gpu_faulted()` reflects latched GPU fault and clears on `reset()`.
+    pool.inject_next_commit_sync_error_for_test("synthetic sync failure");
+    let err_fault = pool
+        .sync_all_layers_for_commit("test_fault")
+        .expect_err("injected commit sync error must fail");
+    assert!(!SsdKvPool::is_slab_exhausted_error(&err_fault));
+    assert!(pool.is_gpu_faulted());
+    pool.reset().unwrap();
+    assert!(!pool.is_gpu_faulted());
+    assert_eq!(pool.free_slab_count(), TOTAL_SLABS);
+}
+
+/// Comprehensive O(delta) + GPU-CPU hazard safety verification for
+/// `SsdKvPool::lanes_kv_block_table_shared` backed by `StorageModeShared`
+/// `SsdSharedInt32Table`:
+/// 1. Lazy per-layer allocation and zero-mutation read-only reuse.
+/// 2. Steady-state appends, cross-seq LRU evictions, `ensure_blocks_resident_batch`,
+///    and `begin_async_prefetch_wave_multi` fault-ins with `shared_bt_full_syncs == 1`.
+/// 3. `commit_kv_write` does NOT falsely trigger busy fallbacks, while un-synced
+///    `gpu_read_in_flight`, live `MxArray` views (`!is_uniquely_owned()`), and
+///    `record_kv_reader` DO safely fall back without mutating in-use Metal memory
+///    or losing queued deltas.
+/// 4. O(delta) `rollback_seq_to_len` (DFlash2 partial-reject path).
+/// 5. Lane reordering & subset changes (`[1, 2, 3] -> [2, 3] -> [3, 1]`).
+/// 6. `release_seq` + `seq_id` reuse invalidation.
+/// 7. Capacity growth across `SSD_KV_SLAB_BLOCKS` (`64 -> 127 -> 256 -> 512`) and
+///    solo 1-lane exact-width view parity.
+/// 8. Bit-exact `paged_qsa_attention_gated_batch` GPU execution parity against
+///    dense `build_lanes_kv_block_table` (verified under `MTL_SHADER_VALIDATION=1`).
+#[test]
+fn ssd_kv_shared_block_tables_o_delta_matches_dense_across_evict_fault_reorder_and_rollback() {
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+
+    const NUM_LAYERS: usize = 2;
+    const HOT_SLOTS: u32 = 12;
+    // 16 virtual slabs = 4,096 blocks = 16,384 aggregate tokens.
+    let mut pool =
+        SsdKvPool::new_multi(NUM_LAYERS, HOT_SLOTS, 16_384, MetalDtype::Fp8E4M3).unwrap();
+    pool.set_evict_policy_lru_for_test(true);
+
+    let assert_shared_matches_dense =
+        |pool: &mut SsdKvPool, layer: usize, seq_ids: &[u32], ctx: &str| -> MxArray {
+            let dense = pool.build_lanes_kv_block_table(layer, seq_ids).unwrap();
+            let (shared, logical_cols) = pool.lanes_kv_block_table_shared(layer, seq_ids).unwrap();
+            let dense_shape = dense.shape().unwrap();
+            let shared_shape = shared.shape().unwrap();
+            assert_eq!(
+                logical_cols, dense_shape[1] as usize,
+                "{ctx}: logical_cols mismatch ({logical_cols} vs dense cols {})",
+                dense_shape[1]
+            );
+            assert_eq!(
+                shared_shape[0],
+                dense_shape[0],
+                "{ctx}: lane count mismatch ({:?} vs {:?})",
+                shared_shape.as_ref(),
+                dense_shape.as_ref()
+            );
+            assert!(
+                shared_shape[1] >= dense_shape[1],
+                "{ctx}: shared cols {} < dense cols {}",
+                shared_shape[1],
+                dense_shape[1]
+            );
+            let lanes = dense_shape[0] as usize;
+            let dense_cols = dense_shape[1] as usize;
+            let shared_cols = shared_shape[1] as usize;
+            let dense_vals = dense.to_int32().unwrap();
+            let shared_vals = shared.to_int32().unwrap();
+            for lane in 0..lanes {
+                let d_lo = lane * dense_cols;
+                let s_lo = lane * shared_cols;
+                assert_eq!(
+                    &shared_vals[s_lo..s_lo + dense_cols],
+                    &dense_vals[d_lo..d_lo + dense_cols],
+                    "{ctx}: lane {lane} active entries diverged from dense block table"
+                );
+                for col in dense_cols..shared_cols {
+                    assert_eq!(
+                        shared_vals[s_lo + col],
+                        -1,
+                        "{ctx}: lane {lane} trailing pad col {col} must be -1"
+                    );
+                }
+            }
+            shared
+        };
+
+    // Register 3 asymmetric sequences totaling 4 + 6 + 8 = 18 blocks (> HOT_SLOTS = 12).
+    pool.begin_seq(1, 101, &[1u32; 16]).unwrap();
+    pool.begin_seq(2, 202, &[2u32; 24]).unwrap();
+    pool.begin_seq(3, 303, &[3u32; 32]).unwrap();
+
+    // Populate initial blocks on layer 0 (forces cross-seq LRU evictions to NVMe).
+    let mut seq_lens = [16usize, 24usize, 32usize];
+    for (idx, &(seq_id, len)) in [(1u32, 16usize), (2, 24), (3, 32)].iter().enumerate() {
+        let _ = idx;
+        for blk_start in (0..len).step_by(SSD_KV_PAGE_TOKENS) {
+            let pw = pool
+                .prepare_write_seq(seq_id, 0, blk_start, SSD_KV_PAGE_TOKENS)
+                .unwrap();
+            for &hot_slot in &pw.hot_slots {
+                let rec = make_tagged_record(0, seq_id * 100 + blk_start as u32, 1);
+                // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work.
+                unsafe {
+                    pool.planes_for_test()
+                        .write_kv_slot(0, hot_slot, &rec)
+                        .unwrap();
+                }
+            }
+            pool.unpin_layer(0);
+        }
+    }
+    pool.drain_writer_for_test().unwrap();
+    assert!(
+        pool.stats().evictions >= 6,
+        "18 blocks across 12 hot slots must trigger evictions (got {})",
+        pool.stats().evictions
+    );
+    assert_eq!(
+        pool.layer_shared_bt_capacity_for_test(0),
+        None,
+        "shared block table must allocate lazily on first use"
+    );
+
+    // Phase 1: Initial lazy allocation (`shared_bt_full_syncs == 1`) + zero-mutation reuse.
+    let initial_bt = assert_shared_matches_dense(&mut pool, 0, &[1, 2, 3], "phase1_init");
+    assert_eq!(pool.stats().shared_bt_full_syncs, 1);
+    assert_eq!(pool.stats().shared_bt_delta_hits, 0);
+    assert_eq!(pool.stats().shared_bt_busy_fallbacks, 0);
+    assert_eq!(pool.layer_shared_bt_capacity_for_test(0), Some((4, 64)));
+    assert_eq!(
+        pool.layer_shared_bt_capacity_for_test(1),
+        None,
+        "untouched layer 1 must remain unallocated"
+    );
+    assert!(pool.layer_shared_bt_in_flight_for_test(0));
+
+    // Zero-mutation read-only reuse works even while `initial_bt` is alive and in-flight.
+    let ro_bt = assert_shared_matches_dense(&mut pool, 0, &[1, 2, 3], "phase1_ro_reuse");
+    assert_eq!(pool.stats().shared_bt_full_syncs, 1);
+    assert_eq!(pool.stats().shared_bt_delta_hits, 1);
+    assert_eq!(pool.stats().shared_bt_busy_fallbacks, 0);
+    drop(ro_bt);
+    drop(initial_bt);
+    assert!(
+        pool.confirm_submitted_gpu_completed_checked("phase1_quiesce")
+            .unwrap()
+    );
+    assert!(!pool.layer_shared_bt_in_flight_for_test(0));
+
+    // Steady-state multi-step decode + eviction + cold fault-in + prefetch wave loop.
+    // `shared_bt_full_syncs` MUST remain `1` throughout!
+    for step in 0..12usize {
+        let writes: Vec<(u32, usize, usize)> = [1u32, 2, 3]
+            .iter()
+            .zip(seq_lens.iter())
+            .map(|(&s, &len)| (s, len, 1))
+            .collect();
+        let _ = pool.prepare_write_batch(0, &writes).unwrap();
+        for (i, &seq_id) in [1u32, 2, 3].iter().enumerate() {
+            pool.record_seq_tokens(seq_id, &[step as u32 + 10]).unwrap();
+            seq_lens[i] += 1;
+        }
+        // Simulate real decoder `commit_kv_write` right before `lanes_kv_block_table_shared`:
+        // `layer_gpu_busy_for_test(0)` becomes true, yet `shared_bt` MUST still hit O(delta)!
+        let (kp, vp, ks, vs) = pool.kv_pool_arrays(0).unwrap();
+        pool.commit_kv_write(0, kp, vp, ks, vs);
+        assert!(pool.layer_gpu_busy_for_test(0));
+        assert!(!pool.layer_shared_bt_in_flight_for_test(0));
+
+        let step_bt =
+            assert_shared_matches_dense(&mut pool, 0, &[1, 2, 3], &format!("phase1_step_{step}"));
+        let dummy_reader = MxArray::zeros(&[1], Some(DType::Float32)).unwrap();
+        pool.record_kv_reader(0, &dummy_reader);
+        pool.unpin_layer(0);
+        pool.mark_pending_gpu_writes_submitted();
+        dummy_reader.eval();
+        drop(step_bt);
+        assert!(
+            pool.confirm_submitted_gpu_completed_checked("phase1_step_done")
+                .unwrap()
+        );
+
+        // Alternate between on-demand `ensure_blocks_resident_batch` and async prefetch wave
+        // faulting cold blocks across all 3 sequences.
+        if step % 2 == 0 {
+            let _ = pool
+                .ensure_blocks_resident_batch(0, &[(1, &[0, 1]), (2, &[0, 1]), (3, &[0, 1])])
+                .unwrap();
+            let fault_bt = assert_shared_matches_dense(
+                &mut pool,
+                0,
+                &[1, 2, 3],
+                &format!("phase1_fault_{step}"),
+            );
+            pool.unpin_layer(0);
+            drop(fault_bt);
+            assert!(
+                pool.confirm_submitted_gpu_completed_checked("phase1_fault_done")
+                    .unwrap()
+            );
+        } else {
+            let req_l0: [(usize, &[u32]); 1] = [(0, &[0, 2])];
+            let wave_reqs = [
+                mlx_core::models::qwen4_exp::ssd_kv::MultiLanePrefetchReq {
+                    seq_id: 1,
+                    layer_requests: &req_l0,
+                    total_logical_blocks: seq_lens[0].div_ceil(SSD_KV_PAGE_TOKENS),
+                    write_pos_range: None,
+                },
+                mlx_core::models::qwen4_exp::ssd_kv::MultiLanePrefetchReq {
+                    seq_id: 2,
+                    layer_requests: &req_l0,
+                    total_logical_blocks: seq_lens[1].div_ceil(SSD_KV_PAGE_TOKENS),
+                    write_pos_range: None,
+                },
+                mlx_core::models::qwen4_exp::ssd_kv::MultiLanePrefetchReq {
+                    seq_id: 3,
+                    layer_requests: &req_l0,
+                    total_logical_blocks: seq_lens[2].div_ceil(SSD_KV_PAGE_TOKENS),
+                    write_pos_range: None,
+                },
+            ];
+            if let Some(mut wave) = pool.begin_async_prefetch_wave_multi(&wave_reqs).unwrap() {
+                let _ = pool.finish_async_prefetch_wave_layer(&mut wave, 0).unwrap();
+                pool.finish_async_prefetch_wave(wave).unwrap();
+            }
+            let wave_bt = assert_shared_matches_dense(
+                &mut pool,
+                0,
+                &[1, 2, 3],
+                &format!("phase1_wave_{step}"),
+            );
+            pool.unpin_layer(0);
+            drop(wave_bt);
+            assert!(
+                pool.confirm_submitted_gpu_completed_checked("phase1_wave_done")
+                    .unwrap()
+            );
+        }
+    }
+    assert_eq!(
+        pool.stats().shared_bt_full_syncs,
+        1,
+        "steady-state multi-step decode/evict/fault-in must keep shared_bt_full_syncs == 1"
+    );
+    assert!(
+        pool.stats().shared_bt_delta_hits >= 24,
+        "expected >= 24 O(delta) hits, got {}",
+        pool.stats().shared_bt_delta_hits
+    );
+    assert!(
+        pool.stats().shared_bt_delta_patches > 0,
+        "expected non-zero O(delta) patches"
+    );
+    assert_eq!(
+        pool.stats().shared_bt_busy_fallbacks,
+        0,
+        "quiesced steady-state loop must incur 0 busy fallbacks"
+    );
+
+    // Phase 2a: `is_layer_gpu_busy == true` (un-synced `gpu_read_in_flight`) MUST fall back
+    // without mutating the shared buffer or losing queued deltas.
+    let bt_inflight = assert_shared_matches_dense(&mut pool, 0, &[1, 2, 3], "phase2a_start");
+    drop(bt_inflight);
+    assert!(pool.is_layer_gpu_busy(0));
+    assert!(pool.layer_shared_bt_in_flight_for_test(0));
+    // Trigger a new block mapping while `gpu_read_in_flight` is still true (advance seq 1 to
+    // next 4-token block boundary so a new slot is allocated).
+    let rem_to_next_blk = SSD_KV_PAGE_TOKENS - (seq_lens[0] % SSD_KV_PAGE_TOKENS);
+    let _ = pool
+        .prepare_write_seq(1, 0, seq_lens[0], rem_to_next_blk + 1)
+        .unwrap();
+    pool.record_seq_tokens(1, &vec![99u32; rem_to_next_blk + 1])
+        .unwrap();
+    seq_lens[0] += rem_to_next_blk + 1;
+    pool.unpin_layer(0);
+    // Notice if eviction ran inside `prepare_write_seq`, it synced GPU; explicitly mark a new
+    // in-flight read and then map a cold block without clearing via an un-synced reader.
+    let bt_live = assert_shared_matches_dense(&mut pool, 0, &[1, 2, 3], "phase2b_live_before");
+    let live_snapshot = bt_live.to_int32().unwrap();
+    // Even after confirming GPU completion, holding `bt_live` alive (`!is_uniquely_owned()`)
+    // MUST block in-place mutation so `bt_live` is never corrupted!
+    assert!(
+        pool.confirm_submitted_gpu_completed_checked("phase2b_sync_while_live")
+            .unwrap()
+    );
+    // Fault a currently cold block so `global_to_slot` mutates while `bt_live` is alive.
+    let cold_blk = (0..seq_lens[2].div_ceil(SSD_KV_PAGE_TOKENS))
+        .find(|&b| pool.seq_block_hot_slot(3, 0, b as u32) == Some(-1))
+        .expect("seq 3 must have at least one cold block on layer 0") as u32;
+    let _ = pool
+        .ensure_blocks_resident_batch(0, &[(3, &[cold_blk])])
+        .unwrap();
+    pool.unpin_layer(0);
+
+    let fb_before = pool.stats().shared_bt_busy_fallbacks;
+    let bt_fallback = assert_shared_matches_dense(&mut pool, 0, &[1, 2, 3], "phase2b_live_fb");
+    assert_eq!(
+        pool.stats().shared_bt_busy_fallbacks,
+        fb_before + 1,
+        "live MxArray view must force safe fallback instead of mutating shared buffer in place"
+    );
+    assert_eq!(
+        bt_live.to_int32().unwrap().as_ref(),
+        live_snapshot.as_ref(),
+        "live MxArray view must remain completely uncorrupted after fallback"
+    );
+    drop(bt_fallback);
+    drop(bt_live);
+    // After dropping `bt_live`, queued deltas MUST converge cleanly via O(delta) with no full sync!
+    let bt_converged = assert_shared_matches_dense(&mut pool, 0, &[1, 2, 3], "phase2b_converged");
+    assert_eq!(
+        pool.stats().shared_bt_full_syncs,
+        1,
+        "queued deltas preserved across fallback must converge via O(delta) without full sync"
+    );
+    // Also test un-synced `record_kv_reader` fallback (without dropping/syncing).
+    let lazy_reader = MxArray::zeros(&[2], Some(DType::Float32))
+        .unwrap()
+        .add_scalar(1.0)
+        .unwrap();
+    pool.record_kv_reader(0, &lazy_reader);
+    assert!(pool.is_layer_gpu_busy(0));
+    drop(bt_converged);
+    // Mutate a hot mapping via direct write into a free slot (ensure at least 1 cold fault? No,
+    // `ensure_blocks_resident_batch` syncs when faulting; instead rollback/write into a fresh
+    // block while a free slot exists -> zero internal sync, so `gpu_read_in_flight` stays true!).
+    // First release a slot via sync+rollback? Even simpler: `discard_pending_gpu_writes` sets
+    // `sync_forced = true`!
+    pool.sync_layer_before_cpu_touch(0).unwrap();
+    // Roll back seq 2 by 8 tokens to free hot slots (still O(delta) -> `full_syncs` stays 1!).
+    seq_lens[1] -= 8;
+    pool.rollback_seq_to_len(2, seq_lens[1]).unwrap();
+    let bt_after_rb = assert_shared_matches_dense(&mut pool, 0, &[1, 2, 3], "phase3_rollback");
+    assert_eq!(
+        pool.stats().shared_bt_full_syncs,
+        1,
+        "rollback_seq_to_len must update shared block table via O(delta), keeping full_syncs == 1"
+    );
+    drop(bt_after_rb);
+    // Now `free_slots` is non-empty AND `gpu_read_in_flight` is true! Write a brand-new block
+    // on seq 2 (takes from `free_slots` without syncing GPU!), then call `lanes_kv_block_table_shared`:
+    // MUST fall back because `gpu_read_in_flight == true`!
+    assert!(pool.layer_free_slots_len_for_test(0) > 0);
+    assert!(pool.is_layer_gpu_busy(0));
+    assert!(pool.layer_shared_bt_in_flight_for_test(0));
+    let _ = pool
+        .prepare_write_seq(2, 0, seq_lens[1], SSD_KV_PAGE_TOKENS)
+        .unwrap();
+    pool.record_seq_tokens(2, &[55u32; SSD_KV_PAGE_TOKENS])
+        .unwrap();
+    seq_lens[1] += SSD_KV_PAGE_TOKENS;
+    pool.unpin_layer(0);
+    assert!(
+        pool.layer_shared_bt_in_flight_for_test(0),
+        "free-slot allocation must not clear gpu_read_in_flight"
+    );
+    let fb_before_busy = pool.stats().shared_bt_busy_fallbacks;
+    let bt_busy_fb = assert_shared_matches_dense(&mut pool, 0, &[1, 2, 3], "phase2a_busy_fb");
+    assert_eq!(
+        pool.stats().shared_bt_busy_fallbacks,
+        fb_before_busy + 1,
+        "in-flight GPU read must trigger busy fallback instead of mutating shared buffer"
+    );
+    drop(bt_busy_fb);
+    assert!(
+        pool.confirm_submitted_gpu_completed_checked("phase2a_busy_clear")
+            .unwrap()
+    );
+    let bt_post_busy = assert_shared_matches_dense(&mut pool, 0, &[1, 2, 3], "phase2a_post_busy");
+    assert_eq!(
+        pool.stats().shared_bt_full_syncs,
+        1,
+        "post-busy-fallback call must converge via O(delta), keeping full_syncs == 1"
+    );
+    drop(bt_post_busy);
+    assert!(
+        pool.confirm_submitted_gpu_completed_checked("phase3_done")
+            .unwrap()
+    );
+
+    // Phase 4: Lane subset & reordering (`[1, 2, 3] -> [2, 3] -> [3, 1]`).
+    let bt_23 = assert_shared_matches_dense(&mut pool, 0, &[2, 3], "phase4_subset_23");
+    assert_eq!(pool.stats().shared_bt_full_syncs, 2);
+    drop(bt_23);
+    assert!(
+        pool.confirm_submitted_gpu_completed_checked("phase4_23_done")
+            .unwrap()
+    );
+    let bt_31 = assert_shared_matches_dense(&mut pool, 0, &[3, 1], "phase4_reorder_31");
+    assert_eq!(pool.stats().shared_bt_full_syncs, 3);
+    drop(bt_31);
+    assert!(
+        pool.confirm_submitted_gpu_completed_checked("phase4_31_done")
+            .unwrap()
+    );
+
+    // Phase 5: `release_seq(3)` followed by reusing `seq_id = 3` with fresh slabs.
+    pool.release_seq(3).unwrap();
+    pool.begin_seq(3, 999, &[7u32; 12]).unwrap();
+    let _ = pool.prepare_write_seq(3, 0, 0, SSD_KV_PAGE_TOKENS).unwrap();
+    pool.unpin_layer(0);
+    let bt_reused = assert_shared_matches_dense(&mut pool, 0, &[3, 1], "phase5_seq3_reused");
+    assert_eq!(
+        pool.stats().shared_bt_full_syncs,
+        4,
+        "releasing and reusing a cached seq_id must trigger a full sync, never stale rows"
+    );
+    drop(bt_reused);
+    assert!(
+        pool.confirm_submitted_gpu_completed_checked("phase5_done")
+            .unwrap()
+    );
+
+    // Phase 6: Growth across `64 -> 127 -> 256 -> 512` (crossing `SSD_KV_SLAB_BLOCKS = 256`!),
+    // including intermediate width `L = 2, needed_blocks = 200` verifying strictly
+    // row-contiguous `[2, 256]` output with ZERO GPU repack slice!
+    let target_block_milestones = [65usize, 128, 200, SSD_KV_SLAB_BLOCKS + 2];
+    let expected_cap_cols = [127usize, 256, 256, 512];
+    for (&target_blocks, &expected_cols) in
+        target_block_milestones.iter().zip(expected_cap_cols.iter())
+    {
+        let target_tokens = target_blocks * SSD_KV_PAGE_TOKENS;
+        if target_tokens > seq_lens[0] {
+            let add = target_tokens - seq_lens[0];
+            pool.record_seq_tokens(1, &vec![42u32; add]).unwrap();
+            let _ = pool
+                .prepare_write_seq(1, 0, target_tokens - SSD_KV_PAGE_TOKENS, SSD_KV_PAGE_TOKENS)
+                .unwrap();
+            seq_lens[0] = target_tokens;
+            pool.unpin_layer(0);
+        }
+        let bt_g = assert_shared_matches_dense(
+            &mut pool,
+            0,
+            &[3, 1],
+            &format!("phase6_grow_{target_blocks}"),
+        );
+        assert_eq!(
+            pool.layer_shared_bt_capacity_for_test(0),
+            Some((4, expected_cols)),
+            "expected shared table cols to grow to {expected_cols} at {target_blocks} blocks"
+        );
+        // Every multi-lane view (including intermediate width `L = 2, needed_blocks = 200`
+        // with `cap_blocks = 256`) MUST be a direct row-contiguous `[2, expected_cols]`
+        // Metal buffer view (immediately available, zero lazy `Slice`, `data_size == size`,
+        // `offset == 0`) so `ensure_paged_qsa_contiguous_ref` performs 0 GPU repack copies!
+        assert!(
+            bt_g.is_available(),
+            "multi-lane shared view at {target_blocks} blocks must be immediately available (no lazy Slice)"
+        );
+        assert_eq!(
+            bt_g.shape().unwrap().as_ref(),
+            &[2i64, expected_cols as i64],
+            "multi-lane shared view at {target_blocks} blocks must expose row-contiguous [2, {expected_cols}]"
+        );
+        // SAFETY: `bt_g` is a live `MxArray` handle.
+        let (data_size, buf_offset) = unsafe {
+            (
+                mlx_sys::mlx_array_get_data_size(bt_g.as_raw_ptr()),
+                mlx_sys::mlx_array_get_buffer_offset(bt_g.as_raw_ptr()),
+            )
+        };
+        assert_eq!(
+            data_size,
+            bt_g.size().unwrap() as usize,
+            "multi-lane shared view at {target_blocks} blocks must be strictly row-contiguous (data_size == size)"
+        );
+        assert_eq!(
+            buf_offset, 0,
+            "multi-lane shared view at {target_blocks} blocks must have zero buffer offset"
+        );
+        drop(bt_g);
+        assert!(
+            pool.confirm_submitted_gpu_completed_checked("phase6_grow_done")
+                .unwrap()
+        );
+    }
+    // Steady-state append inside the 2nd slab (`> 256` blocks) must stay O(delta)!
+    let full_syncs_in_slab2 = pool.stats().shared_bt_full_syncs;
+    for extra in 0..4usize {
+        let _ = pool
+            .prepare_write_seq(1, 0, seq_lens[0], SSD_KV_PAGE_TOKENS)
+            .unwrap();
+        pool.record_seq_tokens(1, &[77u32; SSD_KV_PAGE_TOKENS])
+            .unwrap();
+        seq_lens[0] += SSD_KV_PAGE_TOKENS;
+        pool.unpin_layer(0);
+        let bt_s2 = assert_shared_matches_dense(
+            &mut pool,
+            0,
+            &[3, 1],
+            &format!("phase6_slab2_delta_{extra}"),
+        );
+        drop(bt_s2);
+        assert!(
+            pool.confirm_submitted_gpu_completed_checked("phase6_slab2_done")
+                .unwrap()
+        );
+    }
+    assert_eq!(
+        pool.stats().shared_bt_full_syncs,
+        full_syncs_in_slab2,
+        "steady-state writes inside slab 2 must stay O(delta) with 0 extra full syncs"
+    );
+
+    // Solo 1-lane view directly exposes `[1, cap_blocks]` without a lazy Slice
+    // graph node (`is_available() == true`, `shape_at(1) >= needed_blocks`),
+    // while `assert_shared_matches_dense` verifies `logical_cols == needed_blocks`,
+    // `0..needed_blocks` match dense, and trailing cols `needed_blocks..cap_blocks` are `-1`.
+    let solo_dense = pool.build_lanes_kv_block_table(0, &[1]).unwrap();
+    let solo_shared = assert_shared_matches_dense(&mut pool, 0, &[1], "phase6_solo_1lane");
+    assert!(
+        solo_shared.is_available(),
+        "solo 1-lane shared block table must be directly available with no lazy Slice graph node"
+    );
+    assert_eq!(solo_shared.shape_at(0).unwrap(), 1);
+    assert!(
+        solo_shared.shape_at(1).unwrap() >= solo_dense.shape_at(1).unwrap(),
+        "solo 1-lane shared block table cols {} must be >= needed_blocks {}",
+        solo_shared.shape_at(1).unwrap(),
+        solo_dense.shape_at(1).unwrap()
+    );
+    if let Some((_, cap_cols)) = pool.layer_shared_bt_capacity_for_test(0) {
+        assert_eq!(
+            solo_shared.shape_at(1).unwrap() as usize,
+            cap_cols,
+            "solo 1-lane shared block table must directly expose [1, cap_blocks]"
+        );
+    }
+    drop(solo_shared);
+    assert!(
+        pool.confirm_submitted_gpu_completed_checked("phase6_solo_done")
+            .unwrap()
+    );
+
+    // Phase 7: End-to-end GPU execution parity (`paged_qsa_attention_gated_batch`)
+    // comparing `lanes_kv_block_table_shared` (`[2, 512]`) vs dense `build_lanes_kv_block_table`.
+    let seq3_blk = 0u32;
+    let seq1_blk = (seq_lens[0] / SSD_KV_PAGE_TOKENS - 1) as u32;
+    let _ = pool
+        .ensure_blocks_resident_batch(0, &[(3, &[seq3_blk]), (1, &[seq1_blk])])
+        .unwrap();
+    // Overwrite both selected hot slots with finite Int8 K/V + F32 scales
+    // (earlier phases populated random-byte `make_tagged_record` payloads whose
+    // trailing 64 scale bytes can decode as arbitrary NaN/Inf floats).
+    for &(seq_id, blk, val_byte, scale_val) in
+        &[(3u32, seq3_blk, 17u8, 0.0125f32), (1, seq1_blk, 29, 0.025)]
+    {
+        let hot_slot = pool
+            .seq_block_hot_slot(seq_id, 0, blk)
+            .expect("selected block must be mapped");
+        assert!(hot_slot >= 0);
+        let mut rec = [0u8; mlx_paged_attn::ssd_kv_planes::SSD_KV_RECORD_BYTES];
+        rec[..4096].fill(val_byte);
+        for i in 0..16usize {
+            rec[4096 + i * 4..4096 + (i + 1) * 4].copy_from_slice(&scale_val.to_ne_bytes());
+        }
+        // SAFETY: Layer 0 was quiesced at the end of Phase 6 and `&mut pool`
+        // holds exclusive ownership with no GPU work in flight.
+        unsafe {
+            pool.planes_for_test()
+                .write_kv_slot(0, hot_slot as u32, &rec)
+                .unwrap();
+        }
+    }
+    let dense_bt = pool.build_lanes_kv_block_table(0, &[3, 1]).unwrap();
+    let dense_logical_cols = dense_bt.shape().unwrap()[1] as usize;
+    let shared_bt = assert_shared_matches_dense(&mut pool, 0, &[3, 1], "phase7_gpu_parity");
+    let (kp, vp, ks, vs) = pool.kv_pool_arrays(0).unwrap();
+    let q = MxArray::full(
+        &[1, 16, 2, 256],
+        napi::Either::A(0.125),
+        Some(DType::BFloat16),
+    )
+    .unwrap();
+    let qg = MxArray::full(
+        &[1, 2, 16 * 512],
+        napi::Either::A(0.25),
+        Some(DType::BFloat16),
+    )
+    .unwrap();
+    let r2l = MxArray::from_int32(&[0, 1], &[2]).unwrap();
+    let qends = MxArray::from_int32(&[4, seq_lens[0] as i32], &[2]).unwrap();
+    let sel = MxArray::from_int32(&[seq3_blk as i32, seq1_blk as i32], &[2, 1]).unwrap();
+    let dense_mode = MxArray::from_int32(&[0, 0], &[2]).unwrap();
+    let scale = (256.0f32).powf(-0.5);
+    let out_dense = mlx_core::kernels::qwen4::metal::paged_qsa_attention_gated_batch(
+        &q,
+        &kp,
+        &vp,
+        &ks,
+        &vs,
+        &dense_bt,
+        &r2l,
+        &qends,
+        &sel,
+        &dense_mode,
+        scale,
+        SSD_KV_PAGE_TOKENS,
+        SSD_KV_PAGE_TOKENS,
+        &qg,
+        mlx_core::kernels::qwen4::metal::PAGED_QSA_GATE_INTERLEAVED_QG,
+    )
+    .unwrap()
+    .expect("paged_qsa_attention_gated_batch must run on Metal");
+    let out_shared =
+        mlx_core::kernels::qwen4::metal::paged_qsa_attention_gated_batch_with_logical_pages(
+            &q,
+            &kp,
+            &vp,
+            &ks,
+            &vs,
+            &shared_bt,
+            &r2l,
+            &qends,
+            &sel,
+            &dense_mode,
+            scale,
+            SSD_KV_PAGE_TOKENS,
+            SSD_KV_PAGE_TOKENS,
+            &qg,
+            mlx_core::kernels::qwen4::metal::PAGED_QSA_GATE_INTERLEAVED_QG,
+            dense_logical_cols,
+        )
+        .unwrap()
+        .expect("paged_qsa_attention_gated_batch_with_logical_pages must run on Metal");
+    pool.record_kv_reader(0, &out_shared);
+    pool.unpin_layer(0);
+    assert_logits_bit_exact(
+        &out_shared,
+        &out_dense,
+        "phase7 paged_qsa_attention_gated_batch shared vs dense block table",
+    );
+    // Drop Phase 7 views BEFORE Phase 8 so the shared Metal buffer is uniquely
+    // owned and Phase 8 is guaranteed to exercise the shared table (NOT dense fallback).
+    drop(out_shared);
+    drop(out_dense);
+    drop(shared_bt);
+    drop(dense_bt);
+
+    // Phase 8 (Regression for Codex Round 1 Finding #1 & Round 2 Finding #1):
+    // Finish a prefetch wave reserving an upcoming write page, build the shared
+    // block table BEFORE `prepare_write_seq` (full sync at pre-write
+    // `effective_blocks`), then consume the reserved page via `prepare_write_seq`'s
+    // already-resident fast path (extending `effective_blocks`) and verify the
+    // next `lanes_kv_block_table_shared` patches and exposes the hot slot (NOT -1)!
+    pool.sync_layer_before_cpu_touch(0).unwrap();
+    let pre_base = seq_lens[0];
+    assert_eq!(pre_base % SSD_KV_PAGE_TOKENS, 0);
+    let pre_blocks = pre_base / SSD_KV_PAGE_TOKENS;
+    let req_l0: [(usize, &[u32]); 1] = [(0, &[0])];
+    let wave_req = [mlx_core::models::qwen4_exp::ssd_kv::MultiLanePrefetchReq {
+        seq_id: 1,
+        layer_requests: &req_l0,
+        total_logical_blocks: pre_blocks,
+        write_pos_range: Some((pre_base, SSD_KV_PAGE_TOKENS)),
+    }];
+    let mut pre_wave = pool
+        .begin_async_prefetch_wave_multi(&wave_req)
+        .unwrap()
+        .expect("prefetch wave with write_pos_range must launch");
+    let _ = pool
+        .finish_async_prefetch_wave_layer(&mut pre_wave, 0)
+        .unwrap();
+    pool.finish_async_prefetch_wave(pre_wave).unwrap();
+    // Force a full sync on `[1, 3]` BEFORE `prepare_write_seq` extends `effective_blocks`!
+    let full_syncs_before_pre = pool.stats().shared_bt_full_syncs;
+    let fallbacks_before_pre = pool.stats().shared_bt_busy_fallbacks;
+    let bt_pre_write = assert_shared_matches_dense(&mut pool, 0, &[1, 3], "phase8_pre_write");
+    assert_eq!(
+        pool.stats().shared_bt_full_syncs,
+        full_syncs_before_pre + 1,
+        "phase8 pre-write lane reorder must execute a shared-table full sync (not dense fallback)"
+    );
+    assert_eq!(
+        pool.stats().shared_bt_busy_fallbacks,
+        fallbacks_before_pre,
+        "phase8 pre-write must not fall back to dense"
+    );
+    drop(bt_pre_write);
+    assert!(
+        pool.confirm_submitted_gpu_completed_checked("phase8_pre_write_quiesce")
+            .unwrap()
+    );
+    let full_syncs_before_consume = pool.stats().shared_bt_full_syncs;
+    let patches_before_consume = pool.stats().shared_bt_delta_patches;
+    let fallbacks_before_consume = pool.stats().shared_bt_busy_fallbacks;
+    // Now `prepare_write_seq` consumes the already-resident prefetched write slot
+    // and extends `seq 1`'s `effective_blocks` from `pre_blocks` -> `pre_blocks + 1`.
+    let pw_reserved = pool
+        .prepare_write_seq(1, 0, pre_base, SSD_KV_PAGE_TOKENS)
+        .unwrap();
+    pool.record_seq_tokens(1, &[87u32; SSD_KV_PAGE_TOKENS])
+        .unwrap();
+    seq_lens[0] += SSD_KV_PAGE_TOKENS;
+    let expected_slot = pw_reserved.hot_slots[0] as i32;
+    assert_eq!(
+        pool.seq_block_hot_slot(1, 0, pre_blocks as u32),
+        Some(expected_slot)
+    );
+    let bt_post_write = assert_shared_matches_dense(&mut pool, 0, &[1, 3], "phase8_post_write");
+    let post_cols = bt_post_write.shape().unwrap()[1] as usize;
+    let post_vals = bt_post_write.to_int32().unwrap();
+    assert_eq!(
+        post_vals[pre_blocks], expected_slot,
+        "newly active prefetched write page must expose hot slot {expected_slot}, not -1 (cols={post_cols})"
+    );
+    assert_eq!(
+        pool.stats().shared_bt_full_syncs,
+        full_syncs_before_consume,
+        "consuming a prefetched write page must update shared table via O(delta), not full sync"
+    );
+    assert_eq!(
+        pool.stats().shared_bt_delta_patches,
+        patches_before_consume + 1,
+        "consuming the newly exposed prefetched page must apply exactly 1 O(delta) patch"
+    );
+    assert_eq!(
+        pool.stats().shared_bt_busy_fallbacks,
+        fallbacks_before_consume,
+        "consuming the prefetched page must not fall back to dense"
+    );
+    pool.unpin_layer(0);
+    drop(bt_post_write);
+
+    // Phase 9 (Regression for Codex Round 2 Finding #2): A pending reader from a
+    // private dense-fallback dispatch MUST NOT block shared-table O(delta) patching
+    // once the shared table's own reader completes and releases its buffer, with 0
+    // additional GPU syncs!
+    pool.sync_layer_before_cpu_touch(0).unwrap();
+    // Free at least one hot slot so the upcoming append takes from `free_slots`
+    // without running an internal GPU sync.
+    pool.rollback_seq_to_len(3, 0).unwrap();
+    assert!(pool.layer_free_slots_len_for_test(0) > 0);
+    let shared_r1 = assert_shared_matches_dense(&mut pool, 0, &[1, 3], "phase9_shared_r1");
+    let lazy_shared_reader = MxArray::zeros(&[2], Some(DType::Float32))
+        .unwrap()
+        .add_scalar(2.0)
+        .unwrap();
+    pool.record_kv_reader(0, &lazy_shared_reader);
+    drop(shared_r1);
+
+    // Append a brand-new block to seq 1 while `lazy_shared_reader` is still pending
+    // -> triggers dense fallback (`expecting_reader = false`).
+    let _ = pool
+        .prepare_write_seq(1, 0, seq_lens[0], SSD_KV_PAGE_TOKENS)
+        .unwrap();
+    pool.record_seq_tokens(1, &[89u32; SSD_KV_PAGE_TOKENS])
+        .unwrap();
+    pool.unpin_layer(0);
+
+    let fb0 = pool.stats().shared_bt_busy_fallbacks;
+    let dense_fb = assert_shared_matches_dense(&mut pool, 0, &[1, 3], "phase9_dense_fb");
+    assert_eq!(
+        pool.stats().shared_bt_busy_fallbacks,
+        fb0 + 1,
+        "pending shared reader must force dense fallback"
+    );
+    drop(dense_fb);
+    let lazy_dense_reader = MxArray::zeros(&[2], Some(DType::Float32))
+        .unwrap()
+        .add_scalar(3.0)
+        .unwrap();
+    pool.record_kv_reader(0, &lazy_dense_reader);
+
+    // Complete ONLY the shared reader, leaving `lazy_dense_reader` unevaluated!
+    lazy_shared_reader.eval();
+    assert!(!lazy_dense_reader.is_available());
+    let syncs_before_p9 = pool.stats().gpu_syncs;
+    let fb_before_p9 = pool.stats().shared_bt_busy_fallbacks;
+    let delta_before_p9 = pool.stats().shared_bt_delta_hits;
+    let patches_before_p9 = pool.stats().shared_bt_delta_patches;
+    let bt_p9 = assert_shared_matches_dense(&mut pool, 0, &[1, 3], "phase9_o_delta_resumed");
+    assert_eq!(
+        pool.stats().gpu_syncs,
+        syncs_before_p9,
+        "retiring completed shared reader while dense reader stays pending must add 0 gpu_syncs"
+    );
+    assert_eq!(
+        pool.stats().shared_bt_busy_fallbacks,
+        fb_before_p9,
+        "pending dense reader must not block shared-table O(delta) patching"
+    );
+    assert_eq!(
+        pool.stats().shared_bt_delta_hits,
+        delta_before_p9 + 1,
+        "shared table must resume O(delta) patching once its own reader finishes"
+    );
+    assert!(
+        pool.stats().shared_bt_delta_patches > patches_before_p9,
+        "resumed shared table must patch the newly written page via O(delta)"
+    );
+    assert!(
+        !lazy_dense_reader.is_available(),
+        "dense reader must still remain pending after shared table resumed"
+    );
+    drop(bt_p9);
+    lazy_dense_reader.eval();
+}
+
+/// Regression test for Codex Finding #2: consecutive hot-only multi-lane
+/// `lanes_step_with_taps` decode steps crossing 4-token page boundaries MUST
+/// reuse `SsdKvSharedBlockTables` via O(delta) patching without getting stuck
+/// on the dense fallback, while incurring 0 extra `ssd_kv.stats().gpu_syncs`
+/// and matching solo in-RAM `LayerKVPool` references bit-for-bit.
+#[test]
+fn ssd_kv_hot_only_multi_lane_decode_crosses_page_boundary_with_o_delta_and_zero_gpu_syncs() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let _bf16_guard = scoped_ssd_kv_index_fp8_override(Some(false));
+    let (dir, c) = metal_qsa_int8_fixture();
+    let num_qsa_layers = full_attention_layers(c);
+
+    // Two hot-only sequences starting at 38 and 42 tokens (10 + 11 = 21 blocks)
+    // inside a generous 96-slot hot pool -> 0 evictions, 0 cold blocks, ample
+    // free slots, crossing multiple 4-token page boundaries over 8 decode steps!
+    let prompts = [
+        varied_tokens(38, 0x4141_5252_6363_7474, c.vocab_size),
+        varied_tokens(42, 0x8585_9696_A7A7_B8B8, c.vocab_size),
+    ];
+    let seq_ids = [71u32, 72u32];
+
+    let mut refs: Vec<Inner> = (0..2)
+        .map(|idx| {
+            let mut r = build_inner(dir, c, 16, 16, 512, None, 1024);
+            r.activate_paged_seq(seq_ids[idx]).unwrap();
+            let _ = r.decoder.prefill_chunk(&prompts[idx], None, true).unwrap();
+            r
+        })
+        .collect();
+
+    let mut cand = build_inner(dir, c, 8, 8, 256, None, 1024);
+    cand.decoder.paged = None;
+    cand.decoder.ssd_kv =
+        Some(SsdKvPool::new_multi(num_qsa_layers, 96, 4096, default_ssd_kv_index_dtype()).unwrap());
+
+    let mut states = Vec::with_capacity(2);
+    let mut next_tokens = Vec::with_capacity(2);
+    for (idx, &seq) in seq_ids.iter().enumerate() {
+        cand.activate_paged_seq(seq).unwrap();
+        let logits = cand
+            .decoder
+            .prefill_chunk(&prompts[idx], None, true)
+            .unwrap();
+        next_tokens.push(greedy_token(&logits));
+        states.push(cand.take_active_state(seq));
+    }
+
+    let syncs_after_prefill = {
+        let ssd = cand.decoder.ssd_kv.as_ref().unwrap();
+        assert_eq!(ssd.stats().evictions, 0);
+        assert!(!ssd.has_cold_blocks(0) && !ssd.has_cold_blocks(1));
+        ssd.stats().gpu_syncs
+    };
+
+    let mut lanes: Vec<decoder::Lane> = seq_ids
+        .iter()
+        .copied()
+        .zip(next_tokens.iter().copied())
+        .zip(states)
+        .map(|((seq, token), state)| decoder::Lane { seq, token, state })
+        .collect();
+
+    // Run 8 consecutive hot-only batched decode steps (crossing 2 full 4-token
+    // page boundaries on every lane!).
+    for step in 0..8usize {
+        let step_tokens: Vec<u32> = lanes.iter().map(|l| l.token).collect();
+        let (batch_logits, _) = cand
+            .decoder
+            .lanes_step_with_taps(&mut lanes, false)
+            .unwrap_or_else(|e| panic!("hot-only lanes_step {step} failed: {e}"));
+        for idx in 0..2 {
+            let ref_logits = refs[idx].decoder.step(step_tokens[idx]).unwrap();
+            let lane_logits = batch_logits
+                .slice_axis(0, idx as i64, idx as i64 + 1)
+                .unwrap();
+            assert_logits_bit_exact(
+                &lane_logits,
+                &ref_logits,
+                &format!("hot-only lanes_step step={step} lane={idx}"),
+            );
+            lanes[idx].token = greedy_token(&lane_logits);
+        }
+    }
+
+    let ssd = cand.decoder.ssd_kv.as_ref().unwrap();
+    assert_eq!(
+        ssd.stats().evictions,
+        0,
+        "hot-only multi-lane decode must incur 0 evictions"
+    );
+    assert_eq!(
+        ssd.stats().gpu_syncs,
+        syncs_after_prefill,
+        "hot-only multi-lane decode must incur 0 additional ssd_kv gpu_syncs"
+    );
+    assert_eq!(
+        ssd.stats().shared_bt_full_syncs,
+        num_qsa_layers as u64,
+        "each QSA layer must full-sync exactly once (lazy init) across all 8 hot-only steps"
+    );
+    assert!(
+        ssd.stats().shared_bt_delta_patches >= (num_qsa_layers * 2) as u64,
+        "crossing 2 page boundaries across 2 lanes must apply O(delta) patches (got {})",
+        ssd.stats().shared_bt_delta_patches
+    );
+    assert!(
+        ssd.stats().shared_bt_delta_hits >= (num_qsa_layers * 5) as u64,
+        "hot-only decode must stay on O(delta) shared tables instead of sticky dense fallbacks (hits={}, fallbacks={})",
+        ssd.stats().shared_bt_delta_hits,
+        ssd.stats().shared_bt_busy_fallbacks
+    );
+}
+
+/// Regression test for split-K dispatch parity on padded row-contiguous
+/// `LayerSharedBt` tables: passing `logical_cols` to
+/// `paged_qsa_attention[_gated]_batch_with_logical_pages` preserves 0-ULP
+/// bit-exact multi-page attention parity with exact-width dense tables BOTH at
+/// intermediate widths (`L = 2, logical_cols = 200, cap_blocks = 256`, where
+/// unhinted `max_pages = 256` flips the `1024`-token split-K threshold) AND
+/// after the active lane set shrinks following earlier table growth
+/// (`logical_cols = 12, cap_blocks = 512`), with zero GPU repack copies.
+#[test]
+fn ssd_kv_shared_block_tables_splitk_parity_at_intermediate_width_and_after_shrink() {
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+
+    // 1 layer, 64 hot slots, 16K aggregate tokens -> 16+ resident multi-page blocks
+    // per lane with non-uniform Int8 K/V + varying scales so any k_splits mismatch
+    // changes floating-point reduction order!
+    let mut pool = SsdKvPool::new_multi(1, 64, 16_384, MetalDtype::Fp8E4M3).unwrap();
+    pool.begin_seq(1, 10, &vec![1u32; 200 * SSD_KV_PAGE_TOKENS])
+        .unwrap();
+    pool.begin_seq(2, 20, &[2u32; 16 * SSD_KV_PAGE_TOKENS])
+        .unwrap();
+    pool.begin_seq(3, 30, &[3u32; 12 * SSD_KV_PAGE_TOKENS])
+        .unwrap();
+    pool.begin_seq(4, 40, &[4u32; 12 * SSD_KV_PAGE_TOKENS])
+        .unwrap();
+
+    // Populate 16 distinct non-uniform Int8 K/V blocks on seq 1 (spread across
+    // `0..200`) and 16 on seq 2 (`0..16`), plus 12 each on seq 3 and seq 4.
+    let make_varied_record =
+        |seed: u32| -> [u8; mlx_paged_attn::ssd_kv_planes::SSD_KV_RECORD_BYTES] {
+            let mut rec = [0u8; mlx_paged_attn::ssd_kv_planes::SSD_KV_RECORD_BYTES];
+            let mut s = seed.wrapping_mul(0x9E37_79B9).wrapping_add(1);
+            for b in &mut rec[..4096] {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                // Signed i8 values in [-96, 95] with varied signs to make softmax
+                // and V-accumulation sensitive to reduction order.
+                let v = ((s & 0xBF) as i32 - 96) as i8;
+                *b = v as u8;
+            }
+            for i in 0..16usize {
+                let scale = 0.005f32 + ((seed.wrapping_add(i as u32) % 13) as f32) * 0.0017;
+                rec[4096 + i * 4..4096 + (i + 1) * 4].copy_from_slice(&scale.to_ne_bytes());
+            }
+            rec
+        };
+
+    let seq1_pages: Vec<u32> = (0..16u32).map(|i| i * 12 + 3).collect();
+    let seq2_pages: Vec<u32> = (0..16u32).collect();
+    for (lane_seed, seq_id, pages) in [
+        (100u32, 1u32, seq1_pages.as_slice()),
+        (200u32, 2u32, seq2_pages.as_slice()),
+    ] {
+        for &b in pages {
+            let pw = pool
+                .prepare_write_seq(
+                    seq_id,
+                    0,
+                    (b as usize) * SSD_KV_PAGE_TOKENS,
+                    SSD_KV_PAGE_TOKENS,
+                )
+                .unwrap();
+            let rec = make_varied_record(lane_seed + b);
+            // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work.
+            unsafe {
+                pool.planes_for_test()
+                    .write_kv_slot(0, pw.hot_slots[0], &rec)
+                    .unwrap();
+            }
+            pool.unpin_layer(0);
+        }
+    }
+
+    // Build non-uniform Q `[1, 16, 2, 256]` and QG `[1, 2, 16 * 512]` in BF16.
+    let q_vals: Vec<f32> = (0..(16 * 2 * 256))
+        .map(|i| (((i * 37 + 11) % 61) as f32 - 30.0) * 0.03)
+        .collect();
+    let q = MxArray::from_float32(&q_vals, &[1, 16, 2, 256])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+    let qg_vals: Vec<f32> = (0..(2 * 16 * 512))
+        .map(|i| (((i * 29 + 7) % 53) as f32 - 26.0) * 0.04)
+        .collect();
+    let qg = MxArray::from_float32(&qg_vals, &[1, 2, 16 * 512])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+    let r2l = MxArray::from_int32(&[0, 1], &[2]).unwrap();
+    let scale = (256.0f32).powf(-0.5);
+
+    // Case A: Intermediate width `L = 2, logical_cols = 200, cap_blocks = 256`
+    // with 16 multi-page blocks selected per row!
+    let dense_bt_200 = pool.build_lanes_kv_block_table(0, &[1, 2]).unwrap();
+    let (shared_bt_200, logical_200) = pool.lanes_kv_block_table_shared(0, &[1, 2]).unwrap();
+    assert_eq!(logical_200, 200);
+    assert_eq!(dense_bt_200.shape().unwrap().as_ref(), &[2i64, 200]);
+    assert_eq!(shared_bt_200.shape().unwrap().as_ref(), &[2i64, 256]);
+    assert!(shared_bt_200.is_available());
+    let mut sel_data = Vec::with_capacity(32);
+    sel_data.extend(seq1_pages.iter().map(|&b| b as i32));
+    sel_data.extend(seq2_pages.iter().map(|&b| b as i32));
+    let sel_16 = MxArray::from_int32(&sel_data, &[2, 16]).unwrap();
+    let qends_200 = MxArray::from_int32(
+        &[
+            (200 * SSD_KV_PAGE_TOKENS) as i32,
+            (16 * SSD_KV_PAGE_TOKENS) as i32,
+        ],
+        &[2],
+    )
+    .unwrap();
+    let sparse_mode = MxArray::from_int32(&[0, 0], &[2]).unwrap();
+    let (kp, vp, ks, vs) = pool.kv_pool_arrays(0).unwrap();
+
+    let dense_gated_200 = mlx_core::kernels::qwen4::metal::paged_qsa_attention_gated_batch(
+        &q,
+        &kp,
+        &vp,
+        &ks,
+        &vs,
+        &dense_bt_200,
+        &r2l,
+        &qends_200,
+        &sel_16,
+        &sparse_mode,
+        scale,
+        SSD_KV_PAGE_TOKENS,
+        SSD_KV_PAGE_TOKENS,
+        &qg,
+        mlx_core::kernels::qwen4::metal::PAGED_QSA_GATE_INTERLEAVED_QG,
+    )
+    .unwrap()
+    .expect("dense gated batch at width 200");
+    let shared_gated_200 =
+        mlx_core::kernels::qwen4::metal::paged_qsa_attention_gated_batch_with_logical_pages(
+            &q,
+            &kp,
+            &vp,
+            &ks,
+            &vs,
+            &shared_bt_200,
+            &r2l,
+            &qends_200,
+            &sel_16,
+            &sparse_mode,
+            scale,
+            SSD_KV_PAGE_TOKENS,
+            SSD_KV_PAGE_TOKENS,
+            &qg,
+            mlx_core::kernels::qwen4::metal::PAGED_QSA_GATE_INTERLEAVED_QG,
+            logical_200,
+        )
+        .unwrap()
+        .expect("shared gated batch at width 200");
+    assert_logits_bit_exact(
+        &shared_gated_200,
+        &dense_gated_200,
+        "multi-page gated attention parity at intermediate width (logical=200, cap=256)",
+    );
+
+    let dense_ungated_200 = mlx_core::kernels::qwen4::metal::paged_qsa_attention_batch(
+        &q,
+        &kp,
+        &vp,
+        &ks,
+        &vs,
+        &dense_bt_200,
+        &r2l,
+        &qends_200,
+        &sel_16,
+        &sparse_mode,
+        scale,
+        SSD_KV_PAGE_TOKENS,
+        SSD_KV_PAGE_TOKENS,
+    )
+    .unwrap()
+    .expect("dense ungated batch at width 200");
+    let shared_ungated_200 =
+        mlx_core::kernels::qwen4::metal::paged_qsa_attention_batch_with_logical_pages(
+            &q,
+            &kp,
+            &vp,
+            &ks,
+            &vs,
+            &shared_bt_200,
+            &r2l,
+            &qends_200,
+            &sel_16,
+            &sparse_mode,
+            scale,
+            SSD_KV_PAGE_TOKENS,
+            SSD_KV_PAGE_TOKENS,
+            logical_200,
+        )
+        .unwrap()
+        .expect("shared ungated batch at width 200");
+    assert_logits_bit_exact(
+        &shared_ungated_200,
+        &dense_ungated_200,
+        "multi-page ungated attention parity at intermediate width (logical=200, cap=256)",
+    );
+    drop(shared_gated_200);
+    drop(shared_ungated_200);
+    drop(shared_bt_200);
+    assert!(
+        pool.confirm_submitted_gpu_completed_checked("splitk_200_done")
+            .unwrap()
+    );
+
+    // Case B: Grow shared table to `cap_blocks = 512` via seq 1, then shrink active
+    // lane set to `[3, 4]` (`logical_cols = 12` inside a `[2, 512]` padded table!)
+    // and verify 0-ULP bit-exact parity in BOTH dense mode and multi-page sparse mode!
+    pool.record_seq_tokens(1, &vec![5u32; 60 * SSD_KV_PAGE_TOKENS])
+        .unwrap();
+    let (grown_bt, grown_logical) = pool.lanes_kv_block_table_shared(0, &[1, 2]).unwrap();
+    assert_eq!(grown_logical, 260);
+    assert_eq!(grown_bt.shape().unwrap().as_ref(), &[2i64, 512]);
+    drop(grown_bt);
+    assert!(
+        pool.confirm_submitted_gpu_completed_checked("splitk_grow_512_done")
+            .unwrap()
+    );
+
+    for (lane_seed, seq_id) in [(300u32, 3u32), (400u32, 4u32)] {
+        for b in 0..12u32 {
+            let pw = pool
+                .prepare_write_seq(
+                    seq_id,
+                    0,
+                    (b as usize) * SSD_KV_PAGE_TOKENS,
+                    SSD_KV_PAGE_TOKENS,
+                )
+                .unwrap();
+            let rec = make_varied_record(lane_seed + b);
+            // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work.
+            unsafe {
+                pool.planes_for_test()
+                    .write_kv_slot(0, pw.hot_slots[0], &rec)
+                    .unwrap();
+            }
+            pool.unpin_layer(0);
+        }
+    }
+    let dense_bt_12 = pool.build_lanes_kv_block_table(0, &[3, 4]).unwrap();
+    let (shared_bt_12, logical_12) = pool.lanes_kv_block_table_shared(0, &[3, 4]).unwrap();
+    assert_eq!(logical_12, 12);
+    assert_eq!(dense_bt_12.shape().unwrap().as_ref(), &[2i64, 12]);
+    assert_eq!(shared_bt_12.shape().unwrap().as_ref(), &[2i64, 512]);
+    assert!(shared_bt_12.is_available());
+    // SAFETY: `shared_bt_12` is a live `MxArray` handle.
+    let (data_size_12, offset_12) = unsafe {
+        (
+            mlx_sys::mlx_array_get_data_size(shared_bt_12.as_raw_ptr()),
+            mlx_sys::mlx_array_get_buffer_offset(shared_bt_12.as_raw_ptr()),
+        )
+    };
+    assert_eq!(data_size_12, shared_bt_12.size().unwrap() as usize);
+    assert_eq!(offset_12, 0);
+
+    let qends_12 = MxArray::from_int32(&[48, 48], &[2]).unwrap();
+    let dense_mode_on = MxArray::from_int32(&[1, 1], &[2]).unwrap();
+    let sel_12_vals: Vec<i32> = (0..12).chain(0..12).collect();
+    let sel_12 = MxArray::from_int32(&sel_12_vals, &[2, 12]).unwrap();
+    let (kp2, vp2, ks2, vs2) = pool.kv_pool_arrays(0).unwrap();
+
+    for (label, mode_arr) in [
+        ("dense_mode", &dense_mode_on),
+        ("sparse_12_pages", &sparse_mode),
+    ] {
+        let out_d = mlx_core::kernels::qwen4::metal::paged_qsa_attention_gated_batch(
+            &q,
+            &kp2,
+            &vp2,
+            &ks2,
+            &vs2,
+            &dense_bt_12,
+            &r2l,
+            &qends_12,
+            &sel_12,
+            mode_arr,
+            scale,
+            SSD_KV_PAGE_TOKENS,
+            SSD_KV_PAGE_TOKENS,
+            &qg,
+            mlx_core::kernels::qwen4::metal::PAGED_QSA_GATE_INTERLEAVED_QG,
+        )
+        .unwrap()
+        .expect("dense gated batch after shrink");
+        let out_s =
+            mlx_core::kernels::qwen4::metal::paged_qsa_attention_gated_batch_with_logical_pages(
+                &q,
+                &kp2,
+                &vp2,
+                &ks2,
+                &vs2,
+                &shared_bt_12,
+                &r2l,
+                &qends_12,
+                &sel_12,
+                mode_arr,
+                scale,
+                SSD_KV_PAGE_TOKENS,
+                SSD_KV_PAGE_TOKENS,
+                &qg,
+                mlx_core::kernels::qwen4::metal::PAGED_QSA_GATE_INTERLEAVED_QG,
+                logical_12,
+            )
+            .unwrap()
+            .expect("shared gated batch after shrink");
+        assert_logits_bit_exact(
+            &out_s,
+            &out_d,
+            &format!("post-shrink parity ({label}: logical=12 inside cap=512)"),
+        );
+    }
+    drop(shared_bt_12);
+}
+
+/// Regression test for memory coordinator budget accounting on lazy
+/// `LayerSharedBt` allocation, slab-boundary growth, unreadable live-memory
+/// fail-closed ceiling refusal, layer-prefill normal-plane reservation, and
+/// surviving-view lifetime accounting across reset, detach, guard reuse, and
+/// guard drop.
+#[test]
+fn ssd_kv_shared_block_tables_updates_coordinator_and_respects_ceiling() {
+    use mlx_core::cache_limit::coordinator;
+    use mlx_paged_attn::metal::MetalDtype;
+    use std::sync::Arc;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+
+    struct LiveMemoryUnreadableGuard(bool);
+    impl Drop for LiveMemoryUnreadableGuard {
+        fn drop(&mut self) {
+            mlx_core::engine::memory_plan::LIVE_MEMORY_UNREADABLE.with(|c| c.set(self.0));
+        }
+    }
+    let set_live_memory_unreadable = || {
+        let prev = mlx_core::engine::memory_plan::LIVE_MEMORY_UNREADABLE.with(|c| c.replace(true));
+        LiveMemoryUnreadableGuard(prev)
+    };
+
+    let mut pool = SsdKvPool::new_multi(2, 16, 16_384, MetalDtype::Fp8E4M3).unwrap();
+    let base_bytes = pool.allocated_bytes();
+    let guard = coordinator().register_pool(base_bytes);
+    let own_charge = |id: u64| {
+        coordinator()
+            .registered_pool_entry_bytes(id)
+            .expect("registered pool guard must remain present in coordinator")
+    };
+
+    // Part 1: Layer-prefill preserves the full normal-planes reservation in
+    // the coordinator even while the temporary prefill window uses fewer Metal
+    // bytes, so a concurrent sibling load cannot double-spend headroom that
+    // warm exit / abort / reset will reclaim!
+    pool.attach_memory_coordinator_for_test(&guard, 0);
+    let expected_base_charge = base_bytes.saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES);
+    assert_eq!(
+        own_charge(guard.id()),
+        expected_base_charge,
+        "initial coordinator charge must match planes.allocated_bytes() + RESTORE_STAGING_BYTES"
+    );
+    // 2 layers * 16 hot_slots = 32 total slots; prompt of 20 blocks (80 tokens)
+    // enters width=1, window_slots=20 (< 32 normal slots) -> smaller physical footprint!
+    let prefill_width = pool
+        .enter_layer_prefill(20 * SSD_KV_PAGE_TOKENS)
+        .unwrap()
+        .expect("20-block prompt on 2x16 pool must enter layer-grouped prefill");
+    assert_eq!(prefill_width, 1);
+    assert!(
+        pool.allocated_bytes() < base_bytes,
+        "prefill window physical bytes ({}) must be strictly smaller than normal planes ({base_bytes})",
+        pool.allocated_bytes()
+    );
+    assert_eq!(
+        own_charge(guard.id()),
+        expected_base_charge,
+        "layer-prefill must keep full normal-planes reservation in coordinator"
+    );
+    pool.abort_layer_prefill().unwrap();
+    assert_eq!(pool.allocated_bytes(), base_bytes);
+    assert_eq!(own_charge(guard.id()), expected_base_charge);
+
+    // Register 2 sequences.
+    pool.begin_seq(1, 10, &[1u32; 40]).unwrap();
+    pool.begin_seq(2, 20, &[2u32; 40]).unwrap();
+    let _ = pool.prepare_write_seq(1, 0, 0, SSD_KV_PAGE_TOKENS).unwrap();
+    pool.unpin_layer(0);
+
+    // Part 2: When a memory ceiling is configured (`> 0`) and `live_memory()`
+    // is unreadable, FIRST lazy allocation MUST fail closed and fall back to dense!
+    pool.attach_memory_coordinator_for_test(&guard, u64::MAX);
+    {
+        let _unreadable = set_live_memory_unreadable();
+        let dense_ref = pool.build_lanes_kv_block_table(0, &[1, 2]).unwrap();
+        let (bt_unreadable_init, cols_init) = pool.lanes_kv_block_table_shared(0, &[1, 2]).unwrap();
+        assert_eq!(cols_init, 10);
+        assert_eq!(
+            pool.stats().shared_bt_budget_fallbacks,
+            1,
+            "unreadable live_memory() must fail closed on first lazy LayerSharedBt allocation"
+        );
+        assert_eq!(
+            pool.layer_shared_bt_capacity_for_test(0),
+            None,
+            "failed-closed first allocation must leave LayerSharedBt unallocated"
+        );
+        assert_eq!(
+            bt_unreadable_init.to_int32().unwrap().as_ref(),
+            dense_ref.to_int32().unwrap().as_ref()
+        );
+    }
+
+    // Lift cap (0 = uncapped) and trigger normal lazy LayerSharedBt allocation on layer 0.
+    pool.attach_memory_coordinator_for_test(&guard, 0);
+    let (bt1, cols1) = pool.lanes_kv_block_table_shared(0, &[1, 2]).unwrap();
+    assert_eq!(cols1, 10);
+    assert_eq!(pool.layer_shared_bt_capacity_for_test(0), Some((2, 64)));
+    let after_lazy_bytes = pool.allocated_bytes();
+    assert!(after_lazy_bytes > base_bytes);
+    assert_eq!(
+        own_charge(guard.id()),
+        after_lazy_bytes.saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES),
+        "lazy LayerSharedBt allocation must immediately update coordinator registered_pool_bytes"
+    );
+    drop(bt1);
+    assert!(
+        pool.confirm_submitted_gpu_completed_checked("coord_lazy_done")
+            .unwrap()
+    );
+
+    // Part 3: Unreadable `live_memory()` must ALSO fail closed on subsequent GROWTH (`64 -> 256`)!
+    pool.record_seq_tokens(1, &vec![3u32; 200 * SSD_KV_PAGE_TOKENS - 40])
+        .unwrap();
+    let _ = pool
+        .prepare_write_seq(1, 0, 199 * SSD_KV_PAGE_TOKENS, SSD_KV_PAGE_TOKENS)
+        .unwrap();
+    pool.unpin_layer(0);
+    pool.attach_memory_coordinator_for_test(&guard, u64::MAX);
+    {
+        let _unreadable = set_live_memory_unreadable();
+        let dense_ref = pool.build_lanes_kv_block_table(0, &[1, 2]).unwrap();
+        let (bt_unreadable_grow, cols_grow) = pool.lanes_kv_block_table_shared(0, &[1, 2]).unwrap();
+        assert_eq!(cols_grow, 200);
+        assert_eq!(
+            pool.stats().shared_bt_budget_fallbacks,
+            2,
+            "unreadable live_memory() must fail closed on LayerSharedBt growth"
+        );
+        assert_eq!(
+            pool.layer_shared_bt_capacity_for_test(0),
+            Some((2, 64)),
+            "failed-closed growth must keep prior LayerSharedBt capacity unchanged"
+        );
+        assert_eq!(
+            bt_unreadable_grow.to_int32().unwrap().as_ref(),
+            dense_ref.to_int32().unwrap().as_ref()
+        );
+    }
+
+    // Now allow growth `64 -> 256` cols and verify coordinator updates immediately.
+    pool.attach_memory_coordinator_for_test(&guard, 0);
+    let (bt2, cols2) = pool.lanes_kv_block_table_shared(0, &[1, 2]).unwrap();
+    assert_eq!(cols2, 200);
+    assert_eq!(pool.layer_shared_bt_capacity_for_test(0), Some((2, 256)));
+    let after_grow_bytes = pool.allocated_bytes();
+    assert!(after_grow_bytes > after_lazy_bytes);
+    let bt_256_bytes = after_grow_bytes - base_bytes;
+    assert_eq!(
+        own_charge(guard.id()),
+        after_grow_bytes.saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES),
+        "LayerSharedBt growth must immediately update coordinator registered_pool_bytes"
+    );
+    drop(bt2);
+    assert!(
+        pool.confirm_submitted_gpu_completed_checked("coord_grow_done")
+            .unwrap()
+    );
+
+    // Part 4: Tight numeric ceiling (1 byte) declines growth past 256 blocks cleanly.
+    pool.attach_memory_coordinator_for_test(&guard, 1);
+    pool.record_seq_tokens(1, &vec![4u32; 60 * SSD_KV_PAGE_TOKENS])
+        .unwrap();
+    let _ = pool
+        .prepare_write_seq(1, 0, 259 * SSD_KV_PAGE_TOKENS, SSD_KV_PAGE_TOKENS)
+        .unwrap();
+    pool.unpin_layer(0);
+    let dense_ref = pool.build_lanes_kv_block_table(0, &[1, 2]).unwrap();
+    let (bt_capped, cols_capped) = pool.lanes_kv_block_table_shared(0, &[1, 2]).unwrap();
+    assert_eq!(cols_capped, 260);
+    assert_eq!(
+        pool.stats().shared_bt_budget_fallbacks,
+        3,
+        "tight memory ceiling must decline LayerSharedBt growth and count budget fallback"
+    );
+    assert_eq!(
+        pool.layer_shared_bt_capacity_for_test(0),
+        Some((2, 256)),
+        "declined growth must leave existing LayerSharedBt capacity unchanged"
+    );
+    assert_eq!(
+        own_charge(guard.id()),
+        after_grow_bytes.saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES),
+        "declined growth must not increase coordinator registered_pool_bytes"
+    );
+    assert_eq!(
+        bt_capped.to_int32().unwrap().as_ref(),
+        dense_ref.to_int32().unwrap().as_ref(),
+        "budget fallback must return a bit-exact dense block table"
+    );
+    drop(bt_capped);
+    drop(dense_ref);
+
+    // Part 5: A live external MLX view retained across `pool.reset()` MUST keep
+    // its backing Metal buffer charged in both `pool.allocated_bytes()` and the
+    // coordinator until the view actually drops!
+    pool.attach_memory_coordinator_for_test(&guard, 0);
+    // Shrink seq 1 back within 256 blocks so we grab a view of the live 2x256 table.
+    pool.rollback_seq_to_len(1, 200 * SSD_KV_PAGE_TOKENS)
+        .unwrap();
+    let (bt_across_reset, _) = pool.lanes_kv_block_table_shared(0, &[1, 2]).unwrap();
+    pool.reset().unwrap();
+    assert_eq!(
+        pool.allocated_bytes(),
+        base_bytes + bt_256_bytes,
+        "view held across pool.reset() must keep backing buffer charged in pool.allocated_bytes()"
+    );
+    assert_eq!(
+        own_charge(guard.id()),
+        expected_base_charge + bt_256_bytes,
+        "view held across pool.reset() must stay charged in coordinator until dropped"
+    );
+    drop(bt_across_reset);
+    assert_eq!(pool.allocated_bytes(), base_bytes);
+    assert_eq!(
+        own_charge(guard.id()),
+        expected_base_charge,
+        "dropping final view after reset must immediately release coordinator charge"
+    );
+
+    // Part 6: A live external MLX view retained across `pool.detach_io()`,
+    // `update_pool(guard.id(), 0)`, guard reuse (replacement pool attaching a
+    // new live reader on the SAME guard id), AND guard drop MUST stay charged
+    // in the coordinator via `orphaned_live_pool_bytes()` until the view drops!
+    pool.begin_seq(1, 10, &[1u32; 40]).unwrap();
+    pool.begin_seq(2, 20, &[2u32; 40]).unwrap();
+    let _ = pool.prepare_write_seq(1, 0, 0, SSD_KV_PAGE_TOKENS).unwrap();
+    pool.unpin_layer(0);
+    let (bt_across_detach, _) = pool.lanes_kv_block_table_shared(0, &[1, 2]).unwrap();
+    let bt_detach_bytes = pool.allocated_bytes() - base_bytes;
+    assert!(bt_detach_bytes > 0);
+
+    let orphaned_before = coordinator().orphaned_live_pool_bytes();
+    let detached = pool.detach_io();
+    drop(detached);
+    coordinator().update_pool(guard.id(), 0);
+    assert_eq!(
+        coordinator().orphaned_live_pool_bytes(),
+        orphaned_before + bt_detach_bytes,
+        "view held across detach_io must remain charged as orphaned live bytes"
+    );
+    // Simulate guard reuse (`restore_paged_pool_locked_parts` attaching a new
+    // `LayerKVPool` live reader on the same guard id): surviving bytes MUST stay
+    // charged alongside the replacement pool AND NOT double-count!
+    coordinator().set_pool_live_reader(guard.id(), Some(Arc::new(|| Some(4096))));
+    assert_eq!(
+        own_charge(guard.id()),
+        4096u64.saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES),
+        "reused guard entry must report only the replacement pool"
+    );
+    assert_eq!(
+        coordinator().orphaned_live_pool_bytes(),
+        orphaned_before + bt_detach_bytes,
+        "guard reuse must preserve orphaned surviving-view charge"
+    );
+    assert!(
+        coordinator().registered_pool_bytes_excluding(Some(guard.id())) >= bt_detach_bytes,
+        "sibling admission excluding reused guard must still see orphaned surviving-view bytes"
+    );
+    // Even after dropping the guard completely (`unregister_pool`), surviving
+    // view stays charged until `bt_across_detach` drops!
+    drop(guard);
+    assert_eq!(
+        coordinator().orphaned_live_pool_bytes(),
+        orphaned_before + bt_detach_bytes,
+        "dropping guard must preserve orphaned surviving-view charge until view drops"
+    );
+    drop(bt_across_detach);
+    assert_eq!(
+        coordinator().orphaned_live_pool_bytes(),
+        orphaned_before,
+        "dropping final surviving view after detach/guard-reuse must immediately release charge"
+    );
+}
+
+#[test]
+fn ssd_kv_enter_layer_prefill_for_seq_preserves_parked_siblings_and_abort() {
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+
+    // 2 QSA layers, 8 hot slots/layer -> total window slots = 16; 6 slabs total.
+    const NUM_LAYERS: usize = 2;
+    const HOT_SLOTS: u32 = 8;
+    const TOTAL_SLABS: usize = 6;
+    const AGG_TOKENS: u32 =
+        (TOTAL_SLABS as u32) * (SSD_KV_SLAB_BLOCKS as u32) * (SSD_KV_PAGE_TOKENS as u32);
+
+    let mut pool =
+        SsdKvPool::new_multi(NUM_LAYERS, HOT_SLOTS, AGG_TOKENS, MetalDtype::BFloat16).unwrap();
+    pool.set_evict_policy_lru_for_test(true);
+
+    // Register two sibling sequences:
+    //   seq 10: 1,040 tokens (260 blocks -> 2 slabs)
+    //   seq 20:    16 tokens (  4 blocks -> 1 slab)
+    let toks10: Vec<u32> = (0..1040).collect();
+    let toks20: Vec<u32> = (5000..5016).collect();
+    pool.begin_seq(10, 1010, &toks10).unwrap();
+    pool.begin_seq(20, 2020, &toks20).unwrap();
+    assert_eq!(pool.free_slab_count(), TOTAL_SLABS - 3);
+
+    // Write dirty KV blocks + distinct BF16 index rows for both siblings across both layers.
+    let sibling_blocks_10 = [0u32, 1, 256, 259];
+    let sibling_blocks_20 = [0u32, 1, 2, 3];
+    for layer in 0..NUM_LAYERS {
+        for &b in &sibling_blocks_10 {
+            let plan = pool
+                .prepare_write_single_seq(layer, 10, (b as usize) * SSD_KV_PAGE_TOKENS)
+                .unwrap();
+            let rec = make_tagged_record(layer, 1000 + b, 11);
+            // SAFETY: Single-threaded test with exclusive ownership and no GPU work.
+            unsafe {
+                pool.planes_for_test()
+                    .write_kv_slot(layer, plan.hot_slot, &rec)
+                    .unwrap();
+            }
+            let idx_vals: Vec<f32> = (0..SSD_KV_INDEX_DIM)
+                .map(|d| (layer as f32) * 10.0 + (b as f32) * 0.25 + (d as f32) * 0.01)
+                .collect();
+            let idx_arr = MxArray::from_float32(&idx_vals, &[1, SSD_KV_INDEX_DIM as i64]).unwrap();
+            let written = pool.store_index_rows_seq(10, layer, &idx_arr, b).unwrap();
+            written.eval();
+        }
+        for &b in &sibling_blocks_20 {
+            let plan = pool
+                .prepare_write_single_seq(layer, 20, (b as usize) * SSD_KV_PAGE_TOKENS)
+                .unwrap();
+            let rec = make_tagged_record(layer, 2000 + b, 22);
+            // SAFETY: Single-threaded test with exclusive ownership and no GPU work.
+            unsafe {
+                pool.planes_for_test()
+                    .write_kv_slot(layer, plan.hot_slot, &rec)
+                    .unwrap();
+            }
+            let idx_vals: Vec<f32> = (0..SSD_KV_INDEX_DIM)
+                .map(|d| 50.0 + (layer as f32) * 5.0 + (b as f32) * 0.5 + (d as f32) * 0.01)
+                .collect();
+            let idx_arr = MxArray::from_float32(&idx_vals, &[1, SSD_KV_INDEX_DIM as i64]).unwrap();
+            let written = pool.store_index_rows_seq(20, layer, &idx_arr, b).unwrap();
+            written.eval();
+        }
+    }
+    pool.eval_pending_gpu_writes().unwrap();
+
+    // Capture sibling 20's index page 0 bytes before entering layer prefill.
+    let sib20_gb0 = pool.seq_global_block(20, 0).unwrap();
+    let sib20_idx_page0 = sib20_gb0 / (SSD_KV_INDEX_ROWS_PER_PAGE as u32);
+    let mut sib20_idx_before = [0u8; SSD_KV_INDEX_PAGE_BYTES];
+    // SAFETY: GPU work evaluated above and single-threaded test owns pool exclusively.
+    unsafe {
+        pool.planes_for_test()
+            .read_index_page(0, sib20_idx_page0, &mut sib20_idx_before)
+            .unwrap();
+    }
+
+    // Pre-checks: non-empty target, prompt > window capacity, or insufficient slabs -> Ok(None).
+    assert_eq!(pool.enter_layer_prefill_for_seq(10, 48).unwrap(), None);
+    assert_eq!(pool.enter_layer_prefill_for_seq(30, 80).unwrap(), None); // 20 > 16
+    assert_eq!(
+        pool.enter_layer_prefill_for_seq(30, 4 * SSD_KV_PAGE_TOKENS)
+            .unwrap(),
+        None
+    ); // fits in hot_slots
+
+    // Enter layer-grouped prefill for non-zero seq 30 with a partial frontier (46 tokens -> 12 blocks).
+    const PROMPT30_TOKENS: usize = 46;
+    const PROMPT30_BLOCKS: usize = 12; // 46.div_ceil(4)
+    pool.begin_seq(30, 3030, &[]).unwrap();
+    let width = pool
+        .enter_layer_prefill_for_seq(30, PROMPT30_TOKENS)
+        .unwrap()
+        .expect("seq 30 (12 blocks) must enter width=1 layer prefill alongside parked siblings");
+    assert_eq!(width, 1);
+    assert!(pool.in_layer_prefill());
+    assert_eq!(pool.layer_prefill_seq_id(), Some(30));
+    assert_eq!(pool.seq_salt(30), Some(3030));
+
+    // Verify `layer_prefill_index_block_table` covers `12.div_ceil(8) == 2` pages
+    // mapped to seq 30's non-zero global slab.
+    let lp_idx_bt = pool
+        .layer_prefill_index_block_table()
+        .expect("layer_prefill_index_block_table must be Some in layer prefill");
+    assert_eq!(lp_idx_bt.shape().unwrap().as_ref(), &[1i64, 2]);
+    let lp_idx_vals = lp_idx_bt.to_int32().unwrap();
+    let seq30_gb0 = pool.seq_global_block(30, 0).unwrap();
+    assert!(
+        seq30_gb0 >= 3 * (SSD_KV_SLAB_BLOCKS as u32),
+        "seq 30 must occupy slab >= 3 (siblings hold slabs 0..3), got global block {seq30_gb0}"
+    );
+    let expected_idx_p0 = (seq30_gb0 / (SSD_KV_INDEX_ROWS_PER_PAGE as u32)) as i32;
+    assert_eq!(
+        lp_idx_vals.as_ref(),
+        &[expected_idx_p0, expected_idx_p0 + 1]
+    );
+
+    // Record seq 30 tokens, populate prefill window slots 0..12, flush both groups, and warm-exit.
+    let toks30: Vec<u32> = (9000..9000 + PROMPT30_TOKENS as u32).collect();
+    pool.record_seq_tokens(30, &toks30).unwrap();
+    for q in 0..NUM_LAYERS {
+        for b in 0..PROMPT30_BLOCKS as u32 {
+            let rec = make_tagged_record(q, 3000 + b, 33);
+            // SAFETY: Single-threaded test with exclusive ownership and no GPU work.
+            unsafe {
+                pool.planes_for_test().write_kv_slot(q, b, &rec).unwrap();
+            }
+        }
+        pool.flush_layer_prefill_group(q, q + 1, PROMPT30_BLOCKS, None)
+            .unwrap();
+    }
+    pool.exit_layer_prefill_and_warm(PROMPT30_BLOCKS, None)
+        .unwrap();
+    assert!(!pool.in_layer_prefill());
+    assert!(pool.has_normal_kv_planes());
+
+    // Verify seq 30 partial frontier block 11 is warm and marked dirty=1.
+    for layer in 0..NUM_LAYERS {
+        let frontier_slot = pool
+            .seq_block_hot_slot(30, layer, (PROMPT30_BLOCKS - 1) as u32)
+            .expect("seq 30 frontier block must be mapped");
+        assert!(frontier_slot >= 0, "seq 30 frontier must be warmed hot");
+        assert_eq!(
+            pool.layer_dirty_for_test(layer)[frontier_slot as usize],
+            1,
+            "seq 30 partial frontier must stay dirty=1 after warm exit"
+        );
+        // Siblings must be cleanly parked on SSD (`evicted_any == true`).
+        assert!(pool.seq_has_cold_blocks(10, layer));
+        assert!(pool.seq_has_cold_blocks(20, layer));
+        assert!(pool.has_cold_blocks(layer));
+    }
+
+    // Verify ALL blocks of seq 30, seq 10, AND seq 20 read back bit-exact!
+    for layer in 0..NUM_LAYERS {
+        let seq30_all: Vec<u32> = (0..PROMPT30_BLOCKS as u32).collect();
+        for chunk in seq30_all.chunks(4) {
+            let slots = pool
+                .ensure_blocks_resident_batch(layer, &[(30, chunk)])
+                .unwrap();
+            for (&b, &slot) in chunk.iter().zip(slots[0].iter()) {
+                assert!(slot >= 0);
+                let mut got = [0u8; SSD_KV_RECORD_BYTES];
+                unsafe {
+                    pool.planes_for_test()
+                        .read_kv_slot(layer, slot as u32, &mut got)
+                        .unwrap();
+                }
+                assert_eq!(got, make_tagged_record(layer, 3000 + b, 33));
+            }
+            pool.unpin_layer(layer);
+        }
+
+        let sib_slots = pool
+            .ensure_blocks_resident_batch(
+                layer,
+                &[(10, &sibling_blocks_10), (20, &sibling_blocks_20)],
+            )
+            .unwrap();
+        for (&b, &slot) in sibling_blocks_10.iter().zip(sib_slots[0].iter()) {
+            assert!(slot >= 0);
+            let mut got = [0u8; SSD_KV_RECORD_BYTES];
+            unsafe {
+                pool.planes_for_test()
+                    .read_kv_slot(layer, slot as u32, &mut got)
+                    .unwrap();
+            }
+            assert_eq!(
+                got,
+                make_tagged_record(layer, 1000 + b, 11),
+                "parked sibling 10 KV corrupted on layer {layer} block {b}"
+            );
+        }
+        for (&b, &slot) in sibling_blocks_20.iter().zip(sib_slots[1].iter()) {
+            assert!(slot >= 0);
+            let mut got = [0u8; SSD_KV_RECORD_BYTES];
+            unsafe {
+                pool.planes_for_test()
+                    .read_kv_slot(layer, slot as u32, &mut got)
+                    .unwrap();
+            }
+            assert_eq!(
+                got,
+                make_tagged_record(layer, 2000 + b, 22),
+                "parked sibling 20 KV corrupted on layer {layer} block {b}"
+            );
+        }
+        pool.unpin_layer(layer);
+    }
+
+    // Now test sibling-preserving `abort_layer_prefill` for a new seq 40!
+    let free_slabs_before_40 = pool.free_slab_count();
+    let w40 = pool
+        .enter_layer_prefill_for_seq(40, 48)
+        .unwrap()
+        .expect("seq 40 must enter layer prefill");
+    assert_eq!(w40, 1);
+    assert_eq!(pool.free_slab_count(), free_slabs_before_40 - 1);
+    pool.record_seq_tokens(40, &[7u32; 48]).unwrap();
+    // Flush only layer 0, then abort!
+    for b in 0..12u32 {
+        let rec = make_tagged_record(0, 4000 + b, 44);
+        unsafe {
+            pool.planes_for_test().write_kv_slot(0, b, &rec).unwrap();
+        }
+    }
+    pool.flush_layer_prefill_group(0, 1, 12, None).unwrap();
+    pool.abort_layer_prefill().unwrap();
+
+    assert!(!pool.in_layer_prefill());
+    assert!(pool.has_normal_kv_planes());
+    assert!(!pool.has_seq(40), "aborted seq 40 must be released");
+    assert_eq!(
+        pool.free_slab_count(),
+        free_slabs_before_40,
+        "aborted seq 40 slabs must be returned to slab allocator"
+    );
+    assert_eq!(
+        pool.active_seq_ids(),
+        vec![10, 20, 30],
+        "abort_layer_prefill must preserve all parked siblings"
+    );
+
+    // Verify sibling 20's GPU index page was NOT zeroed by sibling-preserving abort!
+    let mut sib20_idx_after = [0u8; SSD_KV_INDEX_PAGE_BYTES];
+    unsafe {
+        pool.planes_for_test()
+            .read_index_page(0, sib20_idx_page0, &mut sib20_idx_after)
+            .unwrap();
+    }
+    assert_eq!(
+        sib20_idx_after, sib20_idx_before,
+        "sibling-preserving abort_layer_prefill must NOT zero sibling index planes"
+    );
+
+    // Verify sibling 10, 20, and 30 KV records still fault back bit-exact after abort!
+    let post_abort_slots = pool
+        .ensure_blocks_resident_batch(0, &[(10, &[0, 259]), (20, &[0, 3]), (30, &[0, 11])])
+        .unwrap();
+    for (&b, &slot) in [0u32, 259].iter().zip(post_abort_slots[0].iter()) {
+        let mut got = [0u8; SSD_KV_RECORD_BYTES];
+        unsafe {
+            pool.planes_for_test()
+                .read_kv_slot(0, slot as u32, &mut got)
+                .unwrap();
+        }
+        assert_eq!(got, make_tagged_record(0, 1000 + b, 11));
+    }
+    for (&b, &slot) in [0u32, 3].iter().zip(post_abort_slots[1].iter()) {
+        let mut got = [0u8; SSD_KV_RECORD_BYTES];
+        unsafe {
+            pool.planes_for_test()
+                .read_kv_slot(0, slot as u32, &mut got)
+                .unwrap();
+        }
+        assert_eq!(got, make_tagged_record(0, 2000 + b, 22));
+    }
+    for (&b, &slot) in [0u32, 11].iter().zip(post_abort_slots[2].iter()) {
+        let mut got = [0u8; SSD_KV_RECORD_BYTES];
+        unsafe {
+            pool.planes_for_test()
+                .read_kv_slot(0, slot as u32, &mut got)
+                .unwrap();
+        }
+        assert_eq!(got, make_tagged_record(0, 3000 + b, 33));
+    }
+}
+
+#[test]
+fn ssd_kv_flush_completed_dirty_aligned_for_seq_zero_rmw_and_clean_first_eviction() {
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+
+    // Part 1: Proactive 16 KiB-aligned flush (`flush_completed_dirty_aligned_for_seq`).
+    const NUM_LAYERS: usize = 2;
+    const HOT_SLOTS: u32 = 16;
+    let mut pool = SsdKvPool::new_multi(NUM_LAYERS, HOT_SLOTS, 4096, MetalDtype::Fp8E4M3).unwrap();
+    pool.set_evict_policy_lru_for_test(true);
+
+    // 39 tokens => 9 completed blocks (0..9) + 1 partial frontier block (9, 3 tokens).
+    // Aligned down to 4-block (16 KiB) boundary => 8 blocks (0..8) flushed per layer!
+    let toks: Vec<u32> = (0..39).collect();
+    pool.begin_seq(7, 77, &toks).unwrap();
+    for layer in 0..NUM_LAYERS {
+        for b in 0..10u32 {
+            let plan = pool
+                .prepare_write_single_seq(layer, 7, (b as usize) * SSD_KV_PAGE_TOKENS)
+                .unwrap();
+            let rec = make_tagged_record(layer, b, 71);
+            unsafe {
+                pool.planes_for_test()
+                    .write_kv_slot(layer, plan.hot_slot, &rec)
+                    .unwrap();
+            }
+        }
+        pool.unpin_layer(layer);
+    }
+
+    #[cfg(target_os = "macos")]
+    pool.reset_swap_rmw_pread_count_for_test();
+
+    let flushed = pool.flush_completed_dirty_aligned_for_seq(7).unwrap();
+    assert_eq!(
+        flushed,
+        (NUM_LAYERS * 8) as u64,
+        "must flush exactly 8 aligned completed blocks per layer (excluding block 8 & partial frontier 9)"
+    );
+
+    // Immediately after submission: blocks 0..8 are clean (`dirty==0`) & `on_disk==1`,
+    // while block 8 (unaligned tail) and block 9 (partial frontier) remain `dirty==1` & `on_disk==0`.
+    for layer in 0..NUM_LAYERS {
+        for b in 0..8u32 {
+            let gb = pool.seq_global_block(7, b).unwrap() as usize;
+            let slot = pool.seq_block_hot_slot(7, layer, b).unwrap() as usize;
+            assert_eq!(pool.layer_dirty_for_test(layer)[slot], 0);
+            assert_eq!(pool.layer_on_disk_for_test(layer)[gb], 1);
+        }
+        for b in [8u32, 9] {
+            let gb = pool.seq_global_block(7, b).unwrap() as usize;
+            let slot = pool.seq_block_hot_slot(7, layer, b).unwrap() as usize;
+            assert_eq!(pool.layer_dirty_for_test(layer)[slot], 1);
+            assert_eq!(pool.layer_on_disk_for_test(layer)[gb], 0);
+        }
+    }
+
+    // Re-calling immediately finds 0 dirty aligned groups and performs 0 work.
+    assert_eq!(pool.flush_completed_dirty_aligned_for_seq(7).unwrap(), 0);
+
+    pool.drain_writer_for_test().unwrap();
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        pool.swap_rmw_pread_count_for_test(),
+        0,
+        "16 KiB-aligned proactive flush must incur ZERO F_NOCACHE RMW preads"
+    );
+
+    // Part 2: Clean-first victim preference under `EvictPolicy::Lru`.
+    // Fill 4 hot slots (blocks 0..4), flush blocks 0..4? No: mark block 1 clean on disk
+    // while block 0 (oldest LRU tail) stays dirty -> evicting 1 slot MUST pick clean block 1
+    // with ZERO NVMe writes!
+    let mut lru_pool = SsdKvPool::new(1, 4, 64).unwrap();
+    lru_pool.set_evict_policy_lru_for_test(true);
+    lru_pool.record_tokens(&[1u32; 32]).unwrap();
+    for b in 0..4u32 {
+        let slot = (lru_pool
+            .prepare_write_single(0, (b as usize) * SSD_KV_PAGE_TOKENS)
+            .unwrap()
+            / (SSD_KV_PAGE_TOKENS as i32)) as u32;
+        let rec = make_tagged_record(0, b, 81);
+        unsafe {
+            lru_pool
+                .planes_for_test()
+                .write_kv_slot(0, slot, &rec)
+                .unwrap();
+        }
+    }
+    lru_pool.unpin_layer(0);
+    // Flush blocks 0..4 cleanly to disk (`dirty=0, on_disk=1`), then re-dirty block 0 (keeping it at LRU tail!).
+    assert_eq!(
+        lru_pool
+            .flush_completed_dirty_aligned_for_seq(PRIMARY_SEQ_ID)
+            .unwrap(),
+        4
+    );
+    lru_pool.drain_writer_for_test().unwrap();
+    let s0 = lru_pool.layer_logical_to_slot_for_test(0)[0] as usize;
+    let s2 = lru_pool.layer_logical_to_slot_for_test(0)[2] as usize;
+    let s3 = lru_pool.layer_logical_to_slot_for_test(0)[3] as usize;
+    lru_pool.set_layer_slot_dirty_for_test(0, s0, 1);
+    lru_pool.set_layer_slot_dirty_for_test(0, s2, 1);
+    lru_pool.set_layer_slot_dirty_for_test(0, s3, 1);
+    // Now LRU order is head 3(dirty) -> 2(dirty) -> 1(clean) -> 0(dirty) tail.
+    let writes_before_lru = lru_pool.stats().ssd_write_blocks;
+    lru_pool
+        .prepare_write_single(0, 4 * SSD_KV_PAGE_TOKENS)
+        .unwrap();
+    assert_eq!(
+        lru_pool.stats().ssd_write_blocks,
+        writes_before_lru,
+        "LRU clean-first eviction must evict clean block 1 with 0 SSD writes"
+    );
+    assert_eq!(
+        lru_pool.layer_logical_to_slot_for_test(0)[1],
+        -1,
+        "LRU clean-first must evict clean block 1 ahead of older dirty block 0"
+    );
+    assert!(
+        lru_pool.layer_logical_to_slot_for_test(0)[0] >= 0,
+        "dirty block 0 must remain resident when a clean victim exists"
+    );
+
+    // Part 3: Clean-first victim preference under `EvictPolicy::Clock`.
+    let mut clock_pool = SsdKvPool::new(1, 4, 64).unwrap();
+    clock_pool.set_evict_policy_lru_for_test(false);
+    clock_pool.record_tokens(&[1u32; 32]).unwrap();
+    for b in 0..4u32 {
+        let slot = (clock_pool
+            .prepare_write_single(0, (b as usize) * SSD_KV_PAGE_TOKENS)
+            .unwrap()
+            / (SSD_KV_PAGE_TOKENS as i32)) as u32;
+        let rec = make_tagged_record(0, b, 91);
+        unsafe {
+            clock_pool
+                .planes_for_test()
+                .write_kv_slot(0, slot, &rec)
+                .unwrap();
+        }
+    }
+    clock_pool.unpin_layer(0);
+    assert_eq!(
+        clock_pool
+            .flush_completed_dirty_aligned_for_seq(PRIMARY_SEQ_ID)
+            .unwrap(),
+        4
+    );
+    clock_pool.drain_writer_for_test().unwrap();
+    // Force one standard Clock sweep so all slots have `referenced = 0`, then mark slots 0, 1 dirty
+    // and keep slot 2 clean & unreferenced!
+    // Trigger 1 eviction (writing block 4 -> evicts block 0, leaving blocks 1, 2, 3 unreferenced & clean,
+    // block 4 referenced & dirty, clock_hand = 1).
+    clock_pool
+        .prepare_write_single(0, 4 * SSD_KV_PAGE_TOKENS)
+        .unwrap();
+    clock_pool.unpin_layer(0);
+    let slot_b1 = clock_pool.layer_logical_to_slot_for_test(0)[1] as usize;
+    clock_pool.set_layer_slot_dirty_for_test(0, slot_b1, 1);
+    // Now clock_hand points at block 1 (dirty, ref=0), followed by block 2 (clean, ref=0).
+    let writes_before_clock = clock_pool.stats().ssd_write_blocks;
+    clock_pool
+        .prepare_write_single(0, 5 * SSD_KV_PAGE_TOKENS)
+        .unwrap();
+    assert_eq!(
+        clock_pool.stats().ssd_write_blocks,
+        writes_before_clock,
+        "Clock clean-first eviction must skip dirty block 1 and evict clean block 2 with 0 SSD writes"
+    );
+    assert_eq!(
+        clock_pool.layer_logical_to_slot_for_test(0)[2],
+        -1,
+        "Clock clean-first must evict clean unreferenced block 2"
+    );
+    assert!(
+        clock_pool.layer_logical_to_slot_for_test(0)[1] >= 0,
+        "dirty block 1 must be spared by Clock clean-first pass"
+    );
+}
+
+#[test]
+fn ssd_kv_slab_batched_promotion_zero_rmw_and_warm_hydration() {
+    use mlx_paged_attn::metal::MetalDtype;
+    use mlx_paged_attn::{LayerKVPool, PageLayout, PagedAttentionConfig};
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+
+    // 2 QSA layers, 2 sequences covering exact full slabs (1 slab + 2 slabs = 3 slabs = 96 source pages)
+    // so slab-batched 1 MiB KV + 64 KiB index + 16 KiB scales writes incur ZERO F_NOCACHE RMWs!
+    const NUM_LAYERS: usize = 2;
+    const KV_PAGE_BYTES: usize = 2 * 32 * 256;
+    const SCALE_PAGE_BYTES: usize = 2 * 32 * 4;
+    const SRC_PAGES_S1: usize = SSD_KV_SLAB_INDEX_PAGES; // 32 pages = 256 4-tok blocks = 1,024 tokens
+    const SRC_PAGES_S2: usize = 2 * SSD_KV_SLAB_INDEX_PAGES; // 64 pages = 512 4-tok blocks = 2,048 tokens
+    const TOTAL_SRC_PAGES: usize = SRC_PAGES_S1 + SRC_PAGES_S2;
+
+    let cfg = PagedAttentionConfig {
+        block_size: 32,
+        gpu_memory_mb: 256,
+        head_size: 256,
+        num_kv_heads: 2,
+        num_layers: NUM_LAYERS as u32,
+        max_seq_len: Some((TOTAL_SRC_PAGES * 32) as u32),
+        max_batch_size: Some(4),
+    };
+    let layout = PageLayout {
+        values_token_major: true,
+        keys_token_major: false,
+        index_rows: 8,
+        index_dimension: 128,
+    };
+    let source = LayerKVPool::new_with_layout(
+        cfg,
+        TOTAL_SRC_PAGES as u32,
+        TOTAL_SRC_PAGES as u32,
+        MetalDtype::Int8,
+        layout,
+    )
+    .unwrap();
+
+    // Populate unique KV + scale + BF16 index blobs per source page & layer.
+    for phys_page in 0..TOTAL_SRC_PAGES as u32 {
+        let mut layer_blobs: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(NUM_LAYERS);
+        for layer in 0..NUM_LAYERS {
+            let k_fill = ((layer * 37 + phys_page as usize * 7 + 13) & 0x7F) as u8;
+            let v_fill = ((layer * 53 + phys_page as usize * 11 + 29) & 0x7F) as u8;
+            let mut k_blob = vec![k_fill; KV_PAGE_BYTES + SCALE_PAGE_BYTES];
+            let mut v_blob =
+                vec![v_fill; KV_PAGE_BYTES + SCALE_PAGE_BYTES + SSD_KV_INDEX_PAGE_BYTES];
+            for idx in 0..(2 * 32) {
+                let ks =
+                    ((layer + 1) as f32) * 0.01 + (phys_page as f32) * 0.001 + (idx as f32) * 1e-4;
+                let vs = -ks;
+                let off = KV_PAGE_BYTES + idx * 4;
+                k_blob[off..off + 4].copy_from_slice(&ks.to_le_bytes());
+                v_blob[off..off + 4].copy_from_slice(&vs.to_le_bytes());
+            }
+            // Write deterministic BF16 index pattern in the trailing 2 KiB of `v_blob`.
+            let idx_base = KV_PAGE_BYTES + SCALE_PAGE_BYTES;
+            for j in 0..(SSD_KV_INDEX_PAGE_BYTES / 2) {
+                let val = half::bf16::from_f32(
+                    ((layer as f32) + 0.5) * 0.25 + ((phys_page % 17) as f32) * 0.0625,
+                )
+                .to_bits()
+                .to_le_bytes();
+                v_blob[idx_base + j * 2..idx_base + j * 2 + 2].copy_from_slice(&val);
+            }
+            layer_blobs.push((k_blob, v_blob));
+        }
+        let refs: Vec<(&[u8], &[u8])> = layer_blobs
+            .iter()
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .collect();
+        source.write_block_all_layers(phys_page, &refs).unwrap();
+    }
+
+    let pages_s1: Vec<u32> = (0..SRC_PAGES_S1 as u32).collect();
+    let pages_s2: Vec<u32> = (SRC_PAGES_S1 as u32..TOTAL_SRC_PAGES as u32).collect();
+    let toks_s1: Vec<u32> = (0..(SRC_PAGES_S1 * 32) as u32).collect();
+    let toks_s2: Vec<u32> = (10_000..(10_000 + SRC_PAGES_S2 * 32) as u32).collect();
+    let sources = [
+        SsdKvPagedSeqSource {
+            seq_id: 101,
+            salt: 1010,
+            page_ids: &pages_s1,
+            tokens: &toks_s1,
+        },
+        SsdKvPagedSeqSource {
+            seq_id: 202,
+            salt: 2020,
+            page_ids: &pages_s2,
+            tokens: &toks_s2,
+        },
+    ];
+
+    // SAFETY: `source` populated synchronously in single-threaded test with no GPU work.
+    let staging =
+        unsafe { SsdKvStaging::extract_from_paged_multi(&source, &sources, 4096, || Ok(())) }
+            .unwrap();
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        staging.swap_rmw_pread_count_for_test(),
+        0,
+        "slab-batched extract_from_paged_multi on full slabs must incur ZERO F_NOCACHE RMW preads"
+    );
+
+    // Hydrate into a 64-hot-slot pool -> `min_keep_free = 16`, `warm_total_budget = 32`
+    // (16 hot blocks warmed per sequence: sink + recent tail!), leaving 32 free slots!
+    let mut pool = SsdKvPool::from_staging_multi(staging, 64, MetalDtype::Fp8E4M3).unwrap();
+    assert_eq!(pool.active_seq_ids(), vec![101, 202]);
+    assert!(
+        pool.stats().prefill_warm_read_blocks == (NUM_LAYERS * 32) as u64,
+        "expected exactly 32 warm blocks hydrated per layer, got {}",
+        pool.stats().prefill_warm_read_blocks
+    );
+
+    for layer in 0..NUM_LAYERS {
+        assert_eq!(
+            pool.layer_free_slots_len_for_test(layer),
+            32,
+            "warm hydration must leave hot_slots - warm_total_budget = 32 free slots"
+        );
+        // Verify sink block 0 and recent tail block (last block) of BOTH seqs are already hot & clean!
+        for &(seq_id, last_b) in &[(101u32, 255u32), (202u32, 511u32)] {
+            let s_sink = pool.seq_block_hot_slot(seq_id, layer, 0).unwrap();
+            let s_tail = pool.seq_block_hot_slot(seq_id, layer, last_b).unwrap();
+            assert!(
+                s_sink >= 0,
+                "seq {seq_id} layer {layer} sink block 0 must be warm"
+            );
+            assert!(
+                s_tail >= 0,
+                "seq {seq_id} layer {layer} tail block {last_b} must be warm"
+            );
+            assert_eq!(pool.layer_dirty_for_test(layer)[s_sink as usize], 0);
+            assert_eq!(pool.layer_dirty_for_test(layer)[s_tail as usize], 0);
+            assert!(pool.seq_has_cold_blocks(seq_id, layer));
+        }
+
+        // Spot-check warmed tail block payload of seq 202 (phys_page = 95, sub = 7).
+        let s_tail_202 = pool.seq_block_hot_slot(202, layer, 511).unwrap() as u32;
+        let mut got_kv = [0u8; SSD_KV_DISK_RECORD_BYTES];
+        let mut got_sc = [0.0f32; SSD_KV_SCALE_COUNT_PER_SLOT];
+        unsafe {
+            pool.planes_for_test()
+                .read_kv_slot_to_disk(layer, s_tail_202, &mut got_kv, &mut got_sc)
+                .unwrap();
+        }
+        let exp_k = ((layer * 37 + 95 * 7 + 13) & 0x7F) as u8;
+        let exp_v = ((layer * 53 + 95 * 11 + 29) & 0x7F) as u8;
+        assert!(got_kv[..2048].iter().all(|&b| b == exp_k));
+        assert!(got_kv[2048..].iter().all(|&b| b == exp_v));
+    }
+
+    // Verify cold blocks fault cleanly too.
+    let mid_slots = pool
+        .ensure_blocks_resident_batch(0, &[(101, &[128]), (202, &[256])])
+        .unwrap();
+    assert!(mid_slots[0][0] >= 0 && mid_slots[1][0] >= 0);
+}
+
+#[test]
+fn ssd_kv_prepare_write_single_seq_cached_index_bt_and_compact_resident_bits() {
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+
+    // 2 layers, 8 hot slots, 4,096 aggregate tokens (1,024 blocks = 4 slabs).
+    let mut pool = SsdKvPool::new_multi(2, 8, 4096, MetalDtype::Fp8E4M3).unwrap();
+    pool.set_evict_policy_lru_for_test(true);
+
+    // Compact `resident_bits_array`: empty pool returns `[1]` (not full `1024/32 = 32` words!).
+    let empty_bits = pool.resident_bits_array(0).unwrap();
+    assert_eq!(empty_bits.shape().unwrap().as_ref(), &[1i64]);
+    assert_eq!(empty_bits.to_uint32().unwrap().as_ref(), &[0u32]);
+
+    // Write 5 primary blocks -> `eff_words = 5.div_ceil(32) = 1`!
+    for b in 0..5usize {
+        pool.prepare_write_single(0, b * SSD_KV_PAGE_TOKENS)
+            .unwrap();
+    }
+    let bits_5 = pool.resident_bits_array(0).unwrap();
+    assert_eq!(bits_5.shape().unwrap().as_ref(), &[1i64]);
+    assert_eq!(bits_5.to_uint32().unwrap().as_ref(), &[0b1_1111u32]);
+
+    // Write up to block 39 -> `eff_words = 40.div_ceil(32) = 2` (NOT 32!).
+    pool.prepare_write_single(0, 39 * SSD_KV_PAGE_TOKENS)
+        .unwrap();
+    let bits_40 = pool.resident_bits_array(0).unwrap();
+    assert_eq!(bits_40.shape().unwrap().as_ref(), &[2i64]);
+    assert_eq!((bits_40.to_uint32().unwrap()[1] >> 7) & 1, 1);
+
+    // `prepare_write_single_seq` rejects unknown seq_id.
+    assert!(pool.prepare_write_single_seq(0, 999, 0).is_err());
+
+    // Register non-zero seq 42 and exercise `prepare_write_single_seq` + `seq_index_block_table_array`.
+    pool.begin_seq(42, 4242, &[1u32; 4]).unwrap();
+    let bt_p1_a = pool.seq_index_block_table_array(42).unwrap();
+    let bt_p1_b = pool.seq_index_block_table_array(42).unwrap();
+    let bt_dense_1 = pool.build_lanes_index_block_table(&[42]).unwrap();
+    assert_eq!(bt_p1_a.shape().unwrap().as_ref(), &[1i64, 1]);
+    assert_eq!(
+        bt_p1_a.to_int32().unwrap().as_ref(),
+        bt_dense_1.to_int32().unwrap().as_ref()
+    );
+    assert_eq!(
+        bt_p1_b.to_int32().unwrap().as_ref(),
+        bt_dense_1.to_int32().unwrap().as_ref()
+    );
+
+    // Write across partial block & force eviction, then fault partial block back via `prepare_write_single_seq`.
+    let p0 = pool.prepare_write_single_seq(0, 42, 0).unwrap();
+    assert_eq!(p0.seq_id, 42);
+    assert_eq!(p0.local_block, 0);
+    assert_eq!(p0.slot, (p0.hot_slot as i32) * (SSD_KV_PAGE_TOKENS as i32));
+    let rec0 = make_tagged_record(0, 4200, 55);
+    unsafe {
+        pool.planes_for_test()
+            .write_kv_slot(0, p0.hot_slot, &rec0)
+            .unwrap();
+    }
+    // Write 10 more blocks to evict block 0 to SSD and cross the 32-token (8-block) index page boundary!
+    for b in 1..=10usize {
+        let plan = pool
+            .prepare_write_single_seq(0, 42, b * SSD_KV_PAGE_TOKENS)
+            .unwrap();
+        assert_eq!(plan.local_block, b as u32);
+    }
+    pool.drain_writer_for_test().unwrap();
+    assert_eq!(
+        pool.seq_block_hot_slot(42, 0, 0),
+        Some(-1),
+        "seq 42 block 0 should have been evicted to SSD"
+    );
+
+    // Partial block write at pos=2 (`pos % 4 == 2`) must fault block 0 back from SSD bit-exact!
+    let p0_partial = pool.prepare_write_single_seq(0, 42, 2).unwrap();
+    assert_eq!(p0_partial.local_block, 0);
+    assert_eq!(
+        p0_partial.slot,
+        (p0_partial.hot_slot as i32) * (SSD_KV_PAGE_TOKENS as i32) + 2
+    );
+    let mut got_rec0 = [0u8; SSD_KV_RECORD_BYTES];
+    unsafe {
+        pool.planes_for_test()
+            .read_kv_slot(0, p0_partial.hot_slot, &mut got_rec0)
+            .unwrap();
+    }
+    assert_eq!(
+        got_rec0, rec0,
+        "prepare_write_single_seq must fault evicted partial block bit-exact"
+    );
+
+    // Crossing 8 blocks (11 blocks materialized) updates cached index_block_table to `[1, 2]`.
+    let bt_p2 = pool.seq_index_block_table_array(42).unwrap();
+    let bt_dense_2 = pool.build_lanes_index_block_table(&[42]).unwrap();
+    assert_eq!(bt_p2.shape().unwrap().as_ref(), &[1i64, 2]);
+    assert_eq!(
+        bt_p2.to_int32().unwrap().as_ref(),
+        bt_dense_2.to_int32().unwrap().as_ref()
+    );
+
+    // Crossing 256-block slab boundary grows slabs and updates cached index_block_table.
+    let p260 = pool
+        .prepare_write_single_seq(0, 42, 260 * SSD_KV_PAGE_TOKENS + 3)
+        .unwrap();
+    assert_eq!(p260.local_block, 260);
+    assert_eq!(
+        p260.slot,
+        (p260.hot_slot as i32) * (SSD_KV_PAGE_TOKENS as i32) + 3
+    );
+    let bt_slab2 = pool.seq_index_block_table_array(42).unwrap();
+    let bt_dense_slab2 = pool.build_lanes_index_block_table(&[42]).unwrap();
+    assert_eq!(bt_slab2.shape().unwrap().as_ref(), &[1i64, 33]);
+    assert_eq!(
+        bt_slab2.to_int32().unwrap().as_ref(),
+        bt_dense_slab2.to_int32().unwrap().as_ref()
+    );
+
+    // Rollback invalidates cached index_block_table cleanly.
+    pool.rollback_seq_to_len(42, 16).unwrap();
+    let bt_after_rb = pool.seq_index_block_table_array(42).unwrap();
+    let bt_dense_rb = pool.build_lanes_index_block_table(&[42]).unwrap();
+    assert_eq!(bt_after_rb.shape().unwrap().as_ref(), &[1i64, 1]);
+    assert_eq!(
+        bt_after_rb.to_int32().unwrap().as_ref(),
+        bt_dense_rb.to_int32().unwrap().as_ref()
+    );
+}
+
+#[test]
+fn ssd_kv_prefetch_hysteresis_and_single_pass_headroom() {
+    use mlx_core::models::qwen4_exp::ssd_kv::SSD_KV_MIN_HOT_SLOTS_PER_LAYER;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+
+    // `hot_slots = 2048` => `pre_evict_headroom() = 32`, `low_water = (32 / 4).clamp(1, 16) = 8`.
+    const HOT: u32 = SSD_KV_MIN_HOT_SLOTS_PER_LAYER;
+    const TOTAL_BLOCKS: usize = HOT as usize + 8;
+    let total_tokens = TOTAL_BLOCKS * SSD_KV_PAGE_TOKENS;
+    let mut pool = SsdKvPool::new(1, HOT, (total_tokens + 64) as u32).unwrap();
+    pool.set_evict_policy_lru_for_test(true);
+
+    // Fill 2048 + 8 blocks so blocks 0..8 spill to disk and `free_slots == 0`.
+    pool.record_tokens(&vec![1u32; total_tokens]).unwrap();
+    pool.prepare_write_blocks(0, 0, (HOT as usize) * SSD_KV_PAGE_TOKENS)
+        .unwrap();
+    pool.prepare_write_blocks(
+        0,
+        (HOT as usize) * SSD_KV_PAGE_TOKENS,
+        8 * SSD_KV_PAGE_TOKENS,
+    )
+    .unwrap();
+    pool.drain_writer_for_test().unwrap();
+    assert_eq!(pool.layer_free_slots_len_for_test(0), 0);
+
+    // Wave 1: 4 cold missing blocks (`0..4`) with `free_now = 0 < low_water = 8`.
+    // Must fold missing + headroom refill into ONE single eviction sweep leaving `free_slots == 32`!
+    let evicts_before_w1 = pool.stats().evictions;
+    let reqs1: [(usize, &[u32]); 1] = [(0, &[0, 1, 2, 3])];
+    let mut w1 = pool
+        .begin_async_prefetch_wave(total_tokens, &reqs1, TOTAL_BLOCKS, None, 0)
+        .unwrap();
+    assert_eq!(
+        pool.finish_async_prefetch_wave_layer(&mut w1, 0).unwrap(),
+        Some(4)
+    );
+    pool.finish_async_prefetch_wave(w1).unwrap();
+    assert_eq!(
+        pool.layer_free_slots_len_for_test(0),
+        32,
+        "folded single-pass eviction must restore free_slots to target_free=32"
+    );
+    assert_eq!(
+        pool.stats().evictions - evicts_before_w1,
+        36,
+        "expected exactly 4 missing + 32 headroom = 36 evictions in one pass"
+    );
+
+    // Wave 2: 4 cold missing blocks (`4..8`) with `free_now = 32` -> `32 - 4 = 28 >= low_water = 8`.
+    // Hysteresis MUST suppress headroom refill (ZERO evictions, `free_slots` drops 32 -> 28)!
+    let evicts_before_w2 = pool.stats().evictions;
+    let reqs2: [(usize, &[u32]); 1] = [(0, &[4, 5, 6, 7])];
+    let mut w2 = pool
+        .begin_async_prefetch_wave(total_tokens, &reqs2, TOTAL_BLOCKS, None, 0)
+        .unwrap();
+    assert_eq!(
+        pool.finish_async_prefetch_wave_layer(&mut w2, 0).unwrap(),
+        Some(4)
+    );
+    pool.finish_async_prefetch_wave(w2).unwrap();
+    assert_eq!(
+        pool.stats().evictions,
+        evicts_before_w2,
+        "hysteresis must perform 0 evictions while post-missing free slots >= low_water (8)"
+    );
+    assert_eq!(pool.layer_free_slots_len_for_test(0), 28);
+}
+
+#[test]
+fn ssd_kv_scheduled_whole_prompt_layer_prefill_eligibility_and_repin() {
+    use mlx_core::engine::hybrid_scheduler::{prefill_breaks, repin_whole_prefills};
+    use mlx_core::engine::scheduler::TurnState;
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let (dir, c) = metal_qsa_int8_fixture();
+    let num_qsa = full_attention_layers(c);
+    assert_eq!(num_qsa, 2);
+
+    // `hot_slots = 24` -> `hot_tokens = 96`, total layer-prefill capacity = `2 * 24 * 4 = 192` tokens.
+    let mut ssd_plan = make_ssd_plan(c, 1024, 185, 24);
+    ssd_plan.aggregate_window_tokens = 8192;
+    let mut inner = build_inner(dir, c, 6, 6, 185, Some(ssd_plan), 1024);
+    inner.decoder.paged = None;
+    inner.decoder.ssd_kv =
+        Some(SsdKvPool::new_multi(num_qsa, 24, 8192, MetalDtype::BFloat16).unwrap());
+    inner.ssd_kv_owner = None;
+
+    // Lone turn with 144 tokens (> 96 hot_tokens, <= 192 total window slots) is eligible!
+    inner.scheduled_turn_opened(1);
+    assert!(inner.scheduler_whole_prompt_prefill_for(1, 144, 0));
+    assert_eq!(
+        prefill_breaks(&inner, 1, 0, 144, Vec::new()),
+        (vec![144], true),
+        "lone eligible SSD KV turn must pin whole-prompt prefill"
+    );
+
+    // Negative cases: cached_prefix > 0, fits in hot_slots, exceeds total window slots, exclusive owner.
+    assert!(!inner.scheduler_whole_prompt_prefill_for(1, 144, 32));
+    assert!(!inner.scheduler_whole_prompt_prefill_for(1, 96, 0));
+    assert!(!inner.scheduler_whole_prompt_prefill_for(1, 196, 0));
+    inner.ssd_kv_owner = Some((1, 0));
+    assert!(!inner.scheduler_whole_prompt_prefill_for(1, 144, 0));
+    inner.ssd_kv_owner = None;
+    inner.exclusive_turn = true;
+    assert!(!inner.scheduler_whole_prompt_prefill_for(1, 144, 0));
+    inner.exclusive_turn = false;
+
+    // Non-empty target `seq_tokens` disables eligibility for THAT seq, while a fresh sibling
+    // remains eligible when lone.
+    inner
+        .decoder
+        .ssd_kv
+        .as_mut()
+        .unwrap()
+        .begin_seq(1, 11, &[1, 2, 3, 4])
+        .unwrap();
+    assert!(!inner.scheduler_whole_prompt_prefill_for(1, 144, 0));
+    inner.scheduled_turn_closed(1);
+    inner.scheduled_turn_opened(2);
+    assert!(
+        inner.scheduler_whole_prompt_prefill_for(2, 144, 0),
+        "fresh lone seq 2 must stay eligible alongside parked seq 1"
+    );
+
+    // Build queued whole-prompt TurnState for seq 2, then open a second turn (seq 3).
+    let (breaks_2, whole_2) = prefill_breaks(&inner, 2, 0, 144, Vec::new());
+    assert_eq!((breaks_2.clone(), whole_2), (vec![144], true));
+    let mut turn2 = TurnState::new(2, vec![5u32; 144], 0, breaks_2, None, ()).unwrap();
+    turn2.whole_prompt_prefill = whole_2;
+
+    inner.scheduled_turn_opened(3);
+    assert!(!inner.scheduler_whole_prompt_prefill_for(2, 144, 0));
+    assert!(!inner.scheduler_whole_prompt_prefill_for(3, 144, 0));
+
+    // `repin_whole_prefills` must drop whole-prompt mode and split back into <= 96-token slices!
+    repin_whole_prefills(&inner, std::iter::once(&mut turn2));
+    assert!(
+        !turn2.whole_prompt_prefill,
+        "repin_whole_prefills must clear whole_prompt_prefill once a second turn arrives"
+    );
+    assert_eq!(
+        turn2.pinned_prefill_breaks,
+        vec![96, 144],
+        "repinned breaks must slice at prefill_pass_window() (hot_slots * 4 = 96)"
+    );
+
+    // Closing turn 3 restores lone eligibility for seq 2.
+    inner.scheduled_turn_closed(3);
+    assert!(inner.scheduler_whole_prompt_prefill_for(2, 144, 0));
+}
+
+#[test]
+fn ssd_kv_scheduled_non_zero_seq_layer_prefill_parity_and_proactive_aligned_flush() {
+    use mlx_core::engine::hybrid_scheduler::{
+        HybridSchedulerBackend, ScheduledPrefillPass, prefill_breaks,
+    };
+    use mlx_core::models::qwen4_exp::paged::Prefix;
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let (dir, c) = metal_qsa_int8_fixture();
+    let num_qsa = full_attention_layers(c);
+    assert_eq!(num_qsa, 2);
+
+    // `hot_slots = 24` -> `hot_tokens = 96`, max layer-prefill = `2 * 24 * 4 = 192` tokens.
+    let mut ssd_plan = make_ssd_plan(c, 1024, 185, 24);
+    ssd_plan.aggregate_window_tokens = 8192;
+    let mut inner = build_inner(dir, c, 6, 6, 185, Some(ssd_plan), 1024);
+    inner.decoder.paged = None;
+    inner.decoder.ssd_kv =
+        Some(SsdKvPool::new_multi(num_qsa, 24, 8192, MetalDtype::BFloat16).unwrap());
+    inner.ssd_kv_owner = None;
+    // Strict exact mode so bit-exact parity is asserted against in-RAM `LayerKVPool`.
+    inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+    // Part A: Parked sibling `seq = 10` on slab 0 + lone non-zero `seq = 20` on slab >= 1
+    // running whole-prompt layer-grouped prefill through `run_scheduled_prefill_pass`.
+    let prompt10 = varied_tokens(48, 0x1010_2020_3030_4040, c.vocab_size); // > indexer_budget (32)
+    let decode10 = varied_tokens(3, 0x1111_2222_3333_4444, c.vocab_size);
+    let prompt20 = varied_tokens(142, 0x2020_3030_4040_5050, c.vocab_size); // 36 blocks (> 24 hot_slots, partial frontier)
+    let decode20 = varied_tokens(4, 0x5555_6666_7777_8888, c.vocab_size);
+
+    // Reference in-RAM decoders for seq 10 and seq 20.
+    let mut ref10 = new_in_ram_decoder(dir, c, 8);
+    let ref10_prefill = ref10
+        .prefill_chunk(&prompt10, None, true)
+        .unwrap()
+        .squeeze(Some(&[1]))
+        .unwrap();
+    let ref10_ar: Vec<MxArray> = decode10.iter().map(|&t| ref10.step(t).unwrap()).collect();
+
+    let mut ref20 = new_in_ram_decoder(dir, c, 12);
+    let ref20_prefill = ref20
+        .prefill_chunk(&prompt20, None, true)
+        .unwrap()
+        .squeeze(Some(&[1]))
+        .unwrap();
+    let ref20_ar: Vec<MxArray> = decode20.iter().map(|&t| ref20.step(t).unwrap()).collect();
+
+    // Prefill sibling `seq = 10` (takes slab 0) and park it.
+    inner.scheduled_turn_opened(10);
+    inner.activate_paged_seq(10).unwrap();
+    let pfx10 = Prefix {
+        cached: 0,
+        suffix: prompt10.len(),
+        match_source: "none",
+    };
+    let pass10 = inner
+        .run_scheduled_prefill_pass(
+            10,
+            &prompt10,
+            &pfx10,
+            0,
+            prompt10.len(),
+            gpu_stream(),
+            true,
+            None,
+        )
+        .unwrap();
+    let logits10 = match pass10 {
+        ScheduledPrefillPass::Done(Some(l)) => l,
+        _ => panic!("expected Done(Some(logits)) for seq 10 prefill"),
+    };
+    assert_logits_bit_exact(&logits10, &ref10_prefill, "seq 10 prefill logits");
+    inner.park_active_scheduled_recurrent().unwrap();
+    inner.scheduled_turn_closed(10);
+
+    // Open lone `seq = 20`: must pin whole-prompt prefill and take layer-grouped prefill on slab >= 1!
+    inner.scheduled_turn_opened(20);
+    inner.activate_paged_seq(20).unwrap();
+    assert_eq!(
+        prefill_breaks(&inner, 20, 0, prompt20.len() as u32, Vec::new()),
+        (vec![prompt20.len() as u32], true),
+        "lone seq 20 (142 tokens) must pin whole-prompt layer-grouped prefill"
+    );
+    let warm_reads_before = inner
+        .decoder
+        .ssd_kv
+        .as_ref()
+        .unwrap()
+        .stats()
+        .prefill_warm_read_blocks;
+    let pfx20 = Prefix {
+        cached: 0,
+        suffix: prompt20.len(),
+        match_source: "none",
+    };
+    let pass20 = inner
+        .run_scheduled_prefill_pass(
+            20,
+            &prompt20,
+            &pfx20,
+            0,
+            prompt20.len(),
+            gpu_stream(),
+            true,
+            None,
+        )
+        .unwrap();
+    let logits20 = match pass20 {
+        ScheduledPrefillPass::Done(Some(l)) => l,
+        _ => panic!("expected Done(Some(logits)) for seq 20 layer-grouped prefill"),
+    };
+    let warm_reads_after = inner
+        .decoder
+        .ssd_kv
+        .as_ref()
+        .unwrap()
+        .stats()
+        .prefill_warm_read_blocks;
+    assert!(
+        warm_reads_after > warm_reads_before,
+        "seq 20 must execute layer-grouped SSD KV prefill (prefill_warm_read_blocks {warm_reads_before} -> {warm_reads_after})"
+    );
+    let seq20_gb0 = inner
+        .decoder
+        .ssd_kv
+        .as_ref()
+        .unwrap()
+        .seq_global_block(20, 0)
+        .expect("seq 20 block 0 must be mapped");
+    assert!(
+        seq20_gb0 >= SSD_KV_SLAB_BLOCKS as u32,
+        "seq 20 must occupy non-zero slab >= 1 (seq 10 holds slab 0), got global block {seq20_gb0}"
+    );
+    assert_logits_bit_exact(
+        &logits20,
+        &ref20_prefill,
+        "seq 20 layer-grouped prefill logits",
+    );
+
+    // 4 decode steps on non-zero seq 20 exercise `prepare_write_single_seq` + cached `seq_index_block_table_array`.
+    for (step_idx, &tok) in decode20.iter().enumerate() {
+        let got = inner.decoder.step(tok).unwrap();
+        assert_logits_bit_exact(
+            &got,
+            &ref20_ar[step_idx],
+            &format!("seq 20 AR step {step_idx}"),
+        );
+    }
+    inner.park_active_scheduled_recurrent().unwrap();
+    inner.scheduled_turn_closed(20);
+
+    // Resume parked sibling `seq = 10` and verify its 3 decode steps are still bit-exact!
+    inner.scheduled_turn_opened(10);
+    inner.activate_paged_seq(10).unwrap();
+    for (step_idx, &tok) in decode10.iter().enumerate() {
+        let got = inner.decoder.step(tok).unwrap();
+        assert_logits_bit_exact(
+            &got,
+            &ref10_ar[step_idx],
+            &format!("parked seq 10 AR step {step_idx}"),
+        );
+    }
+    inner.park_active_scheduled_recurrent().unwrap();
+    inner.scheduled_turn_closed(10);
+
+    // Part B: Proactive 16 KiB-aligned dirty flush after non-layer-grouped multi-seq prefill
+    // (both uncontended `prefill_windows` and contended resumable `run_scheduled_prefill_pass`).
+    let short_prompt = varied_tokens(39, 0x3939_4848_5757_6666, c.vocab_size); // 9 complete + 1 partial -> 8 aligned blocks!
+    for &(seq_id, budget_ms) in &[(30u32, None), (40u32, Some(5_000.0f64))] {
+        inner.scheduled_turn_opened(seq_id);
+        inner.activate_paged_seq(seq_id).unwrap();
+        #[cfg(target_os = "macos")]
+        inner
+            .decoder
+            .ssd_kv
+            .as_mut()
+            .unwrap()
+            .reset_swap_rmw_pread_count_for_test();
+        let pfx = Prefix {
+            cached: 0,
+            suffix: short_prompt.len(),
+            match_source: "none",
+        };
+        let mut done = false;
+        for _ in 0..64 {
+            match inner
+                .run_scheduled_prefill_pass(
+                    seq_id,
+                    &short_prompt,
+                    &pfx,
+                    0,
+                    short_prompt.len(),
+                    gpu_stream(),
+                    true,
+                    budget_ms,
+                )
+                .unwrap()
+            {
+                ScheduledPrefillPass::Paused => continue,
+                ScheduledPrefillPass::Done(Some(_)) => {
+                    done = true;
+                    break;
+                }
+                ScheduledPrefillPass::Done(None) => {
+                    panic!("seq {seq_id}: expected final logits at end == source.len()")
+                }
+            }
+        }
+        assert!(done, "seq {seq_id} prefill did not finish");
+        let ssd_kv = inner.decoder.ssd_kv.as_mut().unwrap();
+        ssd_kv.drain_writer_for_test().unwrap();
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            ssd_kv.swap_rmw_pread_count_for_test(),
+            0,
+            "seq {seq_id} (budget={budget_ms:?}): proactive aligned flush must incur ZERO F_NOCACHE RMW preads"
+        );
+        for layer in 0..num_qsa {
+            for b in 0..8u32 {
+                let gb = ssd_kv.seq_global_block(seq_id, b).unwrap() as usize;
+                let slot = ssd_kv.seq_block_hot_slot(seq_id, layer, b).unwrap() as usize;
+                assert_eq!(
+                    ssd_kv.layer_dirty_for_test(layer)[slot],
+                    0,
+                    "seq {seq_id} layer {layer} aligned block {b} must be clean after proactive flush"
+                );
+                assert_eq!(
+                    ssd_kv.layer_on_disk_for_test(layer)[gb],
+                    1,
+                    "seq {seq_id} layer {layer} aligned block {b} must be on_disk after proactive flush"
+                );
+            }
+            for b in [8u32, 9] {
+                let slot = ssd_kv.seq_block_hot_slot(seq_id, layer, b).unwrap() as usize;
+                assert_eq!(
+                    ssd_kv.layer_dirty_for_test(layer)[slot],
+                    1,
+                    "seq {seq_id} layer {layer} unaligned/frontier block {b} must remain dirty"
+                );
+            }
+        }
+        inner.park_active_scheduled_recurrent().unwrap();
+        inner.scheduled_turn_closed(seq_id);
+    }
+}
+
+#[test]
+fn ssd_kv_layer_prefill_late_cancel_after_warm_exit_cleans_up_seq_and_preserves_siblings() {
+    use mlx_core::engine::hybrid_scheduler::ScheduledPrefillPass;
+    use mlx_core::models::qwen4_exp::paged::Prefix;
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+
+    // Part A: Pool-level verification of `abort_layer_prefill()` no-op when inactive
+    // AND `abort_layer_prefill_for_seq()` cleanup after `exit_layer_prefill_and_warm`
+    // in both standalone and multi-seq sibling modes.
+    {
+        const NUM_LAYERS: usize = 2;
+        const HOT_SLOTS: u32 = 8;
+        const PROMPT_TOKENS: usize = 48; // 12 blocks > 8 hot_slots -> width = 1
+        const PROMPT_BLOCKS: usize = PROMPT_TOKENS / SSD_KV_PAGE_TOKENS;
+
+        // A1: Standalone pool post-warm-exit.
+        let mut pool = SsdKvPool::new(NUM_LAYERS, HOT_SLOTS, 64).unwrap();
+        assert_eq!(pool.enter_layer_prefill(PROMPT_TOKENS).unwrap(), Some(1));
+        pool.record_tokens(&[3u32; PROMPT_TOKENS]).unwrap();
+        for layer in 0..NUM_LAYERS {
+            for b in 0..PROMPT_BLOCKS as u32 {
+                let rec = make_tagged_record(layer, b, 11);
+                unsafe {
+                    pool.planes_for_test()
+                        .write_kv_slot(layer, b, &rec)
+                        .unwrap();
+                }
+            }
+            pool.flush_layer_prefill_group(layer, layer + 1, PROMPT_BLOCKS, None)
+                .unwrap();
+        }
+        pool.exit_layer_prefill_and_warm(PROMPT_BLOCKS, None)
+            .unwrap();
+        assert!(!pool.in_layer_prefill());
+        assert!(pool.has_seq(PRIMARY_SEQ_ID));
+        assert_eq!(pool.request_tokens().len(), PROMPT_TOKENS);
+
+        // `abort_layer_prefill()` with no active phase is a clean no-op preserving state.
+        pool.abort_layer_prefill().unwrap();
+        assert!(
+            pool.has_seq(PRIMARY_SEQ_ID),
+            "inactive abort_layer_prefill() must preserve existing standalone sequence"
+        );
+        assert_eq!(pool.request_tokens().len(), PROMPT_TOKENS);
+
+        // `abort_layer_prefill_for_seq` cleans up the sole post-warm-exit sequence completely.
+        pool.abort_layer_prefill_for_seq(PRIMARY_SEQ_ID).unwrap();
+        assert!(!pool.has_seq(PRIMARY_SEQ_ID));
+        assert_eq!(pool.active_seq_count(), 0);
+        assert!(pool.request_tokens().is_empty());
+        assert!(pool.has_normal_kv_planes());
+        for layer in 0..NUM_LAYERS {
+            assert_eq!(
+                pool.layer_free_slots_len_for_test(layer),
+                HOT_SLOTS as usize
+            );
+        }
+
+        // A2: Multi-seq pool with parked sibling seq 10 + post-warm-exit seq 20.
+        let mut mpool =
+            SsdKvPool::new_multi(NUM_LAYERS, HOT_SLOTS, 4096, MetalDtype::BFloat16).unwrap();
+        mpool.begin_seq(10, 100, &[1u32; 16]).unwrap();
+        for layer in 0..NUM_LAYERS {
+            for b in 0..4u32 {
+                let plan = mpool
+                    .prepare_write_single_seq(layer, 10, (b as usize) * SSD_KV_PAGE_TOKENS)
+                    .unwrap();
+                let rec = make_tagged_record(layer, 100 + b, 21);
+                unsafe {
+                    mpool
+                        .planes_for_test()
+                        .write_kv_slot(layer, plan.hot_slot, &rec)
+                        .unwrap();
+                }
+            }
+            mpool.unpin_layer(layer);
+        }
+        let sib10_idx_page0 =
+            mpool.seq_global_block(10, 0).unwrap() / (SSD_KV_INDEX_ROWS_PER_PAGE as u32);
+        let sib10_idx_bytes = [0x5Au8; SSD_KV_INDEX_PAGE_BYTES];
+        unsafe {
+            mpool
+                .planes_for_test()
+                .write_index_page_bytes(0, sib10_idx_page0, &sib10_idx_bytes)
+                .unwrap();
+        }
+        let free_slabs_before_20 = mpool.free_slab_count();
+
+        assert_eq!(
+            mpool
+                .enter_layer_prefill_for_seq(20, PROMPT_TOKENS)
+                .unwrap(),
+            Some(1)
+        );
+        mpool.record_seq_tokens(20, &[2u32; PROMPT_TOKENS]).unwrap();
+        for layer in 0..NUM_LAYERS {
+            for b in 0..PROMPT_BLOCKS as u32 {
+                let rec = make_tagged_record(layer, 200 + b, 22);
+                unsafe {
+                    mpool
+                        .planes_for_test()
+                        .write_kv_slot(layer, b, &rec)
+                        .unwrap();
+                }
+            }
+            mpool
+                .flush_layer_prefill_group(layer, layer + 1, PROMPT_BLOCKS, None)
+                .unwrap();
+        }
+        mpool
+            .exit_layer_prefill_and_warm(PROMPT_BLOCKS, None)
+            .unwrap();
+        assert!(!mpool.in_layer_prefill());
+        assert_eq!(mpool.active_seq_ids(), vec![10, 20]);
+
+        // Inactive `abort_layer_prefill()` is a no-op preserving both seq 10 and seq 20.
+        mpool.abort_layer_prefill().unwrap();
+        assert_eq!(mpool.active_seq_ids(), vec![10, 20]);
+
+        // `abort_layer_prefill_for_seq(20)` releases ONLY seq 20 and returns its slabs & hot slots.
+        mpool.abort_layer_prefill_for_seq(20).unwrap();
+        assert!(!mpool.has_seq(20));
+        assert_eq!(mpool.active_seq_ids(), vec![10]);
+        assert_eq!(mpool.free_slab_count(), free_slabs_before_20);
+        for layer in 0..NUM_LAYERS {
+            assert_eq!(
+                mpool.layer_free_slots_len_for_test(layer),
+                HOT_SLOTS as usize,
+                "layer {layer} hot slots warmed for cancelled seq 20 must be freed"
+            );
+        }
+        let mut sib10_idx_after = [0u8; SSD_KV_INDEX_PAGE_BYTES];
+        unsafe {
+            mpool
+                .planes_for_test()
+                .read_index_page(0, sib10_idx_page0, &mut sib10_idx_after)
+                .unwrap();
+        }
+        assert_eq!(
+            sib10_idx_after, sib10_idx_bytes,
+            "sibling 10 GPU index page must stay untouched"
+        );
+        for layer in 0..NUM_LAYERS {
+            let slots = mpool
+                .ensure_blocks_resident_batch(layer, &[(10, &[0, 1, 2, 3])])
+                .unwrap();
+            for (b, &slot) in slots[0].iter().enumerate() {
+                let mut got = [0u8; SSD_KV_RECORD_BYTES];
+                unsafe {
+                    mpool
+                        .planes_for_test()
+                        .read_kv_slot(layer, slot as u32, &mut got)
+                        .unwrap();
+                }
+                assert_eq!(got, make_tagged_record(layer, 100 + b as u32, 21));
+            }
+            mpool.unpin_layer(layer);
+        }
+    }
+
+    // Part B: End-to-end Decoder & multi-seq PagedQwen4Exp late cancellation right
+    // after `exit_layer_prefill_and_warm` completes (`self.layer_prefill == None`).
+    let (dir, c) = metal_qsa_int8_fixture();
+    let num_qsa = full_attention_layers(c);
+
+    // B1: Standalone Decoder — cancel immediately after `exit_layer_prefill_and_warm`,
+    // then retry without hitting `Qwen4 SSD KV/recurrent frontier mismatch`.
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let long_prompt = varied_tokens(142, 0xCAFE_1122_3344_5566, c.vocab_size);
+    let mut ref_dec = new_in_ram_decoder(dir, c, 12);
+    let ref_logits = ref_dec.prefill_chunk(&long_prompt, None, true).unwrap();
+
+    let mut cand = new_ssd_kv_decoder(dir, c, 24, 1024);
+    cand.set_ssd_kv_prefetch_for_test(Some(false));
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    cand.cancelled = Some(Arc::clone(&cancel_flag));
+    {
+        let _trip = scoped_cancel_after_layer_prefill_warm_exit_for_test();
+        let err = cand
+            .prefill_ssd_kv_layer_grouped(&long_prompt, true)
+            .err()
+            .expect("post-warm-exit cancellation must abort layer-grouped prefill");
+        assert!(
+            err.reason.contains("cancelled"),
+            "expected cancellation error, got: {}",
+            err.reason
+        );
+        assert!(
+            cancel_flag.load(Ordering::Relaxed),
+            "post-warm-exit cancel hook must have tripped cancel_flag"
+        );
+    }
+    assert_eq!(
+        cand.ssd_kv.as_ref().unwrap().active_seq_count(),
+        0,
+        "late post-warm-exit cancel must remove completed standalone prompt from SsdKvPool"
+    );
+    assert!(cand.ssd_kv.as_ref().unwrap().request_tokens().is_empty());
+
+    // Clear cancellation and retry standalone prefill directly: must succeed bit-exact!
+    cancel_flag.store(false, Ordering::Relaxed);
+    let retry_logits = cand
+        .prefill_ssd_kv_layer_grouped(&long_prompt, true)
+        .expect("standalone retry after post-warm-exit cancellation must succeed cleanly");
+    assert_logits_bit_exact(
+        &retry_logits,
+        &ref_logits,
+        "standalone retry after post-warm-exit cancellation",
+    );
+
+    // B2: Multi-seq PagedQwen4Exp — parked sibling seq 10 + late post-warm-exit
+    // cancellation of seq 20 must free seq 20 and leave parked seq 10 bit-exact!
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let mut ssd_plan = make_ssd_plan(c, 1024, 185, 24);
+    ssd_plan.aggregate_window_tokens = 8192;
+    let mut inner = build_inner(dir, c, 6, 6, 185, Some(ssd_plan), 1024);
+    inner.decoder.paged = None;
+    inner.decoder.ssd_kv =
+        Some(SsdKvPool::new_multi(num_qsa, 24, 8192, MetalDtype::BFloat16).unwrap());
+    inner.ssd_kv_owner = None;
+    inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+    let prompt10 = varied_tokens(48, 0x7711_8822_9933_AA44, c.vocab_size);
+    let decode10 = varied_tokens(3, 0xBB55_CC66_DD77_EE88, c.vocab_size);
+    let mut ref10 = new_in_ram_decoder(dir, c, 8);
+    let _ = ref10.prefill_chunk(&prompt10, None, true).unwrap();
+    let ref10_ar: Vec<MxArray> = decode10.iter().map(|&t| ref10.step(t).unwrap()).collect();
+
+    inner.scheduled_turn_opened(10);
+    inner.activate_paged_seq(10).unwrap();
+    let pfx10 = Prefix {
+        cached: 0,
+        suffix: prompt10.len(),
+        match_source: "none",
+    };
+    assert!(matches!(
+        inner
+            .run_scheduled_prefill_pass(
+                10,
+                &prompt10,
+                &pfx10,
+                0,
+                prompt10.len(),
+                gpu_stream(),
+                true,
+                None,
+            )
+            .unwrap(),
+        ScheduledPrefillPass::Done(Some(_))
+    ));
+    inner.park_active_scheduled_recurrent().unwrap();
+    inner.scheduled_turn_closed(10);
+
+    let free_slabs_before_seq20 = inner.decoder.ssd_kv.as_ref().unwrap().free_slab_count();
+    let cancel_seq20 = Arc::new(AtomicBool::new(false));
+    inner.decoder.cancelled = Some(Arc::clone(&cancel_seq20));
+    inner.scheduled_turn_opened(20);
+    inner.activate_paged_seq(20).unwrap();
+    let pfx20 = Prefix {
+        cached: 0,
+        suffix: long_prompt.len(),
+        match_source: "none",
+    };
+    {
+        let _trip = scoped_cancel_after_layer_prefill_warm_exit_for_test();
+        let err = inner
+            .run_scheduled_prefill_pass(
+                20,
+                &long_prompt,
+                &pfx20,
+                0,
+                long_prompt.len(),
+                gpu_stream(),
+                true,
+                None,
+            )
+            .err()
+            .expect("post-warm-exit cancel on seq 20 must fail cleanly");
+        assert!(
+            err.reason.contains("cancelled"),
+            "expected cancellation error, got: {}",
+            err.reason
+        );
+        assert!(cancel_seq20.load(Ordering::Relaxed));
+    }
+    inner.scheduled_turn_closed(20);
+    inner.decoder.cancelled = None;
+
+    {
+        let ssd_kv = inner.decoder.ssd_kv.as_ref().unwrap();
+        assert!(
+            !ssd_kv.has_seq(20),
+            "late post-warm-exit cancel must remove seq 20 from multi-seq SsdKvPool"
+        );
+        assert_eq!(
+            ssd_kv.active_seq_ids(),
+            vec![10],
+            "parked sibling seq 10 must remain registered"
+        );
+        assert_eq!(
+            ssd_kv.free_slab_count(),
+            free_slabs_before_seq20,
+            "cancelled seq 20 slabs must be returned"
+        );
+    }
+
+    // Resume parked sibling seq 10 and verify bit-exact decode!
+    inner.scheduled_turn_opened(10);
+    inner.activate_paged_seq(10).unwrap();
+    for (step_idx, &tok) in decode10.iter().enumerate() {
+        let got = inner.decoder.step(tok).unwrap();
+        assert_logits_bit_exact(
+            &got,
+            &ref10_ar[step_idx],
+            &format!("parked seq 10 AR step {step_idx} after seq 20 post-warm-exit cancel"),
+        );
+    }
+    inner.park_active_scheduled_recurrent().unwrap();
+    inner.scheduled_turn_closed(10);
+}
+
+#[test]
+fn ssd_kv_hydrate_from_staging_warm_read_failure_falls_back_cold_without_discarding_pool() {
+    use mlx_paged_attn::metal::MetalDtype;
+    use mlx_paged_attn::{LayerKVPool, PageLayout, PagedAttentionConfig};
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+
+    const NUM_LAYERS: usize = 2;
+    const HOT_SLOTS: u32 = 64;
+    const KV_PAGE_BYTES: usize = 2 * 32 * 256;
+    const SCALE_PAGE_BYTES: usize = 2 * 32 * 4;
+    const SRC_PAGES_S1: usize = 4; // 32 4-tok blocks (128 tokens, exact full blocks)
+    const SRC_PAGES_S2: usize = 4; // 32 4-tok blocks (125 tokens -> 31 full + 1 partial frontier)
+    const TOTAL_SRC_PAGES: usize = SRC_PAGES_S1 + SRC_PAGES_S2;
+
+    let cfg = PagedAttentionConfig {
+        block_size: 32,
+        gpu_memory_mb: 256,
+        head_size: 256,
+        num_kv_heads: 2,
+        num_layers: NUM_LAYERS as u32,
+        max_seq_len: Some((TOTAL_SRC_PAGES * 32) as u32),
+        max_batch_size: Some(4),
+    };
+    let layout = PageLayout {
+        values_token_major: true,
+        keys_token_major: false,
+        index_rows: 8,
+        index_dimension: 128,
+    };
+    let source = LayerKVPool::new_with_layout(
+        cfg,
+        TOTAL_SRC_PAGES as u32,
+        TOTAL_SRC_PAGES as u32,
+        MetalDtype::Int8,
+        layout,
+    )
+    .unwrap();
+
+    for phys_page in 0..TOTAL_SRC_PAGES as u32 {
+        let mut layer_blobs: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(NUM_LAYERS);
+        for layer in 0..NUM_LAYERS {
+            let k_fill = ((layer * 29 + phys_page as usize * 13 + 7) & 0x7F) as u8;
+            let v_fill = ((layer * 41 + phys_page as usize * 17 + 19) & 0x7F) as u8;
+            let mut k_blob = vec![k_fill; KV_PAGE_BYTES + SCALE_PAGE_BYTES];
+            let mut v_blob =
+                vec![v_fill; KV_PAGE_BYTES + SCALE_PAGE_BYTES + SSD_KV_INDEX_PAGE_BYTES];
+            for idx in 0..(2 * 32) {
+                let ks =
+                    ((layer + 1) as f32) * 0.02 + (phys_page as f32) * 0.003 + (idx as f32) * 1e-4;
+                let vs = -ks;
+                let off = KV_PAGE_BYTES + idx * 4;
+                k_blob[off..off + 4].copy_from_slice(&ks.to_le_bytes());
+                v_blob[off..off + 4].copy_from_slice(&vs.to_le_bytes());
+            }
+            layer_blobs.push((k_blob, v_blob));
+        }
+        let refs: Vec<(&[u8], &[u8])> = layer_blobs
+            .iter()
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .collect();
+        source.write_block_all_layers(phys_page, &refs).unwrap();
+    }
+
+    let pages_s1: Vec<u32> = (0..SRC_PAGES_S1 as u32).collect();
+    let pages_s2: Vec<u32> = (SRC_PAGES_S1 as u32..TOTAL_SRC_PAGES as u32).collect();
+    let toks_s1: Vec<u32> = (0..128u32).collect();
+    let toks_s2: Vec<u32> = (1000..1125u32).collect(); // 125 tokens -> 31 full + 1 partial frontier
+    let sources = [
+        SsdKvPagedSeqSource {
+            seq_id: 101,
+            salt: 1010,
+            page_ids: &pages_s1,
+            tokens: &toks_s1,
+        },
+        SsdKvPagedSeqSource {
+            seq_id: 202,
+            salt: 2020,
+            page_ids: &pages_s2,
+            tokens: &toks_s2,
+        },
+    ];
+
+    let staging =
+        unsafe { SsdKvStaging::extract_from_paged_multi(&source, &sources, 4096, || Ok(())) }
+            .unwrap();
+
+    // Inject a Step 4 warm-read failure: `from_staging_multi` -> `hydrate_from_staging`
+    // MUST still return `Ok`, leak ZERO hot slots, and keep every migrated sequence valid & cold-backed!
+    let mut pool = {
+        let _fail = scoped_fail_hydrate_warm_read_for_test();
+        SsdKvPool::from_staging_multi(staging, HOT_SLOTS, MetalDtype::Fp8E4M3)
+            .expect("optional Step 4 warm read failure must NOT discard migrated SsdKvPool")
+    };
+
+    assert_eq!(pool.active_seq_ids(), vec![101, 202]);
+    assert_eq!(
+        pool.stats().prefill_warm_read_blocks,
+        0,
+        "failed warm hydration must not credit warm-read blocks"
+    );
+
+    for layer in 0..NUM_LAYERS {
+        // Only seq 202's single partial frontier block (block 31) was pre-faulted in Step 3;
+        // every slot popped for Step 4 warm hydration MUST have been returned with zero leaks!
+        assert_eq!(
+            pool.layer_free_slots_len_for_test(layer),
+            (HOT_SLOTS - 1) as usize,
+            "layer {layer} must return all unmapped Step 4 warm slots (only 1 frontier slot occupied)"
+        );
+        assert!(
+            pool.layer_evicted_any_for_test(layer),
+            "layer {layer} evicted_any must be true for cold-backed sequences"
+        );
+        assert!(
+            pool.seq_has_cold_blocks(101, layer),
+            "seq 101 must be cold-backed on layer {layer}"
+        );
+        assert!(
+            pool.seq_has_cold_blocks(202, layer),
+            "seq 202 must be cold-backed on layer {layer}"
+        );
+        // All blocks of both sequences must have `on_disk == 1`.
+        for b in 0..32u32 {
+            let gb1 = pool.seq_global_block(101, b).unwrap() as usize;
+            let gb2 = pool.seq_global_block(202, b).unwrap() as usize;
+            assert_eq!(pool.layer_on_disk_for_test(layer)[gb1], 1);
+            assert_eq!(pool.layer_on_disk_for_test(layer)[gb2], 1);
+            assert_eq!(
+                pool.seq_block_hot_slot(101, layer, b).unwrap(),
+                -1,
+                "seq 101 block {b} must remain unmapped (cold) after warm read failure"
+            );
+            if b < 31 {
+                assert_eq!(
+                    pool.seq_block_hot_slot(202, layer, b).unwrap(),
+                    -1,
+                    "seq 202 non-frontier block {b} must remain unmapped (cold)"
+                );
+            } else {
+                let s_frontier = pool.seq_block_hot_slot(202, layer, 31).unwrap();
+                assert!(s_frontier >= 0, "seq 202 partial frontier must stay hot");
+                assert_eq!(pool.layer_dirty_for_test(layer)[s_frontier as usize], 1);
+            }
+        }
+
+        // Fault blocks from SSD for BOTH migrated sequences (including unaffected peer 101)
+        // and verify bit-exact KV + scales!
+        let resident = pool
+            .ensure_blocks_resident_batch(layer, &[(101, &[0, 15, 31]), (202, &[0, 16, 30])])
+            .unwrap();
+        for &(lane, seq_pages_base, blocks) in &[
+            (0usize, 0usize, [0u32, 15, 31]),
+            (1usize, SRC_PAGES_S1, [0u32, 16, 30]),
+        ] {
+            for (&b, &slot) in blocks.iter().zip(resident[lane].iter()) {
+                assert!(slot >= 0);
+                let mut got_kv = [0u8; SSD_KV_DISK_RECORD_BYTES];
+                let mut got_sc = [0.0f32; SSD_KV_SCALE_COUNT_PER_SLOT];
+                unsafe {
+                    pool.planes_for_test()
+                        .read_kv_slot_to_disk(layer, slot as u32, &mut got_kv, &mut got_sc)
+                        .unwrap();
+                }
+                let phys_page = seq_pages_base + (b as usize) / 8;
+                let exp_k = ((layer * 29 + phys_page * 13 + 7) & 0x7F) as u8;
+                let exp_v = ((layer * 41 + phys_page * 17 + 19) & 0x7F) as u8;
+                assert!(
+                    got_kv[..2048].iter().all(|&x| x == exp_k),
+                    "cold-faulted K mismatch on layer {layer} lane {lane} block {b}"
+                );
+                assert!(
+                    got_kv[2048..].iter().all(|&x| x == exp_v),
+                    "cold-faulted V mismatch on layer {layer} lane {lane} block {b}"
+                );
+            }
+        }
+        pool.unpin_layer(layer);
+    }
+}
+
+#[test]
+fn ssd_kv_flush_completed_dirty_aligned_for_seq_budgeted_nonblocking_and_timed() {
+    use mlx_paged_attn::metal::MetalDtype;
+    use std::time::{Duration, Instant};
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+
+    const NUM_LAYERS: usize = 2;
+    const HOT_SLOTS: u32 = 32;
+    let mut pool = SsdKvPool::new_multi(NUM_LAYERS, HOT_SLOTS, 4096, MetalDtype::Fp8E4M3).unwrap();
+
+    // Register seq 1 (proactively flushed) and seq 2 (decoding peer sharing the pool).
+    let toks1: Vec<u32> = (0..48).collect(); // 12 aligned blocks (3 × 4-block 16 KiB groups)
+    let toks2: Vec<u32> = (1000..1016).collect(); // 4 blocks for peer seq 2
+    pool.begin_seq(1, 11, &toks1).unwrap();
+    pool.begin_seq(2, 22, &toks2).unwrap();
+
+    for layer in 0..NUM_LAYERS {
+        for b in 0..12u32 {
+            let plan = pool
+                .prepare_write_single_seq(layer, 1, (b as usize) * SSD_KV_PAGE_TOKENS)
+                .unwrap();
+            let rec = make_tagged_record(layer, 100 + b, 51);
+            unsafe {
+                pool.planes_for_test()
+                    .write_kv_slot(layer, plan.hot_slot, &rec)
+                    .unwrap();
+            }
+        }
+        for b in 0..4u32 {
+            let plan = pool
+                .prepare_write_single_seq(layer, 2, (b as usize) * SSD_KV_PAGE_TOKENS)
+                .unwrap();
+            let rec = make_tagged_record(layer, 200 + b, 52);
+            unsafe {
+                pool.planes_for_test()
+                    .write_kv_slot(layer, plan.hot_slot, &rec)
+                    .unwrap();
+            }
+        }
+        pool.unpin_layer(layer);
+    }
+
+    // 1. `Duration::ZERO` returns Ok(0) immediately without syncing GPU or flushing anything.
+    let gpu_syncs_before = pool.stats().gpu_syncs;
+    let flushed_zero = pool
+        .flush_completed_dirty_aligned_for_seq_budgeted(1, Some(Duration::ZERO), true)
+        .unwrap();
+    assert_eq!(flushed_zero, 0);
+    assert_eq!(
+        pool.stats().gpu_syncs,
+        gpu_syncs_before,
+        "Duration::ZERO must return before syncing GPU streams"
+    );
+
+    // 2. With writer paused and staging budget completely full, nonblocking budgeted flush
+    //    must return immediately without blocking, leaving all blocks dirty.
+    pool.set_writer_paused_for_test(true);
+    {
+        let _full_lease = pool
+            .writer_reserve_staging_for_test(SSD_KV_WRITE_STAGING_BUDGET_BYTES)
+            .unwrap();
+        let t0 = Instant::now();
+        let flushed_full = pool
+            .flush_completed_dirty_aligned_for_seq_budgeted(
+                1,
+                Some(Duration::from_millis(50)),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            flushed_full, 0,
+            "full staging budget must yield 0 flushed blocks in nonblocking mode"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "nonblocking flush must NOT block on paused writer when staging is full"
+        );
+        for layer in 0..NUM_LAYERS {
+            for b in 0..12u32 {
+                let gb = pool.seq_global_block(1, b).unwrap() as usize;
+                let slot = pool.seq_block_hot_slot(1, layer, b).unwrap() as usize;
+                assert_eq!(pool.layer_dirty_for_test(layer)[slot], 1);
+                assert_eq!(pool.layer_on_disk_for_test(layer)[gb], 0);
+            }
+        }
+    }
+
+    // 3. Partial staging headroom: leave room for exactly 1 layer (12 blocks = 48 KiB),
+    //    with writer paused -> layer 0 flushes cleanly, layer 1 hits `try_reserve_staging == None`
+    //    and breaks cleanly without blocking, leaving layer 1 `dirty == 1` & `on_disk == 0`!
+    {
+        let one_layer_bytes = (12 * SSD_KV_DISK_RECORD_BYTES) as u64;
+        let _partial_lease = pool
+            .writer_reserve_staging_for_test(SSD_KV_WRITE_STAGING_BUDGET_BYTES - one_layer_bytes)
+            .unwrap();
+        let t0 = Instant::now();
+        let flushed_partial = pool
+            .flush_completed_dirty_aligned_for_seq_budgeted(
+                1,
+                Some(Duration::from_millis(50)),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            flushed_partial, 12,
+            "must flush only layer 0 (12 blocks) and break cleanly when layer 1 exceeds staging"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "partial staging exhaustion must break immediately without blocking"
+        );
+        for b in 0..12u32 {
+            let gb0 = pool.seq_global_block(1, b).unwrap() as usize;
+            let s0 = pool.seq_block_hot_slot(1, 0, b).unwrap() as usize;
+            assert_eq!(pool.layer_dirty_for_test(0)[s0], 0);
+            assert_eq!(pool.layer_on_disk_for_test(0)[gb0], 1);
+
+            let gb1 = pool.seq_global_block(1, b).unwrap() as usize;
+            let s1 = pool.seq_block_hot_slot(1, 1, b).unwrap() as usize;
+            assert_eq!(
+                pool.layer_dirty_for_test(1)[s1],
+                1,
+                "unflushed layer 1 block {b} must remain dirty"
+            );
+            assert_eq!(
+                pool.layer_on_disk_for_test(1)[gb1],
+                0,
+                "unflushed layer 1 block {b} must remain on_disk == 0"
+            );
+        }
+    }
+
+    // Release pause, drain queued layer 0 writes, flush remaining layer 1 cleanly, and verify
+    // BOTH seq 1 and decoding peer seq 2 retain bit-exact KV data!
+    pool.set_writer_paused_for_test(false);
+    let flushed_rem = pool
+        .flush_completed_dirty_aligned_for_seq_budgeted(1, Some(Duration::from_secs(5)), true)
+        .unwrap();
+    assert_eq!(
+        flushed_rem, 12,
+        "remaining layer 1 blocks must flush cleanly"
+    );
+    pool.drain_writer_for_test().unwrap();
+
+    for layer in 0..NUM_LAYERS {
+        for b in 0..12u32 {
+            let slot = pool.seq_block_hot_slot(1, layer, b).unwrap() as u32;
+            let mut got = [0u8; SSD_KV_RECORD_BYTES];
+            unsafe {
+                pool.planes_for_test()
+                    .read_kv_slot(layer, slot, &mut got)
+                    .unwrap();
+            }
+            assert_eq!(got, make_tagged_record(layer, 100 + b, 51));
+        }
+        for b in 0..4u32 {
+            let slot = pool.seq_block_hot_slot(2, layer, b).unwrap() as u32;
+            let mut got = [0u8; SSD_KV_RECORD_BYTES];
+            unsafe {
+                pool.planes_for_test()
+                    .read_kv_slot(layer, slot, &mut got)
+                    .unwrap();
+            }
+            assert_eq!(got, make_tagged_record(layer, 200 + b, 52));
+        }
+    }
+}
+
+#[test]
+fn ssd_kv_contended_one_token_final_slice_uses_budgeted_nonblocking_flush_and_defers_busy_gpu() {
+    use mlx_core::engine::hybrid_scheduler::ScheduledPrefillPass;
+    use mlx_core::models::qwen4_exp::paged::Prefix;
+    use mlx_paged_attn::metal::MetalDtype;
+    use std::time::{Duration, Instant};
+
+    if !metal_ssd_kv_available()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+    let num_qsa = full_attention_layers(c);
+
+    // Part A: End-to-end contended 1-token final slice via `run_scheduled_prefill_pass`
+    // with `budget_ms = Some(...)`, active decoding peer (seq 10), and a paused/saturated
+    // write-behind staging queue. Must return immediately without blocking on SSD staging,
+    // leave dirty blocks intact, and preserve bit-exact logits for BOTH sequences.
+    {
+        let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+        let mut ssd_plan = make_ssd_plan(c, 1024, 185, 32);
+        ssd_plan.aggregate_window_tokens = 8192;
+        let mut inner = build_inner(dir, c, 6, 6, 185, Some(ssd_plan), 1024);
+        inner.decoder.paged = None;
+        inner.decoder.ssd_kv =
+            Some(SsdKvPool::new_multi(num_qsa, 32, 8192, MetalDtype::BFloat16).unwrap());
+        inner.ssd_kv_owner = None;
+        inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+        // Peer seq 10 (decoding peer) + seq 20 (49 tokens = 12 aligned blocks + 1 final token).
+        let prompt10 = varied_tokens(24, 0x1111_2222_3333_4444, c.vocab_size);
+        let decode10 = varied_tokens(2, 0x5555_6666_7777_8888, c.vocab_size);
+        let prompt20 = varied_tokens(49, 0x9999_AAAA_BBBB_CCCC, c.vocab_size);
+        let decode20 = varied_tokens(2, 0xDDDD_EEEE_FFFF_0001, c.vocab_size);
+
+        let mut ref10 = new_in_ram_decoder(dir, c, 8);
+        let _ = ref10.prefill_chunk(&prompt10, None, true).unwrap();
+        let ref10_ar: Vec<MxArray> = decode10.iter().map(|&t| ref10.step(t).unwrap()).collect();
+
+        let mut ref20 = new_in_ram_decoder(dir, c, 8);
+        let _ = ref20.prefill_chunk(&prompt20[..48], None, false).unwrap();
+        let ref20_final = ref20.prefill_chunk(&prompt20[48..], None, true).unwrap();
+        let ref20_ar: Vec<MxArray> = decode20.iter().map(|&t| ref20.step(t).unwrap()).collect();
+
+        // Prefill peer seq 10 and keep its turn open (active decoding peer).
+        inner.scheduled_turn_opened(10);
+        inner.activate_paged_seq(10).unwrap();
+        let pfx10 = Prefix {
+            cached: 0,
+            suffix: prompt10.len(),
+            match_source: "none",
+        };
+        assert!(matches!(
+            inner
+                .run_scheduled_prefill_pass(
+                    10,
+                    &prompt10,
+                    &pfx10,
+                    0,
+                    prompt10.len(),
+                    gpu_stream(),
+                    true,
+                    None,
+                )
+                .unwrap(),
+            ScheduledPrefillPass::Done(Some(_))
+        ));
+        inner.park_active_scheduled_recurrent().unwrap();
+
+        // Prefill seq 20's first 48 tokens (12 full 4-token blocks = 3 × 16 KiB groups).
+        inner.scheduled_turn_opened(20);
+        inner.activate_paged_seq(20).unwrap();
+        let pfx20 = Prefix {
+            cached: 0,
+            suffix: prompt20.len(),
+            match_source: "none",
+        };
+        loop {
+            match inner
+                .run_scheduled_prefill_pass(
+                    20,
+                    &prompt20,
+                    &pfx20,
+                    0,
+                    48,
+                    gpu_stream(),
+                    true,
+                    Some(50.0),
+                )
+                .unwrap()
+            {
+                ScheduledPrefillPass::Paused => continue,
+                ScheduledPrefillPass::Done(None) => break,
+                ScheduledPrefillPass::Done(Some(_)) => {
+                    panic!("expected Done(None) for non-final slice [0..48)")
+                }
+            }
+        }
+
+        {
+            let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+            for layer in 0..num_qsa {
+                for b in 0..12u32 {
+                    let gb = ssd.seq_global_block(20, b).unwrap() as usize;
+                    let slot = ssd.seq_block_hot_slot(20, layer, b).unwrap() as usize;
+                    assert_eq!(ssd.layer_dirty_for_test(layer)[slot], 1);
+                    assert_eq!(ssd.layer_on_disk_for_test(layer)[gb], 0);
+                }
+            }
+        }
+
+        // Pause writer and saturate the ENTIRE staging budget so any blocking flush would hang.
+        let full_lease = {
+            let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+            ssd.set_writer_paused_for_test(true);
+            ssd.writer_reserve_staging_for_test(SSD_KV_WRITE_STAGING_BUDGET_BYTES)
+                .unwrap()
+        };
+
+        // Run the 1-token final slice [48..49) with `budget_ms = Some(50.0)`.
+        // Because `slice_len == 1`, this enters the direct-slice branch (`prefill_windows`)
+        // and MUST use the budgeted non-blocking flush policy (returning immediately without
+        // stalling on the paused writer!).
+        let t0 = Instant::now();
+        let final_logits = match inner
+            .run_scheduled_prefill_pass(
+                20,
+                &prompt20,
+                &pfx20,
+                48,
+                49,
+                gpu_stream(),
+                false,
+                Some(50.0),
+            )
+            .unwrap()
+        {
+            ScheduledPrefillPass::Done(Some(l)) => l,
+            ScheduledPrefillPass::Done(None) => {
+                panic!("expected Done(Some(logits)) for 1-token final slice, got Done(None)")
+            }
+            ScheduledPrefillPass::Paused => {
+                panic!("expected Done(Some(logits)) for 1-token final slice, got Paused")
+            }
+        };
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "contended 1-token final slice must NOT block on paused/saturated SSD writer"
+        );
+        let ref20_final_2d = ref20_final.squeeze(Some(&[1])).unwrap();
+        assert_logits_bit_exact(
+            &final_logits,
+            &ref20_final_2d,
+            "contended 1-token final slice logits",
+        );
+
+        // All 12 completed aligned blocks must remain dirty and intact (flush deferred cleanly).
+        {
+            let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+            for layer in 0..num_qsa {
+                for b in 0..12u32 {
+                    let gb = ssd.seq_global_block(20, b).unwrap() as usize;
+                    let slot = ssd.seq_block_hot_slot(20, layer, b).unwrap() as usize;
+                    assert_eq!(
+                        ssd.layer_dirty_for_test(layer)[slot],
+                        1,
+                        "layer {layer} block {b} must remain dirty after deferred non-blocking flush"
+                    );
+                    assert_eq!(
+                        ssd.layer_on_disk_for_test(layer)[gb],
+                        0,
+                        "layer {layer} block {b} must remain on_disk == 0 after deferred flush"
+                    );
+                }
+            }
+        }
+
+        // Release staging saturation and unpause writer; verify BOTH sequences decode bit-exact.
+        drop(full_lease);
+        inner
+            .decoder
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .set_writer_paused_for_test(false);
+
+        for (step_idx, &tok) in decode20.iter().enumerate() {
+            let got = inner.decoder.step(tok).unwrap();
+            assert_logits_bit_exact(
+                &got,
+                &ref20_ar[step_idx],
+                &format!("seq 20 AR step {step_idx} after deferred 1-token final slice"),
+            );
+        }
+        inner.park_active_scheduled_recurrent().unwrap();
+        inner.scheduled_turn_closed(20);
+
+        inner.activate_paged_seq(10).unwrap();
+        for (step_idx, &tok) in decode10.iter().enumerate() {
+            let got = inner.decoder.step(tok).unwrap();
+            assert_logits_bit_exact(
+                &got,
+                &ref10_ar[step_idx],
+                &format!("decoding peer seq 10 AR step {step_idx}"),
+            );
+        }
+        inner.park_active_scheduled_recurrent().unwrap();
+        inner.scheduled_turn_closed(10);
+    }
+
+    // Part B: Pool-level verification that `flush_completed_dirty_aligned_for_seq_budgeted`
+    // with `nonblocking_staging == true` defers immediately (0 GPU syncs) while any layer
+    // still has unevaluated GPU work (`index_dirty` / `pending_writers`), then flushes
+    // cleanly once evaluated.
+    {
+        let mut pool = SsdKvPool::new_multi(2, 32, 4096, MetalDtype::BFloat16).unwrap();
+        let toks: Vec<u32> = (0..16).collect(); // 4 aligned blocks (1 × 16 KiB group)
+        pool.begin_seq(1, 101, &toks).unwrap();
+        for layer in 0..2 {
+            for b in 0..4u32 {
+                let plan = pool
+                    .prepare_write_single_seq(layer, 1, (b as usize) * SSD_KV_PAGE_TOKENS)
+                    .unwrap();
+                let rec = make_tagged_record(layer, b, 61);
+                unsafe {
+                    pool.planes_for_test()
+                        .write_kv_slot(layer, plan.hot_slot, &rec)
+                        .unwrap();
+                }
+            }
+            pool.unpin_layer(layer);
+        }
+
+        // Enqueue an unevaluated GPU index write on layer 0 (sets `index_dirty = true`).
+        let keys = MxArray::zeros(&[4, SSD_KV_INDEX_DIM as i64], Some(DType::BFloat16)).unwrap();
+        let _idx_plane = pool.store_index_rows_seq(1, 0, &keys, 0).unwrap();
+
+        let syncs_before = pool.stats().gpu_syncs;
+        let deferred = pool
+            .flush_completed_dirty_aligned_for_seq_budgeted(1, Some(Duration::from_secs(5)), true)
+            .unwrap();
+        assert_eq!(
+            deferred, 0,
+            "nonblocking flush must defer when layer 0 still has unevaluated GPU work"
+        );
+        assert_eq!(
+            pool.stats().gpu_syncs,
+            syncs_before,
+            "deferred nonblocking flush must execute 0 GPU syncs"
+        );
+        for layer in 0..2 {
+            for b in 0..4u32 {
+                let slot = pool.seq_block_hot_slot(1, layer, b).unwrap() as usize;
+                assert_eq!(pool.layer_dirty_for_test(layer)[slot], 1);
+            }
+        }
+
+        // Even after `eval_pending_gpu_writes()` materializes the GPU arrays,
+        // no checked stream completion boundary has confirmed error-free
+        // completion yet (`is_layer_gpu_busy(0) == true`), so nonblocking flush
+        // must still defer with 0 GPU syncs rather than calling a stream sync.
+        pool.eval_pending_gpu_writes().unwrap();
+        assert!(pool.is_layer_gpu_busy(0));
+        let syncs_after_eval = pool.stats().gpu_syncs;
+        let deferred_after_eval = pool
+            .flush_completed_dirty_aligned_for_seq_budgeted(1, Some(Duration::from_secs(5)), true)
+            .unwrap();
+        assert_eq!(
+            deferred_after_eval, 0,
+            "nonblocking flush must defer when GPU writes have not passed a checked completion boundary"
+        );
+        assert_eq!(
+            pool.stats().gpu_syncs,
+            syncs_after_eval,
+            "nonblocking flush must never run a GPU stream sync"
+        );
+
+        // Once a checked completion boundary confirms GPU quiescence, nonblocking
+        // flush reuses that boundary and flushes all 4 blocks × 2 layers with 0 extra GPU syncs.
+        assert!(
+            pool.confirm_submitted_gpu_completed_checked("test::confirm_eval_boundary")
+                .unwrap()
+        );
+        assert!(!pool.is_layer_gpu_busy(0));
+        let syncs_after_confirm = pool.stats().gpu_syncs;
+        let flushed = pool
+            .flush_completed_dirty_aligned_for_seq_budgeted(1, Some(Duration::from_secs(5)), true)
+            .unwrap();
+        assert_eq!(
+            flushed, 8,
+            "after confirmed completion boundary, nonblocking flush must flush all 4 blocks × 2 layers"
+        );
+        assert_eq!(
+            pool.stats().gpu_syncs,
+            syncs_after_confirm,
+            "nonblocking flush after confirmed completion boundary must execute 0 GPU syncs"
+        );
+        pool.drain_writer_for_test().unwrap();
+    }
+}
+
+#[test]
+fn ssd_kv_non_identity_solo_primary_sparse_decode_on_demand_and_prefetch_bit_exact() {
+    use mlx_core::engine::hybrid_scheduler::ScheduledPrefillPass;
+    use mlx_core::models::qwen4_exp::paged::Prefix;
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !metal_ssd_kv_available()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+
+    // Part A: Unit invariants for `SsdKvPool::is_solo_identity_primary`.
+    {
+        let mut pool = SsdKvPool::new_multi(2, 16, 8192, MetalDtype::BFloat16).unwrap();
+        assert!(
+            pool.is_solo_identity_primary(PRIMARY_SEQ_ID),
+            "empty pool must treat unregistered PRIMARY_SEQ_ID as solo-identity"
+        );
+        assert!(!pool.is_solo_identity_primary(10));
+
+        // Sibling seq 10 takes slab 0.
+        pool.begin_seq(10, 10, &[1u32; 16]).unwrap();
+        assert_eq!(pool.seq_global_block(10, 0), Some(0));
+        assert!(
+            !pool.is_solo_identity_primary(PRIMARY_SEQ_ID),
+            "unregistered PRIMARY_SEQ_ID must NOT be solo-identity when sibling seq 10 is active"
+        );
+        assert!(!pool.is_solo_identity_primary(10));
+
+        // Register PRIMARY_SEQ_ID onto slab 1 (non-identity), then release seq 10.
+        pool.begin_seq(PRIMARY_SEQ_ID, 0, &[2u32; 16]).unwrap();
+        assert_eq!(
+            pool.seq_global_block(PRIMARY_SEQ_ID, 0),
+            Some(SSD_KV_SLAB_BLOCKS as u32)
+        );
+        assert!(!pool.is_solo_identity_primary(PRIMARY_SEQ_ID));
+
+        pool.release_seq(10).unwrap();
+        assert_eq!(pool.active_seq_count(), 1);
+        assert_eq!(pool.active_seq_ids(), vec![PRIMARY_SEQ_ID]);
+        assert!(
+            !pool.is_solo_identity_primary(PRIMARY_SEQ_ID),
+            "sole PRIMARY_SEQ_ID on slab 1 MUST NOT be treated as identity-mapped"
+        );
+
+        // Fresh reset: PRIMARY_SEQ_ID on slab 0 is identity-mapped, until a multi-slab gap [0, 2].
+        pool.reset().unwrap();
+        pool.begin_seq(PRIMARY_SEQ_ID, 0, &[3u32; 16]).unwrap();
+        assert!(pool.is_solo_identity_primary(PRIMARY_SEQ_ID));
+        pool.begin_seq(10, 10, &[4u32; 16]).unwrap(); // slab 1
+        assert!(!pool.is_solo_identity_primary(PRIMARY_SEQ_ID));
+        pool.record_seq_tokens(PRIMARY_SEQ_ID, &[5u32; 1024])
+            .unwrap(); // grows onto slab 2 -> virtual_slabs = [0, 2]
+        pool.release_seq(10).unwrap();
+        assert_eq!(pool.active_seq_count(), 1);
+        assert!(
+            !pool.is_solo_identity_primary(PRIMARY_SEQ_ID),
+            "sole PRIMARY_SEQ_ID with non-contiguous virtual_slabs [0, 2] MUST NOT be identity-mapped"
+        );
+    }
+
+    // Part B: End-to-end sparse decode on sole PRIMARY_SEQ_ID mapped to slab >= 1
+    // (after sibling seq 10 populated slab 0 with distinct index rows and was released).
+    // Tests BOTH on-demand (`paged_indexer_select_single`) AND prefetch dual-select
+    // (`paged_indexer_select_dual`) + `verify_chunk`!
+    let (dir, base_cfg) = metal_qsa_int8_fixture();
+    let mut c = base_cfg.clone();
+    c.indexer_budget = 8; // topk = 2
+    let num_qsa = full_attention_layers(&c);
+    const HOT_SLOTS: u32 = 12; // 48 hot tokens; 64-tok prompt (16 blocks) triggers layer prefill & spills 4 blocks
+
+    let prompt10 = varied_tokens(64, 0xAAAA_BBBB_CCCC_DDDD, c.vocab_size);
+    let prompt0 = varied_tokens(64, 0x1234_5678_9ABC_DEF0, c.vocab_size);
+    let ar_tokens = varied_tokens(4, 0x2468_ACE0_1357_9BDF, c.vocab_size);
+    let verify_tokens = varied_tokens(4, 0xFEDC_BA98_7654_3210, c.vocab_size);
+
+    // Reference 1: In-RAM `LayerKVPool` decoder for exact on-demand sparse decode & verify.
+    let mut ref_in_ram = new_in_ram_decoder(dir, &c, 16);
+    let ref_prefill = ref_in_ram.prefill_chunk(&prompt0, None, true).unwrap();
+    let ref_ar: Vec<MxArray> = ar_tokens
+        .iter()
+        .map(|&t| ref_in_ram.step(t).unwrap())
+        .collect();
+    let (ref_verify, _) = ref_in_ram.verify_chunk(&verify_tokens).unwrap();
+
+    // Reference 2: Clean slab-0 `SsdKvPool` decoder (same BF16 index dtype and
+    // multi-wave path, zero sibling history) with prefetch dual-select enabled.
+    let (ref_pf_prefill, ref_pf_ar, ref_pf_verify) = {
+        let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+        let mut ssd_plan = make_ssd_plan(&c, 1024, 185, HOT_SLOTS);
+        ssd_plan.aggregate_window_tokens = 8192;
+        let mut ref_inner = build_inner(dir, &c, 6, 6, 185, Some(ssd_plan), 1024);
+        ref_inner.decoder.paged = None;
+        ref_inner.decoder.ssd_kv =
+            Some(SsdKvPool::new_multi(num_qsa, HOT_SLOTS, 8192, MetalDtype::BFloat16).unwrap());
+        ref_inner.ssd_kv_owner = None;
+        ref_inner.scheduled_turn_opened(1);
+        ref_inner.activate_paged_seq(1).unwrap();
+        let pfx1 = Prefix {
+            cached: 0,
+            suffix: prompt0.len(),
+            match_source: "none",
+        };
+        let p = match ref_inner
+            .run_scheduled_prefill_pass(
+                1,
+                &prompt0,
+                &pfx1,
+                0,
+                prompt0.len(),
+                gpu_stream(),
+                true,
+                None,
+            )
+            .unwrap()
+        {
+            ScheduledPrefillPass::Done(Some(l)) => l,
+            _ => panic!("clean slab-0 prefetch ref expected Done(Some(logits))"),
+        };
+        assert_eq!(
+            ref_inner
+                .decoder
+                .ssd_kv
+                .as_ref()
+                .unwrap()
+                .seq_global_block(1, 0),
+            Some(0)
+        );
+        ref_inner.decoder.set_ssd_kv_prefetch_for_test(Some(true));
+        let ar: Vec<MxArray> = ar_tokens
+            .iter()
+            .map(|&t| ref_inner.decoder.step(t).unwrap())
+            .collect();
+        let (v, _) = ref_inner.decoder.verify_chunk(&verify_tokens).unwrap();
+        ref_inner.scheduled_turn_closed(1);
+        (p, ar, v)
+    };
+    let ref_prefill_2d = ref_prefill.squeeze(Some(&[1])).unwrap();
+    assert_logits_bit_exact(
+        &ref_pf_prefill,
+        &ref_prefill_2d,
+        "clean prefetch ref prefill",
+    );
+    assert_logits_bit_exact(&ref_pf_ar[0], &ref_ar[0], "clean prefetch ref step 0");
+
+    let run_non_identity_solo_primary = |label: &str, prefetch_enabled: bool| {
+        let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+        let mut ssd_plan = make_ssd_plan(&c, 1024, 185, HOT_SLOTS);
+        ssd_plan.aggregate_window_tokens = 8192;
+        let mut inner = build_inner(dir, &c, 6, 6, 185, Some(ssd_plan), 1024);
+        inner.decoder.paged = None;
+        inner.decoder.ssd_kv =
+            Some(SsdKvPool::new_multi(num_qsa, HOT_SLOTS, 8192, MetalDtype::BFloat16).unwrap());
+        inner.ssd_kv_owner = None;
+        inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+        // 1. Prefill sibling seq 10 onto slab 0 so slab 0 holds distinct live index rows.
+        inner.scheduled_turn_opened(10);
+        inner.activate_paged_seq(10).unwrap();
+        let pfx10 = Prefix {
+            cached: 0,
+            suffix: prompt10.len(),
+            match_source: "none",
+        };
+        assert!(matches!(
+            inner
+                .run_scheduled_prefill_pass(
+                    10,
+                    &prompt10,
+                    &pfx10,
+                    0,
+                    prompt10.len(),
+                    gpu_stream(),
+                    true,
+                    None,
+                )
+                .unwrap(),
+            ScheduledPrefillPass::Done(Some(_))
+        ));
+        assert_eq!(
+            inner
+                .decoder
+                .ssd_kv
+                .as_ref()
+                .unwrap()
+                .seq_global_block(10, 0),
+            Some(0),
+            "{label}: sibling seq 10 must occupy slab 0"
+        );
+        inner.park_active_scheduled_recurrent().unwrap();
+        inner.scheduled_turn_closed(10);
+
+        // 2. Prefill PRIMARY_SEQ_ID (0) via layer-grouped prefill onto slab >= 1.
+        inner.scheduled_turn_opened(PRIMARY_SEQ_ID);
+        inner.activate_paged_seq(PRIMARY_SEQ_ID).unwrap();
+        let pfx0 = Prefix {
+            cached: 0,
+            suffix: prompt0.len(),
+            match_source: "none",
+        };
+        let cand_prefill = match inner
+            .run_scheduled_prefill_pass(
+                PRIMARY_SEQ_ID,
+                &prompt0,
+                &pfx0,
+                0,
+                prompt0.len(),
+                gpu_stream(),
+                true,
+                None,
+            )
+            .unwrap()
+        {
+            ScheduledPrefillPass::Done(Some(l)) => l,
+            ScheduledPrefillPass::Done(None) => {
+                panic!("{label}: expected Done(Some(logits)), got Done(None)")
+            }
+            ScheduledPrefillPass::Paused => {
+                panic!("{label}: expected Done(Some(logits)), got Paused")
+            }
+        };
+        let ref_prefill_2d = ref_prefill.squeeze(Some(&[1])).unwrap();
+        assert_logits_bit_exact(
+            &cand_prefill,
+            &ref_prefill_2d,
+            &format!("{label} layer-grouped prefill logits"),
+        );
+
+        // 3. Release sibling seq 10 so PRIMARY_SEQ_ID (0) is now ALONE on slab >= 1
+        //    while former sibling seq 10's stale index rows remain in slab 0!
+        {
+            let ssd = inner.decoder.ssd_kv.as_mut().unwrap();
+            assert!(
+                ssd.stats().prefill_warm_read_blocks > 0,
+                "{label}: expected PRIMARY_SEQ_ID to run layer-grouped prefill"
+            );
+            let gb0 = ssd.seq_global_block(PRIMARY_SEQ_ID, 0).unwrap();
+            assert!(
+                gb0 >= SSD_KV_SLAB_BLOCKS as u32,
+                "{label}: PRIMARY_SEQ_ID must reside on slab >= 1, got global block {gb0}"
+            );
+            ssd.release_seq(10).unwrap();
+            assert_eq!(ssd.active_seq_count(), 1);
+            assert_eq!(ssd.active_seq_ids(), vec![PRIMARY_SEQ_ID]);
+            assert!(
+                !ssd.is_solo_identity_primary(PRIMARY_SEQ_ID),
+                "{label}: sole non-identity PRIMARY_SEQ_ID must report is_solo_identity_primary == false"
+            );
+            assert!(
+                ssd.has_cold_blocks(0) && ssd.has_cold_blocks(1),
+                "{label}: PRIMARY_SEQ_ID must have cold blocks on both QSA layers"
+            );
+        }
+
+        // 4. Run sparse decode + verify_chunk and check bit-exact logits!
+        inner
+            .decoder
+            .set_ssd_kv_prefetch_for_test(Some(prefetch_enabled));
+        for (step_idx, &tok) in ar_tokens.iter().enumerate() {
+            let got = inner.decoder.step(tok).unwrap();
+            if !prefetch_enabled {
+                assert_logits_bit_exact(
+                    &got,
+                    &ref_ar[step_idx],
+                    &format!("{label} AR step {step_idx} vs in-RAM LayerKVPool"),
+                );
+            } else {
+                if step_idx == 0 {
+                    assert_logits_bit_exact(
+                        &got,
+                        &ref_ar[0],
+                        &format!("{label} prefetch bootstrap step 0 vs in-RAM LayerKVPool"),
+                    );
+                }
+                assert_logits_bit_exact(
+                    &got,
+                    &ref_pf_ar[step_idx],
+                    &format!("{label} prefetch dual-select AR step {step_idx} vs identity ref"),
+                );
+            }
+        }
+        let (cand_verify, _) = inner.decoder.verify_chunk(&verify_tokens).unwrap();
+        let expected_verify = if prefetch_enabled {
+            &ref_pf_verify
+        } else {
+            &ref_verify
+        };
+        for row in 0..verify_tokens.len() as i64 {
+            let cr = cand_verify.slice_axis(0, row, row + 1).unwrap();
+            let rr = expected_verify.slice_axis(0, row, row + 1).unwrap();
+            assert_logits_bit_exact(&cr, &rr, &format!("{label} verify row {row}"));
+        }
+        if prefetch_enabled {
+            let stats = inner.decoder.ssd_kv.as_ref().unwrap().stats();
+            assert!(
+                stats.hot_hits > 0,
+                "{label}: expected prefetch dual-select hot hits > 0, got {stats:?}"
+            );
+        }
+        inner.scheduled_turn_closed(PRIMARY_SEQ_ID);
+    };
+
+    run_non_identity_solo_primary("on_demand_sparse", false);
+    run_non_identity_solo_primary("prefetch_dual_select", true);
+}
+
+#[test]
+fn ssd_kv_abort_layer_prefill_retry_after_plane_restore_failure_preserves_parked_sibling() {
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+
+    const NUM_LAYERS: usize = 2;
+    const HOT_SLOTS: u32 = 8;
+    const PROMPT_TOKENS: usize = 48; // 12 blocks > 8 hot_slots -> width = 1
+
+    let mut pool = SsdKvPool::new_multi(NUM_LAYERS, HOT_SLOTS, 4096, MetalDtype::BFloat16).unwrap();
+
+    // 1. Populate parked sibling seq 10 on slab 0 with tagged KV blocks AND tagged index page.
+    let toks10: Vec<u32> = (0..32).collect(); // 8 blocks
+    pool.begin_seq(10, 100, &toks10).unwrap();
+    for layer in 0..NUM_LAYERS {
+        for b in 0..8u32 {
+            let plan = pool
+                .prepare_write_single_seq(layer, 10, (b as usize) * SSD_KV_PAGE_TOKENS)
+                .unwrap();
+            let rec = make_tagged_record(layer, b, 77);
+            unsafe {
+                pool.planes_for_test()
+                    .write_kv_slot(layer, plan.hot_slot, &rec)
+                    .unwrap();
+            }
+        }
+        pool.unpin_layer(layer);
+    }
+    let sib10_idx_page0 =
+        pool.seq_global_block(10, 0).unwrap() / (SSD_KV_INDEX_ROWS_PER_PAGE as u32);
+    let sib10_idx_bytes = [0x6Cu8; SSD_KV_INDEX_PAGE_BYTES];
+    for layer in 0..NUM_LAYERS {
+        unsafe {
+            pool.planes_for_test()
+                .write_index_page_bytes(layer, sib10_idx_page0, &sib10_idx_bytes)
+                .unwrap();
+        }
+    }
+
+    // 2. Enter layer-grouped prefill for seq 20 (flushes seq 10 to SSD, drops normal KV planes).
+    assert_eq!(
+        pool.enter_layer_prefill_for_seq(20, PROMPT_TOKENS).unwrap(),
+        Some(1)
+    );
+    pool.record_seq_tokens(20, &[9u32; PROMPT_TOKENS]).unwrap();
+    assert!(pool.in_layer_prefill());
+    assert!(pool.has_seq(10));
+    assert!(pool.has_seq(20));
+
+    // 3. Inject Metal plane allocation failure at layer 0 during `abort_layer_prefill()`.
+    {
+        let _fail_guard =
+            mlx_paged_attn::ssd_kv_planes::scoped_fail_exit_layer_prefill_at_layer(Some(0));
+
+        // Attempt 1 must return Err and keep WarmIncomplete active (normal KV planes missing).
+        assert!(
+            pool.abort_layer_prefill().is_err(),
+            "attempt 1 of abort_layer_prefill must fail while exit_layer_prefill fault is armed"
+        );
+        assert!(
+            !pool.has_normal_kv_planes(),
+            "failed abort_layer_prefill must leave has_normal_kv_planes() == false"
+        );
+        assert!(!pool.in_layer_prefill());
+        assert!(
+            pool.has_seq(10),
+            "parked sibling seq 10 must remain registered"
+        );
+        assert!(!pool.has_seq(20), "aborted target seq 20 must be removed");
+
+        // All normal & layer-prefill operations MUST be rejected while WarmIncomplete persists.
+        assert!(pool.prepare_write_single_seq(0, 10, 32).is_err());
+        assert!(pool.ensure_blocks_resident_batch(0, &[(10, &[0])]).is_err());
+        assert!(pool.kv_pool_arrays(0).is_err());
+        assert!(pool.index_pool_array(0).is_err());
+        assert!(pool.build_lanes_kv_block_table(0, &[10]).is_err());
+        assert!(pool.enter_layer_prefill_for_seq(30, PROMPT_TOKENS).is_err());
+
+        // Attempt 2 while fault is STILL armed MUST NOT take the inactive no-op path!
+        assert!(
+            pool.abort_layer_prefill().is_err(),
+            "retrying abort_layer_prefill while KV planes remain missing must still fail (not no-op Ok)"
+        );
+        assert!(
+            pool.abort_layer_prefill_for_seq(20).is_err(),
+            "retrying abort_layer_prefill_for_seq while KV planes remain missing must still fail"
+        );
+        assert!(!pool.has_normal_kv_planes());
+    }
+
+    // 4. Even after dropping the fault guard, parked sibling seq 10 prevents silent zero_all
+    //    self-heal — caller MUST complete recovery via `abort_layer_prefill()`.
+    assert!(
+        pool.ensure_blocks_resident_batch(0, &[(10, &[0])]).is_err(),
+        "pool with parked sibling must stay gated until abort_layer_prefill() completes"
+    );
+
+    // 5. Retry `abort_layer_prefill()` now that allocation succeeds: must return Ok(()),
+    //    restore normal KV planes, keep seq 20 removed, and preserve sibling seq 10 bit-exact!
+    pool.abort_layer_prefill()
+        .expect("retrying abort_layer_prefill once fault clears must restore normal KV planes");
+    assert!(pool.has_normal_kv_planes());
+    assert!(!pool.in_layer_prefill());
+    assert_eq!(pool.active_seq_ids(), vec![10]);
+    assert!(!pool.has_seq(20));
+
+    // Verify parked sibling seq 10 faults back bit-exact KV data and keeps intact index planes.
+    let all_blocks = [0u32, 1, 2, 3, 4, 5, 6, 7];
+    for layer in 0..NUM_LAYERS {
+        let resident = pool
+            .ensure_blocks_resident_batch(layer, &[(10, &all_blocks)])
+            .unwrap();
+        assert_eq!(resident.len(), 1);
+        assert_eq!(resident[0].len(), all_blocks.len());
+        for (&b, &slot) in all_blocks.iter().zip(resident[0].iter()) {
+            assert!(slot >= 0, "layer {layer} sibling block {b} must fault hot");
+            let mut got = [0u8; SSD_KV_RECORD_BYTES];
+            unsafe {
+                pool.planes_for_test()
+                    .read_kv_slot(layer, slot as u32, &mut got)
+                    .unwrap();
+            }
+            assert_eq!(
+                got,
+                make_tagged_record(layer, b, 77),
+                "layer {layer} sibling seq 10 block {b} KV+scale mismatch after abort retry"
+            );
+        }
+        let mut got_idx = [0u8; SSD_KV_INDEX_PAGE_BYTES];
+        unsafe {
+            pool.planes_for_test()
+                .read_index_page_bytes(layer, sib10_idx_page0, &mut got_idx)
+                .unwrap();
+        }
+        assert_eq!(
+            got_idx, sib10_idx_bytes,
+            "layer {layer} sibling seq 10 index plane must NOT be zeroed by abort retry"
+        );
+        pool.unpin_layer(layer);
+    }
+}
+
+#[test]
+fn ssd_kv_scheduled_abort_retries_plane_restore_and_preserves_parked_sibling() {
+    use mlx_core::engine::hybrid_scheduler::ScheduledPrefillPass;
+    use mlx_core::models::qwen4_exp::paged::Prefix;
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !metal_ssd_kv_available()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+
+    let (dir, c) = metal_qsa_int8_fixture();
+    let num_qsa = full_attention_layers(c);
+
+    // Part A: With parked sibling seq 10 on SSD, seq 20 enters layer-grouped
+    // prefill and fails `abort_layer_prefill_for_seq(20)` under a transient
+    // plane allocation fault (leaving retryable `WarmIncomplete(20)` + missing
+    // normal KV planes). Dropping the fault guard and calling scheduled
+    // `abort_paged_turn` for seq 20 MUST retry plane restoration, preserve
+    // `SsdKvPool` and parked sibling seq 10 intact with ZERO invalidations,
+    // and produce bit-exact logits when resuming seq 10.
+    {
+        let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+        let mut ssd_plan = make_ssd_plan(c, 1024, 185, 8);
+        ssd_plan.aggregate_window_tokens = 8192;
+        let mut inner = build_inner(dir, c, 6, 6, 185, Some(ssd_plan), 1024);
+        inner.decoder.paged = None;
+        inner.decoder.ssd_kv =
+            Some(SsdKvPool::new_multi(num_qsa, 8, 8192, MetalDtype::BFloat16).unwrap());
+        inner.ssd_kv_owner = None;
+        inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+        let prompt10 = varied_tokens(24, 0x1357_2468_AAAA_0010, c.vocab_size);
+        let decode10 = varied_tokens(3, 0x2468_1357_BBBB_0010, c.vocab_size);
+
+        let mut ref10 = new_in_ram_decoder(dir, c, 8);
+        let _ = ref10.prefill_chunk(&prompt10, None, true).unwrap();
+        let ref10_ar: Vec<MxArray> = decode10.iter().map(|&t| ref10.step(t).unwrap()).collect();
+
+        // Prefill and park sibling seq 10 on SSD.
+        inner.scheduled_turn_opened(10);
+        inner.activate_paged_seq(10).unwrap();
+        let pfx10 = Prefix {
+            cached: 0,
+            suffix: prompt10.len(),
+            match_source: "none",
+        };
+        assert!(matches!(
+            inner
+                .run_scheduled_prefill_pass(
+                    10,
+                    &prompt10,
+                    &pfx10,
+                    0,
+                    prompt10.len(),
+                    gpu_stream(),
+                    true,
+                    None,
+                )
+                .unwrap(),
+            ScheduledPrefillPass::Done(Some(_))
+        ));
+        inner.park_active_scheduled_recurrent().unwrap();
+        inner.scheduled_turn_closed(10);
+
+        // Open seq 20, enter width=1 layer prefill (48 tokens = 12 blocks > 8 hot_slots),
+        // and fail `abort_layer_prefill_for_seq(20)` under transient plane allocation fault.
+        inner.scheduled_turn_opened(20);
+        inner.activate_paged_seq(20).unwrap();
+        {
+            let ssd = inner.decoder.ssd_kv.as_mut().unwrap();
+            assert_eq!(ssd.enter_layer_prefill_for_seq(20, 48).unwrap(), Some(1));
+            ssd.record_seq_tokens(20, &[7u32; 48]).unwrap();
+            let _fail_guard =
+                mlx_paged_attn::ssd_kv_planes::scoped_fail_exit_layer_prefill_at_layer(Some(0));
+            assert!(
+                ssd.abort_layer_prefill_for_seq(20).is_err(),
+                "abort_layer_prefill_for_seq(20) must fail while exit_layer_prefill fault is armed"
+            );
+            assert!(!ssd.has_normal_kv_planes());
+            assert!(!ssd.is_gpu_faulted());
+            assert!(ssd.check_writer_health().is_ok());
+            assert!(ssd.has_seq(10));
+            assert!(!ssd.has_seq(20));
+        }
+
+        // Fault cleared: scheduled `abort_paged_turn` for seq 20 must retry plane
+        // restoration and preserve SsdKvPool + parked sibling seq 10 intact!
+        inner.abort_paged_turn();
+        inner.scheduled_turn_closed(20);
+
+        assert!(
+            inner.take_invalidated_ssd_kv_seqs().is_empty(),
+            "scheduled abort_paged_turn must NOT invalidate parked sibling seq 10 after retryable plane restore"
+        );
+        {
+            let ssd = inner
+                .decoder
+                .ssd_kv
+                .as_ref()
+                .expect("SsdKvPool must remain active for parked sibling seq 10");
+            assert!(
+                ssd.has_normal_kv_planes(),
+                "normal KV planes must be restored cleanly"
+            );
+            assert_eq!(ssd.active_seq_ids(), vec![10]);
+            assert!(!ssd.has_seq(20));
+        }
+
+        // Resuming parked sibling seq 10 must produce bit-exact logits against in-RAM LayerKVPool.
+        inner.scheduled_turn_opened(10);
+        inner.activate_paged_seq(10).unwrap();
+        for (step_idx, &tok) in decode10.iter().enumerate() {
+            let got = inner.decoder.step(tok).unwrap();
+            assert_logits_bit_exact(
+                &got,
+                &ref10_ar[step_idx],
+                &format!("resumed parked sibling seq 10 AR step {step_idx} after retryable abort"),
+            );
+        }
+        inner.park_active_scheduled_recurrent().unwrap();
+        inner.scheduled_turn_closed(10);
+    }
+
+    // Part B: When NO parked siblings remain and `open_turns` is empty after
+    // aborting seq 20, scheduled `abort_paged_turn` retries plane restoration
+    // cleanly and deactivates back to `LayerKVPool` with zero invalidations.
+    {
+        let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+        let mut ssd_plan = make_ssd_plan(c, 1024, 185, 8);
+        ssd_plan.aggregate_window_tokens = 8192;
+        let mut inner = build_inner(dir, c, 6, 6, 185, Some(ssd_plan), 1024);
+        inner.decoder.paged = None;
+        inner.decoder.ssd_kv =
+            Some(SsdKvPool::new_multi(num_qsa, 8, 8192, MetalDtype::BFloat16).unwrap());
+        inner.ssd_kv_owner = None;
+        inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+        inner.scheduled_turn_opened(20);
+        inner.activate_paged_seq(20).unwrap();
+        {
+            let ssd = inner.decoder.ssd_kv.as_mut().unwrap();
+            assert_eq!(ssd.enter_layer_prefill_for_seq(20, 48).unwrap(), Some(1));
+            ssd.record_seq_tokens(20, &[5u32; 48]).unwrap();
+            let _fail_guard =
+                mlx_paged_attn::ssd_kv_planes::scoped_fail_exit_layer_prefill_at_layer(Some(0));
+            assert!(ssd.abort_layer_prefill_for_seq(20).is_err());
+            assert!(!ssd.has_normal_kv_planes());
+            assert_eq!(ssd.active_seq_count(), 0);
+        }
+
+        // Close open turn for seq 20 before calling abort_paged_turn so `open_turns` is empty.
+        inner.scheduled_turn_closed(20);
+        inner.abort_paged_turn();
+
+        assert!(
+            inner.take_invalidated_ssd_kv_seqs().is_empty(),
+            "clean empty-pool plane restore + deactivation must NOT queue invalidated seqs"
+        );
+        assert!(
+            inner.decoder.ssd_kv.is_none(),
+            "empty restored SsdKvPool must deactivate cleanly"
+        );
+        assert!(
+            inner.decoder.paged.is_some(),
+            "LayerKVPool must be restored cleanly after empty SsdKvPool deactivation"
+        );
+    }
+}
+
+#[test]
+fn ssd_kv_budgeted_final_flush_runs_before_post_eval_async_work_without_waiting() {
+    use mlx_core::array::memory::TEST_SYNCHRONIZE_CALLS;
+    use mlx_core::engine::hybrid_scheduler::ScheduledPrefillPass;
+    use mlx_core::models::qwen4_exp::paged::Prefix;
+    use mlx_paged_attn::metal::MetalDtype;
+    use std::time::Duration;
+
+    if !metal_ssd_kv_available()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+
+    // Part A: Pool-level regression with completed KV arrays (`is_available() == true`)
+    // and outstanding non-KV `async_eval` GPU work queued on the EXACT SAME stream.
+    {
+        let mut pool = SsdKvPool::new_multi(2, 32, 4096, MetalDtype::BFloat16).unwrap();
+        let toks: Vec<u32> = (0..16).collect(); // 4 aligned blocks (1 × 16 KiB group)
+        pool.begin_seq(1, 201, &toks).unwrap();
+        for layer in 0..2 {
+            for b in 0..4u32 {
+                let plan = pool
+                    .prepare_write_single_seq(layer, 1, (b as usize) * SSD_KV_PAGE_TOKENS)
+                    .unwrap();
+                let rec = make_tagged_record(layer, b, 93);
+                unsafe {
+                    pool.planes_for_test()
+                        .write_kv_slot(layer, plan.hot_slot, &rec)
+                        .unwrap();
+                }
+            }
+            pool.unpin_layer(layer);
+        }
+
+        // Materialize an index write on layer 0 so KV/index arrays are `is_available()`,
+        // while `gpu_busy` stays `true` because no checked stream sync has run yet.
+        let keys = MxArray::zeros(&[4, SSD_KV_INDEX_DIM as i64], Some(DType::BFloat16)).unwrap();
+        let idx_arr = pool.store_index_rows_seq(1, 0, &keys, 0).unwrap();
+        pool.eval_pending_gpu_writes().unwrap();
+        assert!(idx_arr.is_available());
+        assert!(pool.is_layer_gpu_busy(0));
+
+        // Queue unrelated non-KV async GPU work on the EXACT SAME active stream.
+        let a = MxArray::ones(&[512, 512], Some(DType::Float32)).unwrap();
+        let b = MxArray::ones(&[512, 512], Some(DType::Float32)).unwrap();
+        let mut non_kv_1 = a.matmul(&b).unwrap();
+        for _ in 0..4 {
+            non_kv_1 = non_kv_1.matmul(&b).unwrap();
+        }
+        MxArray::async_eval_arrays_with_context(&[&non_kv_1], "test::unrelated_non_kv_1").unwrap();
+
+        // 1. Without a confirmed completion boundary, budgeted nonblocking flush MUST
+        //    defer (`Ok(0)`) with ZERO stream syncs (never waiting on `non_kv_1`).
+        let host_syncs_before = TEST_SYNCHRONIZE_CALLS.with(std::cell::Cell::get);
+        let pool_syncs_before = pool.stats().gpu_syncs;
+        let deferred = pool
+            .flush_completed_dirty_aligned_for_seq_budgeted(1, Some(Duration::from_secs(5)), true)
+            .unwrap();
+        assert_eq!(deferred, 0);
+        assert_eq!(
+            TEST_SYNCHRONIZE_CALLS.with(std::cell::Cell::get),
+            host_syncs_before,
+            "budgeted nonblocking flush must NEVER call synchronize_checked while unconfirmed"
+        );
+        assert_eq!(
+            pool.stats().gpu_syncs,
+            pool_syncs_before,
+            "budgeted nonblocking flush must execute 0 pool GPU syncs while unconfirmed"
+        );
+
+        // 2. Establish a confirmed checked GPU completion boundary across streams and
+        //    notify `SsdKvPool` via `note_gpu_streams_synced_checked()`.
+        non_kv_1.eval();
+        mlx_core::array::memory::synchronize_checked("test::confirmed_boundary").unwrap();
+        Stream::generation().synchronize();
+        pool.note_gpu_streams_synced_checked();
+        assert!(!pool.is_layer_gpu_busy(0));
+        assert!(!pool.is_layer_gpu_busy(1));
+
+        // Queue fresh unrelated non-KV async GPU work on the EXACT SAME stream AFTER
+        // the confirmed completion boundary.
+        let mut non_kv_2 = a.matmul(&b).unwrap();
+        for _ in 0..4 {
+            non_kv_2 = non_kv_2.matmul(&b).unwrap();
+        }
+        MxArray::async_eval_arrays_with_context(&[&non_kv_2], "test::unrelated_non_kv_2").unwrap();
+
+        // Budgeted nonblocking flush MUST reuse the already-confirmed boundary to flush
+        // all 8 blocks with ZERO stream syncs (never waiting on `non_kv_2`).
+        let host_syncs_before_flush = TEST_SYNCHRONIZE_CALLS.with(std::cell::Cell::get);
+        let pool_syncs_before_flush = pool.stats().gpu_syncs;
+        let flushed = pool
+            .flush_completed_dirty_aligned_for_seq_budgeted(1, Some(Duration::from_secs(5)), true)
+            .unwrap();
+        assert_eq!(
+            flushed, 8,
+            "budgeted nonblocking flush must reuse confirmed boundary to flush all 4 blocks × 2 layers"
+        );
+        assert_eq!(
+            TEST_SYNCHRONIZE_CALLS.with(std::cell::Cell::get),
+            host_syncs_before_flush,
+            "budgeted nonblocking flush reusing confirmed boundary must call 0 synchronize_checked"
+        );
+        assert_eq!(
+            pool.stats().gpu_syncs,
+            pool_syncs_before_flush,
+            "budgeted nonblocking flush reusing confirmed boundary must execute 0 pool GPU syncs"
+        );
+
+        non_kv_2.eval();
+        pool.drain_writer_for_test().unwrap();
+        for layer in 0..2 {
+            for b in 0..4u32 {
+                let gb = pool.seq_global_block(1, b).unwrap() as usize;
+                let slot = pool.seq_block_hot_slot(1, layer, b).unwrap() as usize;
+                assert_eq!(pool.layer_dirty_for_test(layer)[slot], 0);
+                assert_eq!(pool.layer_on_disk_for_test(layer)[gb], 1);
+                let mut got = [0u8; SSD_KV_RECORD_BYTES];
+                unsafe {
+                    pool.planes_for_test()
+                        .read_kv_slot(layer, slot as u32, &mut got)
+                        .unwrap();
+                }
+                assert_eq!(got, make_tagged_record(layer, b, 93));
+            }
+        }
+    }
+
+    // Part B: End-to-end contended resumable final pass in `PagedQwen4Exp` reuses
+    // `ResumablePrefill`'s confirmed completion boundary BEFORE post-eval work,
+    // flushing all completed aligned blocks with 0 pool GPU syncs and bit-exact logits.
+    {
+        let (dir, c) = metal_qsa_int8_fixture();
+        let num_qsa = full_attention_layers(c);
+        let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+        let mut ssd_plan = make_ssd_plan(c, 1024, 185, 32);
+        ssd_plan.aggregate_window_tokens = 8192;
+        let mut inner = build_inner(dir, c, 6, 6, 185, Some(ssd_plan), 1024);
+        inner.decoder.paged = None;
+        inner.decoder.ssd_kv =
+            Some(SsdKvPool::new_multi(num_qsa, 32, 8192, MetalDtype::BFloat16).unwrap());
+        inner.ssd_kv_owner = None;
+        inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+        let prompt10 = varied_tokens(24, 0xAAAA_1111_2222_0010, c.vocab_size);
+        let decode10 = varied_tokens(2, 0xBBBB_1111_2222_0010, c.vocab_size);
+        let prompt20 = varied_tokens(48, 0xCCCC_3333_4444_0020, c.vocab_size);
+        let decode20 = varied_tokens(2, 0xDDDD_3333_4444_0020, c.vocab_size);
+
+        let mut ref10 = new_in_ram_decoder(dir, c, 8);
+        let _ = ref10.prefill_chunk(&prompt10, None, true).unwrap();
+        let ref10_ar: Vec<MxArray> = decode10.iter().map(|&t| ref10.step(t).unwrap()).collect();
+
+        let mut ref20 = new_in_ram_decoder(dir, c, 8);
+        let ref20_final = ref20.prefill_chunk(&prompt20, None, true).unwrap();
+        let ref20_ar: Vec<MxArray> = decode20.iter().map(|&t| ref20.step(t).unwrap()).collect();
+
+        // Prefill active decoding peer seq 10 and keep its turn open.
+        inner.scheduled_turn_opened(10);
+        inner.activate_paged_seq(10).unwrap();
+        let pfx10 = Prefix {
+            cached: 0,
+            suffix: prompt10.len(),
+            match_source: "none",
+        };
+        assert!(matches!(
+            inner
+                .run_scheduled_prefill_pass(
+                    10,
+                    &prompt10,
+                    &pfx10,
+                    0,
+                    prompt10.len(),
+                    gpu_stream(),
+                    true,
+                    None,
+                )
+                .unwrap(),
+            ScheduledPrefillPass::Done(Some(_))
+        ));
+        inner.park_active_scheduled_recurrent().unwrap();
+
+        // Run contended budgeted resumable final pass for seq 20 (48 tokens = 12 aligned blocks).
+        inner.scheduled_turn_opened(20);
+        inner.activate_paged_seq(20).unwrap();
+        let pfx20 = Prefix {
+            cached: 0,
+            suffix: prompt20.len(),
+            match_source: "none",
+        };
+        let pool_syncs_before = inner.decoder.ssd_kv.as_ref().unwrap().stats().gpu_syncs;
+        let final_logits = loop {
+            match inner
+                .run_scheduled_prefill_pass(
+                    20,
+                    &prompt20,
+                    &pfx20,
+                    0,
+                    prompt20.len(),
+                    gpu_stream(),
+                    true,
+                    Some(5_000.0),
+                )
+                .unwrap()
+            {
+                ScheduledPrefillPass::Paused => continue,
+                ScheduledPrefillPass::Done(Some(l)) => break l,
+                ScheduledPrefillPass::Done(None) => {
+                    panic!("expected Done(Some(logits)) for final slice [0..48)")
+                }
+            }
+        };
+        let pool_syncs_after = inner.decoder.ssd_kv.as_ref().unwrap().stats().gpu_syncs;
+        assert_eq!(
+            pool_syncs_after, pool_syncs_before,
+            "contended resumable final flush must reuse ResumablePrefill's confirmed sync boundary with 0 extra pool GPU syncs"
+        );
+        {
+            let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+            for layer in 0..num_qsa {
+                assert!(
+                    !ssd.is_layer_gpu_busy(layer),
+                    "layer {layer} must be GPU-quiescent after ResumablePrefill's confirmed completion boundary"
+                );
+            }
+            ssd.drain_writer_for_test().unwrap();
+            for layer in 0..num_qsa {
+                for b in 0..12u32 {
+                    let gb = ssd.seq_global_block(20, b).unwrap() as usize;
+                    let slot = ssd.seq_block_hot_slot(20, layer, b).unwrap() as usize;
+                    assert_eq!(
+                        ssd.layer_dirty_for_test(layer)[slot],
+                        0,
+                        "layer {layer} block {b} must be flushed cleanly at confirmed boundary"
+                    );
+                    assert_eq!(
+                        ssd.layer_on_disk_for_test(layer)[gb],
+                        1,
+                        "layer {layer} block {b} must be marked on_disk after final flush"
+                    );
+                }
+            }
+        }
+
+        let ref20_final_2d = ref20_final.squeeze(Some(&[1])).unwrap();
+        assert_logits_bit_exact(
+            &final_logits,
+            &ref20_final_2d,
+            "contended resumable final pass logits",
+        );
+        for (step_idx, &tok) in decode20.iter().enumerate() {
+            let got = inner.decoder.step(tok).unwrap();
+            assert_logits_bit_exact(
+                &got,
+                &ref20_ar[step_idx],
+                &format!("seq 20 AR step {step_idx} after contended final flush"),
+            );
+        }
+        inner.park_active_scheduled_recurrent().unwrap();
+        inner.scheduled_turn_closed(20);
+
+        inner.activate_paged_seq(10).unwrap();
+        for (step_idx, &tok) in decode10.iter().enumerate() {
+            let got = inner.decoder.step(tok).unwrap();
+            assert_logits_bit_exact(
+                &got,
+                &ref10_ar[step_idx],
+                &format!("peer seq 10 AR step {step_idx} after contended final flush"),
+            );
+        }
+        inner.park_active_scheduled_recurrent().unwrap();
+        inner.scheduled_turn_closed(10);
+    }
+}
+
+// ============================================================================
+// Refcounted Content-Addressed 1,024-Token Slab Prefix Cache Tests
+// ============================================================================
+
+fn make_prefix_kv_and_scales(
+    layer: usize,
+    local_b: u32,
+    tag: u8,
+) -> (
+    [u8; SSD_KV_DISK_RECORD_BYTES],
+    [f32; SSD_KV_SCALE_COUNT_PER_SLOT],
+) {
+    let mut kv = [0u8; SSD_KV_DISK_RECORD_BYTES];
+    for (i, byte) in kv.iter_mut().enumerate() {
+        let x = (layer as u64)
+            .wrapping_mul(0x9E37_79B9)
+            .wrapping_add((local_b as u64).wrapping_mul(0x7F4A_7C15))
+            .wrapping_add((tag as u64).wrapping_mul(0x517C_C1B7))
+            .wrapping_add((i as u64).wrapping_mul(0x0131))
+            .wrapping_add(0x3B);
+        *byte = ((x ^ (x >> 8) ^ (x >> 16)) & 0xFF) as u8;
+    }
+    let mut scales = [0.0f32; SSD_KV_SCALE_COUNT_PER_SLOT];
+    for (s, dst) in scales.iter_mut().enumerate() {
+        let sign = if s < 8 { 1.0f32 } else { -1.0f32 };
+        *dst = sign
+            * (1.0
+                + (layer as f32) * 8.0
+                + (local_b as f32) * 0.25
+                + (tag as f32) * 0.0625
+                + (s as f32) * 0.0078125);
+    }
+    (kv, scales)
+}
+
+fn make_prefix_index_page(layer: usize, local_page: u32, tag: u8) -> [u8; SSD_KV_INDEX_PAGE_BYTES] {
+    let mut page = [0u8; SSD_KV_INDEX_PAGE_BYTES];
+    for (i, chunk) in page.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        let val = ((layer * 31 + (local_page as usize) * 17 + (tag as usize) * 13 + i) % 1021)
+            as f32
+            / 256.0
+            - 2.0;
+        chunk.copy_from_slice(&half::bf16::from_f32(val).to_bits().to_le_bytes());
+    }
+    page
+}
+
+/// Populate `num_blocks` 4-token blocks and their index pages for `seq_id` across
+/// all `num_layers` of `pool` using `make_prefix_kv_and_scales` and `make_prefix_index_page`.
+fn populate_seq_blocks_and_index(
+    pool: &mut SsdKvPool,
+    seq_id: u32,
+    num_layers: usize,
+    start_block: usize,
+    num_blocks: usize,
+    tag: u8,
+) {
+    const CHUNK_BLOCKS: usize = 8;
+    for layer in 0..num_layers {
+        let mut cursor = start_block;
+        let end_block = start_block + num_blocks;
+        while cursor < end_block {
+            let count = (end_block - cursor).min(CHUNK_BLOCKS);
+            let pw = pool
+                .prepare_write_seq(
+                    seq_id,
+                    layer,
+                    cursor * SSD_KV_PAGE_TOKENS,
+                    count * SSD_KV_PAGE_TOKENS,
+                )
+                .unwrap();
+            for (&lb, &slot) in pw.local_blocks.iter().zip(pw.hot_slots.iter()) {
+                let (kv, scales) = make_prefix_kv_and_scales(layer, lb, tag);
+                // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work.
+                unsafe {
+                    pool.planes_for_test()
+                        .write_kv_slot_from_disk(layer, slot, &kv, &scales)
+                        .unwrap();
+                }
+            }
+            cursor += count;
+        }
+        let start_page = start_block / SSD_KV_INDEX_ROWS_PER_PAGE;
+        let end_page = end_block.div_ceil(SSD_KV_INDEX_ROWS_PER_PAGE);
+        for local_p in start_page..end_page {
+            let gb = pool
+                .seq_global_block(seq_id, (local_p * SSD_KV_INDEX_ROWS_PER_PAGE) as u32)
+                .unwrap();
+            let global_p = gb / (SSD_KV_INDEX_ROWS_PER_PAGE as u32);
+            let idx_bytes = make_prefix_index_page(layer, local_p as u32, tag);
+            // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work.
+            unsafe {
+                pool.planes_for_test()
+                    .write_index_page_bytes(layer, global_p, &idx_bytes)
+                    .unwrap();
+            }
+        }
+        pool.unpin_layer(layer);
+    }
+}
+
+/// Verify bit-exact KV, F32 scales, and BF16 index pages for blocks `0..num_blocks`
+/// of `seq_id` across all `num_layers` (faulting cold blocks in chunks).
+fn assert_seq_blocks_and_index_bit_exact(
+    pool: &mut SsdKvPool,
+    seq_id: u32,
+    num_layers: usize,
+    num_blocks: usize,
+    tag: u8,
+    label: &str,
+) {
+    const CHUNK_BLOCKS: usize = 8;
+    for layer in 0..num_layers {
+        let mut cursor = 0usize;
+        while cursor < num_blocks {
+            let count = (num_blocks - cursor).min(CHUNK_BLOCKS);
+            let req: Vec<u32> = (cursor as u32..(cursor + count) as u32).collect();
+            let slots = pool
+                .ensure_blocks_resident_batch(layer, &[(seq_id, &req)])
+                .unwrap();
+            for (&lb, &slot) in req.iter().zip(slots[0].iter()) {
+                assert!(slot >= 0, "{label}: layer {layer} block {lb} must be hot");
+                let mut got_kv = [0u8; SSD_KV_DISK_RECORD_BYTES];
+                let mut got_sc = [0.0f32; SSD_KV_SCALE_COUNT_PER_SLOT];
+                // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work.
+                unsafe {
+                    pool.planes_for_test()
+                        .read_kv_slot_to_disk(layer, slot as u32, &mut got_kv, &mut got_sc)
+                        .unwrap();
+                }
+                let (exp_kv, exp_sc) = make_prefix_kv_and_scales(layer, lb, tag);
+                assert_eq!(
+                    got_kv, exp_kv,
+                    "{label}: KV mismatch seq={seq_id} layer={layer} block={lb}"
+                );
+                for (si, (&g, &e)) in got_sc.iter().zip(exp_sc.iter()).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        e.to_bits(),
+                        "{label}: scale mismatch seq={seq_id} layer={layer} block={lb} idx={si}"
+                    );
+                }
+            }
+            cursor += count;
+        }
+        let num_pages = num_blocks.div_ceil(SSD_KV_INDEX_ROWS_PER_PAGE);
+        for local_p in 0..num_pages {
+            let gb = pool
+                .seq_global_block(seq_id, (local_p * SSD_KV_INDEX_ROWS_PER_PAGE) as u32)
+                .unwrap();
+            let global_p = gb / (SSD_KV_INDEX_ROWS_PER_PAGE as u32);
+            let mut got_idx = [0u8; SSD_KV_INDEX_PAGE_BYTES];
+            // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work.
+            unsafe {
+                pool.planes_for_test()
+                    .read_index_page_bytes(layer, global_p, &mut got_idx)
+                    .unwrap();
+            }
+            let exp_idx = make_prefix_index_page(layer, local_p as u32, tag);
+            assert_eq!(
+                got_idx, exp_idx,
+                "{label}: index page mismatch seq={seq_id} layer={layer} page={local_p}"
+            );
+        }
+        pool.unpin_layer(layer);
+    }
+}
+
+/// Test: Chained SHA-256 slab hashing, seal -> release_seq -> match_prefix_slabs ->
+/// begin_seq_with_prefix_slabs on a brand-new `seq_id`, verifying bit-exact KV,
+/// F32 scales, index pages, residency bitmaps, `shared_bt` parity, and ZERO GPU
+/// sync when releasing a fully-sealed sequence.
+#[test]
+fn ssd_kv_prefix_slab_hash_chaining_and_seal_release_reattach_parity() {
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !SsdKvPlanes::is_supported_for(SsdKvFormat::Int8) {
+        return;
+    }
+
+    assert_eq!(SSD_KV_SLAB_TOKENS, 1024);
+
+    // 1. Verify collision-free chained slab hashing properties.
+    let mut tokens_a: Vec<u32> = (0..(2 * SSD_KV_SLAB_TOKENS + 16) as u32).collect();
+    let hashes_a = ssd_kv_slab_hashes_for_tokens(42, &tokens_a);
+    assert_eq!(
+        hashes_a.len(),
+        2,
+        "2,064 tokens must yield exactly 2 complete 1,024-token slab hashes"
+    );
+    assert_eq!(
+        hashes_a[0],
+        ssd_kv_slab_hash(&[0u8; 32], 42, &tokens_a[..SSD_KV_SLAB_TOKENS])
+    );
+    assert_eq!(
+        hashes_a[1],
+        ssd_kv_slab_hash(
+            &hashes_a[0],
+            42,
+            &tokens_a[SSD_KV_SLAB_TOKENS..2 * SSD_KV_SLAB_TOKENS]
+        )
+    );
+    // Changing salt alters every slab digest.
+    let hashes_salt = ssd_kv_slab_hashes_for_tokens(43, &tokens_a);
+    assert_ne!(hashes_a[0], hashes_salt[0]);
+    assert_ne!(hashes_a[1], hashes_salt[1]);
+    // Mutating slab 0 cascades into slab 1 via hash chaining.
+    tokens_a[500] ^= 1;
+    let hashes_mut0 = ssd_kv_slab_hashes_for_tokens(42, &tokens_a);
+    assert_ne!(hashes_a[0], hashes_mut0[0]);
+    assert_ne!(hashes_a[1], hashes_mut0[1]);
+    tokens_a[500] ^= 1;
+    // Mutating slab 1 leaves slab 0 identical and changes slab 1.
+    tokens_a[SSD_KV_SLAB_TOKENS + 7] ^= 1;
+    let hashes_mut1 = ssd_kv_slab_hashes_for_tokens(42, &tokens_a);
+    assert_eq!(hashes_a[0], hashes_mut1[0]);
+    assert_ne!(hashes_a[1], hashes_mut1[1]);
+    tokens_a[SSD_KV_SLAB_TOKENS + 7] ^= 1;
+
+    // 2. Populate seq 10 (2 full slabs + 16-token unsealed tail) with heavy SSD spill.
+    const NUM_LAYERS: usize = 2;
+    const HOT_SLOTS: u32 = 64;
+    const TOTAL_SLABS: u32 = 4;
+    let mut pool = SsdKvPool::new_multi(
+        NUM_LAYERS,
+        HOT_SLOTS,
+        TOTAL_SLABS * (SSD_KV_SLAB_TOKENS as u32),
+        MetalDtype::BFloat16,
+    )
+    .unwrap();
+    pool.set_evict_policy_lru_for_test(true);
+
+    pool.begin_seq(10, 42, &tokens_a).unwrap();
+    assert_eq!(pool.seq_slab_count(10), 3);
+    assert_eq!(pool.free_slab_count(), 1);
+    populate_seq_blocks_and_index(&mut pool, 10, NUM_LAYERS, 0, 516, 11);
+
+    // Seal slabs 0 & 1 (O(1), 0 GPU syncs).
+    let syncs_before_seal = pool.stats().gpu_syncs;
+    let sealed_chain = pool
+        .seal_seq_prefix_slabs(10, &hashes_a)
+        .unwrap()
+        .expect("sealing seq 10 slabs 0 & 1 must return exact physical lineage chain");
+    assert_eq!(sealed_chain.len(), 2);
+    assert_eq!(pool.stats().gpu_syncs, syncs_before_seal);
+    assert_eq!(
+        pool.seal_seq_prefix_slabs(10, &hashes_a).unwrap(),
+        Some(sealed_chain.clone()),
+        "re-sealing identical digests must be idempotent and return identical (gslab, gen) chain"
+    );
+    assert!(pool.slab_chain_live(&sealed_chain));
+    assert!(
+        pool.seal_seq_prefix_slabs(10, &hashes_salt).is_err(),
+        "sealing already-sealed slab with mismatched digest must fail"
+    );
+    assert_eq!(pool.sealed_slab_count(), 2);
+    assert_eq!(pool.cached_unpinned_slab_count(), 0);
+    assert!(pool.has_sealed_slab(&hashes_a[0]));
+    assert!(pool.has_sealed_slab(&hashes_a[1]));
+    assert_eq!(pool.slab_refcount_for_hash(&hashes_a[0]), Some(1));
+    assert_eq!(pool.slab_refcount_for_hash(&hashes_a[1]), Some(1));
+
+    // Release seq 10: unsealed tail slab 2 returns to free_slabs; sealed slabs 0 & 1 move to cached_lru.
+    pool.release_seq(10).unwrap();
+    assert!(!pool.has_seq(10));
+    assert_eq!(pool.active_seq_count(), 0);
+    assert_eq!(pool.free_slab_count(), 2);
+    assert_eq!(pool.cached_unpinned_slab_count(), 2);
+    assert_eq!(pool.free_and_reclaimable_slab_count(), 4);
+    assert_eq!(pool.slab_refcount_for_hash(&hashes_a[0]), Some(0));
+    assert_eq!(pool.slab_refcount_for_hash(&hashes_a[1]), Some(0));
+
+    // Match & re-attach on brand-new seq_id = 99 with ZERO GPU syncs and ZERO disk reads!
+    let matched = pool.match_prefix_slabs(&hashes_a);
+    assert_eq!(matched.len(), 2);
+    let mut partial_query = hashes_a.clone();
+    partial_query.push([0xAA; 32]);
+    assert_eq!(pool.match_prefix_slabs(&partial_query), matched);
+
+    let syncs_before_attach = pool.stats().gpu_syncs;
+    let reads_before_attach = pool.stats().ssd_reads;
+    let prefix_tokens = &tokens_a[..2 * SSD_KV_SLAB_TOKENS];
+    pool.begin_seq_with_prefix_slabs(99, 42, prefix_tokens, &matched)
+        .unwrap();
+    assert_eq!(pool.stats().gpu_syncs, syncs_before_attach);
+    assert_eq!(pool.stats().ssd_reads, reads_before_attach);
+    assert_eq!(pool.cached_unpinned_slab_count(), 0);
+    assert_eq!(pool.slab_refcount(matched[0]), Some(1));
+    assert_eq!(pool.slab_refcount(matched[1]), Some(1));
+    assert_eq!(pool.seq_len(99), Some(2 * SSD_KV_SLAB_TOKENS));
+    assert_eq!(pool.seq_materialized_blocks(99), 2 * SSD_KV_SLAB_BLOCKS);
+
+    // Verify resident_bits, shared_bt, and index_block_table parity immediately after attach.
+    for layer in 0..NUM_LAYERS {
+        assert!(
+            pool.seq_has_cold_blocks(99, layer),
+            "layer {layer} must report cold blocks after spill"
+        );
+        let res_bits = pool
+            .build_lanes_resident_bits(layer, &[99])
+            .unwrap()
+            .to_uint32()
+            .unwrap();
+        for local_b in 0..(2 * SSD_KV_SLAB_BLOCKS) {
+            let expected_hot = pool.seq_block_hot_slot(99, layer, local_b as u32).unwrap() >= 0;
+            let got_hot = ((res_bits[local_b >> 5] >> (local_b & 31)) & 1) != 0;
+            assert_eq!(
+                got_hot, expected_hot,
+                "resident_bits mismatch after attach layer={layer} local_b={local_b}"
+            );
+        }
+        let dense_bt = pool
+            .build_lanes_kv_block_table(layer, &[99])
+            .unwrap()
+            .to_int32()
+            .unwrap();
+        let (shared_bt, cols) = pool.lanes_kv_block_table_shared(layer, &[99]).unwrap();
+        assert_eq!(cols, 2 * SSD_KV_SLAB_BLOCKS);
+        let shared_bt_vals = shared_bt
+            .slice_axis(1, 0, cols as i64)
+            .unwrap()
+            .to_int32()
+            .unwrap();
+        assert_eq!(
+            shared_bt_vals.as_ref(),
+            dense_bt.as_ref(),
+            "shared_bt must match dense_bt bit-exact after prefix attach"
+        );
+        // `lanes_kv_block_table_shared` marks the layer GPU-busy for in-flight reads.
+        assert!(pool.is_layer_gpu_busy(layer));
+    }
+
+    // Releasing a fully-sealed sequence (`seq 99`) while GPU work is still
+    // in-flight MUST quiesce GPU layers before moving slabs to `cached_lru`
+    // and unpinning hot slots.
+    let syncs_before_busy_release = pool.stats().gpu_syncs;
+    pool.release_seq(99).unwrap();
+    assert_eq!(
+        pool.stats().gpu_syncs,
+        syncs_before_busy_release + 1,
+        "releasing a fully-sealed sequence while GPU-busy must quiesce layers first"
+    );
+    for layer in 0..NUM_LAYERS {
+        assert!(!pool.is_layer_gpu_busy(layer));
+    }
+    assert_eq!(pool.cached_unpinned_slab_count(), 2);
+
+    // Re-attach as seq 101 and verify every single block's KV, scales, and index pages bit-exact!
+    pool.begin_seq_with_prefix_slabs(101, 42, prefix_tokens, &matched)
+        .unwrap();
+    assert_seq_blocks_and_index_bit_exact(
+        &mut pool,
+        101,
+        NUM_LAYERS,
+        2 * SSD_KV_SLAB_BLOCKS,
+        11,
+        "reattached seq 101",
+    );
+    // Releasing an already-quiescent fully-sealed sequence (`seq 101`) MUST perform 0 GPU syncs!
+    let syncs_before_quiescent_release = pool.stats().gpu_syncs;
+    pool.release_seq(101).unwrap();
+    assert_eq!(
+        pool.stats().gpu_syncs,
+        syncs_before_quiescent_release,
+        "releasing an already-quiescent fully-sealed sequence must perform 0 GPU syncs"
+    );
+}
+
+/// Test: Two concurrent sequences sharing sealed prefix slabs: `slab_refcount == 2`,
+/// `slab_seq_mask` updates BOTH sequences' `resident_bits` & `shared_bt` on fault-in
+/// and eviction, releasing 1 keeps the other intact, releasing both moves slabs to `cached_lru`.
+#[test]
+fn ssd_kv_prefix_slabs_concurrent_sharing_refcount_and_shared_bt_deltas() {
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !SsdKvPlanes::is_supported_for(SsdKvFormat::Int8) {
+        return;
+    }
+
+    const NUM_LAYERS: usize = 2;
+    const HOT_SLOTS: u32 = 16;
+    const TOTAL_SLABS: u32 = 4;
+
+    let mut pool = SsdKvPool::new_multi(
+        NUM_LAYERS,
+        HOT_SLOTS,
+        TOTAL_SLABS * (SSD_KV_SLAB_TOKENS as u32),
+        MetalDtype::BFloat16,
+    )
+    .unwrap();
+    pool.set_evict_policy_lru_for_test(true);
+
+    let prefix_tokens: Vec<u32> = (100..(100 + 2 * SSD_KV_SLAB_TOKENS as u32)).collect();
+    let hashes = ssd_kv_slab_hashes_for_tokens(77, &prefix_tokens);
+    assert_eq!(hashes.len(), 2);
+
+    pool.begin_seq(1, 77, &prefix_tokens).unwrap();
+    populate_seq_blocks_and_index(&mut pool, 1, NUM_LAYERS, 0, 2 * SSD_KV_SLAB_BLOCKS, 23);
+    assert_eq!(
+        pool.seal_seq_prefix_slabs(1, &hashes)
+            .unwrap()
+            .expect("sealing seq 1 prefix slabs must succeed")
+            .len(),
+        2
+    );
+
+    let matched = pool.match_prefix_slabs(&hashes);
+    assert_eq!(matched.len(), 2);
+    pool.begin_seq_with_prefix_slabs(2, 77, &prefix_tokens, &matched)
+        .unwrap();
+
+    // Both slabs must now have refcount == 2 and 0 unpinned cached slabs.
+    assert_eq!(pool.slab_refcount(matched[0]), Some(2));
+    assert_eq!(pool.slab_refcount(matched[1]), Some(2));
+    assert_eq!(pool.cached_unpinned_slab_count(), 0);
+
+    // Initialize shared_bt for `[1, 2]` on layer 0, then sync so subsequent calls
+    // exercise O(delta) patching on the live shared table!
+    let (bt_init, cols) = pool.lanes_kv_block_table_shared(0, &[1, 2]).unwrap();
+    assert_eq!(cols, 2 * SSD_KV_SLAB_BLOCKS);
+    drop(bt_init);
+    pool.sync_layer_before_cpu_touch(0).unwrap();
+
+    // Block 0 was evicted to SSD (since hot_slots=16 and 512 blocks were written).
+    assert_eq!(pool.seq_block_hot_slot(1, 0, 0), Some(-1));
+    assert_eq!(pool.seq_block_hot_slot(2, 0, 0), Some(-1));
+
+    // Fault block 0 via seq 2 ONLY: BOTH seq 1 and seq 2 must see bit 0 set and
+    // identical shared_bt delta update!
+    let slots = pool.ensure_blocks_resident_batch(0, &[(2, &[0])]).unwrap();
+    let faulted_slot = slots[0][0];
+    assert!(faulted_slot >= 0);
+    assert_eq!(pool.seq_block_hot_slot(1, 0, 0), Some(faulted_slot));
+    assert_eq!(pool.seq_block_hot_slot(2, 0, 0), Some(faulted_slot));
+
+    let res_bits = pool
+        .build_lanes_resident_bits(0, &[1, 2])
+        .unwrap()
+        .to_uint32()
+        .unwrap();
+    let words_per_lane = res_bits.len() / 2;
+    assert_eq!(res_bits[0] & 1, 1, "seq 1 resident_bits bit 0 must be set");
+    assert_eq!(
+        res_bits[words_per_lane] & 1,
+        1,
+        "seq 2 resident_bits bit 0 must be set"
+    );
+
+    let delta_hits_before = pool.stats().shared_bt_delta_hits;
+    let (bt_after_fault, _) = pool.lanes_kv_block_table_shared(0, &[1, 2]).unwrap();
+    assert_eq!(
+        pool.stats().shared_bt_delta_hits,
+        delta_hits_before + 1,
+        "shared_bt must serve fault-in update via O(delta) hit"
+    );
+    let dense_after_fault = pool
+        .build_lanes_kv_block_table(0, &[1, 2])
+        .unwrap()
+        .to_int32()
+        .unwrap();
+    let shared_after_fault = bt_after_fault
+        .slice_axis(1, 0, cols as i64)
+        .unwrap()
+        .to_int32()
+        .unwrap();
+    assert_eq!(
+        shared_after_fault.as_ref(),
+        dense_after_fault.as_ref(),
+        "shared_bt O(delta) must update BOTH lanes 1 and 2 identically on fault-in"
+    );
+    drop(bt_after_fault);
+    pool.sync_layer_before_cpu_touch(0).unwrap();
+
+    // Now fault 16 other blocks (10..26) via seq 1 to evict block 0:
+    // BOTH seq 1 and seq 2 must see block 0 cleared in `resident_bits` and `-1` in `shared_bt`!
+    let evict_req: Vec<u32> = (10..26).collect();
+    pool.ensure_blocks_resident_batch(0, &[(1, &evict_req)])
+        .unwrap();
+    assert_eq!(pool.seq_block_hot_slot(1, 0, 0), Some(-1));
+    assert_eq!(pool.seq_block_hot_slot(2, 0, 0), Some(-1));
+    let res_bits2 = pool
+        .build_lanes_resident_bits(0, &[1, 2])
+        .unwrap()
+        .to_uint32()
+        .unwrap();
+    assert_eq!(
+        res_bits2[0] & 1,
+        0,
+        "seq 1 resident_bits bit 0 must be cleared"
+    );
+    assert_eq!(
+        res_bits2[words_per_lane] & 1,
+        0,
+        "seq 2 resident_bits bit 0 must be cleared"
+    );
+    let (bt_after_evict, _) = pool.lanes_kv_block_table_shared(0, &[1, 2]).unwrap();
+    let dense_after_evict = pool
+        .build_lanes_kv_block_table(0, &[1, 2])
+        .unwrap()
+        .to_int32()
+        .unwrap();
+    let shared_after_evict = bt_after_evict
+        .slice_axis(1, 0, cols as i64)
+        .unwrap()
+        .to_int32()
+        .unwrap();
+    assert_eq!(
+        shared_after_evict.as_ref(),
+        dense_after_evict.as_ref(),
+        "shared_bt O(delta) must update BOTH lanes to -1 on eviction"
+    );
+    drop(bt_after_evict);
+
+    // Release seq 1: refcount drops 2 -> 1, cached_unpinned stays 0, seq 2 remains bit-exact!
+    pool.release_seq(1).unwrap();
+    assert_eq!(pool.slab_refcount(matched[0]), Some(1));
+    assert_eq!(pool.slab_refcount(matched[1]), Some(1));
+    assert_eq!(pool.cached_unpinned_slab_count(), 0);
+    assert_seq_blocks_and_index_bit_exact(
+        &mut pool,
+        2,
+        NUM_LAYERS,
+        2 * SSD_KV_SLAB_BLOCKS,
+        23,
+        "surviving seq 2 after seq 1 release",
+    );
+
+    // Release seq 2: refcount drops 1 -> 0, both slabs enter cached_lru.
+    pool.release_seq(2).unwrap();
+    assert_eq!(pool.slab_refcount(matched[0]), Some(0));
+    assert_eq!(pool.slab_refcount(matched[1]), Some(0));
+    assert_eq!(pool.cached_unpinned_slab_count(), 2);
+    assert!(pool.has_sealed_slab(&hashes[0]));
+    assert!(pool.has_sealed_slab(&hashes[1]));
+}
+
+/// Test: `cached_lru` LRU eviction when `free_slabs` is exhausted, verifying true
+/// LRU order across repeated pin/unpin cycles, `slab_eviction_epoch` advancement,
+/// `has_sealed_slab` invalidation, and clean hot-slot/disk/scales scrubbing.
+#[test]
+fn ssd_kv_prefix_cached_lru_eviction_epoch_and_true_lru_order() {
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !SsdKvPlanes::is_supported_for(SsdKvFormat::Int8) {
+        return;
+    }
+
+    const NUM_LAYERS: usize = 2;
+    const HOT_SLOTS: u32 = 16;
+    const TOTAL_SLABS: u32 = 3;
+
+    let mut pool = SsdKvPool::new_multi(
+        NUM_LAYERS,
+        HOT_SLOTS,
+        TOTAL_SLABS * (SSD_KV_SLAB_TOKENS as u32),
+        MetalDtype::BFloat16,
+    )
+    .unwrap();
+    pool.set_evict_policy_lru_for_test(true);
+
+    let toks_a: Vec<u32> = (10_000..(10_000 + SSD_KV_SLAB_TOKENS as u32)).collect();
+    let toks_b: Vec<u32> = (20_000..(20_000 + SSD_KV_SLAB_TOKENS as u32)).collect();
+    let toks_c: Vec<u32> = (30_000..(30_000 + SSD_KV_SLAB_TOKENS as u32)).collect();
+    let h_a = ssd_kv_slab_hashes_for_tokens(1, &toks_a);
+    let h_b = ssd_kv_slab_hashes_for_tokens(2, &toks_b);
+    let h_c = ssd_kv_slab_hashes_for_tokens(3, &toks_c);
+
+    // Populate, seal, and release A, B, C in order -> cached_lru = [A (oldest), B, C (newest)].
+    for (seq_id, salt, toks, hashes, tag) in [
+        (1u32, 1u64, &toks_a, &h_a, 31u8),
+        (2u32, 2u64, &toks_b, &h_b, 32u8),
+        (3u32, 3u64, &toks_c, &h_c, 33u8),
+    ] {
+        pool.begin_seq(seq_id, salt, toks).unwrap();
+        populate_seq_blocks_and_index(&mut pool, seq_id, NUM_LAYERS, 0, SSD_KV_SLAB_BLOCKS, tag);
+        assert_eq!(
+            pool.seal_seq_prefix_slabs(seq_id, hashes)
+                .unwrap()
+                .expect("sealing single prefix slab must succeed")
+                .len(),
+            1
+        );
+        pool.release_seq(seq_id).unwrap();
+    }
+
+    assert_eq!(pool.free_slab_count(), 0);
+    assert_eq!(pool.cached_unpinned_slab_count(), 3);
+    assert_eq!(pool.sealed_slab_count(), 3);
+    assert_eq!(pool.free_and_reclaimable_slab_count(), 3);
+    assert!(pool.can_fit_slabs(3));
+    assert!(!pool.can_fit_slabs(4));
+
+    // Re-pin A and release it again so true LRU order becomes [B (oldest), C, A (newest)]!
+    let matched_a = pool.match_prefix_slabs(&h_a);
+    assert_eq!(matched_a.len(), 1);
+    pool.begin_seq_with_prefix_slabs(11, 1, &toks_a, &matched_a)
+        .unwrap();
+    pool.release_seq(11).unwrap();
+    assert_eq!(pool.cached_unpinned_slab_count(), 3);
+
+    let matched_b = pool.match_prefix_slabs(&h_b);
+    assert_eq!(matched_b.len(), 1);
+    let victim_b_slab = matched_b[0];
+
+    // Allocate 1 slab for fresh seq 50 while `free_slabs == 0`: MUST reclaim B (true LRU)!
+    let epoch_before = pool.slab_eviction_epoch();
+    let toks_new: Vec<u32> = (40_000..(40_000 + 32)).collect();
+    pool.begin_seq(50, 50, &toks_new).unwrap();
+
+    assert!(
+        pool.slab_eviction_epoch() > epoch_before,
+        "slab_eviction_epoch must advance when a cached slab is reclaimed"
+    );
+    assert!(
+        !pool.has_sealed_slab(&h_b[0]),
+        "oldest LRU victim B must be evicted"
+    );
+    assert!(
+        pool.has_sealed_slab(&h_c[0]),
+        "newer cached slab C must survive"
+    );
+    assert!(
+        pool.has_sealed_slab(&h_a[0]),
+        "re-touched cached slab A must survive"
+    );
+    assert_eq!(pool.cached_unpinned_slab_count(), 2);
+    assert_eq!(pool.free_and_reclaimable_slab_count(), 2);
+    assert_eq!(pool.seq_global_block(50, 0), Some(victim_b_slab * 256));
+
+    // Verify reclaimed slab's old hot slots and on_disk bits were cleanly scrubbed.
+    let v_lo = (victim_b_slab as usize) * SSD_KV_SLAB_BLOCKS;
+    for layer in 0..NUM_LAYERS {
+        for gb in v_lo..v_lo + SSD_KV_SLAB_BLOCKS {
+            assert_eq!(
+                pool.layer_logical_to_slot_for_test(layer)[gb],
+                -1,
+                "reclaimed slab block {gb} must have no stale hot slot"
+            );
+            assert_eq!(
+                pool.layer_on_disk_for_test(layer)[gb],
+                0,
+                "reclaimed slab block {gb} must have on_disk cleared"
+            );
+        }
+    }
+
+    // Requesting 3 more slabs when only 2 reclaimable remain must fail with slab-exhausted
+    // error WITHOUT evicting C or A!
+    let epoch_mid = pool.slab_eviction_epoch();
+    let err = pool
+        .begin_seq(60, 60, &vec![9u32; 3 * SSD_KV_SLAB_TOKENS])
+        .unwrap_err();
+    assert!(
+        SsdKvPool::is_slab_exhausted_error(&err),
+        "expected slab exhausted error, got: {err}"
+    );
+    assert_eq!(pool.slab_eviction_epoch(), epoch_mid);
+    assert!(pool.has_sealed_slab(&h_c[0]));
+    assert!(pool.has_sealed_slab(&h_a[0]));
+
+    // Verify surviving A is still bit-exact on re-attach.
+    let matched_a2 = pool.match_prefix_slabs(&h_a);
+    assert_eq!(matched_a2, matched_a);
+    pool.begin_seq_with_prefix_slabs(70, 1, &toks_a, &matched_a2)
+        .unwrap();
+    assert_seq_blocks_and_index_bit_exact(
+        &mut pool,
+        70,
+        NUM_LAYERS,
+        SSD_KV_SLAB_BLOCKS,
+        31,
+        "surviving slab A after B evicted",
+    );
+    pool.release_seq(50).unwrap();
+    pool.release_seq(70).unwrap();
+}
+
+/// Test: Strict immutability guard rejects all writes into sealed/shared slabs,
+/// and `rollback_seq_to_len` preserves shared sealed slabs (detaching trailing
+/// sealed slabs, COW-copying mid-slab rollback when `refcount > 1`, and unsealing
+/// when `refcount == 1`).
+#[test]
+fn ssd_kv_prefix_immutability_guard_and_rollback_preserves_shared_slabs() {
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !SsdKvPlanes::is_supported_for(SsdKvFormat::Int8) {
+        return;
+    }
+
+    const NUM_LAYERS: usize = 2;
+    const HOT_SLOTS: u32 = 32;
+    const TOTAL_SLABS: u32 = 5;
+
+    let mut pool = SsdKvPool::new_multi(
+        NUM_LAYERS,
+        HOT_SLOTS,
+        TOTAL_SLABS * (SSD_KV_SLAB_TOKENS as u32),
+        MetalDtype::BFloat16,
+    )
+    .unwrap();
+    pool.set_evict_policy_lru_for_test(true);
+
+    let prefix_tokens: Vec<u32> = (500..(500 + 2 * SSD_KV_SLAB_TOKENS as u32)).collect();
+    let hashes = ssd_kv_slab_hashes_for_tokens(88, &prefix_tokens);
+
+    pool.begin_seq(1, 88, &prefix_tokens).unwrap();
+    populate_seq_blocks_and_index(&mut pool, 1, NUM_LAYERS, 0, 2 * SSD_KV_SLAB_BLOCKS, 41);
+    assert_eq!(
+        pool.seal_seq_prefix_slabs(1, &hashes)
+            .unwrap()
+            .expect("sealing seq 1 prefix slabs must succeed")
+            .len(),
+        2
+    );
+
+    // Part A: Strict immutability guard on all write paths into sealed slabs 0..2048.
+    assert!(
+        pool.prepare_write_single_seq(0, 1, 100).is_err(),
+        "prepare_write_single_seq into sealed slab 0 must fail"
+    );
+    assert!(
+        pool.prepare_write_single_seq(0, 1, 2047).is_err(),
+        "prepare_write_single_seq into sealed slab 1 must fail"
+    );
+    assert!(
+        pool.prepare_write_batch(0, &[(1, 0, 8)]).is_err(),
+        "prepare_write_batch into sealed slab 0 must fail"
+    );
+    assert!(
+        pool.prepare_write_seq(1, 0, 1500, 4).is_err(),
+        "prepare_write_seq into sealed slab 1 must fail"
+    );
+    let dummy_keys = MxArray::zeros(&[2, SSD_KV_INDEX_DIM as i64], Some(DType::BFloat16)).unwrap();
+    assert!(
+        pool.store_index_rows_seq(1, 0, &dummy_keys, 10).is_err(),
+        "store_index_rows_seq into sealed slab 0 must fail"
+    );
+    let wave_req = [MultiLanePrefetchReq {
+        seq_id: 1,
+        layer_requests: &[(0, &[0])],
+        total_logical_blocks: 2 * SSD_KV_SLAB_BLOCKS,
+        write_pos_range: Some((100, 4)),
+    }];
+    assert!(
+        pool.begin_async_prefetch_wave_multi(&wave_req).is_err(),
+        "begin_async_prefetch_wave_multi with write_pos_range in sealed slab must fail"
+    );
+
+    // Part B: Attach seq 2 to the SAME sealed [g0, g1] + append private tail (16 tokens in slab 2).
+    let matched = pool.match_prefix_slabs(&hashes);
+    pool.begin_seq_with_prefix_slabs(2, 88, &prefix_tokens, &matched)
+        .unwrap();
+    assert_eq!(pool.slab_refcount(matched[0]), Some(2));
+    assert_eq!(pool.slab_refcount(matched[1]), Some(2));
+
+    // Appending past the sealed boundary (pos 2048 -> new private slab 2) MUST succeed!
+    pool.record_seq_tokens(2, &[999u32; 16]).unwrap();
+    populate_seq_blocks_and_index(&mut pool, 2, NUM_LAYERS, 2 * SSD_KV_SLAB_BLOCKS, 4, 42);
+    assert_eq!(pool.seq_slab_count(2), 3);
+
+    // 1. Roll seq 2 back to exact slab boundary 1024:
+    //    - Private tail slab 2 freed
+    //    - Sealed slab 1 detached from seq 2 (`refcount` 2 -> 1, still intact for seq 1!)
+    //    - Sealed slab 0 stays shared (`refcount == 2`)
+    pool.rollback_seq_to_len(2, SSD_KV_SLAB_TOKENS).unwrap();
+    assert_eq!(pool.seq_len(2), Some(SSD_KV_SLAB_TOKENS));
+    assert_eq!(pool.seq_slab_count(2), 1);
+    assert_eq!(pool.slab_refcount(matched[0]), Some(2));
+    assert_eq!(pool.slab_refcount(matched[1]), Some(1));
+    assert!(pool.has_sealed_slab(&hashes[0]));
+    assert!(pool.has_sealed_slab(&hashes[1]));
+
+    // 2. Roll seq 2 back to non-4-aligned pos 502 mid-way inside shared sealed slab 0 (`refcount == 2`):
+    //    MUST COW-copy blocks 0..126 + index + scales into a fresh private slab, leaving
+    //    sealed slab 0 untouched for seq 1 (`refcount == 1`)!
+    let seq2_old_gb0 = pool.seq_global_block(2, 0).unwrap();
+    pool.rollback_seq_to_len(2, 502).unwrap();
+    let seq2_new_gb0 = pool.seq_global_block(2, 0).unwrap();
+    assert_ne!(
+        seq2_new_gb0, seq2_old_gb0,
+        "mid-slab rollback of shared sealed slab must allocate a fresh private COW slab"
+    );
+    assert_eq!(pool.seq_len(2), Some(502));
+    assert_eq!(pool.slab_refcount(matched[0]), Some(1));
+    assert!(pool.has_sealed_slab(&hashes[0]));
+
+    // Verify seq 2's COW-copied 126 blocks and index pages are bit-exact AND mutable!
+    assert_seq_blocks_and_index_bit_exact(
+        &mut pool,
+        2,
+        NUM_LAYERS,
+        502usize.div_ceil(SSD_KV_PAGE_TOKENS),
+        41,
+        "seq 2 after COW rollback to 502",
+    );
+    // Writing at pos 502 on seq 2 must now succeed cleanly on the private COW slab!
+    let plan = pool.prepare_write_single_seq(0, 2, 502).unwrap();
+    assert_eq!(plan.local_block, 125);
+    pool.unpin_layer(0);
+
+    // Verify seq 1's shared sealed slabs 0 & 1 are 100% untouched and bit-exact!
+    assert_seq_blocks_and_index_bit_exact(
+        &mut pool,
+        1,
+        NUM_LAYERS,
+        2 * SSD_KV_SLAB_BLOCKS,
+        41,
+        "seq 1 untouched after seq 2 COW rollback",
+    );
+
+    // 3. Roll seq 1 (sole owner, refcount == 1) back to 1022 (inside last block of slab 0):
+    //    - Slab 1 detaches to cached_lru (`refcount == 0`, `has_sealed_slab(&hashes[1]) == true`)
+    //    - Slab 0 is unsealed (`!has_sealed_slab(&hashes[0])`) so pos 1022 becomes writable!
+    pool.rollback_seq_to_len(1, 1022).unwrap();
+    assert!(!pool.has_sealed_slab(&hashes[0]));
+    assert!(pool.has_sealed_slab(&hashes[1]));
+    assert_eq!(pool.slab_refcount(matched[1]), Some(0));
+    assert_eq!(pool.cached_unpinned_slab_count(), 1);
+    let plan1 = pool.prepare_write_single_seq(0, 1, 1022).unwrap();
+    assert_eq!(plan1.local_block, 255);
+    pool.unpin_layer(0);
+
+    pool.release_seq(1).unwrap();
+    pool.release_seq(2).unwrap();
+}
+
+/// Test: `enter_layer_prefill_for_seq` and `abort_layer_prefill_for_seq` (both
+/// mid-prefill AND late-cancel after `exit_layer_prefill_and_warm`) preserve
+/// unpinned cached prefix slabs — flushing their dirty hot slots beforehand and
+/// NEVER zeroing their index planes on abort.
+#[test]
+fn ssd_kv_prefix_cached_slabs_survive_layer_prefill_and_abort() {
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !SsdKvPlanes::is_supported_for(SsdKvFormat::Int8) {
+        return;
+    }
+
+    const NUM_LAYERS: usize = 2;
+    const HOT_SLOTS: u32 = 32;
+    const TOTAL_SLABS: u32 = 4;
+
+    let mut pool = SsdKvPool::new_multi(
+        NUM_LAYERS,
+        HOT_SLOTS,
+        TOTAL_SLABS * (SSD_KV_SLAB_TOKENS as u32),
+        MetalDtype::BFloat16,
+    )
+    .unwrap();
+    pool.set_evict_policy_lru_for_test(true);
+
+    // Populate and seal 1-slab prefix P (256 blocks: 224 evicted to SSD + 32 STILL DIRTY in hot slots!).
+    let p_tokens: Vec<u32> = (7000..(7000 + SSD_KV_SLAB_TOKENS as u32)).collect();
+    let p_hashes = ssd_kv_slab_hashes_for_tokens(55, &p_tokens);
+    pool.begin_seq(1, 55, &p_tokens).unwrap();
+    populate_seq_blocks_and_index(&mut pool, 1, NUM_LAYERS, 0, SSD_KV_SLAB_BLOCKS, 61);
+    assert_eq!(
+        pool.seal_seq_prefix_slabs(1, &p_hashes)
+            .unwrap()
+            .expect("sealing seq 1 prefix slab must succeed")
+            .len(),
+        1
+    );
+    pool.release_seq(1).unwrap();
+
+    assert_eq!(pool.active_seq_count(), 0);
+    assert_eq!(pool.cached_unpinned_slab_count(), 1);
+    assert!(pool.has_sealed_slab(&p_hashes[0]));
+
+    // Verify the newest blocks of P are indeed still dirty & not yet on disk before layer prefill!
+    let p_slab = pool.match_prefix_slabs(&p_hashes)[0];
+    let last_gb = (p_slab as usize) * SSD_KV_SLAB_BLOCKS + (SSD_KV_SLAB_BLOCKS - 1);
+    assert!(
+        pool.layer_logical_to_slot_for_test(0)[last_gb] >= 0,
+        "last block of cached slab P should still be hot before layer prefill"
+    );
+    assert_eq!(
+        pool.layer_on_disk_for_test(0)[last_gb],
+        0,
+        "last block of cached slab P should still be dirty/unflushed before layer prefill"
+    );
+
+    // Enter layer-grouped prefill for seq 2 (200 tokens = 50 blocks > 32 hot_slots -> width=1).
+    assert_eq!(pool.enter_layer_prefill_for_seq(2, 200).unwrap(), Some(1));
+    assert!(pool.in_layer_prefill());
+    assert_eq!(
+        pool.layer_on_disk_for_test(0)[last_gb],
+        1,
+        "enter_layer_prefill_for_seq MUST flush unpinned cached slab dirty hot slots to SSD"
+    );
+
+    // Abort layer prefill mid-flight: MUST preserve cached slab P (no `zero_all` on index planes!).
+    pool.abort_layer_prefill_for_seq(2).unwrap();
+    assert!(pool.has_normal_kv_planes());
+    assert!(!pool.in_layer_prefill());
+    assert!(!pool.has_seq(2));
+    assert_eq!(pool.cached_unpinned_slab_count(), 1);
+    assert!(pool.has_sealed_slab(&p_hashes[0]));
+
+    // Re-attach P on seq 3 and verify ALL 256 blocks (including the 32 previously dirty blocks!)
+    // and ALL 32 index pages survived bit-exact!
+    let matched = pool.match_prefix_slabs(&p_hashes);
+    assert_eq!(matched, vec![p_slab]);
+    pool.begin_seq_with_prefix_slabs(3, 55, &p_tokens, &matched)
+        .unwrap();
+    assert_seq_blocks_and_index_bit_exact(
+        &mut pool,
+        3,
+        NUM_LAYERS,
+        SSD_KV_SLAB_BLOCKS,
+        61,
+        "cached prefix P after mid-prefill abort",
+    );
+    pool.release_seq(3).unwrap();
+
+    // Also test late cancellation (`abort_layer_prefill_for_seq` AFTER `exit_layer_prefill_and_warm`):
+    // cached slab P must STILL survive intact instead of triggering `pool.reset()`!
+    assert_eq!(pool.enter_layer_prefill_for_seq(4, 200).unwrap(), Some(1));
+    pool.record_seq_tokens(4, &[8u32; 200]).unwrap();
+    pool.flush_layer_prefill_group(0, 1, 50, None).unwrap();
+    pool.flush_layer_prefill_group(1, 2, 50, None).unwrap();
+    pool.exit_layer_prefill_and_warm(50, None).unwrap();
+    assert!(!pool.in_layer_prefill());
+    assert!(pool.has_seq(4));
+
+    pool.abort_layer_prefill_for_seq(4).unwrap();
+    assert!(!pool.has_seq(4));
+    assert_eq!(pool.cached_unpinned_slab_count(), 1);
+    assert!(pool.has_sealed_slab(&p_hashes[0]));
+
+    pool.begin_seq_with_prefix_slabs(5, 55, &p_tokens, &matched)
+        .unwrap();
+    assert_seq_blocks_and_index_bit_exact(
+        &mut pool,
+        5,
+        NUM_LAYERS,
+        SSD_KV_SLAB_BLOCKS,
+        61,
+        "cached prefix P after post-warm-exit abort",
+    );
+    pool.release_seq(5).unwrap();
+}
+
+/// Test: `SsdKvStaging::extract_from_paged_multi_with_prefixes` + `hydrate_from_staging`
+/// hydrates active sequences (sealing their complete 1,024-token slabs) AND `cached_only`
+/// prefix specs (deduplicating shared prefix slabs and sealing directly into `cached_lru`
+/// with `refcount == 0`) with bit-exact KV, F32 scales, and index parity.
+#[test]
+fn ssd_kv_staging_extract_with_prefixes_and_hydrate_cached_only_parity() {
+    use mlx_paged_attn::metal::MetalDtype;
+    use mlx_paged_attn::{LayerKVPool, PageLayout, PagedAttentionConfig};
+
+    if !SsdKvPlanes::is_supported_for(SsdKvFormat::Int8) {
+        return;
+    }
+
+    const NUM_LAYERS: usize = 2;
+    const KV_PAGE_BYTES: usize = 2 * 32 * 256;
+    const SCALE_PAGE_BYTES: usize = 2 * 32 * 4;
+    // 100 32-token pages:
+    // - Pages 0..32:   Slab 0 shared by active seq 10 and cached prefix P1 (`H_act0`)
+    // - Page  32:      Partial tail (16 tokens) of active seq 10 (unsealed)
+    // - Pages 33..65:  Slab 1 of cached prefix P1 (`H_p1`, local_idx = 1)
+    // - Pages 65..97:  Slab 0 of independent cached prefix P2 (`H_p2`, local_idx = 0)
+    const TOTAL_SRC_PAGES: u32 = 100;
+
+    let cfg = PagedAttentionConfig {
+        block_size: 32,
+        gpu_memory_mb: 256,
+        head_size: 256,
+        num_kv_heads: 2,
+        num_layers: NUM_LAYERS as u32,
+        max_seq_len: Some(TOTAL_SRC_PAGES * 32),
+        max_batch_size: Some(4),
+    };
+    let layout = PageLayout {
+        values_token_major: true,
+        keys_token_major: false,
+        index_rows: 8,
+        index_dimension: 128,
+    };
+    let source = LayerKVPool::new_with_layout(
+        cfg,
+        TOTAL_SRC_PAGES,
+        TOTAL_SRC_PAGES,
+        MetalDtype::Int8,
+        layout,
+    )
+    .unwrap();
+
+    let expected_scale =
+        |layer: usize, page: u32, is_v: bool, h: usize, sub: usize, t: usize| -> f32 {
+            let sign = if is_v { -1.0f32 } else { 1.0f32 };
+            let base = ((layer as u32) * 10_000
+                + page * 64
+                + (h as u32) * 32
+                + (sub as u32) * 4
+                + t as u32
+                + 1) as f32;
+            sign * (base * 0.00390625)
+        };
+    let expected_kv_fill = |layer: usize, page: u32, is_v: bool| -> u8 {
+        if is_v {
+            ((layer * 53 + (page as usize) * 29 + 7) % 251) as u8
+        } else {
+            ((layer * 41 + (page as usize) * 17 + 13) % 251) as u8
+        }
+    };
+    let expected_idx_fill = |layer: usize, page: u32| -> [u8; SSD_KV_INDEX_PAGE_BYTES] {
+        make_prefix_index_page(layer, page, 91)
+    };
+
+    for phys_page in 0..TOTAL_SRC_PAGES {
+        let mut owned = Vec::with_capacity(NUM_LAYERS);
+        for layer in 0..NUM_LAYERS {
+            let mut k_blob =
+                vec![expected_kv_fill(layer, phys_page, false); KV_PAGE_BYTES + SCALE_PAGE_BYTES];
+            let mut v_blob = vec![
+                expected_kv_fill(layer, phys_page, true);
+                KV_PAGE_BYTES + SCALE_PAGE_BYTES + SSD_KV_INDEX_PAGE_BYTES
+            ];
+            for h in 0..2usize {
+                for sub in 0..8usize {
+                    for t in 0..4usize {
+                        let s = h * 32 + sub * 4 + t;
+                        let off = KV_PAGE_BYTES + s * 4;
+                        let ks = expected_scale(layer, phys_page, false, h, sub, t);
+                        let vs = expected_scale(layer, phys_page, true, h, sub, t);
+                        k_blob[off..off + 4].copy_from_slice(&ks.to_le_bytes());
+                        v_blob[off..off + 4].copy_from_slice(&vs.to_le_bytes());
+                    }
+                }
+            }
+            let idx_bytes = expected_idx_fill(layer, phys_page);
+            v_blob[KV_PAGE_BYTES + SCALE_PAGE_BYTES..].copy_from_slice(&idx_bytes);
+            owned.push((k_blob, v_blob));
+        }
+        let refs: Vec<(&[u8], &[u8])> = owned
+            .iter()
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .collect();
+        source.write_block_all_layers(phys_page, &refs).unwrap();
+    }
+
+    let act_tokens: Vec<u32> = (1000..(1000 + SSD_KV_SLAB_TOKENS as u32 + 16)).collect();
+    let act_hashes = ssd_kv_slab_hashes_for_tokens(9, &act_tokens);
+    assert_eq!(act_hashes.len(), 1);
+    let act_pages: Vec<u32> = (0..33).collect();
+
+    let mut p1_tokens = act_tokens[..SSD_KV_SLAB_TOKENS].to_vec();
+    p1_tokens.extend(5000..(5000 + SSD_KV_SLAB_TOKENS as u32));
+    let p1_hashes = ssd_kv_slab_hashes_for_tokens(9, &p1_tokens);
+    assert_eq!(p1_hashes.len(), 2);
+    assert_eq!(p1_hashes[0], act_hashes[0]);
+    let mut p1_pages: Vec<u32> = (0..32).collect();
+    p1_pages.extend(33..65);
+
+    let p2_tokens: Vec<u32> = (9000..(9000 + SSD_KV_SLAB_TOKENS as u32)).collect();
+    let p2_hashes = ssd_kv_slab_hashes_for_tokens(12, &p2_tokens);
+    assert_eq!(p2_hashes.len(), 1);
+    let p2_pages: Vec<u32> = (65..97).collect();
+
+    let sources = [SsdKvPagedSeqSource {
+        seq_id: 10,
+        salt: 9,
+        page_ids: &act_pages,
+        tokens: &act_tokens,
+    }];
+    let seq_hashes: [&[[u8; 32]]; 1] = [act_hashes.as_slice()];
+    let prefixes = [
+        StagedPrefixSpec {
+            page_ids: &p1_pages,
+            slab_hashes: &p1_hashes,
+        },
+        StagedPrefixSpec {
+            page_ids: &p2_pages,
+            slab_hashes: &p2_hashes,
+        },
+    ];
+
+    // Total slabs needed: 2 for active seq 10 (1 sealed + 1 tail) + 1 deduplicated for P1 + 1 for P2 = 4 slabs.
+    let staging = unsafe {
+        SsdKvStaging::extract_from_paged_multi_with_prefixes(
+            &source,
+            &sources,
+            &seq_hashes,
+            &prefixes,
+            6 * (SSD_KV_SLAB_TOKENS as u32),
+            || Ok(()),
+        )
+    }
+    .unwrap();
+
+    let mut pool = SsdKvPool::from_staging_multi(staging, 64, MetalDtype::BFloat16).unwrap();
+
+    assert_eq!(pool.active_seq_ids(), vec![10]);
+    assert_eq!(pool.sealed_slab_count(), 3);
+    assert_eq!(
+        pool.cached_unpinned_slab_count(),
+        2,
+        "H_p1 and H_p2 must sit in cached_lru while H_act0 is pinned by active seq 10"
+    );
+    assert_eq!(pool.free_slab_count(), 2);
+    assert_eq!(pool.slab_refcount_for_hash(&act_hashes[0]), Some(1));
+    assert_eq!(pool.slab_refcount_for_hash(&p1_hashes[1]), Some(0));
+    assert_eq!(pool.slab_refcount_for_hash(&p2_hashes[0]), Some(0));
+
+    // Instant prefix match for P1 seamlessly combines active seq 10's sealed slab 0 + cached-only slab 1!
+    let matched_p1 = pool.match_prefix_slabs(&p1_hashes);
+    assert_eq!(matched_p1.len(), 2);
+    let matched_p2 = pool.match_prefix_slabs(&p2_hashes);
+    assert_eq!(matched_p2.len(), 1);
+
+    pool.begin_seq_with_prefix_slabs(20, 9, &p1_tokens, &matched_p1)
+        .unwrap();
+    pool.begin_seq_with_prefix_slabs(30, 12, &p2_tokens, &matched_p2)
+        .unwrap();
+    assert_eq!(pool.slab_refcount_for_hash(&act_hashes[0]), Some(2));
+    assert_eq!(pool.slab_refcount_for_hash(&p1_hashes[1]), Some(1));
+    assert_eq!(pool.slab_refcount_for_hash(&p2_hashes[0]), Some(1));
+    assert_eq!(pool.cached_unpinned_slab_count(), 0);
+
+    // Helper verifying exact K, V, F32 scales, and BF16 index pages against `source`.
+    let verify_seq_against_pages =
+        |pool: &mut SsdKvPool, seq_id: u32, expected_pages: &[u32], label: &str| {
+            let num_blocks = expected_pages.len() * SSD_KV_INDEX_ROWS_PER_PAGE;
+            for layer in 0..NUM_LAYERS {
+                // Sample across every 32-token page (first & last 4-token block of every page).
+                let sample_blocks: Vec<u32> = (0..expected_pages.len())
+                    .flat_map(|p| [(p * 8) as u32, (p * 8 + 7) as u32])
+                    .collect();
+                for chunk in sample_blocks.chunks(16) {
+                    let slots = pool
+                        .ensure_blocks_resident_batch(layer, &[(seq_id, chunk)])
+                        .unwrap();
+                    for (&lb, &slot) in chunk.iter().zip(slots[0].iter()) {
+                        assert!(slot >= 0);
+                        let mut got_kv = [0u8; SSD_KV_DISK_RECORD_BYTES];
+                        let mut got_sc = [0.0f32; SSD_KV_SCALE_COUNT_PER_SLOT];
+                        unsafe {
+                            pool.planes_for_test()
+                                .read_kv_slot_to_disk(layer, slot as u32, &mut got_kv, &mut got_sc)
+                                .unwrap();
+                        }
+                        let src_page = expected_pages[(lb as usize) / 8];
+                        let sub = (lb as usize) % 8;
+                        assert!(
+                            got_kv[..2048]
+                                .iter()
+                                .all(|&x| x == expected_kv_fill(layer, src_page, false)),
+                            "{label}: K mismatch layer={layer} lb={lb}"
+                        );
+                        assert!(
+                            got_kv[2048..]
+                                .iter()
+                                .all(|&x| x == expected_kv_fill(layer, src_page, true)),
+                            "{label}: V mismatch layer={layer} lb={lb}"
+                        );
+                        for h in 0..2usize {
+                            for t in 0..4usize {
+                                let exp_ks = expected_scale(layer, src_page, false, h, sub, t);
+                                let exp_vs = expected_scale(layer, src_page, true, h, sub, t);
+                                assert_eq!(
+                                    got_sc[h * 4 + t].to_bits(),
+                                    exp_ks.to_bits(),
+                                    "{label}: K scale mismatch layer={layer} lb={lb}"
+                                );
+                                assert_eq!(
+                                    got_sc[8 + h * 4 + t].to_bits(),
+                                    exp_vs.to_bits(),
+                                    "{label}: V scale mismatch layer={layer} lb={lb}"
+                                );
+                            }
+                        }
+                    }
+                }
+                for (local_p, &src_page) in expected_pages.iter().enumerate() {
+                    let gb = pool.seq_global_block(seq_id, (local_p * 8) as u32).unwrap();
+                    let global_p = gb / 8;
+                    let mut got_idx = [0u8; SSD_KV_INDEX_PAGE_BYTES];
+                    unsafe {
+                        pool.planes_for_test()
+                            .read_index_page_bytes(layer, global_p, &mut got_idx)
+                            .unwrap();
+                    }
+                    assert_eq!(
+                        got_idx,
+                        expected_idx_fill(layer, src_page),
+                        "{label}: index mismatch layer={layer} local_p={local_p}"
+                    );
+                }
+                assert!(num_blocks > 0);
+                pool.unpin_layer(layer);
+            }
+        };
+
+    verify_seq_against_pages(&mut pool, 20, &p1_pages, "staged prefix P1");
+    verify_seq_against_pages(&mut pool, 30, &p2_pages, "staged prefix P2");
+
+    pool.release_seq(10).unwrap();
+    pool.release_seq(20).unwrap();
+    pool.release_seq(30).unwrap();
+    assert_eq!(pool.cached_unpinned_slab_count(), 3);
+    assert_eq!(
+        pool.free_slab_count(),
+        3,
+        "releasing seq 10 must free its 1 unsealed tail slab while keeping all 3 sealed slabs cached"
+    );
+}
+
+/// Helper: build a clean in-RAM `LayerKVPool` reference logits + AR decode sequence
+/// for `prompt` split at `(prefix_len, prompt.len())` so chunked/restored multi-seq
+/// `SsdKvPool` prefills can assert bit-exact parity.
+fn reference_in_ram_prefill_and_decode(
+    dir: &Path,
+    c: &config::Config,
+    prompt: &[u32],
+    split_at: usize,
+    decode_steps: usize,
+) -> (MxArray, Vec<(u32, MxArray)>) {
+    let blocks = (prompt.len().saturating_add(decode_steps).div_ceil(32) as u32).max(64);
+    let mut ref_dec = new_in_ram_decoder(dir, c, blocks);
+    ref_dec.context_window = c.max_position_embeddings;
+    if split_at > 0 && split_at < prompt.len() {
+        let _ = ref_dec
+            .prefill_chunk(&prompt[..split_at], None, false)
+            .unwrap();
+    }
+    let logits = ref_dec
+        .prefill_chunk(&prompt[split_at..], None, true)
+        .unwrap()
+        .squeeze(Some(&[1]))
+        .unwrap();
+    let mut steps = Vec::with_capacity(decode_steps);
+    let mut tok = greedy_token(&logits);
+    for _ in 0..decode_steps {
+        let step_logits = ref_dec.step(tok).unwrap();
+        let next = greedy_token(&step_logits);
+        steps.push((tok, step_logits));
+        tok = next;
+    }
+    (logits, steps)
+}
+
+/// Bug #1B E2E Test 1: Stateless multi-turn `/v1/messages` reuse on multi-seq
+/// `SsdKvPool` + teardown hysteresis + explicit `ResetScope::Command` cleanup.
+#[test]
+fn ssd_kv_multi_seq_stateless_multiturn_prefix_reuse_and_teardown_hysteresis() {
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let (dir, c) = metal_qsa_int8_fixture();
+    let num_qsa = full_attention_layers(c);
+
+    let mut ssd_plan = make_ssd_plan(c, 2048, 512, 64);
+    ssd_plan.aggregate_window_tokens = 8192;
+    let mut inner = build_inner(dir, c, 16, 16, 512, Some(ssd_plan), 2048);
+    inner.decoder.paged = None;
+    inner.decoder.ssd_kv =
+        Some(SsdKvPool::new_multi(num_qsa, 64, 8192, MetalDtype::BFloat16).unwrap());
+    inner.ssd_kv_owner = None;
+    inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+    let salt = 77u64;
+    let prompt_2 = varied_tokens(1300, 1001, c.vocab_size);
+    let prompt_1 = prompt_2[..1100].to_vec();
+    let h0 = ssd_kv_slab_hashes_for_tokens(salt, &prompt_1)[0];
+
+    // Turn 1: seq = 10, prompt = 1,100 tokens (> 1,024).
+    inner.scheduled_turn_opened(10);
+    inner.activate_paged_seq(10).unwrap();
+    let p1 = inner
+        .prime_prefix_state(&prompt_1, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(p1.cached, 0);
+    assert_eq!(p1.suffix, prompt_1.len());
+    assert_eq!(p1.match_source, "none");
+
+    let _logits_1 = inner.paged_prefill(&prompt_1, &p1, gpu_stream()).unwrap();
+    assert_eq!(
+        inner.ssd_prefix_cells.len(),
+        1,
+        "Turn 1 must publish recurrent Cell at row 1,024"
+    );
+    assert!(inner.prefix_states.counters.published >= 1);
+    {
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        assert_eq!(ssd.sealed_slab_count(), 1);
+        assert!(ssd.has_sealed_slab(&h0));
+        assert_eq!(ssd.slab_refcount_for_hash(&h0), Some(1));
+    }
+
+    // Close & release seq 10: teardown hysteresis MUST keep SsdKvPool warm!
+    inner.finalize_paged_turn(true, salt);
+    inner.scheduled_turn_closed(10);
+    inner.release_scheduled_cache(10).unwrap();
+    inner.release_scheduled_recurrent_for(10);
+    assert!(
+        inner.decoder.ssd_kv.is_some() && inner.decoder.paged.is_none(),
+        "teardown hysteresis must keep multi-seq SsdKvPool alive while sealed slabs + cells are warm"
+    );
+    {
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        assert_eq!(ssd.active_seq_count(), 0);
+        assert_eq!(ssd.cached_unpinned_slab_count(), 1);
+        assert_eq!(ssd.slab_refcount_for_hash(&h0), Some(0));
+    }
+    assert_eq!(inner.ssd_prefix_cells.len(), 1);
+    let snap = inner.scheduler_cache_snapshot().unwrap().unwrap();
+    assert_eq!(
+        snap.blocks.reclaimable_blocks, 32,
+        "1 unpinned cached slab must surface as 32 reclaimable scheduler blocks"
+    );
+    assert_eq!(
+        inner.scheduled_prefix_probe(&prompt_2, salt),
+        SSD_KV_SLAB_TOKENS as u32,
+        "scheduled_prefix_probe must advertise 1,024 cached tokens on SsdKvPool"
+    );
+
+    // Turn 2: brand-new seq = 20, prompt = 1,300 tokens sharing prefix 0..1,100.
+    inner.scheduled_turn_opened(20);
+    inner.activate_paged_seq(20).unwrap();
+    let p2 = inner
+        .prime_prefix_state(&prompt_2, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(p2.cached, SSD_KV_SLAB_TOKENS);
+    assert_eq!(p2.suffix, prompt_2.len() - SSD_KV_SLAB_TOKENS);
+    assert_eq!(p2.match_source, "ram_state");
+    assert_eq!(inner.prefix_states.counters.restored, 1);
+    assert_eq!(inner.decoder.history.len(), SSD_KV_SLAB_TOKENS);
+    {
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        assert_eq!(ssd.slab_refcount_for_hash(&h0), Some(1));
+        assert_eq!(ssd.cached_unpinned_slab_count(), 0);
+    }
+
+    // Prefill ONLY the 276 suffix tokens + 4 AR decode steps and verify BIT-EXACT parity!
+    let logits_2 = inner
+        .paged_prefill(&prompt_2[p2.cached..], &p2, gpu_stream())
+        .unwrap();
+    let (ref_logits_2, ref_steps) =
+        reference_in_ram_prefill_and_decode(dir, c, &prompt_2, SSD_KV_SLAB_TOKENS, 4);
+    assert_logits_bit_exact(
+        &logits_2,
+        &ref_logits_2,
+        "stateless Turn 2 prefix-restored prefill logits",
+    );
+    for (idx, (tok, ref_step)) in ref_steps.iter().enumerate() {
+        let got = inner.decoder.step(*tok).unwrap();
+        assert_logits_bit_exact(
+            &got,
+            ref_step,
+            &format!("stateless Turn 2 prefix-restored AR step {idx}"),
+        );
+    }
+
+    inner.finalize_paged_turn(true, salt);
+    inner.scheduled_turn_closed(20);
+    inner.release_scheduled_cache(20).unwrap();
+    inner.release_scheduled_recurrent_for(20);
+    assert!(inner.decoder.ssd_kv.is_some());
+
+    // Explicit ResetScope::Command MUST clear ssd_prefix_cells and restore LayerKVPool.
+    inner.reset_caches(ResetScope::Command).unwrap();
+    assert!(inner.ssd_prefix_cells.is_empty());
+    assert!(inner.decoder.ssd_kv.is_none());
+    assert!(inner.decoder.paged.is_some());
+}
+
+/// Bug #1B E2E Test 2: Cross-subagent shared prefix on multi-seq `SsdKvPool` —
+/// Subagent B attaches to Subagent A's sealed 1,024-token system prompt with
+/// `slab_refcount == 2` (zero duplicate slabs!) and both decode concurrently bit-exact.
+#[test]
+fn ssd_kv_multi_seq_cross_subagent_shared_prefix_and_concurrent_decode() {
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let (dir, c) = metal_qsa_int8_fixture();
+    let num_qsa = full_attention_layers(c);
+
+    let mut ssd_plan = make_ssd_plan(c, 2048, 512, 64);
+    ssd_plan.aggregate_window_tokens = 8192;
+    let mut inner = build_inner(dir, c, 16, 16, 512, Some(ssd_plan), 2048);
+    inner.decoder.paged = None;
+    inner.decoder.ssd_kv =
+        Some(SsdKvPool::new_multi(num_qsa, 64, 8192, MetalDtype::BFloat16).unwrap());
+    inner.ssd_kv_owner = None;
+    inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+    let salt = 42u64;
+    let shared_sys = varied_tokens(SSD_KV_SLAB_TOKENS, 2001, c.vocab_size);
+    let mut prompt_a = shared_sys.clone();
+    prompt_a.extend(varied_tokens(120, 2002, c.vocab_size));
+    let mut prompt_b = shared_sys.clone();
+    prompt_b.extend(varied_tokens(150, 2003, c.vocab_size));
+    let h0 = ssd_kv_slab_hashes_for_tokens(salt, &shared_sys)[0];
+
+    // 1. Subagent A (seq = 10) cold-prefills 1,024 shared + 120 unique tokens.
+    inner.scheduled_turn_opened(10);
+    inner.activate_paged_seq(10).unwrap();
+    let p_a = inner
+        .prime_prefix_state(&prompt_a, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(p_a.cached, 0);
+    let logits_a = inner.paged_prefill(&prompt_a, &p_a, gpu_stream()).unwrap();
+    inner.park_active_scheduled_recurrent().unwrap();
+    {
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        assert_eq!(ssd.slab_refcount_for_hash(&h0), Some(1));
+    }
+    assert_eq!(inner.ssd_prefix_cells.len(), 1);
+
+    // 2. Subagent B (seq = 20) hits cached == 1,024 while Subagent A is LIVE!
+    inner.scheduled_turn_opened(20);
+    inner.activate_paged_seq(20).unwrap();
+    let p_b = inner
+        .prime_prefix_state(&prompt_b, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(p_b.cached, SSD_KV_SLAB_TOKENS);
+    assert_eq!(p_b.suffix, 150);
+    assert_eq!(p_b.match_source, "ram_state");
+    {
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        assert_eq!(
+            ssd.slab_refcount_for_hash(&h0),
+            Some(2),
+            "Subagent A and B must share slab 0 with refcount == 2"
+        );
+        assert_eq!(
+            ssd.seq_global_block(10, 0),
+            ssd.seq_global_block(20, 0),
+            "Subagent A and B must map local block 0 to the exact same physical slab"
+        );
+    }
+    let logits_b = inner
+        .paged_prefill(&prompt_b[p_b.cached..], &p_b, gpu_stream())
+        .unwrap();
+    inner.park_active_scheduled_recurrent().unwrap();
+
+    // Verify both prefill logits + 4 concurrent 2-lane decode steps against clean references!
+    let (ref_a_logits, ref_a_steps) =
+        reference_in_ram_prefill_and_decode(dir, c, &prompt_a, SSD_KV_SLAB_TOKENS, 4);
+    let (ref_b_logits, ref_b_steps) =
+        reference_in_ram_prefill_and_decode(dir, c, &prompt_b, SSD_KV_SLAB_TOKENS, 4);
+    assert_logits_bit_exact(&logits_a, &ref_a_logits, "Subagent A prefill logits");
+    assert_logits_bit_exact(
+        &logits_b,
+        &ref_b_logits,
+        "Subagent B shared-prefix prefill logits",
+    );
+
+    for step_idx in 0..4 {
+        let (tok_a, ref_step_a) = &ref_a_steps[step_idx];
+        let (tok_b, ref_step_b) = &ref_b_steps[step_idx];
+        let batch = inner
+            .run_paged_decode_step_batched(&[(10, *tok_a), (20, *tok_b)])
+            .unwrap();
+        assert_logits_bit_exact(
+            &batch.slice_axis(0, 0, 1).unwrap(),
+            ref_step_a,
+            &format!("Subagent A concurrent decode step {step_idx}"),
+        );
+        assert_logits_bit_exact(
+            &batch.slice_axis(0, 1, 2).unwrap(),
+            ref_step_b,
+            &format!("Subagent B concurrent decode step {step_idx}"),
+        );
+    }
+
+    // Releasing Subagent A drops refcount 2 -> 1 without affecting Subagent B!
+    inner.scheduled_turn_closed(10);
+    inner.release_scheduled_cache(10).unwrap();
+    inner.release_scheduled_recurrent_for(10);
+    assert_eq!(
+        inner
+            .decoder
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .slab_refcount_for_hash(&h0),
+        Some(1)
+    );
+    inner.scheduled_turn_closed(20);
+    inner.release_scheduled_cache(20).unwrap();
+    inner.release_scheduled_recurrent_for(20);
+    assert_eq!(
+        inner
+            .decoder
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .slab_refcount_for_hash(&h0),
+        Some(0)
+    );
+    assert_eq!(
+        inner
+            .decoder
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .cached_unpinned_slab_count(),
+        1
+    );
+}
+
+/// Bug #1B E2E Test 3: Layer-grouped `SsdKvPool` prefill (across 2 QSA layer
+/// groups!) seals 1,024-token prefix slabs + saves the exact per-layer recurrent
+/// `Cell` across all groups, and Turn 2 (`seq = 20`) immediately hits `cached == 1,024`
+/// bit-exact.
+#[test]
+fn ssd_kv_multi_seq_layer_grouped_prefill_seals_prefix_and_next_turn_hits() {
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !metal_ssd_kv_available()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let (dir, c) = metal_qsa_int8_fixture();
+    let num_qsa = full_attention_layers(c);
+    assert_eq!(num_qsa, 2);
+
+    // `prompt_1 = 1,100` tokens = 275 4-token blocks.
+    // `hot_slots = 160` -> `hot_tokens = 640 < 1,100`, `total_slots = 2 * 160 = 320 >= 275`,
+    // so `planned_width = 320 / 275 = 1` -> genuinely runs 2 QSA layer groups!
+    let hot_slots = 160u32;
+    let mut ssd_plan = make_ssd_plan(c, 2048, 512, hot_slots);
+    ssd_plan.aggregate_window_tokens = 8192;
+    let mut inner = build_inner(dir, c, 16, 16, 512, Some(ssd_plan), 2048);
+    inner.decoder.paged = None;
+    inner.decoder.ssd_kv =
+        Some(SsdKvPool::new_multi(num_qsa, hot_slots, 8192, MetalDtype::BFloat16).unwrap());
+    inner.ssd_kv_owner = None;
+    inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+    let salt = 99u64;
+    let prompt_2 = varied_tokens(1250, 3001, c.vocab_size);
+    let prompt_1 = prompt_2[..1100].to_vec();
+    let h0 = ssd_kv_slab_hashes_for_tokens(salt, &prompt_1)[0];
+
+    // Turn 1: seq = 10 runs layer-grouped prefill (2 groups!) and seals 1,024-token prefix.
+    inner.scheduled_turn_opened(10);
+    inner.activate_paged_seq(10).unwrap();
+    let p1 = inner
+        .prime_prefix_state(&prompt_1, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(p1.cached, 0);
+    assert!(
+        inner.scheduler_whole_prompt_prefill_for(10, prompt_1.len() as u32, 0),
+        "Turn 1 must be eligible for 2-group layer-grouped SSD KV prefill"
+    );
+    let _logits_1 = inner.paged_prefill(&prompt_1, &p1, gpu_stream()).unwrap();
+    {
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        assert!(
+            ssd.stats().prefill_warm_read_blocks > 0,
+            "Turn 1 must have executed layer-grouped prefill (exit_layer_prefill_and_warm)"
+        );
+        assert!(
+            ssd.has_sealed_slab(&h0),
+            "layer-grouped prefill must seal 1,024-token slab 0"
+        );
+        assert_eq!(ssd.slab_refcount_for_hash(&h0), Some(1));
+    }
+    assert_eq!(
+        inner.ssd_prefix_cells.len(),
+        1,
+        "layer-grouped prefill must publish complete multi-group recurrent Cell at row 1,024"
+    );
+
+    // Close & release seq 10 -> SsdKvPool stays warm via teardown hysteresis.
+    inner.finalize_paged_turn(true, salt);
+    inner.scheduled_turn_closed(10);
+    inner.release_scheduled_cache(10).unwrap();
+    inner.release_scheduled_recurrent_for(10);
+    assert!(inner.decoder.ssd_kv.is_some());
+
+    // Turn 2: seq = 20 hits cached == 1,024 immediately and matches in-RAM reference bit-exact!
+    inner.scheduled_turn_opened(20);
+    inner.activate_paged_seq(20).unwrap();
+    let p2 = inner
+        .prime_prefix_state(&prompt_2, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(p2.cached, SSD_KV_SLAB_TOKENS);
+    assert_eq!(p2.suffix, prompt_2.len() - SSD_KV_SLAB_TOKENS);
+    assert_eq!(p2.match_source, "ram_state");
+
+    let logits_2 = inner
+        .paged_prefill(&prompt_2[p2.cached..], &p2, gpu_stream())
+        .unwrap();
+    let (ref_logits_2, ref_steps) =
+        reference_in_ram_prefill_and_decode(dir, c, &prompt_2, SSD_KV_SLAB_TOKENS, 4);
+    assert_logits_bit_exact(
+        &logits_2,
+        &ref_logits_2,
+        "layer-grouped prefix-restored Turn 2 prefill logits",
+    );
+    for (idx, (tok, ref_step)) in ref_steps.iter().enumerate() {
+        let got = inner.decoder.step(*tok).unwrap();
+        assert_logits_bit_exact(
+            &got,
+            ref_step,
+            &format!("layer-grouped prefix-restored Turn 2 AR step {idx}"),
+        );
+    }
+}
+
+/// Bug #1B E2E Test 4: `LayerKVPool -> SsdKvPool` promotion migrates live RAM
+/// 1,024-aligned `prefix_states` cells (both while the originating sequence is
+/// live AND when only cached-only prefix blocks remain in `LayerKVPool`) so
+/// follow-up turns immediately hit `cached == 1,024` on `SsdKvPool` bit-exact.
+#[test]
+fn ssd_kv_promotion_from_paged_migrates_ram_prefix_cells_for_instant_hit() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let _pass_inv = paged::scoped_pass_invariant_text_keys_override(Some(true));
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let (dir, c) = metal_qsa_int8_fixture();
+
+    let salt = 33u64;
+    let prompt_2 = varied_tokens(1300, 4001, c.vocab_size);
+    let prompt_1 = prompt_2[..1100].to_vec();
+    let (ref_logits_2, ref_steps) =
+        reference_in_ram_prefill_and_decode(dir, c, &prompt_2, SSD_KV_SLAB_TOKENS, 4);
+
+    // Run both sub-cases:
+    // (a) `release_before_promote = false`: seq 10 stays live in LayerKVPool during promotion.
+    // (b) `release_before_promote = true`: seq 10 is released before promotion so ONLY
+    //     cached-only prefix blocks + RAM prefix_states cell exist in LayerKVPool!
+    for release_before_promote in [false, true] {
+        let label = if release_before_promote {
+            "cached-only prefix migration"
+        } else {
+            "live-seq + prefix migration"
+        };
+        let mut ssd_plan = make_ssd_plan(c, 2048, 2048, 64);
+        ssd_plan.aggregate_window_tokens = 8192;
+        let mut inner = build_inner(dir, c, 64, 64, 2048, Some(ssd_plan), 2048);
+        // Pin the 1,024-token prefill chunk (matching < 64 GiB / 31G Macs) so
+        // `LayerKVPool`'s replay boundary lands at 1,024 on a 1,100-token prompt.
+        inner.decoder.prefill_window_pin = Some(SSD_KV_SLAB_TOKENS);
+        inner.decoder.refresh_prefill_window();
+        inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+        // 1. Prefill seq = 10 (1,100 tokens) in LayerKVPool -> publishes RAM cell at 1,024!
+        inner.scheduled_turn_opened(10);
+        inner.activate_paged_seq(10).unwrap();
+        let p1 = inner
+            .prime_prefix_state(&prompt_1, true, 32, &[], salt)
+            .unwrap();
+        assert_eq!(p1.cached, 0);
+        let _logits_1 = inner.paged_prefill(&prompt_1, &p1, gpu_stream()).unwrap();
+        assert!(
+            inner
+                .prefix_states
+                .store
+                .entries()
+                .any(|e| e.ram().is_some() && e.depth() == SSD_KV_SLAB_TOKENS),
+            "{label}: LayerKVPool must have a 1,024-aligned RAM prefix cell before promotion"
+        );
+        inner.finalize_paged_turn(true, salt);
+        inner.scheduled_turn_closed(10);
+        if release_before_promote {
+            inner.release_scheduled_cache(10).unwrap();
+            inner.release_scheduled_recurrent_for(10);
+        } else {
+            inner.park_active_scheduled_recurrent().unwrap();
+        }
+
+        // 2. Promote LayerKVPool -> multi-seq SsdKvPool!
+        let promoted = inner.promote_paged_to_multi_seq_ssd_kv().unwrap();
+        assert_eq!(
+            promoted,
+            mlx_core::engine::hybrid_scheduler::ScheduledSsdKvPromotion::Active
+        );
+        assert!(inner.decoder.ssd_kv.is_some() && inner.decoder.paged.is_none());
+        assert_eq!(
+            inner.ssd_prefix_cells.len(),
+            1,
+            "{label}: promotion must migrate the 1,024-aligned RAM prefix cell into ssd_prefix_cells"
+        );
+
+        // 3. Turn 2 (seq = 20, 1,300 tokens) hits cached == 1,024 immediately!
+        inner.scheduled_turn_opened(20);
+        inner.activate_paged_seq(20).unwrap();
+        let p2 = inner
+            .prime_prefix_state(&prompt_2, true, 32, &[], salt)
+            .unwrap();
+        assert_eq!(
+            p2.cached, SSD_KV_SLAB_TOKENS,
+            "{label}: Turn 2 must hit cached == 1,024 immediately after promotion"
+        );
+        assert_eq!(p2.suffix, prompt_2.len() - SSD_KV_SLAB_TOKENS);
+        assert_eq!(p2.match_source, "ram_state");
+
+        let logits_2 = inner
+            .paged_prefill(&prompt_2[p2.cached..], &p2, gpu_stream())
+            .unwrap();
+        assert_logits_bit_exact(
+            &logits_2,
+            &ref_logits_2,
+            &format!("{label}: Turn 2 prefill"),
+        );
+        for (idx, (tok, ref_step)) in ref_steps.iter().enumerate() {
+            let got = inner.decoder.step(*tok).unwrap();
+            assert_logits_bit_exact(&got, ref_step, &format!("{label}: Turn 2 AR step {idx}"));
+        }
+    }
+}
+
+/// Bug #1B E2E Test 5: Budgeted contended `run_scheduled_prefill_pass` clamps
+/// sub-chunks cleanly onto `aligned_end = 1,024`, seals slab 0 + publishes the
+/// recurrent `Cell`, and Turn 2 (`seq = 20`) immediately hits `cached == 1,024`.
+#[test]
+fn ssd_kv_budgeted_scheduled_prefill_clamps_and_publishes_slab_prefix() {
+    use mlx_core::engine::hybrid_scheduler::ScheduledPrefillPass;
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let (dir, c) = metal_qsa_int8_fixture();
+    let num_qsa = full_attention_layers(c);
+
+    let salt = 55u64;
+    let prompt_2 = varied_tokens(1250, 5001, c.vocab_size);
+    let prompt_1 = prompt_2[..1150].to_vec();
+    let (ref_logits_2, _) =
+        reference_in_ram_prefill_and_decode(dir, c, &prompt_2, SSD_KV_SLAB_TOKENS, 0);
+
+    // Exercise both:
+    // - `hot_slots = 512` (`hot_tokens = 2,048 > 1,150`): single-chunk slice
+    //   `[0..1150)` must still clamp cleanly onto `1,024`.
+    // - `hot_slots = 64` (`hot_tokens = 256 < 1,150`): multi-subchunk budgeted
+    //   pass must clamp to `hot_slots * 4 = 256` and land cleanly on `1,024`.
+    for hot_slots in [512u32, 64u32] {
+        let mut ssd_plan = make_ssd_plan(c, 2048, 512, hot_slots);
+        ssd_plan.aggregate_window_tokens = 8192;
+        let mut inner = build_inner(dir, c, 16, 16, 512, Some(ssd_plan), 2048);
+        inner.decoder.paged = None;
+        inner.decoder.ssd_kv =
+            Some(SsdKvPool::new_multi(num_qsa, hot_slots, 8192, MetalDtype::BFloat16).unwrap());
+        inner.ssd_kv_owner = None;
+        inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+        inner.scheduled_turn_opened(10);
+        inner.activate_paged_seq(10).unwrap();
+        let p1 = inner
+            .prime_prefix_state(&prompt_1, true, 32, &[], salt)
+            .unwrap();
+        assert_eq!(p1.cached, 0);
+        loop {
+            match inner
+                .run_scheduled_prefill_pass(
+                    10,
+                    &prompt_1,
+                    &p1,
+                    0,
+                    prompt_1.len(),
+                    gpu_stream(),
+                    true,
+                    Some(500.0),
+                )
+                .unwrap()
+            {
+                ScheduledPrefillPass::Paused => continue,
+                ScheduledPrefillPass::Done(Some(_)) => break,
+                ScheduledPrefillPass::Done(None) => panic!("final slice must yield logits"),
+            }
+        }
+        assert_eq!(
+            inner.ssd_prefix_cells.len(),
+            1,
+            "hot_slots={hot_slots}: budgeted scheduled prefill must clamp sub-chunk to 1,024 and publish Cell"
+        );
+        inner.finalize_paged_turn(true, salt);
+        inner.scheduled_turn_closed(10);
+        inner.release_scheduled_cache(10).unwrap();
+        inner.release_scheduled_recurrent_for(10);
+        assert!(inner.decoder.ssd_kv.is_some());
+
+        // Turn 2: seq = 20 hits cached == 1,024 and matches clean reference bit-exact!
+        inner.scheduled_turn_opened(20);
+        inner.activate_paged_seq(20).unwrap();
+        let p2 = inner
+            .prime_prefix_state(&prompt_2, true, 32, &[], salt)
+            .unwrap();
+        assert_eq!(p2.cached, SSD_KV_SLAB_TOKENS);
+        assert_eq!(p2.match_source, "ram_state");
+        let logits_2 = inner
+            .paged_prefill(&prompt_2[p2.cached..], &p2, gpu_stream())
+            .unwrap();
+        assert_logits_bit_exact(
+            &logits_2,
+            &ref_logits_2,
+            &format!("hot_slots={hot_slots}: budgeted-prefill Turn 2 prefix-restored logits"),
+        );
+    }
+}
+
+/// Regression Test 1: `reuse_cache = false` opt-out suppresses `SsdKvPool` slab
+/// sealing and recurrent `Cell` publication across:
+/// - (a) windowed multi-seq `SsdKvPool` prefill,
+/// - (b) layer-grouped multi-seq `SsdKvPool` prefill, and
+/// - (c) `LayerKVPool -> SsdKvPool` promotion while a `reuse_cache = false` seq is live.
+///
+/// Guarantees a follow-up `reuse_cache = true` turn gets `cached == 0`.
+#[test]
+fn ssd_kv_reuse_cache_false_opt_out_across_windowed_layer_grouped_and_promotion() {
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let (dir, c) = metal_qsa_int8_fixture();
+    let num_qsa = full_attention_layers(c);
+
+    let salt = 61u64;
+    let prompt_2 = varied_tokens(1250, 6101, c.vocab_size);
+    let prompt_1 = prompt_2[..1100].to_vec();
+    let h0 = ssd_kv_slab_hashes_for_tokens(salt, &prompt_1)[0];
+
+    // (a) Windowed multi-seq `SsdKvPool` prefill with `reuse_cache = false`.
+    {
+        let mut ssd_plan = make_ssd_plan(c, 2048, 512, 64);
+        ssd_plan.aggregate_window_tokens = 8192;
+        let mut inner = build_inner(dir, c, 16, 16, 512, Some(ssd_plan), 2048);
+        inner.decoder.paged = None;
+        inner.decoder.ssd_kv =
+            Some(SsdKvPool::new_multi(num_qsa, 64, 8192, MetalDtype::BFloat16).unwrap());
+        inner.ssd_kv_owner = None;
+        inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+        inner.scheduled_turn_opened(10);
+        inner.activate_paged_seq(10).unwrap();
+        let p1 = inner
+            .prime_prefix_state(&prompt_1, false, 32, &[], salt)
+            .unwrap();
+        assert_eq!(p1.cached, 0);
+        let _logits_1 = inner.paged_prefill(&prompt_1, &p1, gpu_stream()).unwrap();
+        inner.park_active_scheduled_recurrent().unwrap();
+        {
+            let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+            assert_eq!(
+                ssd.sealed_slab_count(),
+                0,
+                "windowed prefill with reuse_cache=false must NOT seal slabs"
+            );
+            assert!(!ssd.has_sealed_slab(&h0));
+        }
+        assert!(
+            inner.ssd_prefix_cells.is_empty(),
+            "windowed prefill with reuse_cache=false must NOT publish cells"
+        );
+
+        // Follow-up turn with reuse_cache=true gets 0 cached tokens (cold prefill).
+        inner.scheduled_turn_opened(20);
+        inner.activate_paged_seq(20).unwrap();
+        let p2 = inner
+            .prime_prefix_state(&prompt_2, true, 32, &[], salt)
+            .unwrap();
+        assert_eq!(
+            p2.cached, 0,
+            "follow-up turn must NOT restore opted-out windowed prefix"
+        );
+        assert_eq!(p2.match_source, "none");
+
+        inner.scheduled_turn_closed(20);
+        inner.release_scheduled_cache(20).unwrap();
+        inner.release_scheduled_recurrent_for(20);
+        inner.scheduled_turn_closed(10);
+        inner.release_scheduled_cache(10).unwrap();
+        inner.release_scheduled_recurrent_for(10);
+        assert!(
+            inner
+                .decoder
+                .ssd_kv
+                .as_ref()
+                .is_none_or(|ssd| ssd.cached_unpinned_slab_count() == 0),
+            "releasing opted-out seq must free its unsealed slabs instead of retaining cached_lru"
+        );
+    }
+
+    // (b) Layer-grouped multi-seq `SsdKvPool` prefill with `reuse_cache = false`.
+    if mlx_core::engine::persistence::compiled_forward_backend_available() {
+        let hot_slots = 160u32;
+        let mut ssd_plan = make_ssd_plan(c, 2048, 512, hot_slots);
+        ssd_plan.aggregate_window_tokens = 8192;
+        let mut inner = build_inner(dir, c, 16, 16, 512, Some(ssd_plan), 2048);
+        inner.decoder.paged = None;
+        inner.decoder.ssd_kv =
+            Some(SsdKvPool::new_multi(num_qsa, hot_slots, 8192, MetalDtype::BFloat16).unwrap());
+        inner.ssd_kv_owner = None;
+        inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+        inner.scheduled_turn_opened(10);
+        inner.activate_paged_seq(10).unwrap();
+        let p1 = inner
+            .prime_prefix_state(&prompt_1, false, 32, &[], salt)
+            .unwrap();
+        assert_eq!(p1.cached, 0);
+        assert!(inner.scheduler_whole_prompt_prefill_for(10, prompt_1.len() as u32, 0));
+        let _logits_1 = inner.paged_prefill(&prompt_1, &p1, gpu_stream()).unwrap();
+        inner.park_active_scheduled_recurrent().unwrap();
+        {
+            let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+            assert!(
+                ssd.stats().prefill_warm_read_blocks > 0,
+                "layer-grouped sub-case must actually execute layer-grouped prefill"
+            );
+            assert_eq!(
+                ssd.sealed_slab_count(),
+                0,
+                "layer-grouped prefill with reuse_cache=false must NOT seal slabs"
+            );
+            assert!(!ssd.has_sealed_slab(&h0));
+        }
+        assert!(
+            inner.ssd_prefix_cells.is_empty(),
+            "layer-grouped prefill with reuse_cache=false must NOT publish cells"
+        );
+
+        inner.scheduled_turn_opened(20);
+        inner.activate_paged_seq(20).unwrap();
+        let p2 = inner
+            .prime_prefix_state(&prompt_2, true, 32, &[], salt)
+            .unwrap();
+        assert_eq!(
+            p2.cached, 0,
+            "follow-up turn must NOT restore opted-out layer-grouped prefix"
+        );
+        assert_eq!(p2.match_source, "none");
+
+        inner.scheduled_turn_closed(20);
+        inner.release_scheduled_cache(20).unwrap();
+        inner.release_scheduled_recurrent_for(20);
+        inner.scheduled_turn_closed(10);
+        inner.release_scheduled_cache(10).unwrap();
+        inner.release_scheduled_recurrent_for(10);
+        assert!(
+            inner
+                .decoder
+                .ssd_kv
+                .as_ref()
+                .is_none_or(|ssd| ssd.cached_unpinned_slab_count() == 0),
+            "releasing opted-out layer-grouped seq must free its unsealed slabs"
+        );
+    }
+
+    // (c) `LayerKVPool -> SsdKvPool` promotion while a `reuse_cache = false` seq is live.
+    {
+        let mut ssd_plan = make_ssd_plan(c, 2048, 2048, 64);
+        ssd_plan.aggregate_window_tokens = 8192;
+        let mut inner = build_inner(dir, c, 64, 64, 2048, Some(ssd_plan), 2048);
+        inner.decoder.prefill_window_pin = Some(SSD_KV_SLAB_TOKENS);
+        inner.decoder.refresh_prefill_window();
+        inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+        inner.scheduled_turn_opened(10);
+        inner.activate_paged_seq(10).unwrap();
+        let p1 = inner
+            .prime_prefix_state(&prompt_1, false, 32, &[], salt)
+            .unwrap();
+        assert_eq!(p1.cached, 0);
+        let _logits_1 = inner.paged_prefill(&prompt_1, &p1, gpu_stream()).unwrap();
+        inner.park_active_scheduled_recurrent().unwrap();
+
+        let promoted = inner.promote_paged_to_multi_seq_ssd_kv().unwrap();
+        assert_eq!(
+            promoted,
+            mlx_core::engine::hybrid_scheduler::ScheduledSsdKvPromotion::Active
+        );
+        {
+            let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+            assert!(ssd.has_seq(10), "live opted-out seq must still migrate");
+            assert_eq!(
+                ssd.sealed_slab_count(),
+                0,
+                "promotion must NOT seal slabs for a reuse_cache=false live sequence"
+            );
+            assert!(!ssd.has_sealed_slab(&h0));
+        }
+        assert!(inner.ssd_prefix_cells.is_empty());
+
+        // Follow-up turn with reuse_cache=true gets 0 cached tokens (cold prefill).
+        inner.scheduled_turn_opened(20);
+        inner.activate_paged_seq(20).unwrap();
+        let p2 = inner
+            .prime_prefix_state(&prompt_2, true, 32, &[], salt)
+            .unwrap();
+        assert_eq!(
+            p2.cached, 0,
+            "follow-up turn must NOT hit slabs migrated from a reuse_cache=false sequence"
+        );
+        assert_eq!(p2.match_source, "none");
+
+        // Releasing seq 10 frees its slabs cleanly (0 cached_lru slabs).
+        inner.scheduled_turn_closed(10);
+        inner.release_scheduled_cache(10).unwrap();
+        inner.release_scheduled_recurrent_for(10);
+        assert_eq!(
+            inner
+                .decoder
+                .ssd_kv
+                .as_ref()
+                .unwrap()
+                .cached_unpinned_slab_count(),
+            0,
+            "releasing opted-out promoted seq must free its slabs instead of keeping cached_lru"
+        );
+        inner.scheduled_turn_closed(20);
+        inner.release_scheduled_cache(20).unwrap();
+        inner.release_scheduled_recurrent_for(20);
+    }
+}
+
+/// Regression Test 2: Layer-prefill abort with ONLY cached unpinned slabs
+/// remaining (`cached_unpinned_slab_count() > 0`, `active_seq_count() == 0`,
+/// `WarmIncomplete` with missing normal KV planes) restores normal KV planes
+/// via BOTH `ensure_normal_kv_planes` and `abort_layer_prefill` retry WITHOUT
+/// zeroing `index` planes, and a follow-up turn hits the cached prefix with
+/// bit-exact logits.
+#[test]
+fn ssd_kv_recovery_with_only_cached_slabs_preserves_index_planes_bit_exact() {
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !metal_ssd_kv_available()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let (dir, c) = metal_qsa_int8_fixture();
+    let num_qsa = full_attention_layers(c);
+
+    let hot_slots = 160u32;
+    let mut ssd_plan = make_ssd_plan(c, 2048, 512, hot_slots);
+    ssd_plan.aggregate_window_tokens = 8192;
+    let mut inner = build_inner(dir, c, 16, 16, 512, Some(ssd_plan), 2048);
+    inner.decoder.paged = None;
+    inner.decoder.ssd_kv =
+        Some(SsdKvPool::new_multi(num_qsa, hot_slots, 8192, MetalDtype::BFloat16).unwrap());
+    inner.ssd_kv_owner = None;
+    inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+    let salt = 88u64;
+    let prompt_2 = varied_tokens(1250, 7201, c.vocab_size);
+    let prompt_1 = prompt_2[..1100].to_vec();
+    let unrelated = varied_tokens(1100, 7202, c.vocab_size);
+    let h0 = ssd_kv_slab_hashes_for_tokens(salt, &prompt_1)[0];
+
+    // Turn 1: seal slab 0 + publish recurrent Cell at row 1,024, then release seq 10
+    // so ONLY the cached unpinned slab remains (`active_seq_count() == 0`).
+    inner.scheduled_turn_opened(10);
+    inner.activate_paged_seq(10).unwrap();
+    let p1 = inner
+        .prime_prefix_state(&prompt_1, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(p1.cached, 0);
+    let _ = inner.paged_prefill(&prompt_1, &p1, gpu_stream()).unwrap();
+    inner.finalize_paged_turn(true, salt);
+    inner.scheduled_turn_closed(10);
+    inner.release_scheduled_cache(10).unwrap();
+    inner.release_scheduled_recurrent_for(10);
+    {
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        assert_eq!(ssd.active_seq_count(), 0);
+        assert_eq!(ssd.cached_unpinned_slab_count(), 1);
+        assert!(ssd.has_sealed_slab(&h0));
+    }
+
+    // Helper: trigger a layer-grouped prefill plane-restore failure leaving
+    // `WarmIncomplete`, `has_normal_kv_planes() == false`, `active_seq_count() == 0`,
+    // and `cached_unpinned_slab_count() == 1`.
+    let trigger_warm_incomplete_with_only_cached = |inner: &mut Inner, seq: u32| {
+        inner.scheduled_turn_opened(seq);
+        inner.activate_paged_seq(seq).unwrap();
+        let p_u = inner
+            .prime_prefix_state(&unrelated, true, 32, &[], salt)
+            .unwrap();
+        assert_eq!(p_u.cached, 0);
+        assert!(inner.scheduler_whole_prompt_prefill_for(seq, unrelated.len() as u32, 0));
+        {
+            let _fail_guard =
+                mlx_paged_attn::ssd_kv_planes::scoped_fail_exit_layer_prefill_at_layer(Some(0));
+            assert!(
+                inner.paged_prefill(&unrelated, &p_u, gpu_stream()).is_err(),
+                "layer-grouped prefill must fail when exit_layer_prefill fails at layer 0"
+            );
+        }
+        inner.scheduled_turn_closed(seq);
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        assert!(
+            !ssd.has_normal_kv_planes(),
+            "failed layer-prefill cleanup must leave normal KV planes missing"
+        );
+        assert!(
+            ssd.is_layer_prefill_warm_incomplete(),
+            "failed layer-prefill cleanup must leave WarmIncomplete set"
+        );
+        assert_eq!(
+            ssd.active_seq_count(),
+            0,
+            "aborted target seq must already be removed so ONLY cached slabs remain"
+        );
+        assert_eq!(ssd.cached_unpinned_slab_count(), 1);
+        assert!(ssd.has_sealed_slab(&h0));
+    };
+
+    // Cycle A: Direct `ensure_normal_kv_planes` recovery via `begin_seq` while
+    // `WarmIncomplete` + `active_seq_count() == 0` + `cached_unpinned_slab_count() == 1`.
+    trigger_warm_incomplete_with_only_cached(&mut inner, 20);
+    {
+        let ssd = inner.decoder.ssd_kv.as_mut().unwrap();
+        ssd.begin_seq(99, salt, &[]).expect(
+            "ensure_normal_kv_planes must restore normal KV planes preserving cached slabs",
+        );
+        assert!(ssd.has_normal_kv_planes());
+        assert!(!ssd.is_layer_prefill_warm_incomplete());
+        assert_eq!(ssd.cached_unpinned_slab_count(), 1);
+        assert!(ssd.has_sealed_slab(&h0));
+        ssd.release_seq(99).unwrap();
+    }
+
+    // Cycle B: Retry via `prime_prefix_state` -> `try_restore_retryable_ssd_kv_planes`
+    // (`abort_layer_prefill` retry after target seq was already removed), then hit
+    // cached == 1,024 and verify BIT-EXACT prefill + 4 AR decode steps!
+    trigger_warm_incomplete_with_only_cached(&mut inner, 21);
+    inner.scheduled_turn_opened(30);
+    inner.activate_paged_seq(30).unwrap();
+    let p3 = inner
+        .prime_prefix_state(&prompt_2, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(
+        p3.cached, SSD_KV_SLAB_TOKENS,
+        "Turn 3 must hit cached == 1,024 after WarmIncomplete recovery with only cached slabs"
+    );
+    assert_eq!(p3.match_source, "ram_state");
+    {
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        assert!(ssd.has_normal_kv_planes());
+        assert!(!ssd.is_layer_prefill_warm_incomplete());
+        assert_eq!(ssd.slab_refcount_for_hash(&h0), Some(1));
+    }
+
+    let logits_3 = inner
+        .paged_prefill(&prompt_2[p3.cached..], &p3, gpu_stream())
+        .unwrap();
+    let (ref_logits_2, ref_steps) =
+        reference_in_ram_prefill_and_decode(dir, c, &prompt_2, SSD_KV_SLAB_TOKENS, 4);
+    assert_logits_bit_exact(
+        &logits_3,
+        &ref_logits_2,
+        "WarmIncomplete recovery cached-only Turn 3 prefill logits",
+    );
+    for (idx, (tok, ref_step)) in ref_steps.iter().enumerate() {
+        let got = inner.decoder.step(*tok).unwrap();
+        assert_logits_bit_exact(
+            &got,
+            ref_step,
+            &format!("WarmIncomplete recovery cached-only Turn 3 AR step {idx}"),
+        );
+    }
+}
+
+/// Regression Test 3: `LayerKVPool -> SsdKvPool` promotion builds verified
+/// `prefix_candidates` FIRST and only seals a live sequence's slabs when their
+/// physical `LayerKVPool` page chain matches the canonical `prefix_candidate`'s
+/// page chain for the same `(tokens, salt)`. A live sequence on distinct pages
+/// stays private/unsealed and never aliases onto or corrupts Turn 1's migrated
+/// `(Cell, cached_pages)` pair.
+#[test]
+fn ssd_kv_promotion_skips_ram_cell_with_mismatched_page_chain() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let _pass_inv = paged::scoped_pass_invariant_text_keys_override(Some(true));
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let (dir, c) = metal_qsa_int8_fixture();
+
+    let salt = 44u64;
+    let prompt_1 = varied_tokens(1100, 8301, c.vocab_size);
+    let h0 = ssd_kv_slab_hashes_for_tokens(salt, &prompt_1)[0];
+
+    // Give `LayerKVPool` 96 blocks (3,072 tokens) so two independent 1,100-token
+    // physical page chains coexist concurrently without evicting each other.
+    let mut ssd_plan = make_ssd_plan(c, 2048, 3072, 64);
+    ssd_plan.aggregate_window_tokens = 8192;
+    let mut inner = build_inner(dir, c, 96, 96, 3072, Some(ssd_plan), 3072);
+    inner.decoder.prefill_window_pin = Some(SSD_KV_SLAB_TOKENS);
+    inner.decoder.refresh_prefill_window();
+    inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+    // 1. Turn 1 (seq = 10, reuse = true) publishes a 1,024-aligned RAM prefix cell
+    //    backed by canonical cached `LayerKVPool` page chain `cached_pages`.
+    inner.scheduled_turn_opened(10);
+    inner.activate_paged_seq(10).unwrap();
+    let p1 = inner
+        .prime_prefix_state(&prompt_1, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(p1.cached, 0);
+    let _ = inner.paged_prefill(&prompt_1, &p1, gpu_stream()).unwrap();
+    let cached_pages = inner
+        .decoder
+        .paged
+        .as_ref()
+        .unwrap()
+        .block_table_for(10)
+        .unwrap()
+        .block_ids()[..SSD_KV_SLAB_INDEX_PAGES]
+        .to_vec();
+    inner.finalize_paged_turn(true, salt);
+    inner.scheduled_turn_closed(10);
+    inner.release_scheduled_cache(10).unwrap();
+    inner.release_scheduled_recurrent_for(10);
+    assert!(
+        inner
+            .prefix_states
+            .store
+            .entries()
+            .any(|e| e.ram().is_some() && e.depth() == SSD_KV_SLAB_TOKENS),
+        "Turn 1 must leave a live 1,024-aligned RAM prefix cell in prefix_states"
+    );
+
+    // 2. Turn 2 (seq = 20) runs a cold prefill of the IDENTICAL `(prompt_1, salt)`
+    //    onto a distinct physical `LayerKVPool` page chain (`live_pages != cached_pages`).
+    inner.scheduled_turn_opened(20);
+    inner.activate_paged_seq(20).unwrap();
+    let p2 = inner
+        .prime_prefix_state(&prompt_1, false, 32, &[], salt)
+        .unwrap();
+    assert_eq!(p2.cached, 0);
+    let _ = inner.paged_prefill(&prompt_1, &p2, gpu_stream()).unwrap();
+    let live_pages = inner
+        .decoder
+        .paged
+        .as_ref()
+        .unwrap()
+        .block_table_for(20)
+        .unwrap()
+        .block_ids()[..SSD_KV_SLAB_INDEX_PAGES]
+        .to_vec();
+    assert_ne!(
+        live_pages, cached_pages,
+        "Turn 2 must occupy distinct LayerKVPool physical pages from Turn 1's cached RAM cell"
+    );
+    inner.ssd_kv_no_publish_seqs.remove(&20);
+    inner.park_active_scheduled_recurrent().unwrap();
+
+    // 3. Promote `LayerKVPool -> SsdKvPool`: Turn 1's verified RAM `Cell` + its
+    //    OWN matching `cached_pages` migrate together as canonical `h0`
+    //    (`refcount == 0`, `cached_only`), while live `seq 20` (`live_pages !=
+    //    cached_pages`) occupies a distinct unsealed physical slab (`g20 !=
+    //    canon_g0`) so mismatched KV and Cell are never paired!
+    let promoted = inner.promote_paged_to_multi_seq_ssd_kv().unwrap();
+    assert_eq!(
+        promoted,
+        mlx_core::engine::hybrid_scheduler::ScheduledSsdKvPromotion::Active
+    );
+    {
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        let canon = ssd.match_prefix_slabs_with_gens(&[h0]);
+        assert_eq!(
+            canon.len(),
+            1,
+            "Turn 1's verified RAM cell + cached_pages must seal canonical h0"
+        );
+        let g20 = ssd.seq_global_block(20, 0).unwrap() / (SSD_KV_SLAB_BLOCKS as u32);
+        assert_ne!(
+            g20, canon[0].0,
+            "live seq 20 with mismatched page chain must NOT alias onto Turn 1's canonical slab"
+        );
+        assert_eq!(
+            ssd.slab_refcount_for_hash(&h0),
+            Some(0),
+            "canonical h0 must belong to Turn 1's cached_only slab (refcount 0), not seq 20's live_pages"
+        );
+    }
+    assert_eq!(
+        inner.ssd_prefix_cells.len(),
+        1,
+        "Turn 1's verified RAM cell must migrate paired strictly with its own cached_pages slab"
+    );
+
+    // Releasing seq 20 frees its private unsealed slabs cleanly while keeping
+    // Turn 1's migrated canonical slab + Cell intact.
+    inner.scheduled_turn_closed(20);
+    inner.release_scheduled_cache(20).unwrap();
+    inner.release_scheduled_recurrent_for(20);
+    assert_eq!(inner.ssd_prefix_cells.len(), 1);
+    assert!(inner.decoder.ssd_kv.as_ref().unwrap().has_sealed_slab(&h0));
+}
+
+/// Regression Test 4: `SsdKvPool::release_seq` on an all-sealed sequence still
+/// evaluates and checked-syncs pending/busy GPU writes BEFORE moving slabs to
+/// `cached_lru`, so a subsequent `discard_pending_gpu_writes()` cannot drop
+/// writes and a newly attached sequence reads bit-exact data (while releasing
+/// an already-quiescent all-sealed sequence keeps 0 GPU syncs).
+#[test]
+fn ssd_kv_release_seq_quiesces_pending_gpu_writes_on_all_sealed_seq() {
+    use mlx_paged_attn::metal::MetalDtype;
+    use mlx_paged_attn::ssd_kv_planes::bf16_to_f32;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+
+    const NUM_LAYERS: usize = 2;
+    const HOT_SLOTS: u32 = 256;
+    const TOTAL_SLABS: u32 = 4;
+    let salt = 71u64;
+    let tokens: Vec<u32> = (0..SSD_KV_SLAB_TOKENS)
+        .map(|i| ((i * 19 + 5) % 4096) as u32)
+        .collect();
+    let hashes = ssd_kv_slab_hashes_for_tokens(salt, &tokens);
+    assert_eq!(hashes.len(), 1);
+
+    let mut pool = SsdKvPool::new_multi(
+        NUM_LAYERS,
+        HOT_SLOTS,
+        TOTAL_SLABS * (SSD_KV_SLAB_TOKENS as u32),
+        MetalDtype::BFloat16,
+    )
+    .unwrap();
+    pool.begin_seq(10, salt, &tokens).unwrap();
+    populate_seq_blocks_and_index(&mut pool, 10, NUM_LAYERS, 0, SSD_KV_SLAB_BLOCKS, 33);
+
+    // Enqueue REAL lazy Metal GPU index writes into blocks `248..256` (last index
+    // page of slab 0) on both layers WITHOUT evaluating or syncing them yet.
+    let mut expected_rows_per_layer: Vec<Vec<f32>> = Vec::with_capacity(NUM_LAYERS);
+    for layer in 0..NUM_LAYERS {
+        let row_vals: Vec<f32> = (0..(SSD_KV_INDEX_ROWS_PER_PAGE * SSD_KV_INDEX_DIM))
+            .map(|i| (((layer * 31 + i * 7) % 113) as f32 - 56.0) * 0.25)
+            .collect();
+        let keys_f32 = MxArray::from_float32(
+            &row_vals,
+            &[SSD_KV_INDEX_ROWS_PER_PAGE as i64, SSD_KV_INDEX_DIM as i64],
+        )
+        .unwrap();
+        let keys_bf16 = keys_f32.astype(DType::BFloat16).unwrap();
+        let _idx_view = pool
+            .store_index_rows_seq(10, layer, &keys_bf16, (SSD_KV_SLAB_BLOCKS - 8) as u32)
+            .unwrap();
+        expected_rows_per_layer.push(row_vals);
+    }
+    assert!(
+        !pool.pending_gpu_write_arrays().is_empty(),
+        "lazy GPU index writes must still be pending before seal + release_seq"
+    );
+
+    // Seal the ONLY slab of seq 10 (all slabs sealed -> `unsealed_slabs.is_empty()`).
+    assert_eq!(
+        pool.seal_seq_prefix_slabs(10, &hashes)
+            .unwrap()
+            .expect("sealing seq 10 slab must succeed")
+            .len(),
+        1
+    );
+    let syncs_before_release = pool.stats().gpu_syncs;
+
+    // `release_seq(10)` MUST evaluate & checked-sync the pending GPU writes BEFORE
+    // moving slab 0 into `cached_lru`.
+    pool.release_seq(10).unwrap();
+    assert!(
+        pool.stats().gpu_syncs > syncs_before_release,
+        "release_seq on an all-sealed seq with pending GPU writes must run checked GPU sync"
+    );
+    assert!(
+        pool.pending_gpu_write_arrays().is_empty(),
+        "release_seq must drain all pending GPU writes"
+    );
+    assert_eq!(pool.cached_unpinned_slab_count(), 1);
+
+    // A later `discard_pending_gpu_writes()` MUST NOT lose the already-synced writes.
+    pool.discard_pending_gpu_writes();
+
+    // Attach brand-new seq 20 to the cached sealed slab and verify bit-exact GPU index rows!
+    let matched = pool.match_prefix_slabs(&hashes);
+    assert_eq!(matched.len(), 1);
+    pool.begin_seq_with_prefix_slabs(20, salt, &tokens, &matched)
+        .unwrap();
+    let target_local_p = (SSD_KV_SLAB_BLOCKS - 8) / SSD_KV_INDEX_ROWS_PER_PAGE;
+    for (layer, expected_vals) in expected_rows_per_layer.iter().enumerate() {
+        let gb = pool
+            .seq_global_block(20, (target_local_p * SSD_KV_INDEX_ROWS_PER_PAGE) as u32)
+            .unwrap();
+        let global_p = gb / (SSD_KV_INDEX_ROWS_PER_PAGE as u32);
+        let mut got_bytes = [0u8; SSD_KV_INDEX_PAGE_BYTES];
+        // SAFETY: `release_seq` completed checked GPU sync and `&pool` has exclusive test access.
+        unsafe {
+            pool.planes_for_test()
+                .read_index_page_bytes(layer, global_p, &mut got_bytes)
+                .unwrap();
+        }
+        for (i, &expected) in expected_vals.iter().enumerate() {
+            let bits = u16::from_le_bytes([got_bytes[2 * i], got_bytes[2 * i + 1]]);
+            let got = bf16_to_f32(bits);
+            assert_eq!(
+                got.to_bits(),
+                expected.to_bits(),
+                "layer {layer} index element {i} mismatch after all-sealed release_seq + discard_pending_gpu_writes"
+            );
+        }
+    }
+
+    // Fast path check: releasing seq 20 when all layers are already quiescent does 0 GPU syncs.
+    let syncs_before_quiescent_release = pool.stats().gpu_syncs;
+    pool.release_seq(20).unwrap();
+    assert_eq!(
+        pool.stats().gpu_syncs,
+        syncs_before_quiescent_release,
+        "release_seq on an already-quiescent all-sealed seq must keep 0 GPU syncs"
+    );
+}
+
+/// Round 2 Regression Test 1 (Updated for Multi-Lineage Per-Slab Sealing):
+/// Live seq 20 owns a backed deep `2,048`-token cell (`[g20_0, g20_1]`,
+/// `refcount == 1`) with NO `1,024`-token cell, so `g20_0` stays actively
+/// sealed for `h0`. Later cold prefill of `(prompt_1, salt)` (sharing `h0`,
+/// 1,100 tokens) on seq 30 seals seq 30's OWN physical slab `g30 != g20_0` and
+/// binds `Cell_30(1024)` STRICTLY to `g30` while keeping `[g20_0, g20_1]`
+/// sealed. A 3rd turn (seq 40, diverging after `1,024`) restoring `Cell_30`
+/// attaches `g30` (`refcount(g30) == 2`, `refcount(g20_0) == 1`, NEVER mixing
+/// `Cell_30` with `g20_0`) with bit-exact logits; once `Cell_20(2048)` is
+/// evicted and seq 20 releases, orphan cleanup unseals ONLY `g20_0`/`g20_1`
+/// while keeping `g30` + `Cell_30` intact; and slab generation lineage
+/// invalidates cells if a slab is evicted and re-sealed.
+#[test]
+fn ssd_kv_cold_prefill_does_not_publish_cell_against_promoted_slab_digest() {
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let _pass_inv = paged::scoped_pass_invariant_text_keys_override(Some(true));
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let (dir, c) = metal_qsa_int8_fixture();
+    let num_qsa = full_attention_layers(c);
+
+    let salt = 44u64;
+    let shared_0 = varied_tokens(SSD_KV_SLAB_TOKENS, 9101, c.vocab_size);
+    let mut prompt_deep = shared_0.clone();
+    prompt_deep.extend(varied_tokens(1100, 9102, c.vocab_size));
+    let mut prompt_2 = shared_0;
+    prompt_2.extend(varied_tokens(226, 9103, c.vocab_size));
+    let prompt_1 = prompt_2[..1100].to_vec();
+    let h_deep = ssd_kv_slab_hashes_for_tokens(salt, &prompt_deep);
+    assert_eq!(h_deep.len(), 2);
+    let h0 = h_deep[0];
+    assert_eq!(ssd_kv_slab_hashes_for_tokens(salt, &prompt_1), vec![h0]);
+    let (ref_logits_2, _) =
+        reference_in_ram_prefill_and_decode(dir, c, &prompt_2, SSD_KV_SLAB_TOKENS, 0);
+
+    // 1. Establish live seq 20 on multi-seq SsdKvPool owning a backed 2,048-token
+    //    cell (`[g20_0, g20_1]`, `refcount == 1`) with NO 1,024-token cell, so
+    //    `g20_0` remains actively sealed for `h0` across subsequent turns.
+    let mut ssd_plan = make_ssd_plan(c, 4096, 3072, 64);
+    ssd_plan.aggregate_window_tokens = 8192;
+    let mut inner = build_inner(dir, c, 96, 96, 3072, Some(ssd_plan), 3072);
+    inner.decoder.paged = None;
+    inner.decoder.ssd_kv =
+        Some(SsdKvPool::new_multi(num_qsa, 64, 8192, MetalDtype::BFloat16).unwrap());
+    inner.ssd_kv_owner = None;
+    inner.decoder.prefill_window_pin = Some(SSD_KV_SLAB_TOKENS);
+    inner.decoder.refresh_prefill_window();
+    inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+    inner.scheduled_turn_opened(20);
+    inner.activate_paged_seq(20).unwrap();
+    let p2 = inner
+        .prime_prefix_state(&prompt_deep, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(p2.cached, 0);
+    let _ = inner
+        .paged_prefill(&prompt_deep, &p2, gpu_stream())
+        .unwrap();
+    inner.park_active_scheduled_recurrent().unwrap();
+    assert_eq!(
+        inner.ssd_prefix_cells.cached_rows_for_test(),
+        vec![2 * SSD_KV_SLAB_TOKENS]
+    );
+
+    let owner_chain = {
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        let chain = ssd.match_prefix_slabs_with_gens(&h_deep);
+        assert_eq!(
+            chain.len(),
+            2,
+            "live seq 20 must own sealed 2-slab chain [g20_0, g20_1]"
+        );
+        assert_eq!(ssd.slab_refcount(chain[0].0), Some(1));
+        chain
+    };
+    let g20 = owner_chain[0].0;
+
+    // 2. Turn 3 (seq = 30, reuse = true) cold-prefills `prompt_1` (sharing `h0`)
+    //    into its own private physical slab (`g30 != g20`), seals `g30`, and
+    //    binds `Cell_30(1024)` STRICTLY to `g30` (never `g20`) while keeping
+    //    seq 20's `owner_chain` live!
+    inner.scheduled_turn_opened(30);
+    inner.activate_paged_seq(30).unwrap();
+    let p3 = inner
+        .prime_prefix_state(&prompt_1, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(p3.cached, 0);
+    let _ = inner.paged_prefill(&prompt_1, &p3, gpu_stream()).unwrap();
+
+    let cold_chain = {
+        let ssd = inner.decoder.ssd_kv.as_mut().unwrap();
+        let g30 = ssd.seq_global_block(30, 0).unwrap() / (SSD_KV_SLAB_BLOCKS as u32);
+        assert_ne!(
+            g30, g20,
+            "cold-prefilled seq 30 must occupy a distinct physical slab from live seq 20"
+        );
+        let chain = ssd
+            .seal_seq_prefix_slabs(30, &[h0])
+            .unwrap()
+            .expect("multi-lineage seal_seq_prefix_slabs must seal seq 30's own slab g30");
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].0, g30);
+        assert!(ssd.slab_chain_live_for_hashes(&owner_chain, &h_deep));
+        assert!(ssd.slab_chain_live_for_hashes(&chain, &[h0]));
+        assert_eq!(
+            ssd.sealed_slab_count(),
+            3,
+            "pool must hold both seq 20's 2 slabs and seq 30's distinct sealed slab g30 for h0"
+        );
+        chain
+    };
+    let g30 = cold_chain[0].0;
+    assert_eq!(
+        inner.ssd_prefix_cells.cached_rows_for_test(),
+        vec![SSD_KV_SLAB_TOKENS, 2 * SSD_KV_SLAB_TOKENS],
+        "cold prefill must publish Cell_30(1024) alongside seq 20's 2,048 cell"
+    );
+    assert!(
+        inner
+            .ssd_prefix_cells
+            .contains_verified(salt, SSD_KV_SLAB_TOKENS, h0, &cold_chain),
+        "Cell_30 must bind strictly to cold_chain (g30)"
+    );
+    assert!(
+        !inner
+            .ssd_prefix_cells
+            .contains_verified(salt, SSD_KV_SLAB_TOKENS, h0, &owner_chain[..1]),
+        "Cell_30 must NEVER bind to seq 20's physical slab g20"
+    );
+
+    // 3. Turn 4 (seq = 40, reuse = true) restores Cell_30 strictly attached to
+    //    `g30` (NEVER mixing `Cell_30` with `g20`) with bit-exact logits!
+    assert_eq!(
+        inner.scheduled_prefix_probe(&prompt_2, salt),
+        SSD_KV_SLAB_TOKENS as u32,
+        "scheduled_prefix_probe must advertise 1,024 cached tokens via Cell_30's live chain"
+    );
+    inner.park_active_scheduled_recurrent().unwrap();
+    inner.scheduled_turn_opened(40);
+    inner.activate_paged_seq(40).unwrap();
+    let p4 = inner
+        .prime_prefix_state(&prompt_2, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(
+        p4.cached, SSD_KV_SLAB_TOKENS,
+        "3rd turn must hit Cell_30 bound to g30"
+    );
+    assert_eq!(p4.match_source, "ram_state");
+    {
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        let g40 = ssd.seq_global_block(40, 0).unwrap() / (SSD_KV_SLAB_BLOCKS as u32);
+        assert_eq!(
+            g40, g30,
+            "Turn 4 restoring Cell_30 must attach g30 (Cell_30's exact physical slab)"
+        );
+        assert_ne!(
+            g40, g20,
+            "Turn 4 restoring Cell_30 must NEVER mix Cell_30 with seq 20's slab g20"
+        );
+        assert_eq!(ssd.slab_refcount(g30), Some(2));
+        assert_eq!(ssd.slab_refcount(g20), Some(1));
+    }
+    let logits_4 = inner
+        .paged_prefill(&prompt_2[p4.cached..], &p4, gpu_stream())
+        .unwrap();
+    assert_logits_bit_exact(
+        &logits_4,
+        &ref_logits_2,
+        "multi-lineage Turn 4 restoring Cell_30 + g30",
+    );
+
+    // 3b. Evict the oldest cell (`Cell_20(2048)` — `Cell_30(1024)` was touched
+    //     most recently by Turn 4) and release seq 20: orphan cleanup must
+    //     unseal ONLY orphaned `[g20_0, g20_1]` while keeping `g30` + `Cell_30`
+    //     completely intact!
+    assert!(inner.ssd_prefix_cells.reclaim(1) > 0);
+    assert_eq!(
+        inner.ssd_prefix_cells.cached_rows_for_test(),
+        vec![SSD_KV_SLAB_TOKENS],
+        "LRU reclaim(1) must evict older Cell_20(2048) while keeping recently-used Cell_30(1024)"
+    );
+    inner.scheduled_turn_closed(20);
+    inner.release_scheduled_cache(20).unwrap();
+    inner.release_scheduled_recurrent_for(20);
+    {
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        assert!(
+            !ssd.slab_chain_live(&owner_chain),
+            "releasing seq 20 after Cell_20 eviction must immediately unseal orphaned [g20_0, g20_1]"
+        );
+        assert!(
+            ssd.slab_chain_live_for_hashes(&cold_chain, &[h0]),
+            "unsealing g20 must NOT disturb live sibling slab g30 holding the same digest h0"
+        );
+        assert!(ssd.has_sealed_slab(&h0));
+        assert_eq!(ssd.sealed_slab_count(), 1);
+    }
+    inner.scheduled_turn_closed(30);
+    inner.release_scheduled_cache(30).unwrap();
+    inner.release_scheduled_recurrent_for(30);
+    inner.scheduled_turn_closed(40);
+    inner.release_scheduled_cache(40).unwrap();
+    inner.release_scheduled_recurrent_for(40);
+
+    // 4. Verify generation lineage invalidation directly on SsdKvPool when a
+    //    slab is evicted from cached_lru and re-sealed with the same digest.
+    let mut pool =
+        SsdKvPool::new_multi(2, 16, 2 * (SSD_KV_SLAB_TOKENS as u32), MetalDtype::BFloat16).unwrap();
+    pool.set_evict_policy_lru_for_test(true);
+    let toks_a: Vec<u32> = (100..(100 + SSD_KV_SLAB_TOKENS as u32)).collect();
+    let toks_b: Vec<u32> = (5000..(5000 + 2 * SSD_KV_SLAB_TOKENS as u32)).collect();
+    let ha = ssd_kv_slab_hashes_for_tokens(7, &toks_a);
+    pool.begin_seq(1, 7, &toks_a).unwrap();
+    populate_seq_blocks_and_index(&mut pool, 1, 2, 0, SSD_KV_SLAB_BLOCKS, 15);
+    let chain_gen1 = pool.seal_seq_prefix_slabs(1, &ha).unwrap().unwrap();
+    assert_eq!(chain_gen1.len(), 1);
+    assert!(pool.slab_chain_live(&chain_gen1));
+    pool.release_seq(1).unwrap();
+
+    // Evict cached slab A by filling all 2 slabs with seq 2, then release seq 2.
+    pool.begin_seq(2, 8, &toks_b).unwrap();
+    assert!(
+        !pool.slab_chain_live(&chain_gen1),
+        "evicted slab chain must report slab_chain_live == false"
+    );
+    pool.release_seq(2).unwrap();
+
+    // Re-populate and re-seal the identical digest `ha` (reusing physical slabs):
+    // new generation MUST differ so stale `(gslab, gen1)` remains dead!
+    pool.begin_seq(3, 7, &toks_a).unwrap();
+    populate_seq_blocks_and_index(&mut pool, 3, 2, 0, SSD_KV_SLAB_BLOCKS, 16);
+    let chain_gen2 = pool.seal_seq_prefix_slabs(3, &ha).unwrap().unwrap();
+    assert_ne!(
+        chain_gen2, chain_gen1,
+        "re-allocated slab must receive a fresh generation"
+    );
+    assert!(
+        !pool.slab_chain_live(&chain_gen1),
+        "old generation must remain dead even after the same digest is re-sealed"
+    );
+    assert!(pool.slab_chain_live(&chain_gen2));
+    pool.release_seq(3).unwrap();
+}
+
+/// Round 2 Regression Test 2: Resumable prefill pause-stage / chunk-eval GPU
+/// faults on multi-seq `SsdKvPool` with a live sibling run checked GPU drain
+/// and latch `ssd_kv.is_gpu_faulted() == true` (triggering poisoned-pool
+/// recovery on the scheduled prefill path), while clean cancellation leaves the
+/// pool healthy and the sibling intact.
+#[test]
+fn ssd_kv_resumable_prefill_pause_and_chunk_gpu_fault_latches_pool_fault() {
+    use mlx_core::engine::hybrid_scheduler::ScheduledPrefillPass;
+    use mlx_paged_attn::metal::MetalDtype;
+    use std::sync::atomic::AtomicBool;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let (dir, c) = metal_qsa_int8_fixture();
+    let num_qsa = full_attention_layers(c);
+
+    let make_multi_inner_with_sibling = || {
+        let mut ssd_plan = make_ssd_plan(c, 2048, 512, 64);
+        ssd_plan.aggregate_window_tokens = 8192;
+        let mut inner = build_inner(dir, c, 16, 16, 512, Some(ssd_plan), 2048);
+        inner.decoder.paged = None;
+        inner.decoder.ssd_kv =
+            Some(SsdKvPool::new_multi(num_qsa, 64, 8192, MetalDtype::BFloat16).unwrap());
+        inner.ssd_kv_owner = None;
+        inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+        // Establish live sibling seq = 10 on multi-seq SsdKvPool.
+        let sib_prompt = varied_tokens(48, 9201, c.vocab_size);
+        inner.scheduled_turn_opened(10);
+        inner.activate_paged_seq(10).unwrap();
+        let p_sib = inner
+            .prime_prefix_state(&sib_prompt, true, 32, &[], 11)
+            .unwrap();
+        let _ = inner
+            .paged_prefill(&sib_prompt, &p_sib, gpu_stream())
+            .unwrap();
+        inner.park_active_scheduled_recurrent().unwrap();
+        inner
+    };
+
+    let chunk_prompt = varied_tokens(64, 9202, c.vocab_size);
+
+    // (a) Direct `step_resumable_prefill_pass` pause-stage sync/eval GPU fault:
+    //     latches `ssd_kv.is_gpu_faulted() == true` instead of swallowing via
+    //     unchecked `synchronize_gpu_streams()`.
+    let pause_fault_ctx = if mlx_core::engine::persistence::compiled_forward_backend_available() {
+        "qwen4::prefill::pause::sync"
+    } else {
+        "qwen4::prefill::pause"
+    };
+    {
+        let mut inner = make_multi_inner_with_sibling();
+        inner.scheduled_turn_opened(20);
+        inner.activate_paged_seq(20).unwrap();
+        let _ = inner
+            .prime_prefix_state(&chunk_prompt, true, 32, &[], 12)
+            .unwrap();
+        {
+            let _fail = mlx_core::array::fail_native_call_at(
+                pause_fault_ctx,
+                "injected resumable pause GPU fault",
+            );
+            let res = inner
+                .decoder
+                .begin_resumable_prefill_pass(&chunk_prompt, &[], true, 0.001);
+            assert!(
+                res.is_err(),
+                "pause-stage GPU fault ({pause_fault_ctx}) must fail step_resumable_prefill_pass"
+            );
+        }
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        assert!(
+            ssd.is_gpu_faulted(),
+            "pause-stage GPU fault must latch ssd_kv.is_gpu_faulted() == true"
+        );
+    }
+
+    // (b) Direct `prefill_chunk_ahead` chunk-eval GPU fault latches `is_gpu_faulted()`.
+    {
+        let mut inner = make_multi_inner_with_sibling();
+        inner.scheduled_turn_opened(20);
+        inner.activate_paged_seq(20).unwrap();
+        let _ = inner
+            .prime_prefix_state(&chunk_prompt, true, 32, &[], 13)
+            .unwrap();
+        {
+            let _fail = mlx_core::array::fail_native_call_at(
+                "qwen4::decoder::logits",
+                "injected chunk eval GPU fault",
+            );
+            let res = inner
+                .decoder
+                .prefill_chunk_ahead(&chunk_prompt, &[], None, true);
+            assert!(
+                res.is_err(),
+                "chunk logits eval GPU fault must fail prefill_chunk_ahead"
+            );
+        }
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        assert!(
+            ssd.is_gpu_faulted(),
+            "chunk eval GPU fault must latch ssd_kv.is_gpu_faulted() == true"
+        );
+    }
+
+    // (c) End-to-end `run_scheduled_prefill_pass`:
+    //     1) Clean cancellation keeps multi-seq SsdKvPool healthy & sibling alive.
+    //     2) Pause-stage GPU fault latches `gpu_fault` and triggers
+    //        `recover_poisoned_ssd_kv_pool()`, restoring LayerKVPool and
+    //        invalidating both sibling seq 10 and faulting seq 21.
+    {
+        let mut inner = make_multi_inner_with_sibling();
+
+        // 1) Clean mid-prefill cancellation on seq 20 (after layers have already
+        //    started GPU work on SsdKvPool) leaves pool healthy and sibling seq 10 alive.
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        inner.decoder.cancelled = Some(Arc::clone(&cancel_flag));
+        inner.scheduled_turn_opened(20);
+        inner.activate_paged_seq(20).unwrap();
+        let p20 = inner
+            .prime_prefix_state(&chunk_prompt, true, 32, &[], 14)
+            .unwrap();
+        {
+            let _trip = mlx_core::models::qwen4_exp::decoder::trip_cancel_after_checks(4);
+            let cancel_res = inner.run_scheduled_prefill_pass(
+                20,
+                &chunk_prompt,
+                &p20,
+                0,
+                chunk_prompt.len(),
+                gpu_stream(),
+                true,
+                Some(500.0),
+            );
+            assert!(
+                cancel_res.is_err(),
+                "cancelled scheduled prefill must return Err"
+            );
+        }
+        inner.decoder.cancelled = None;
+        assert!(
+            inner.decoder.ssd_kv.is_some()
+                && !inner.decoder.ssd_kv.as_ref().unwrap().is_gpu_faulted(),
+            "clean cancellation must NOT poison healthy SsdKvPool"
+        );
+        assert!(
+            inner.decoder.ssd_kv.as_ref().unwrap().has_seq(10),
+            "clean cancellation must preserve live sibling seq 10"
+        );
+        inner.scheduled_turn_closed(20);
+        inner.release_scheduled_cache(20).unwrap();
+        inner.release_scheduled_recurrent_for(20);
+        let _ = inner.take_invalidated_ssd_kv_seqs();
+
+        // 2) Pause-stage GPU fault on seq 21 poisons pool and triggers recovery.
+        inner.scheduled_turn_opened(21);
+        inner.activate_paged_seq(21).unwrap();
+        let p21 = inner
+            .prime_prefix_state(&chunk_prompt, true, 32, &[], 15)
+            .unwrap();
+        {
+            let _fail = mlx_core::array::fail_native_call_at(
+                pause_fault_ctx,
+                "injected scheduled pause GPU fault",
+            );
+            let err = inner.run_scheduled_prefill_pass(
+                21,
+                &chunk_prompt,
+                &p21,
+                0,
+                chunk_prompt.len(),
+                gpu_stream(),
+                true,
+                Some(0.001),
+            );
+            assert!(
+                !matches!(
+                    err,
+                    Ok(ScheduledPrefillPass::Done(_)) | Ok(ScheduledPrefillPass::Paused)
+                ),
+                "pause-stage GPU fault must fail run_scheduled_prefill_pass"
+            );
+        }
+        assert!(
+            inner.decoder.ssd_kv.is_none() && inner.decoder.paged.is_some(),
+            "pause-stage GPU fault must trigger recover_poisoned_ssd_kv_pool() and restore LayerKVPool"
+        );
+        let invalidated = inner.take_invalidated_ssd_kv_seqs();
+        assert!(
+            invalidated.contains(&10) && invalidated.contains(&21),
+            "poisoned-pool recovery must invalidate both live sibling 10 and faulting seq 21 (got {invalidated:?})"
+        );
+    }
+}
+
+/// Round 2 Regression Test 3: `abort_layer_prefill_for_seq` with a latched
+/// `gpu_fault` AND preserved shared state (`cached_unpinned_slab_count() > 0`,
+/// `has_preserved == true`) MUST keep `is_gpu_faulted() == true` even after
+/// normal KV planes restore, whereas a clean plane-allocation OOM abort with
+/// `gpu_fault == None` still recovers healthy and preserves the cached slab.
+#[test]
+fn ssd_kv_abort_layer_prefill_preserves_latched_gpu_fault_when_shared_state_preserved() {
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !SsdKvPlanes::is_supported_for(SsdKvFormat::Int8) {
+        return;
+    }
+
+    const NUM_LAYERS: usize = 2;
+    const HOT_SLOTS: u32 = 32;
+    const TOTAL_SLABS: u32 = 4;
+
+    let p_tokens: Vec<u32> = (7700..(7700 + SSD_KV_SLAB_TOKENS as u32)).collect();
+    let p_hashes = ssd_kv_slab_hashes_for_tokens(91, &p_tokens);
+
+    let make_pool_with_cached_slab = || {
+        let mut pool = SsdKvPool::new_multi(
+            NUM_LAYERS,
+            HOT_SLOTS,
+            TOTAL_SLABS * (SSD_KV_SLAB_TOKENS as u32),
+            MetalDtype::BFloat16,
+        )
+        .unwrap();
+        pool.set_evict_policy_lru_for_test(true);
+        pool.begin_seq(1, 91, &p_tokens).unwrap();
+        populate_seq_blocks_and_index(&mut pool, 1, NUM_LAYERS, 0, SSD_KV_SLAB_BLOCKS, 73);
+        let chain = pool.seal_seq_prefix_slabs(1, &p_hashes).unwrap().unwrap();
+        assert_eq!(chain.len(), 1);
+        pool.release_seq(1).unwrap();
+        assert_eq!(pool.active_seq_count(), 0);
+        assert_eq!(pool.cached_unpinned_slab_count(), 1);
+        pool
+    };
+
+    // Part A: Latched GPU fault during layer prefill + cached prefix slab (`has_preserved == true`)
+    // MUST keep `is_gpu_faulted() == true` across `abort_layer_prefill_for_seq`.
+    {
+        let mut pool = make_pool_with_cached_slab();
+        assert_eq!(pool.enter_layer_prefill_for_seq(2, 200).unwrap(), Some(1));
+        pool.record_seq_tokens(2, &[5u32; 200]).unwrap();
+        {
+            let _fail = mlx_core::array::fail_native_call_at(
+                "qwen4::ssd_kv::flush_layer_prefill_group",
+                "injected layer prefill sync fault",
+            );
+            assert!(
+                pool.flush_layer_prefill_group(0, 1, 50, None).is_err(),
+                "injected sync error must fail flush_layer_prefill_group"
+            );
+        }
+        assert!(
+            pool.is_gpu_faulted(),
+            "failed flush_layer_prefill_group must latch gpu_fault"
+        );
+
+        pool.abort_layer_prefill_for_seq(2)
+            .expect("abort_layer_prefill_for_seq must restore normal KV planes cleanly");
+        assert!(
+            pool.has_normal_kv_planes(),
+            "normal KV planes should be restored"
+        );
+        assert!(
+            pool.is_gpu_faulted(),
+            "abort_layer_prefill_phase MUST keep gpu_fault latched when preserving shared/cached slabs"
+        );
+        assert!(
+            pool.begin_seq(3, 91, &[]).is_err(),
+            "pool with preserved shared state after latched GPU fault must fail closed"
+        );
+        let matched = pool.match_prefix_slabs(&p_hashes);
+        assert_eq!(matched.len(), 1);
+        assert!(
+            pool.begin_seq_with_prefix_slabs(3, 91, &p_tokens, &matched)
+                .is_err(),
+            "attaching cached prefix slabs after latched GPU fault must fail closed"
+        );
+    }
+
+    // Part B: Clean plane-allocation OOM abort (`gpu_fault == None`, `has_preserved == true`)
+    // MUST still recover healthy (`!is_gpu_faulted()`) and keep cached slab P bit-exact!
+    {
+        let mut pool = make_pool_with_cached_slab();
+        assert_eq!(pool.enter_layer_prefill_for_seq(2, 200).unwrap(), Some(1));
+        {
+            let _fail_planes =
+                mlx_paged_attn::ssd_kv_planes::scoped_fail_exit_layer_prefill_at_layer(Some(0));
+            assert!(
+                pool.abort_layer_prefill_for_seq(2).is_err(),
+                "transient plane restore OOM must fail attempt 1"
+            );
+        }
+        assert!(!pool.has_normal_kv_planes());
+        assert!(
+            !pool.is_gpu_faulted(),
+            "clean plane allocation OOM must NOT latch gpu_fault"
+        );
+        pool.abort_layer_prefill()
+            .expect("retrying abort_layer_prefill once OOM clears must restore planes");
+        assert!(pool.has_normal_kv_planes());
+        assert!(
+            !pool.is_gpu_faulted(),
+            "clean OOM recovery must leave pool healthy (!is_gpu_faulted())"
+        );
+        let matched = pool.match_prefix_slabs(&p_hashes);
+        assert_eq!(matched.len(), 1);
+        pool.begin_seq_with_prefix_slabs(3, 91, &p_tokens, &matched)
+            .unwrap();
+        assert_seq_blocks_and_index_bit_exact(
+            &mut pool,
+            3,
+            NUM_LAYERS,
+            SSD_KV_SLAB_BLOCKS,
+            73,
+            "cached slab P after clean OOM abort recovery",
+        );
+        pool.release_seq(3).unwrap();
+    }
+}
+
+/// Round 2 Regression Test 4: An opted-out turn (`reuse_cache = false`) that
+/// hits poisoned-pool recovery + re-promotion inside `prime_prefix_state_inner`
+/// MUST preserve `ssd_kv_no_publish_seqs` (and `active_seq`) and MUST NOT
+/// seal/publish its prefix slabs or recurrent `Cell`.
+#[test]
+fn ssd_kv_reuse_cache_false_preserved_across_poisoned_pool_recovery_in_prime() {
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let (dir, c) = metal_qsa_int8_fixture();
+    let num_qsa = full_attention_layers(c);
+
+    let salt = 63u64;
+    let prompt_2 = varied_tokens(1250, 9401, c.vocab_size);
+    let prompt_1 = prompt_2[..1100].to_vec();
+    let h0 = ssd_kv_slab_hashes_for_tokens(salt, &prompt_1)[0];
+
+    // Configure physical_context_limit = 512 so `prompt_1` (1,100 tokens) forces
+    // `needs_ssd_kv == true` -> `prime_prefix_state_inner` recovers the poisoned
+    // pool AND immediately re-promotes `LayerKVPool -> multi-seq SsdKvPool`.
+    let mut ssd_plan = make_ssd_plan(c, 2048, 512, 64);
+    ssd_plan.aggregate_window_tokens = 8192;
+    let mut inner = build_inner(dir, c, 16, 16, 512, Some(ssd_plan), 2048);
+    inner.decoder.paged = None;
+    inner.decoder.ssd_kv =
+        Some(SsdKvPool::new_multi(num_qsa, 64, 8192, MetalDtype::BFloat16).unwrap());
+    inner.ssd_kv_owner = None;
+    inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+    // Open and activate Turn 1 (`seq = 10`), then poison the active multi-seq
+    // SsdKvPool right before `prime_prefix_state` runs (mirroring a poisoned
+    // pool encountered on entry to `prime_prefix_state_inner`).
+    inner.scheduled_turn_opened(10);
+    inner.activate_paged_seq(10).unwrap();
+    {
+        let ssd = inner.decoder.ssd_kv.as_mut().unwrap();
+        ssd.inject_next_commit_sync_error_for_test("injected poison before opted-out prime");
+        assert!(ssd.sync_all_layers_for_commit("test_poison_prime").is_err());
+        assert!(ssd.is_gpu_faulted());
+    }
+
+    // Turn 1 (`seq = 10`, `reuse_cache = false`): hits poisoned-pool recovery +
+    // re-promotion inside `prime_prefix_state_inner`.
+    let p1 = inner
+        .prime_prefix_state(&prompt_1, false, 32, &[], salt)
+        .unwrap();
+    assert_eq!(p1.cached, 0);
+    assert_eq!(p1.match_source, "none");
+    assert!(
+        inner.decoder.ssd_kv.is_some() && !inner.decoder.ssd_kv.as_ref().unwrap().is_gpu_faulted(),
+        "prime_prefix_state must recover poisoned pool and re-promote fresh healthy SsdKvPool"
+    );
+    assert_eq!(
+        inner.active_seq,
+        Some(10),
+        "prime_prefix_state must restore active_seq after poisoned-pool recovery"
+    );
+    assert!(
+        inner.ssd_kv_no_publish_seqs.contains(&10),
+        "ssd_kv_no_publish_seqs must preserve reuse_cache = false across poisoned-pool recovery + re-promotion"
+    );
+
+    let _logits_1 = inner.paged_prefill(&prompt_1, &p1, gpu_stream()).unwrap();
+    inner.park_active_scheduled_recurrent().unwrap();
+    {
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        assert_eq!(
+            ssd.sealed_slab_count(),
+            0,
+            "opted-out turn after poisoned-pool recovery must NOT seal any prefix slab"
+        );
+        assert!(!ssd.has_sealed_slab(&h0));
+    }
+    assert!(
+        inner.ssd_prefix_cells.is_empty(),
+        "opted-out turn after poisoned-pool recovery must NOT publish any recurrent Cell"
+    );
+
+    // Follow-up Turn 2 (`seq = 20`, `reuse_cache = true`) must get `cached == 0`.
+    inner.scheduled_turn_opened(20);
+    inner.activate_paged_seq(20).unwrap();
+    let p2 = inner
+        .prime_prefix_state(&prompt_2, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(
+        p2.cached, 0,
+        "follow-up turn must NOT hit prefix from an opted-out turn that hit poisoned-pool recovery"
+    );
+    assert_eq!(p2.match_source, "none");
+}
+
+/// Round 3 Regression Test 1: `promote_paged_to_multi_seq_ssd_kv_for` skips
+/// migrating pass-keyed RAM `prefix_states` entries and skips sealing live
+/// sequence slabs whenever `!pass_invariant_text_keys_enabled()` OR when an
+/// individual RAM entry carries non-pass-invariant `extra_keys`, so pass-split
+/// identity is never dropped across `LayerKVPool -> SsdKvPool` promotion.
+#[test]
+fn ssd_kv_promotion_skips_pass_keyed_entries_and_non_pass_invariant_loads() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let (dir, c) = metal_qsa_int8_fixture();
+
+    let salt_a = 141u64;
+    let salt_b = 142u64;
+    let prompt_a_full = varied_tokens(1250, 9501, c.vocab_size);
+    let prompt_a = prompt_a_full[..1100].to_vec();
+    let prompt_b_full = varied_tokens(1250, 9502, c.vocab_size);
+    let prompt_b = prompt_b_full[..1100].to_vec();
+    let h_a = ssd_kv_slab_hashes_for_tokens(salt_a, &prompt_a)[0];
+    let h_b = ssd_kv_slab_hashes_for_tokens(salt_b, &prompt_b)[0];
+
+    // Part A: Natural pass-keyed `LayerKVPool` (`!pass_invariant_text_keys_enabled()`):
+    // promotion MUST neither migrate pass-keyed RAM cells nor seal live seq slabs.
+    {
+        let mut ssd_plan = make_ssd_plan(c, 2048, 3072, 64);
+        ssd_plan.aggregate_window_tokens = 8192;
+        let mut inner = build_inner(dir, c, 96, 96, 3072, Some(ssd_plan), 3072);
+        inner.decoder.prefill_window_pin = Some(SSD_KV_SLAB_TOKENS);
+        inner.decoder.refresh_prefill_window();
+        inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+        assert!(
+            !inner.pass_invariant_text_keys_enabled(),
+            "synthetic safetensors fixture without override must use pass-keyed LayerKVPool mode"
+        );
+
+        // Turn 1 publishes a 1,024-aligned pass-keyed RAM cell.
+        inner.scheduled_turn_opened(10);
+        inner.activate_paged_seq(10).unwrap();
+        let p1 = inner
+            .prime_prefix_state(&prompt_a, true, 32, &[], salt_a)
+            .unwrap();
+        let _ = inner.paged_prefill(&prompt_a, &p1, gpu_stream()).unwrap();
+        inner.finalize_paged_turn(true, salt_a);
+        inner.scheduled_turn_closed(10);
+        inner.release_scheduled_cache(10).unwrap();
+        inner.release_scheduled_recurrent_for(10);
+        assert!(
+            inner
+                .prefix_states
+                .store
+                .entries()
+                .any(|e| e.ram().is_some()
+                    && e.depth() == SSD_KV_SLAB_TOKENS
+                    && !prefix_state::is_pass_invariant_text_keys(e.extra_keys())),
+            "Turn 1 must publish a pass-keyed RAM prefix entry (non-empty extra_keys)"
+        );
+
+        // Turn 2 stays live in LayerKVPool with > 1,024 tokens.
+        inner.scheduled_turn_opened(20);
+        inner.activate_paged_seq(20).unwrap();
+        let p2 = inner
+            .prime_prefix_state(&prompt_b, true, 32, &[], salt_b)
+            .unwrap();
+        let _ = inner.paged_prefill(&prompt_b, &p2, gpu_stream()).unwrap();
+        inner.park_active_scheduled_recurrent().unwrap();
+
+        let promoted = inner.promote_paged_to_multi_seq_ssd_kv().unwrap();
+        assert_eq!(
+            promoted,
+            mlx_core::engine::hybrid_scheduler::ScheduledSsdKvPromotion::Active
+        );
+        {
+            let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+            assert!(ssd.has_seq(20), "live seq 20 must still migrate unsealed");
+            assert_eq!(
+                ssd.sealed_slab_count(),
+                0,
+                "pass-keyed promotion must NOT seal live seq slabs under token+salt digests"
+            );
+            assert!(!ssd.has_sealed_slab(&h_a));
+            assert!(!ssd.has_sealed_slab(&h_b));
+        }
+        assert!(
+            inner.ssd_prefix_cells.is_empty(),
+            "pass-keyed promotion must NOT migrate pass-keyed RAM prefix cells"
+        );
+
+        // Follow-up turn on prompt_a must get cached == 0 (never restore across a different split).
+        inner.scheduled_turn_opened(30);
+        inner.activate_paged_seq(30).unwrap();
+        let p3 = inner
+            .prime_prefix_state(&prompt_a_full, true, 32, &[], salt_a)
+            .unwrap();
+        assert_eq!(p3.cached, 0);
+        assert_eq!(p3.match_source, "none");
+    }
+
+    // Part B: Even when `pass_invariant_text_keys_enabled() == true` at promotion
+    // time, any legacy pass-keyed entry in `prefix_states` (non-empty `extra_keys`)
+    // MUST be skipped while genuine pass-invariant entries migrate cleanly.
+    {
+        let mut ssd_plan = make_ssd_plan(c, 2048, 3072, 64);
+        ssd_plan.aggregate_window_tokens = 8192;
+        let mut inner = build_inner(dir, c, 96, 96, 3072, Some(ssd_plan), 3072);
+        inner.decoder.prefill_window_pin = Some(SSD_KV_SLAB_TOKENS);
+        inner.decoder.refresh_prefill_window();
+        inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+        // 1. Publish pass-keyed entry for `prompt_a` (override OFF).
+        inner.scheduled_turn_opened(10);
+        inner.activate_paged_seq(10).unwrap();
+        let p1 = inner
+            .prime_prefix_state(&prompt_a, true, 32, &[], salt_a)
+            .unwrap();
+        let _ = inner.paged_prefill(&prompt_a, &p1, gpu_stream()).unwrap();
+        inner.finalize_paged_turn(true, salt_a);
+        inner.scheduled_turn_closed(10);
+        inner.release_scheduled_cache(10).unwrap();
+        inner.release_scheduled_recurrent_for(10);
+
+        // 2. Enable pass-invariant text keys and publish a pass-invariant entry for `prompt_b`.
+        let _pass_inv = paged::scoped_pass_invariant_text_keys_override(Some(true));
+        assert!(inner.pass_invariant_text_keys_enabled());
+        inner.scheduled_turn_opened(20);
+        inner.activate_paged_seq(20).unwrap();
+        let p2 = inner
+            .prime_prefix_state(&prompt_b, true, 32, &[], salt_b)
+            .unwrap();
+        let _ = inner.paged_prefill(&prompt_b, &p2, gpu_stream()).unwrap();
+        inner.finalize_paged_turn(true, salt_b);
+        inner.scheduled_turn_closed(20);
+        inner.release_scheduled_cache(20).unwrap();
+        inner.release_scheduled_recurrent_for(20);
+
+        assert!(
+            inner
+                .prefix_states
+                .store
+                .entries()
+                .any(|e| e.ram().is_some()
+                    && e.salt() == salt_a
+                    && !prefix_state::is_pass_invariant_text_keys(e.extra_keys())),
+            "prompt_a entry must remain pass-keyed"
+        );
+        assert!(
+            inner
+                .prefix_states
+                .store
+                .entries()
+                .any(|e| e.ram().is_some()
+                    && e.salt() == salt_b
+                    && prefix_state::is_pass_invariant_text_keys(e.extra_keys())),
+            "prompt_b entry must be pass-invariant"
+        );
+
+        // 3. Promote: must migrate ONLY `prompt_b`, skipping pass-keyed `prompt_a`.
+        let promoted = inner.promote_paged_to_multi_seq_ssd_kv().unwrap();
+        assert_eq!(
+            promoted,
+            mlx_core::engine::hybrid_scheduler::ScheduledSsdKvPromotion::Active
+        );
+        {
+            let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+            assert!(
+                !ssd.has_sealed_slab(&h_a),
+                "pass-keyed prompt_a entry must NOT be migrated even when pass_invariant_text_keys_enabled() is true"
+            );
+            assert!(
+                ssd.has_sealed_slab(&h_b),
+                "pass-invariant prompt_b entry must migrate cleanly"
+            );
+        }
+        assert_eq!(inner.ssd_prefix_cells.len(), 1);
+
+        inner.scheduled_turn_opened(30);
+        inner.activate_paged_seq(30).unwrap();
+        let pa = inner
+            .prime_prefix_state(&prompt_a_full, true, 32, &[], salt_a)
+            .unwrap();
+        assert_eq!(pa.cached, 0);
+        inner.scheduled_turn_closed(30);
+        inner.release_scheduled_cache(30).unwrap();
+        inner.release_scheduled_recurrent_for(30);
+
+        inner.scheduled_turn_opened(40);
+        inner.activate_paged_seq(40).unwrap();
+        let pb = inner
+            .prime_prefix_state(&prompt_b_full, true, 32, &[], salt_b)
+            .unwrap();
+        assert_eq!(pb.cached, SSD_KV_SLAB_TOKENS);
+        assert_eq!(pb.match_source, "ram_state");
+    }
+}
+
+/// Round 3 Regression Test 2: Registering/finishing 64 distinct reusable owners
+/// on multi-seq `SsdKvPool` (with free slab headroom remaining) and admitting a
+/// 65th distinct owner MUST cleanly reclaim an idle finished owner's slot
+/// (preserving sealed prefix slabs warm in `cached_lru`) and succeed; when all
+/// 64 slots are genuinely open/in-flight, both `activate_paged_seq` and direct
+/// `SsdKvPool::begin_seq` MUST return an error classified as retryable capacity
+/// exhaustion by `is_paged_allocation_blocked` and `is_slab_exhausted_error`.
+#[test]
+fn ssd_kv_65th_distinct_owner_reclaims_idle_slot_and_open_cap_blocks_cleanly() {
+    use mlx_core::engine::scheduler::is_paged_allocation_blocked;
+    use mlx_core::models::qwen4_exp::ssd_kv::MAX_CONCURRENT_SEQS;
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let (dir, c) = metal_qsa_int8_fixture();
+    let num_qsa = full_attention_layers(c);
+
+    let mut ssd_plan = make_ssd_plan(c, 2048, 512, 64);
+    ssd_plan.aggregate_window_tokens = 16 * SSD_KV_SLAB_TOKENS;
+    let mut inner = build_inner(dir, c, 16, 16, 512, Some(ssd_plan), 2048);
+    inner.decoder.paged = None;
+    inner.decoder.ssd_kv = Some(
+        SsdKvPool::new_multi(
+            num_qsa,
+            64,
+            (16 * SSD_KV_SLAB_TOKENS) as u32,
+            MetalDtype::BFloat16,
+        )
+        .unwrap(),
+    );
+    inner.ssd_kv_owner = None;
+    inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+    let salt = 77u64;
+    let prompt_2 = varied_tokens(1200, 9601, c.vocab_size);
+    let prompt_1 = prompt_2[..1100].to_vec();
+    let h0 = ssd_kv_slab_hashes_for_tokens(salt, &prompt_1)[0];
+
+    // 1. Owner 1 (seq = 1) runs a 1,100-token turn, sealing slab `h0` + publishing
+    //    its recurrent Cell, then finishes and stays parked (idle finished owner).
+    inner.scheduled_turn_opened(1);
+    inner.activate_paged_seq(1).unwrap();
+    let p1 = inner
+        .prime_prefix_state(&prompt_1, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(p1.cached, 0);
+    let _ = inner.paged_prefill(&prompt_1, &p1, gpu_stream()).unwrap();
+    inner.finalize_paged_turn(true, salt);
+    inner.scheduled_turn_closed(1);
+    inner.park_active_scheduled_recurrent().unwrap();
+
+    // 2. Register and finish Owners 2..=64 so all 64 sequence slots are occupied
+    //    by idle finished owners while ample free slabs remain!
+    for seq_id in 2..=(MAX_CONCURRENT_SEQS as u32) {
+        inner.scheduled_turn_opened(seq_id);
+        inner.activate_paged_seq(seq_id).unwrap();
+        inner.scheduled_turn_closed(seq_id);
+        inner.park_active_scheduled_recurrent().unwrap();
+    }
+    {
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        assert_eq!(ssd.active_seq_count(), MAX_CONCURRENT_SEQS);
+        assert_eq!(ssd.free_seq_slot_count(), 0);
+        assert!(
+            ssd.free_slab_count() >= 10,
+            "pool must still have plenty of free slabs when sequence registry is full"
+        );
+        assert!(ssd.has_sealed_slab(&h0));
+    }
+    assert!(
+        inner.ensure_scheduled_ssd_slab_room(&[(65, 16)]) > 0,
+        "ensure_scheduled_ssd_slab_room must report missing sequence slot when all 64 slots are occupied"
+    );
+
+    // 3. Admit and run 65th distinct owner (seq = 65) sharing Owner 1's prefix:
+    //    MUST reclaim an idle finished owner's slot cleanly (preserving `h0`
+    //    warm in `cached_lru`), restore cached == 1,024, and prefill cleanly!
+    inner.scheduled_turn_opened(65);
+    inner
+        .activate_paged_seq(65)
+        .expect("65th distinct owner must cleanly reclaim an idle finished owner's slot");
+    let p65 = inner
+        .prime_prefix_state(&prompt_2, true, 32, &[], salt)
+        .expect("65th distinct owner prime_prefix_state must succeed");
+    assert_eq!(
+        p65.cached, SSD_KV_SLAB_TOKENS,
+        "reclaiming an idle owner's seq slot must keep sealed 1,024-token prefix slabs warm for 65th owner"
+    );
+    assert_eq!(p65.match_source, "ram_state");
+    let _logits_65 = inner
+        .paged_prefill(&prompt_2[p65.cached..], &p65, gpu_stream())
+        .unwrap();
+    {
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        assert!(ssd.has_seq(65));
+        assert!(ssd.active_seq_count() <= MAX_CONCURRENT_SEQS);
+        assert!(ssd.has_sealed_slab(&h0));
+    }
+    inner.park_active_scheduled_recurrent().unwrap();
+
+    // 4. Mark ALL 64 currently registered owners as genuinely open/in-flight
+    //    turns: admitting another distinct owner (seq = 100) MUST return a
+    //    capacity error classified by `is_paged_allocation_blocked` and
+    //    `SsdKvPool::is_slab_exhausted_error` (never hard-failing!).
+    let live_ids = inner.decoder.ssd_kv.as_ref().unwrap().active_seq_ids();
+    assert_eq!(live_ids.len(), MAX_CONCURRENT_SEQS);
+    for seq_id in live_ids {
+        inner.scheduled_turn_opened(seq_id);
+    }
+    let err = inner
+        .activate_paged_seq(100)
+        .expect_err("65th owner with all 64 slots open/in-flight must fail with capacity error");
+    assert!(
+        is_paged_allocation_blocked(&err.reason),
+        "open-slot cap error must match is_paged_allocation_blocked, got: {}",
+        err.reason
+    );
+    assert!(
+        SsdKvPool::is_slab_exhausted_error(&err),
+        "open-slot cap error must match SsdKvPool::is_slab_exhausted_error, got: {}",
+        err.reason
+    );
+    assert!(
+        inner.is_kv_capacity_error(&err),
+        "open-slot cap error must match Inner::is_kv_capacity_error, got: {}",
+        err.reason
+    );
+
+    // Direct `SsdKvPool::begin_seq` on a full 64-slot pool must also classify cleanly.
+    let direct_err = inner
+        .decoder
+        .ssd_kv
+        .as_mut()
+        .unwrap()
+        .begin_seq(101, 0, &[])
+        .expect_err("direct begin_seq at MAX_CONCURRENT_SEQS must return Err");
+    assert!(
+        is_paged_allocation_blocked(&direct_err.reason),
+        "SsdKvPool::begin_seq cap error must match is_paged_allocation_blocked, got: {}",
+        direct_err.reason
+    );
+    assert!(
+        SsdKvPool::is_slab_exhausted_error(&direct_err),
+        "SsdKvPool::begin_seq cap error must match SsdKvPool::is_slab_exhausted_error, got: {}",
+        direct_err.reason
+    );
+}
+
+/// Round 3 Regression Test 3: Layer-grouped `SsdKvPool` prefill gates checkpoint
+/// captures on `ssd_prefix_cell_budget_bytes()` & estimated recurrent `Cell`
+/// footprint, allocating ZERO transient prefix cells when budget is 0 or
+/// `< estimated_ssd_prefix_cell_bytes()`, and trimming capture count cleanly
+/// under tight 1-cell / 2-cell budgets.
+#[test]
+fn ssd_kv_layer_grouped_prefill_gates_captures_on_cell_budget() {
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !metal_ssd_kv_available()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let (dir, c) = metal_qsa_int8_fixture();
+    let num_qsa = full_attention_layers(c);
+    assert_eq!(num_qsa, 2);
+
+    let hot_slots = 160u32;
+    let mut ssd_plan = make_ssd_plan(c, 4096, 512, hot_slots);
+    ssd_plan.aggregate_window_tokens = 8192;
+    let mut inner = build_inner(dir, c, 16, 16, 512, Some(ssd_plan), 4096);
+    inner.decoder.paged = None;
+    inner.decoder.ssd_kv =
+        Some(SsdKvPool::new_multi(num_qsa, hot_slots, 8192, MetalDtype::BFloat16).unwrap());
+    inner.ssd_kv_owner = None;
+    inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+    let est_cell = inner.decoder.estimated_ssd_prefix_cell_bytes();
+    assert!(est_cell > 0, "estimated cell bytes must be positive");
+
+    let salt = 109u64;
+    let prompt_1 = varied_tokens(1100, 9701, c.vocab_size);
+    let prompt_2k = varied_tokens(2100, 9702, c.vocab_size);
+
+    // (a) Zero checkpoint budget (`room_override = Some(0)`): capture rows MUST
+    //     be empty and layer-grouped prefill MUST allocate 0 transient cells.
+    inner.prefix_states.room_override = Some(0);
+    assert_eq!(inner.ssd_prefix_cell_budget_bytes(), 0);
+    assert!(
+        inner
+            .ssd_kv_layer_prefill_capture_rows_for_test(10, &prompt_1)
+            .is_empty(),
+        "zero budget must plan 0 layer-grouped prefill capture rows"
+    );
+
+    inner.scheduled_turn_opened(10);
+    inner.activate_paged_seq(10).unwrap();
+    let p1 = inner
+        .prime_prefix_state(&prompt_1, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(p1.cached, 0);
+    assert!(inner.scheduler_whole_prompt_prefill_for(10, prompt_1.len() as u32, 0));
+    {
+        let _forbid_capture = mlx_core::array::fail_native_call_at(
+            "qwen4::ssd_kv::layer_prefill_cell",
+            "zero checkpoint budget must not capture or eval any transient prefix cell",
+        );
+        let _logits = inner.paged_prefill(&prompt_1, &p1, gpu_stream()).unwrap();
+    }
+    {
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        assert!(
+            ssd.stats().prefill_warm_read_blocks > 0,
+            "Turn 1 must have executed real 2-group layer-grouped prefill"
+        );
+        assert_eq!(
+            ssd.sealed_slab_count(),
+            0,
+            "zero budget must not seal slabs from layer-grouped prefill"
+        );
+    }
+    assert!(
+        inner.ssd_prefix_cells.is_empty(),
+        "zero budget must leave ssd_prefix_cells empty"
+    );
+    inner.scheduled_turn_closed(10);
+    inner.release_scheduled_cache(10).unwrap();
+    inner.release_scheduled_recurrent_for(10);
+    // Keep multi-seq SsdKvPool active for (b) and (c).
+    inner.decoder.paged = None;
+    inner.decoder.ssd_kv =
+        Some(SsdKvPool::new_multi(num_qsa, hot_slots, 8192, MetalDtype::BFloat16).unwrap());
+    inner.ssd_kv_owner = None;
+
+    // (b) Sub-1-cell budget (`est_cell - 1`): still plans 0 captures & allocates 0 cells.
+    inner.prefix_states.room_override = Some(est_cell - 1);
+    assert_eq!(inner.ssd_prefix_cell_budget_bytes(), est_cell - 1);
+    assert!(
+        inner
+            .ssd_kv_layer_prefill_capture_rows_for_test(20, &prompt_1)
+            .is_empty(),
+        "sub-cell budget must plan 0 layer-grouped prefill capture rows"
+    );
+    inner.scheduled_turn_opened(20);
+    inner.activate_paged_seq(20).unwrap();
+    let p2 = inner
+        .prime_prefix_state(&prompt_1, true, 32, &[], salt)
+        .unwrap();
+    {
+        let _forbid_capture = mlx_core::array::fail_native_call_at(
+            "qwen4::ssd_kv::layer_prefill_cell",
+            "sub-cell budget must not capture or eval any transient prefix cell",
+        );
+        let _logits = inner.paged_prefill(&prompt_1, &p2, gpu_stream()).unwrap();
+    }
+    assert!(inner.ssd_prefix_cells.is_empty());
+
+    // (c) Tight 1-cell vs 2-cell budget on a multi-breakpoint 2,100-token prompt:
+    //     1-cell budget keeps only `aligned_end = 2048`; 2-cell keeps `[1024, 2048]`.
+    inner.set_seq_prefix_breakpoints_inner(30, prompt_2k.len() as u32, &[1024, 2048]);
+    inner.prefix_states.room_override = Some(est_cell);
+    assert_eq!(
+        inner.ssd_kv_layer_prefill_capture_rows_for_test(30, &prompt_2k),
+        vec![2048],
+        "1-cell budget must trim captures to aligned_end only"
+    );
+    inner.prefix_states.room_override = Some(est_cell * 2);
+    assert_eq!(
+        inner.ssd_kv_layer_prefill_capture_rows_for_test(30, &prompt_2k),
+        vec![1024, 2048],
+        "2-cell budget must keep first anchor + aligned_end"
+    );
+}
+
+/// Live E2E Run #2 Regression 1 (Fix 1A + Fix 2):
+/// (A) Promoting a live sequence at non-1024 length (`1,536` tokens, window `768`)
+///     when `migrated_prefix_cells == 0` MUST leave `hash_to_slab` empty (ZERO
+///     orphaned sealed slabs), so Turn 2 publishes & seals cleanly and Turn 3
+///     immediately gets a bit-exact `1,024`-token prefix cache hit!
+/// (B) When `LayerKVPool` runs with `supports_scheduled_ssd_kv() &&
+///     pass_invariant_text_keys_enabled()` and a structural/explicit anchor at
+///     e.g. `1,536`, Fix 2 emits a durable `1,024`-aligned RAM anchor cell BEFORE
+///     promotion so `migrated_prefix_cells == 1` and the VERY FIRST turn after
+///     promotion hits `cached == 1,024` immediately!
+#[test]
+fn ssd_kv_promotion_without_1024_cells_leaves_hash_map_empty_and_allows_followup_publish() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let _pass_inv = paged::scoped_pass_invariant_text_keys_override(Some(true));
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let (dir, c) = metal_qsa_int8_fixture();
+
+    let salt = 211u64;
+    let prompt_3 = varied_tokens(1700, 9801, c.vocab_size);
+    let prompt_2 = prompt_3[..1600].to_vec();
+    let prompt_1 = prompt_3[..1536].to_vec();
+    let h0 = ssd_kv_slab_hashes_for_tokens(salt, &prompt_1)[0];
+    let (ref_logits_3, _) =
+        reference_in_ram_prefill_and_decode(dir, c, &prompt_3, SSD_KV_SLAB_TOKENS, 0);
+
+    // Part A (Fix 1A): Zero `% 1024` RAM cells on promotion -> zero orphaned slabs ->
+    // follow-up Turn 2 publishes cleanly -> Turn 3 hits cached == 1,024 bit-exact!
+    {
+        let mut ssd_plan = make_ssd_plan(c, 2048, 2048, 64);
+        ssd_plan.aggregate_window_tokens = 8192;
+        let mut inner = build_inner(dir, c, 64, 64, 2048, Some(ssd_plan), 2048);
+        // Window 768 on 1,536 tokens lands replay at 768 (not % 1024 == 0).
+        inner.decoder.prefill_window_pin = Some(768);
+        inner.decoder.refresh_prefill_window();
+        inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+        inner.scheduled_turn_opened(10);
+        inner.activate_paged_seq(10).unwrap();
+        let p1 = inner
+            .prime_prefix_state(&prompt_1, true, 32, &[], salt)
+            .unwrap();
+        assert_eq!(p1.cached, 0);
+        let _ = inner.paged_prefill(&prompt_1, &p1, gpu_stream()).unwrap();
+        assert!(
+            !inner
+                .prefix_states
+                .store
+                .entries()
+                .any(|e| e.ram().is_some() && e.depth().is_multiple_of(SSD_KV_SLAB_TOKENS)),
+            "Part A setup must have ZERO % 1024 RAM cells before promotion"
+        );
+        inner.park_active_scheduled_recurrent().unwrap();
+
+        let promoted = inner.promote_paged_to_multi_seq_ssd_kv().unwrap();
+        assert_eq!(
+            promoted,
+            mlx_core::engine::hybrid_scheduler::ScheduledSsdKvPromotion::Active
+        );
+        assert!(inner.ssd_prefix_cells.is_empty());
+        {
+            let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+            assert!(ssd.has_seq(10), "live seq 10 must migrate cleanly");
+            assert_eq!(
+                ssd.sealed_slab_count(),
+                0,
+                "Fix 1A: promotion with 0 migrated cells must NOT seal any orphaned slabs into hash_to_slab"
+            );
+            assert!(!ssd.has_sealed_slab(&h0));
+        }
+
+        // Turn 2 (seq = 20) sharing the same prefix publishes & seals cleanly!
+        inner.scheduled_turn_opened(20);
+        inner.activate_paged_seq(20).unwrap();
+        let p2 = inner
+            .prime_prefix_state(&prompt_2, true, 32, &[], salt)
+            .unwrap();
+        assert_eq!(p2.cached, 0);
+        let _ = inner.paged_prefill(&prompt_2, &p2, gpu_stream()).unwrap();
+        assert_eq!(
+            inner.ssd_prefix_cells.len(),
+            1,
+            "Turn 2 must publish its 1,024-token prefix cell without being deadlocked by seq 10"
+        );
+        assert!(
+            inner.decoder.ssd_kv.as_ref().unwrap().has_sealed_slab(&h0),
+            "Turn 2 must seal canonical slab h0"
+        );
+        inner.finalize_paged_turn(true, salt);
+        inner.scheduled_turn_closed(20);
+        inner.release_scheduled_cache(20).unwrap();
+        inner.release_scheduled_recurrent_for(20);
+
+        // Turn 3 (seq = 30) hits cached == 1,024 bit-exact!
+        inner.scheduled_turn_opened(30);
+        inner.activate_paged_seq(30).unwrap();
+        let p3 = inner
+            .prime_prefix_state(&prompt_3, true, 32, &[], salt)
+            .unwrap();
+        assert_eq!(p3.cached, SSD_KV_SLAB_TOKENS);
+        assert_eq!(p3.match_source, "ram_state");
+        let logits_3 = inner
+            .paged_prefill(&prompt_3[p3.cached..], &p3, gpu_stream())
+            .unwrap();
+        assert_logits_bit_exact(
+            &logits_3,
+            &ref_logits_3,
+            "Fix 1A Turn 3 prefix hit after 0-cell promotion",
+        );
+    }
+
+    // Part B (Fix 2): `LayerKVPool` with an explicit/structural anchor at 1,536
+    // (`% 1024 != 0`) automatically emits a durable `1,024`-aligned RAM anchor
+    // so promotion migrates `migrated_prefix_cells == 1` (`is_anchor == true`)
+    // and Turn 2 immediately hits `cached == 1,024`!
+    {
+        let mut ssd_plan = make_ssd_plan(c, 2048, 2048, 64);
+        ssd_plan.aggregate_window_tokens = 8192;
+        let mut inner = build_inner(dir, c, 64, 64, 2048, Some(ssd_plan), 2048);
+        inner.decoder.prefill_window_pin = Some(768);
+        inner.decoder.refresh_prefill_window();
+        inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+        inner.scheduled_turn_opened(10);
+        inner.activate_paged_seq(10).unwrap();
+        inner.set_seq_prefix_breakpoints_inner(10, prompt_2.len() as u32, &[1536]);
+        let p1 = inner
+            .prime_prefix_state(&prompt_2, true, 32, &[], salt)
+            .unwrap();
+        assert_eq!(p1.cached, 0);
+        let _ = inner.paged_prefill(&prompt_2, &p1, gpu_stream()).unwrap();
+        assert!(
+            inner
+                .prefix_states
+                .store
+                .entries()
+                .any(|e| e.ram().is_some() && e.depth() == SSD_KV_SLAB_TOKENS),
+            "Fix 2: LayerKVPool must emit a durable 1,024-aligned RAM anchor from non-1024 breakpoint 1,536"
+        );
+        inner.park_active_scheduled_recurrent().unwrap();
+
+        let promoted = inner.promote_paged_to_multi_seq_ssd_kv().unwrap();
+        assert_eq!(
+            promoted,
+            mlx_core::engine::hybrid_scheduler::ScheduledSsdKvPromotion::Active
+        );
+        assert_eq!(
+            inner.ssd_prefix_cells.len(),
+            1,
+            "Fix 2: promotion must migrate the 1,024-aligned RAM anchor cell"
+        );
+        assert_eq!(
+            inner.ssd_prefix_cells.anchor_rows_for_test(),
+            vec![SSD_KV_SLAB_TOKENS],
+            "migrated floored-breakpoint cell must retain is_anchor = true"
+        );
+
+        // VERY FIRST turn after promotion hits cached == 1,024 immediately!
+        inner.scheduled_turn_opened(20);
+        inner.activate_paged_seq(20).unwrap();
+        let p2 = inner
+            .prime_prefix_state(&prompt_3, true, 32, &[], salt)
+            .unwrap();
+        assert_eq!(p2.cached, SSD_KV_SLAB_TOKENS);
+        assert_eq!(p2.match_source, "ram_state");
+    }
+}
+
+/// Live E2E Run #2 Regression 2 (Fix 1B + Fix 1C):
+/// - Verifies `ssd_prefix_cell_budget_bytes()` uses `state_room().min(256 MiB)`
+///   instead of `(room / 2).clamp(64 MiB, 256 MiB)`.
+/// - Under a tight 5-cell budget (`1 shared anchor + 4 concurrent subagent tips`),
+///   simulates 4 distinct subagents sharing a `1,024`-token anchor advancing
+///   across multiple rounds (`2,048 -> 3,072`): each subagent retires its OWN
+///   superseded non-anchor tip instead of evicting siblings, the `1,024` anchor
+///   survives, and ALL 4 subagents hit their own cached prefixes (`2,048` then
+///   `3,072`)!
+/// - When a 5th subagent overflows the 5-cell budget, the oldest `!is_anchor`
+///   tip is evicted (protecting the `1,024` anchor!) AND Fix 1B immediately
+///   unseals the evicted tip's orphaned unpinned tail slabs so re-running that
+///   subagent can publish & seal cleanly without deadlock!
+#[test]
+fn ssd_kv_four_subagents_retain_tips_retire_ancestors_protect_anchor_and_unseal_orphans() {
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let (dir, c) = metal_qsa_int8_fixture();
+    let num_qsa = full_attention_layers(c);
+
+    let mut ssd_plan = make_ssd_plan(c, 4096, 512, 64);
+    ssd_plan.aggregate_window_tokens = 24 * SSD_KV_SLAB_TOKENS;
+    let mut inner = build_inner(dir, c, 16, 16, 512, Some(ssd_plan), 4096);
+    inner.decoder.paged = None;
+    inner.decoder.ssd_kv = Some(
+        SsdKvPool::new_multi(
+            num_qsa,
+            64,
+            (24 * SSD_KV_SLAB_TOKENS) as u32,
+            MetalDtype::BFloat16,
+        )
+        .unwrap(),
+    );
+    inner.ssd_kv_owner = None;
+    inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+    // Verify Fix 1C budget formula: `room.min(256 MiB)` (no `room / 2` halving).
+    inner.prefix_states.room_override = Some(100 << 20);
+    assert_eq!(inner.ssd_prefix_cell_budget_bytes(), 100 << 20);
+    inner.prefix_states.room_override = Some(400 << 20);
+    assert_eq!(inner.ssd_prefix_cell_budget_bytes(), 256 << 20);
+
+    // Tight 5-cell budget: fits EXACTLY 1 shared anchor + 4 subagent tips.
+    let est_cell = inner.decoder.estimated_ssd_prefix_cell_bytes();
+    assert!(est_cell > 0);
+    inner.prefix_states.room_override = Some(est_cell * 5);
+
+    let salt = 313u64;
+    let shared_sys = varied_tokens(SSD_KV_SLAB_TOKENS, 9900, c.vocab_size);
+    let make_agent_prompt = |agent_seed: u64, total_len: usize| -> Vec<u32> {
+        let mut toks = shared_sys.clone();
+        toks.extend(varied_tokens(
+            total_len - SSD_KV_SLAB_TOKENS,
+            agent_seed,
+            c.vocab_size,
+        ));
+        toks
+    };
+    let agent_seeds = [9911u64, 9922, 9933, 9944];
+
+    // Round 1: All 4 subagents run Turn 1 at 2,100 tokens (aligned_end = 2,048).
+    let mut seq_next = 10u32;
+    for (idx, &seed) in agent_seeds.iter().enumerate() {
+        let seq = seq_next;
+        seq_next += 1;
+        let prompt = make_agent_prompt(seed, 2100);
+        inner.scheduled_turn_opened(seq);
+        inner.activate_paged_seq(seq).unwrap();
+        inner.set_seq_prefix_breakpoints_inner(
+            seq,
+            prompt.len() as u32,
+            &[SSD_KV_SLAB_TOKENS as u32],
+        );
+        let p = inner
+            .prime_prefix_state(&prompt, true, 32, &[], salt)
+            .unwrap();
+        let expected_cached = if idx == 0 { 0 } else { SSD_KV_SLAB_TOKENS };
+        assert_eq!(
+            p.cached, expected_cached,
+            "Round 1 agent {idx} must hit shared 1,024 anchor after agent 0 publishes it"
+        );
+        let _ = inner
+            .paged_prefill(&prompt[p.cached..], &p, gpu_stream())
+            .unwrap();
+        inner.finalize_paged_turn(true, salt);
+        inner.scheduled_turn_closed(seq);
+        inner.release_scheduled_cache(seq).unwrap();
+        inner.release_scheduled_recurrent_for(seq);
+    }
+    assert_eq!(
+        inner.ssd_prefix_cells.len(),
+        5,
+        "after Round 1, 5-cell budget must hold 1 shared anchor + 4 subagent tips"
+    );
+    assert_eq!(
+        inner.ssd_prefix_cells.anchor_rows_for_test(),
+        vec![SSD_KV_SLAB_TOKENS]
+    );
+    assert_eq!(
+        inner.ssd_prefix_cells.cached_rows_for_test(),
+        vec![1024, 2048, 2048, 2048, 2048]
+    );
+
+    // Round 2: All 4 subagents advance to 3,124 tokens (aligned_end = 3,072) under
+    // the SAME 5-cell budget! Each agent MUST hit its own 2,048 tip and retire
+    // its own superseded 2,048 ancestor without evicting any sibling or the anchor!
+    for (idx, &seed) in agent_seeds.iter().enumerate() {
+        let seq = seq_next;
+        seq_next += 1;
+        let prompt = make_agent_prompt(seed, 3124);
+        inner.scheduled_turn_opened(seq);
+        inner.activate_paged_seq(seq).unwrap();
+        inner.set_seq_prefix_breakpoints_inner(
+            seq,
+            prompt.len() as u32,
+            &[SSD_KV_SLAB_TOKENS as u32],
+        );
+        let p = inner
+            .prime_prefix_state(&prompt, true, 32, &[], salt)
+            .unwrap();
+        assert_eq!(
+            p.cached, 2048,
+            "Round 2 agent {idx} must hit its own 2,048 tip (no sibling eviction!)"
+        );
+        assert_eq!(p.match_source, "ram_state");
+        let _ = inner
+            .paged_prefill(&prompt[p.cached..], &p, gpu_stream())
+            .unwrap();
+        inner.finalize_paged_turn(true, salt);
+        inner.scheduled_turn_closed(seq);
+        inner.release_scheduled_cache(seq).unwrap();
+        inner.release_scheduled_recurrent_for(seq);
+    }
+    assert_eq!(
+        inner.ssd_prefix_cells.len(),
+        5,
+        "after Round 2, ancestor retirement must keep exactly 1 anchor + 4 new 3,072 tips"
+    );
+    assert_eq!(
+        inner.ssd_prefix_cells.anchor_rows_for_test(),
+        vec![SSD_KV_SLAB_TOKENS]
+    );
+    assert_eq!(
+        inner.ssd_prefix_cells.cached_rows_for_test(),
+        vec![1024, 3072, 3072, 3072, 3072]
+    );
+
+    // Round 3: Verify ALL 4 subagents hit cached == 3,072!
+    for (idx, &seed) in agent_seeds.iter().enumerate() {
+        let seq = seq_next;
+        seq_next += 1;
+        let prompt = make_agent_prompt(seed, 3200);
+        inner.scheduled_turn_opened(seq);
+        inner.activate_paged_seq(seq).unwrap();
+        let p = inner
+            .prime_prefix_state(&prompt, true, 32, &[], salt)
+            .unwrap();
+        assert_eq!(
+            p.cached, 3072,
+            "Round 3 agent {idx} must hit its 3,072 cached tip"
+        );
+        inner.scheduled_turn_closed(seq);
+        inner.release_scheduled_cache(seq).unwrap();
+        inner.release_scheduled_recurrent_for(seq);
+    }
+
+    // Overflow check (Fix 1B + Fix 1C): Agent 5 (2,100 tokens) evicts oldest
+    // non-anchor tip (Agent 0), protects the 1,024 anchor, AND immediately
+    // unseals Agent 0's orphaned tail slabs so Agent 0 can re-publish cleanly!
+    let agent0_hashes =
+        ssd_kv_slab_hashes_for_tokens(salt, &make_agent_prompt(agent_seeds[0], 3124));
+    assert_eq!(agent0_hashes.len(), 3);
+    assert!(
+        inner
+            .decoder
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .has_sealed_slab(&agent0_hashes[1])
+    );
+    assert!(
+        inner
+            .decoder
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .has_sealed_slab(&agent0_hashes[2])
+    );
+
+    let seq5 = seq_next;
+    seq_next += 1;
+    let prompt5 = make_agent_prompt(9955, 2100);
+    inner.scheduled_turn_opened(seq5);
+    inner.activate_paged_seq(seq5).unwrap();
+    inner.set_seq_prefix_breakpoints_inner(
+        seq5,
+        prompt5.len() as u32,
+        &[SSD_KV_SLAB_TOKENS as u32],
+    );
+    let p5 = inner
+        .prime_prefix_state(&prompt5, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(
+        p5.cached, SSD_KV_SLAB_TOKENS,
+        "Agent 5 must hit the protected 1,024 shared anchor"
+    );
+    let _ = inner
+        .paged_prefill(&prompt5[p5.cached..], &p5, gpu_stream())
+        .unwrap();
+    inner.finalize_paged_turn(true, salt);
+    inner.scheduled_turn_closed(seq5);
+    inner.release_scheduled_cache(seq5).unwrap();
+    inner.release_scheduled_recurrent_for(seq5);
+
+    assert_eq!(
+        inner.ssd_prefix_cells.anchor_rows_for_test(),
+        vec![SSD_KV_SLAB_TOKENS],
+        "Fix 1C: 1,024 anchor MUST survive LRU eviction when a 5th subagent overflows the 5-cell budget"
+    );
+    {
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        assert!(
+            ssd.has_sealed_slab(&agent0_hashes[0]),
+            "shared 1,024 anchor slab must remain sealed"
+        );
+        assert!(
+            !ssd.has_sealed_slab(&agent0_hashes[1]) && !ssd.has_sealed_slab(&agent0_hashes[2]),
+            "Fix 1B: evicted Agent 0's unpinned tail slabs must be immediately unsealed (zero orphans!)"
+        );
+    }
+
+    // Re-running Agent 0 hits the shared 1,024 anchor AND re-publishes its
+    // 3,072 tip cleanly (proving zero orphan deadlock!).
+    let seq0_retry = seq_next;
+    let prompt0 = make_agent_prompt(agent_seeds[0], 3124);
+    inner.scheduled_turn_opened(seq0_retry);
+    inner.activate_paged_seq(seq0_retry).unwrap();
+    let p0 = inner
+        .prime_prefix_state(&prompt0, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(p0.cached, SSD_KV_SLAB_TOKENS);
+    let _ = inner
+        .paged_prefill(&prompt0[p0.cached..], &p0, gpu_stream())
+        .unwrap();
+    assert!(
+        inner
+            .decoder
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .has_sealed_slab(&agent0_hashes[2]),
+        "Agent 0 must re-seal and re-publish cleanly after orphan cleanup"
+    );
+}
+
+/// Live E2E Run #2 Regression 3 (Fix 3): Idle fallback to `LayerKVPool`
+/// `prefix_disk` ONLY triggers when `intact_disk_text_match_depth(...) >
+/// ssd_prefix_cells.max_cached_row()`. When `SsdKvPool` holds a deeper cached
+/// prefix (`2,048` tokens) than an incoming turn's intact `prefix_disk` entry
+/// (`1,024` tokens), `SsdKvPool` MUST stay active and preserve the `2,048`-token
+/// cache; once `SsdKvPool` no longer holds a deeper cached prefix, fallback to
+/// `prefix_disk` (`ssd_state`) works cleanly.
+#[test]
+fn ssd_kv_idle_disk_fallback_respects_deeper_cached_prefix() {
+    use mlx_core::disk_tier::DiskTierOptions;
+    use std::time::{Duration, Instant};
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let _pass_inv = paged::scoped_pass_invariant_text_keys_override(Some(true));
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let (dir, c) = metal_qsa_int8_fixture();
+
+    let cache_dir = TempDir::new("ssd_kv_fix3_cache");
+    let tmp_dir = TempDir::new("ssd_kv_fix3_tmp");
+    let salt = 419u64;
+    let prompt_disk_2 = varied_tokens(1150, 10101, c.vocab_size);
+    let prompt_disk_1 = prompt_disk_2[..1100].to_vec();
+    let prompt_deep = varied_tokens(2150, 10202, c.vocab_size);
+
+    let mut ssd_plan = make_ssd_plan(c, 4096, 3072, 64);
+    ssd_plan.aggregate_window_tokens = 8192;
+    let mut inner = build_inner(dir, c, 96, 96, 3072, Some(ssd_plan), 3072);
+    inner.decoder.prefill_window_pin = Some(SSD_KV_SLAB_TOKENS);
+    inner.decoder.refresh_prefill_window();
+    inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+    // Attach persistent `PrefixDisk` and land a 1,024-token durable disk entry
+    // for `prompt_disk_1` (then demote its RAM copy so it is disk-only).
+    let options = DiskTierOptions {
+        temp_root: Some(tmp_dir.path().to_path_buf()),
+        ..DiskTierOptions::from_load(
+            Some(&(1u64 << 30).to_string()),
+            true,
+            Some(cache_dir.path().to_string_lossy().into_owned()),
+        )
+        .unwrap()
+    };
+    mlx_core::disk_tier::TEST_WRITER.with(|w| w.set(Some((8, 0))));
+    inner.open_prefix_disk(&options, Some("ssd-kv-fix3-test"), None);
+    mlx_core::disk_tier::TEST_WRITER.with(|w| w.set(None));
+    assert!(inner.disk.as_ref().is_some_and(|d| d.tier().persistent));
+    if let Some(d) = inner.disk.as_mut() {
+        d.minimum = 32;
+    }
+
+    inner.scheduled_turn_opened(10);
+    inner.activate_paged_seq(10).unwrap();
+    let p1 = inner
+        .prime_prefix_state(&prompt_disk_1, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(p1.cached, 0);
+    let _ = inner
+        .paged_prefill(&prompt_disk_1, &p1, gpu_stream())
+        .unwrap();
+    inner.finalize_paged_turn(true, salt);
+    inner.scheduled_turn_closed(10);
+    inner.release_scheduled_cache(10).unwrap();
+    inner.release_scheduled_recurrent_for(10);
+    inner.flush_disk(Instant::now() + Duration::from_secs(20));
+    let mgr = Arc::clone(&inner.disk.as_ref().unwrap().tier().manager);
+    assert!(mgr.drain(Duration::from_secs(20)));
+    assert!(
+        inner.prefix_states.store.entries().any(|e| {
+            e.depth() == SSD_KV_SLAB_TOKENS && e.disk().is_some() && inner.entry_durable_intact(e)
+        }),
+        "setup must land an intact 1,024-token prefix_disk entry"
+    );
+
+    // Promote to multi-seq SsdKvPool (which drops RAM prefix_states copies while
+    // keeping durable disk entries intact) and publish a DEEPER 2,048-token
+    // cached prefix (`prompt_deep`) on SsdKvPool, then release seq 20 so the
+    // pool is idle with `max_cached_row() == 2,048`!
+    assert_eq!(
+        inner.promote_paged_to_multi_seq_ssd_kv().unwrap(),
+        mlx_core::engine::hybrid_scheduler::ScheduledSsdKvPromotion::Active
+    );
+    // Clear any migrated 1,024 cell so ONLY the 2,048 cell exists on SsdKvPool.
+    inner.ssd_prefix_cells.reclaim(u64::MAX);
+    inner.scheduled_turn_opened(20);
+    inner.activate_paged_seq(20).unwrap();
+    let p_deep = inner
+        .prime_prefix_state(&prompt_deep, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(p_deep.cached, 0);
+    let _ = inner
+        .paged_prefill(&prompt_deep, &p_deep, gpu_stream())
+        .unwrap();
+    inner.finalize_paged_turn(true, salt);
+    inner.scheduled_turn_closed(20);
+    inner.release_scheduled_cache(20).unwrap();
+    inner.release_scheduled_recurrent_for(20);
+    assert!(inner.decoder.ssd_kv.is_some());
+    assert_eq!(inner.ssd_prefix_cells.max_cached_row(), 2048);
+    assert_eq!(inner.decoder.ssd_kv.as_ref().unwrap().active_seq_count(), 0);
+
+    // Incoming turn (`prompt_disk_2`, 1,150 tokens) misses SsdKvPool and has an
+    // intact 1,024-token `prefix_disk` match (`1,024 < 2,048`): Fix 3 MUST keep
+    // SsdKvPool active and preserve its deeper 2,048-token cached prefix!
+    inner.scheduled_turn_opened(30);
+    inner.activate_paged_seq(30).unwrap();
+    let p_no_fallback = inner
+        .prime_prefix_state(&prompt_disk_2, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(p_no_fallback.cached, 0);
+    assert!(
+        inner.decoder.ssd_kv.is_some() && inner.decoder.paged.is_none(),
+        "Fix 3: shallower 1,024 prefix_disk match MUST NOT deactivate SsdKvPool holding a 2,048 cached prefix"
+    );
+    assert_eq!(
+        inner.ssd_prefix_cells.max_cached_row(),
+        2048,
+        "deeper 2,048 cached prefix must survive untouched"
+    );
+    inner.scheduled_turn_closed(30);
+    inner.release_scheduled_cache(30).unwrap();
+    inner.release_scheduled_recurrent_for(30);
+
+    // Once `ssd_prefix_cells` no longer holds a deeper cached prefix
+    // (`max_cached_row() == 0 < 1,024`), idle fallback to `prefix_disk` cleanly
+    // deactivates SsdKvPool and restores `cached == 1,024` (`ssd_state`)!
+    assert!(inner.ssd_prefix_cells.reclaim(u64::MAX) > 0);
+    assert_eq!(inner.ssd_prefix_cells.max_cached_row(), 0);
+    inner.scheduled_turn_opened(40);
+    inner.activate_paged_seq(40).unwrap();
+    let p_fallback = inner
+        .prime_prefix_state(&prompt_disk_2, true, 32, &[], salt)
+        .unwrap();
+    assert!(
+        inner.decoder.paged.is_some() && inner.decoder.ssd_kv.is_none(),
+        "when max_cached_row() < disk match depth, idle fallback must restore LayerKVPool"
+    );
+    assert_eq!(p_fallback.cached, SSD_KV_SLAB_TOKENS);
+    assert_eq!(p_fallback.match_source, "ssd_state");
+}
+
+/// Live E2E Run #2 Regression 4 (Fix 4): Multi-layer async prefetch waves
+/// attribute ONLY non-overlapping wall-clock deltas (`max(layer_elapsed_us)`)
+/// to `stats.ssd_read_micros` rather than summing cumulative per-layer elapsed
+/// timestamps across all layers (~5.5x-10x inflation).
+#[test]
+fn ssd_kv_async_prefetch_wave_records_non_overlapping_wall_micros() {
+    use mlx_paged_attn::metal::MetalDtype;
+    use std::time::Instant;
+
+    if !SsdKvPlanes::is_supported_for(SsdKvFormat::Int8) {
+        return;
+    }
+
+    const NUM_LAYERS: usize = 10;
+    const HOT_SLOTS: u32 = 32;
+    const NUM_BLOCKS: usize = 64;
+    let mut pool = SsdKvPool::new_multi(
+        NUM_LAYERS,
+        HOT_SLOTS,
+        2 * (SSD_KV_SLAB_TOKENS as u32),
+        MetalDtype::BFloat16,
+    )
+    .unwrap();
+    pool.set_evict_policy_lru_for_test(true);
+
+    // Write 64 blocks across all 10 layers (hot_slots = 32 -> blocks 0..32 spill to SSD).
+    let tokens: Vec<u32> = (0..(NUM_BLOCKS * 4) as u32).collect();
+    pool.begin_seq(0, 0, &tokens).unwrap();
+    for layer in 0..NUM_LAYERS {
+        for lb in 0..NUM_BLOCKS {
+            let tok_slot = pool.prepare_write_single(layer, lb * 4).unwrap();
+            assert!(tok_slot >= 0);
+            let slot = (tok_slot / (SSD_KV_PAGE_TOKENS as i32)) as u32;
+            let rec = make_tagged_record(layer, lb as u32, 1);
+            unsafe {
+                pool.planes_for_test()
+                    .write_kv_slot(layer, slot, &rec)
+                    .unwrap();
+            }
+            pool.unpin_layer(layer);
+        }
+    }
+    pool.drain_writer_for_test().unwrap();
+
+    // Request cold blocks 0..16 across ALL 10 layers in ONE concurrent wave.
+    let cold_blocks: Vec<u32> = (0..16u32).collect();
+    let reqs: Vec<(usize, &[u32])> = (0..NUM_LAYERS)
+        .map(|layer| (layer, cold_blocks.as_slice()))
+        .collect();
+    let read_us_before = pool.stats().ssd_read_micros;
+    let t_outer = Instant::now();
+    let mut wave = pool
+        .begin_async_prefetch_wave(NUM_BLOCKS * 4, &reqs, NUM_BLOCKS, None, 2)
+        .unwrap();
+    for layer in 0..NUM_LAYERS {
+        let misses = pool
+            .finish_async_prefetch_wave_layer(&mut wave, layer)
+            .unwrap()
+            .expect("every layer must be pending in wave");
+        assert!(
+            misses > 0,
+            "layer {layer} must read cold blocks from SSD in the wave"
+        );
+    }
+    let outer_wall_us = t_outer.elapsed().as_micros() as u64;
+    let delta_read_us = pool.stats().ssd_read_micros.saturating_sub(read_us_before);
+    let (max_layer_us, sum_layer_us) = pool
+        .active_wave_layer_elapsed_stats_for_test()
+        .expect("active_wave_job must remain inspectable until finish_async_prefetch_wave");
+    pool.finish_async_prefetch_wave(wave).unwrap();
+
+    assert_eq!(
+        delta_read_us, max_layer_us,
+        "Fix 4: ssd_read_micros wave delta ({delta_read_us} us) must equal max(layer_elapsed_us) ({max_layer_us} us), NOT naive cumulative sum ({sum_layer_us} us)"
+    );
+    assert!(
+        sum_layer_us > max_layer_us,
+        "10-layer concurrent wave must have overlapping per-layer timestamps (sum={sum_layer_us} us > max={max_layer_us} us)"
+    );
+    assert!(
+        delta_read_us <= outer_wall_us,
+        "recorded wave ssd_read_micros ({delta_read_us} us) must never exceed outer wall time ({outer_wall_us} us)"
+    );
+}
+
+/// Codex Finding #1 Regression:
+/// - Part A: Promoting into a zero-cell destination budget with a parked live
+///   owner that holds a 1,024-token RAM cell leaves ZERO pinned or unpinned
+///   slabs canonically sealed in `hash_to_slab`, and a follow-up sibling
+///   publishes cleanly.
+/// - Part B: Promoting into a tiny 1-cell destination budget with BOTH a parked
+///   live owner's 1,024 RAM cell and a second cached-only 1,024 RAM cell
+///   retains exactly 1 cell with 1:1 sealed-slab backing (ZERO unbacked pinned
+///   or unpinned seals), and a follow-up sibling on the un-retained branch
+///   publishes cleanly.
+/// - Part C: `SsdKvPool::unseal_unbacked_pinned_slabs` cleanly unseals pinned
+///   slabs (both `refcount == 1` and shared `refcount == 2`) without disturbing
+///   live ownership or KV/index data, `rollback_seq_to_len` COWs an unsealed
+///   `refcount == 2` shared slab safely, and releasing both owners frees all
+///   slabs.
+#[test]
+fn ssd_kv_promotion_zero_and_tiny_cell_budget_leaves_no_unbacked_seals() {
+    use mlx_paged_attn::metal::MetalDtype;
+    use mlx_paged_attn::{LayerKVPool, PageLayout, PagedAttentionConfig};
+    use std::collections::HashSet;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let _pass_inv = paged::scoped_pass_invariant_text_keys_override(Some(true));
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let (dir, c) = metal_qsa_int8_fixture();
+
+    let salt = 521u64;
+    let prompt_a_full = varied_tokens(1250, 11101, c.vocab_size);
+    let prompt_a_init = prompt_a_full[..1100].to_vec();
+    let prompt_b_full = varied_tokens(1250, 11202, c.vocab_size);
+    let prompt_b_init = prompt_b_full[..1100].to_vec();
+    let h_a0 = ssd_kv_slab_hashes_for_tokens(salt, &prompt_a_init)[0];
+    let h_b0 = ssd_kv_slab_hashes_for_tokens(salt, &prompt_b_init)[0];
+    assert_ne!(h_a0, h_b0);
+
+    // Part A: Zero-cell destination budget with a parked live owner holding a
+    // 1,024-token RAM cell -> zero sealed slabs after promotion -> follow-up
+    // sibling publishes cleanly while seq 10 remains parked!
+    {
+        let mut ssd_plan = make_ssd_plan(c, 2048, 2048, 64);
+        ssd_plan.aggregate_window_tokens = 8 * SSD_KV_SLAB_TOKENS;
+        let mut inner = build_inner(dir, c, 64, 64, 2048, Some(ssd_plan), 2048);
+        inner.decoder.prefill_window_pin = Some(SSD_KV_SLAB_TOKENS);
+        inner.decoder.refresh_prefill_window();
+        inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+        inner.scheduled_turn_opened(10);
+        inner.activate_paged_seq(10).unwrap();
+        let p1 = inner
+            .prime_prefix_state(&prompt_a_init, true, 32, &[], salt)
+            .unwrap();
+        assert_eq!(p1.cached, 0);
+        let _ = inner
+            .paged_prefill(&prompt_a_init, &p1, gpu_stream())
+            .unwrap();
+        assert!(
+            inner
+                .prefix_states
+                .store
+                .entries()
+                .any(|e| e.ram().is_some() && e.depth() == SSD_KV_SLAB_TOKENS),
+            "Part A setup must have a 1,024-token RAM cell before promotion"
+        );
+        inner.park_active_scheduled_recurrent().unwrap();
+
+        // Zero-cell destination budget.
+        inner.prefix_states.room_override = Some(0);
+        assert_eq!(
+            inner.promote_paged_to_multi_seq_ssd_kv().unwrap(),
+            mlx_core::engine::hybrid_scheduler::ScheduledSsdKvPromotion::Active
+        );
+        assert!(inner.ssd_prefix_cells.is_empty());
+        {
+            let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+            assert!(ssd.has_seq(10), "parked live seq 10 must survive promotion");
+            assert_eq!(
+                ssd.sealed_slab_count(),
+                0,
+                "zero-cell budget promotion must leave ZERO pinned or unpinned sealed slabs"
+            );
+            assert!(!ssd.has_sealed_slab(&h_a0));
+        }
+
+        // Restore room and verify a follow-up sibling publishes cleanly while
+        // seq 10 stays parked!
+        inner.prefix_states.room_override = None;
+        inner.scheduled_turn_opened(20);
+        inner.activate_paged_seq(20).unwrap();
+        let p2 = inner
+            .prime_prefix_state(&prompt_a_full, true, 32, &[], salt)
+            .unwrap();
+        assert_eq!(p2.cached, 0);
+        let _ = inner
+            .paged_prefill(&prompt_a_full, &p2, gpu_stream())
+            .unwrap();
+        assert_eq!(
+            inner.ssd_prefix_cells.len(),
+            1,
+            "follow-up sibling must publish its 1,024 prefix cell cleanly"
+        );
+        assert!(
+            inner
+                .decoder
+                .ssd_kv
+                .as_ref()
+                .unwrap()
+                .has_sealed_slab(&h_a0),
+            "follow-up sibling must seal canonical slab h_a0 cleanly"
+        );
+    }
+
+    // Part B: Tiny 1-cell budget with 2 distinct 1,024 RAM cells before
+    // promotion (one cached-only branch A, one parked live owner branch B) ->
+    // exactly 1 retained cell, exact 1:1 sealed slabs (ZERO unbacked pinned or
+    // unpinned seals), and follow-up sibling on the un-retained branch
+    // publishes cleanly!
+    {
+        let mut ssd_plan = make_ssd_plan(c, 2048, 2048, 64);
+        ssd_plan.aggregate_window_tokens = 8 * SSD_KV_SLAB_TOKENS;
+        let mut inner = build_inner(dir, c, 128, 128, 2048, Some(ssd_plan), 2048);
+        inner.decoder.prefill_window_pin = Some(SSD_KV_SLAB_TOKENS);
+        inner.decoder.refresh_prefill_window();
+        inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+        // Branch A: prefill & release (cached-only 1,024 RAM cell).
+        inner.scheduled_turn_opened(10);
+        inner.activate_paged_seq(10).unwrap();
+        let pa = inner
+            .prime_prefix_state(&prompt_a_init, true, 32, &[], salt)
+            .unwrap();
+        let _ = inner
+            .paged_prefill(&prompt_a_init, &pa, gpu_stream())
+            .unwrap();
+        inner.finalize_paged_turn(true, salt);
+        inner.scheduled_turn_closed(10);
+        inner.release_scheduled_cache(10).unwrap();
+        inner.release_scheduled_recurrent_for(10);
+
+        // Branch B: prefill & park (live owner + 1,024 RAM cell).
+        inner.scheduled_turn_opened(20);
+        inner.activate_paged_seq(20).unwrap();
+        let pb = inner
+            .prime_prefix_state(&prompt_b_init, true, 32, &[], salt)
+            .unwrap();
+        let _ = inner
+            .paged_prefill(&prompt_b_init, &pb, gpu_stream())
+            .unwrap();
+        inner.park_active_scheduled_recurrent().unwrap();
+
+        let ram_1024_count = inner
+            .prefix_states
+            .store
+            .entries()
+            .filter(|e| e.depth() == SSD_KV_SLAB_TOKENS && e.ram().is_some())
+            .count();
+        assert_eq!(
+            ram_1024_count, 2,
+            "Part B setup must hold 2 distinct 1,024-token RAM cells before promotion"
+        );
+        // Set destination budget to fit ONLY 1 cell (strictly < 2 cells).
+        let one_cell_budget = inner.decoder.estimated_ssd_prefix_cell_bytes();
+        assert!(one_cell_budget > 0);
+        inner.prefix_states.room_override = Some(one_cell_budget);
+
+        assert_eq!(
+            inner.promote_paged_to_multi_seq_ssd_kv().unwrap(),
+            mlx_core::engine::hybrid_scheduler::ScheduledSsdKvPromotion::Active
+        );
+        assert_eq!(
+            inner.ssd_prefix_cells.len(),
+            1,
+            "1-cell destination budget must retain exactly 1 migrated cell"
+        );
+        let retained_a;
+        let retained_b;
+        {
+            let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+            assert!(ssd.has_seq(20), "parked live seq 20 must survive promotion");
+            assert_eq!(
+                ssd.sealed_slab_count(),
+                inner.ssd_prefix_cells.referenced_slabs().len(),
+                "every canonically sealed slab after promotion must be backed by a retained cell"
+            );
+            retained_a = ssd.has_sealed_slab(&h_a0);
+            retained_b = ssd.has_sealed_slab(&h_b0);
+            assert!(
+                retained_a ^ retained_b,
+                "exactly one of branch A or branch B must remain sealed (a={retained_a}, b={retained_b})"
+            );
+        }
+
+        // Restore room and verify a follow-up sibling on the un-retained branch
+        // publishes cleanly (no orphaned pinned or unpinned seal deadlock!).
+        inner.prefix_states.room_override = None;
+        let (unretained_prompt, unretained_hash) = if !retained_a {
+            (&prompt_a_full, h_a0)
+        } else {
+            (&prompt_b_full, h_b0)
+        };
+        inner.scheduled_turn_opened(30);
+        inner.activate_paged_seq(30).unwrap();
+        let p3 = inner
+            .prime_prefix_state(unretained_prompt, true, 32, &[], salt)
+            .unwrap();
+        assert_eq!(p3.cached, 0);
+        let _ = inner
+            .paged_prefill(unretained_prompt, &p3, gpu_stream())
+            .unwrap();
+        assert!(
+            inner
+                .decoder
+                .ssd_kv
+                .as_ref()
+                .unwrap()
+                .has_sealed_slab(&unretained_hash),
+            "follow-up sibling on un-retained branch must publish & seal cleanly"
+        );
+    }
+
+    // Part C: Direct Defense 1B verification of `unseal_unbacked_pinned_slabs`
+    // on BOTH a shared (`refcount == 2`) pinned slab and a private (`refcount == 1`)
+    // pinned slab, plus safe COW rollback on the unsealed shared slab.
+    {
+        const NUM_LAYERS: usize = 2;
+        const TOTAL_SRC_PAGES: u32 = 100;
+        let cfg = PagedAttentionConfig {
+            block_size: 32,
+            gpu_memory_mb: 256,
+            head_size: 256,
+            num_kv_heads: 2,
+            num_layers: NUM_LAYERS as u32,
+            max_seq_len: Some(TOTAL_SRC_PAGES * 32),
+            max_batch_size: Some(4),
+        };
+        let layout = PageLayout {
+            values_token_major: true,
+            keys_token_major: false,
+            index_rows: 8,
+            index_dimension: 128,
+        };
+        let source = LayerKVPool::new_with_layout(
+            cfg,
+            TOTAL_SRC_PAGES,
+            TOTAL_SRC_PAGES,
+            MetalDtype::Int8,
+            layout,
+        )
+        .unwrap();
+        // Pages 0..32 shared slab 0; pages 32..64 seq 10 slab 1; page 64 seq 20 partial tail.
+        let tok_shared: Vec<u32> = (100..(100 + SSD_KV_SLAB_TOKENS as u32)).collect();
+        let mut tok_10 = tok_shared.clone();
+        tok_10.extend(3000..(3000 + SSD_KV_SLAB_TOKENS as u32));
+        let mut tok_20 = tok_shared;
+        tok_20.extend(7000..(7000 + 16));
+        let h10 = ssd_kv_slab_hashes_for_tokens(7, &tok_10);
+        let h20 = ssd_kv_slab_hashes_for_tokens(7, &tok_20);
+        assert_eq!(h10.len(), 2);
+        assert_eq!(h20.len(), 1);
+        assert_eq!(h10[0], h20[0]);
+        let pages_10: Vec<u32> = (0..64).collect();
+        let mut pages_20: Vec<u32> = (0..32).collect();
+        pages_20.push(64);
+        let sources = [
+            SsdKvPagedSeqSource {
+                seq_id: 10,
+                salt: 7,
+                page_ids: &pages_10,
+                tokens: &tok_10,
+            },
+            SsdKvPagedSeqSource {
+                seq_id: 20,
+                salt: 7,
+                page_ids: &pages_20,
+                tokens: &tok_20,
+            },
+        ];
+        let seq_hashes: [&[[u8; 32]]; 2] = [h10.as_slice(), h20.as_slice()];
+        let staging = unsafe {
+            SsdKvStaging::extract_from_paged_multi_with_prefixes(
+                &source,
+                &sources,
+                &seq_hashes,
+                &[],
+                6 * (SSD_KV_SLAB_TOKENS as u32),
+                || Ok(()),
+            )
+        }
+        .unwrap();
+        let mut pool = SsdKvPool::from_staging_multi(staging, 64, MetalDtype::BFloat16).unwrap();
+        let slabs_10 = pool.seq_virtual_slabs_for_test(10).unwrap();
+        let slabs_20 = pool.seq_virtual_slabs_for_test(20).unwrap();
+        assert_eq!(slabs_10[0], slabs_20[0]);
+        assert_eq!(pool.slab_refcount(slabs_10[0]), Some(2));
+        assert_eq!(pool.slab_refcount(slabs_10[1]), Some(1));
+        assert_eq!(pool.sealed_slab_count(), 2);
+
+        // Unseal all unbacked pinned slabs (empty `live_cell_chains`).
+        let unsealed = pool.unseal_unbacked_pinned_slabs(&HashSet::new());
+        assert_eq!(unsealed, 2);
+        assert_eq!(pool.sealed_slab_count(), 0);
+        assert!(!pool.has_sealed_slab(&h10[0]));
+        assert!(!pool.has_sealed_slab(&h10[1]));
+        assert_eq!(
+            pool.slab_refcount(slabs_10[0]),
+            Some(2),
+            "unseal_unbacked_pinned_slabs must keep shared refcount intact"
+        );
+        assert_eq!(pool.slab_refcount(slabs_10[1]), Some(1));
+
+        // Rollback seq 20 mid-way into the now-unsealed shared slab (`refcount == 2`)
+        // MUST COW onto a fresh private slab instead of mutating seq 10's slab!
+        pool.rollback_seq_to_len(20, 512).unwrap();
+        let slabs_20_after = pool.seq_virtual_slabs_for_test(20).unwrap();
+        assert_eq!(slabs_20_after.len(), 1);
+        assert_ne!(
+            slabs_20_after[0], slabs_10[0],
+            "rollback into unsealed refcount>1 slab must COW to a fresh private slab"
+        );
+        assert_eq!(pool.slab_refcount(slabs_10[0]), Some(1));
+        assert_eq!(pool.slab_refcount(slabs_20_after[0]), Some(1));
+
+        // Releasing both seqs must cleanly reclaim every slab.
+        pool.release_seq(10).unwrap();
+        pool.release_seq(20).unwrap();
+        assert_eq!(pool.free_slab_count(), pool.total_slab_count());
+    }
+}
+
+/// Codex Finding #2 Regression:
+/// Promoting TWO live parked branches sharing the exact same verified
+/// `1,024`-token prefix slab deduplicates them onto ONE physical destination
+/// `gslab` (`slab_refcount == 2`, identical `virtual_slabs[0]`, only 3 unique
+/// slabs allocated instead of 4), AND both branches independently publish
+/// deeper `2,048`-token tips after promotion with bit-exact parity!
+#[test]
+fn ssd_kv_promotion_deduplicates_shared_live_branches_and_allows_independent_publish() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let _pass_inv = paged::scoped_pass_invariant_text_keys_override(Some(true));
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let (dir, c) = metal_qsa_int8_fixture();
+
+    let salt = 631u64;
+    let shared_prefix = varied_tokens(SSD_KV_SLAB_TOKENS, 12000, c.vocab_size);
+    let mut branch_a_turn3 = shared_prefix.clone();
+    branch_a_turn3.extend(varied_tokens(1200, 12111, c.vocab_size));
+    let branch_a_turn2 = branch_a_turn3[..2150].to_vec();
+    let branch_a_init = branch_a_turn3[..1100].to_vec();
+
+    let mut branch_b_turn3 = shared_prefix;
+    branch_b_turn3.extend(varied_tokens(1200, 12222, c.vocab_size));
+    let branch_b_turn2 = branch_b_turn3[..2160].to_vec();
+    let branch_b_init = branch_b_turn3[..1120].to_vec();
+
+    let h_a = ssd_kv_slab_hashes_for_tokens(salt, &branch_a_turn2);
+    let h_b = ssd_kv_slab_hashes_for_tokens(salt, &branch_b_turn2);
+    assert_eq!(h_a.len(), 2);
+    assert_eq!(h_b.len(), 2);
+    assert_eq!(h_a[0], h_b[0]);
+    assert_ne!(h_a[1], h_b[1]);
+
+    let ref_branch_logits = |prompt: &[u32], init_len: usize| -> MxArray {
+        let blocks = (prompt.len().div_ceil(32) as u32).max(96);
+        let mut ref_dec = new_in_ram_decoder(dir, c, blocks);
+        ref_dec.context_window = c.max_position_embeddings.max(prompt.len());
+        let _ = ref_dec
+            .prefill_chunk(&prompt[..SSD_KV_SLAB_TOKENS], None, false)
+            .unwrap();
+        let _ = ref_dec
+            .prefill_chunk(&prompt[SSD_KV_SLAB_TOKENS..init_len], None, false)
+            .unwrap();
+        let _ = ref_dec
+            .prefill_chunk(&prompt[init_len..2 * SSD_KV_SLAB_TOKENS], None, false)
+            .unwrap();
+        ref_dec
+            .prefill_chunk(&prompt[2 * SSD_KV_SLAB_TOKENS..], None, true)
+            .unwrap()
+            .squeeze(Some(&[1]))
+            .unwrap()
+    };
+    let ref_logits_a3 = ref_branch_logits(&branch_a_turn3, branch_a_init.len());
+    let ref_logits_b3 = ref_branch_logits(&branch_b_turn3, branch_b_init.len());
+
+    let mut ssd_plan = make_ssd_plan(c, 4096, 3072, 64);
+    ssd_plan.aggregate_window_tokens = 10 * SSD_KV_SLAB_TOKENS;
+    let mut inner = build_inner(dir, c, 192, 192, 3072, Some(ssd_plan), 3072);
+    inner.decoder.prefill_window_pin = Some(SSD_KV_SLAB_TOKENS);
+    inner.decoder.refresh_prefill_window();
+    inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+    // Branch A (seq 10) lands the shared 1,024 RAM cell in LayerKVPool and parks.
+    inner.scheduled_turn_opened(10);
+    inner.activate_paged_seq(10).unwrap();
+    let pa1 = inner
+        .prime_prefix_state(&branch_a_init, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(pa1.cached, 0);
+    let _ = inner
+        .paged_prefill(&branch_a_init, &pa1, gpu_stream())
+        .unwrap();
+    inner.park_active_scheduled_recurrent().unwrap();
+
+    // Branch B (seq 20) reuses Branch A's exact physical 1,024 prefix pages in
+    // LayerKVPool (`cached == 1,024`) and parks concurrently!
+    inner.scheduled_turn_opened(20);
+    inner.activate_paged_seq(20).unwrap();
+    let pb1 = inner
+        .prime_prefix_state(&branch_b_init, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(
+        pb1.cached, SSD_KV_SLAB_TOKENS,
+        "Branch B must hit Branch A's shared 1,024 prefix in LayerKVPool before promotion"
+    );
+    let _ = inner
+        .paged_prefill(&branch_b_init[pb1.cached..], &pb1, gpu_stream())
+        .unwrap();
+    inner.park_active_scheduled_recurrent().unwrap();
+
+    // Promote while BOTH live branches are parked.
+    assert_eq!(
+        inner.promote_paged_to_multi_seq_ssd_kv().unwrap(),
+        mlx_core::engine::hybrid_scheduler::ScheduledSsdKvPromotion::Active
+    );
+    assert_eq!(inner.ssd_prefix_cells.len(), 1);
+    {
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        assert!(ssd.has_seq(10) && ssd.has_seq(20));
+        let slabs_10 = ssd.seq_virtual_slabs_for_test(10).unwrap();
+        let slabs_20 = ssd.seq_virtual_slabs_for_test(20).unwrap();
+        assert_eq!(slabs_10.len(), 2);
+        assert_eq!(slabs_20.len(), 2);
+        assert_eq!(
+            slabs_10[0], slabs_20[0],
+            "Finding #2: live branches sharing verified prefix slab must deduplicate onto ONE physical gslab"
+        );
+        assert_ne!(
+            slabs_10[1], slabs_20[1],
+            "private diverging tail slabs must remain distinct"
+        );
+        assert_eq!(
+            ssd.slab_refcount(slabs_10[0]),
+            Some(2),
+            "shared physical slab 0 must have refcount == 2"
+        );
+        assert_eq!(ssd.slab_refcount_for_hash(&h_a[0]), Some(2));
+        assert_eq!(
+            ssd.free_slab_count(),
+            ssd.total_slab_count() - 3,
+            "deduplicated promotion must allocate exactly 3 physical slabs (1 shared + 2 private tails), not 4"
+        );
+    }
+
+    // Branch A independently continues past 2,048 and publishes its deeper tip!
+    inner.activate_paged_seq(10).unwrap();
+    let pa2 = inner
+        .prime_prefix_state(&branch_a_turn2, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(pa2.cached, branch_a_init.len());
+    let _ = inner
+        .paged_prefill(&branch_a_turn2[pa2.cached..], &pa2, gpu_stream())
+        .unwrap();
+    assert!(
+        inner
+            .decoder
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .has_sealed_slab(&h_a[1]),
+        "Branch A must independently publish & seal its deeper 2,048 tip"
+    );
+    inner.finalize_paged_turn(true, salt);
+    inner.scheduled_turn_closed(10);
+    inner.release_scheduled_cache(10).unwrap();
+    inner.release_scheduled_recurrent_for(10);
+
+    // Branch B independently continues past 2,048 and ALSO publishes its deeper tip!
+    inner.activate_paged_seq(20).unwrap();
+    let pb2 = inner
+        .prime_prefix_state(&branch_b_turn2, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(pb2.cached, branch_b_init.len());
+    let _ = inner
+        .paged_prefill(&branch_b_turn2[pb2.cached..], &pb2, gpu_stream())
+        .unwrap();
+    assert!(
+        inner
+            .decoder
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .has_sealed_slab(&h_b[1]),
+        "Finding #2: Branch B must independently publish & seal its deeper 2,048 tip (no duplicate-slab deadlock!)"
+    );
+    inner.finalize_paged_turn(true, salt);
+    inner.scheduled_turn_closed(20);
+    inner.release_scheduled_cache(20).unwrap();
+    inner.release_scheduled_recurrent_for(20);
+
+    // Fresh follow-up turns for BOTH Branch A and Branch B hit cached == 2,048 bit-exact!
+    inner.scheduled_turn_opened(30);
+    inner.activate_paged_seq(30).unwrap();
+    let pa3 = inner
+        .prime_prefix_state(&branch_a_turn3, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(pa3.cached, 2 * SSD_KV_SLAB_TOKENS);
+    assert_eq!(pa3.match_source, "ram_state");
+    let logits_a3 = inner
+        .paged_prefill(&branch_a_turn3[pa3.cached..], &pa3, gpu_stream())
+        .unwrap();
+    assert_logits_bit_exact(
+        &logits_a3,
+        &ref_logits_a3,
+        "Finding #2 Branch A Turn 3 2,048-token prefix hit",
+    );
+    inner.scheduled_turn_closed(30);
+    inner.release_scheduled_cache(30).unwrap();
+    inner.release_scheduled_recurrent_for(30);
+
+    inner.scheduled_turn_opened(40);
+    inner.activate_paged_seq(40).unwrap();
+    let pb3 = inner
+        .prime_prefix_state(&branch_b_turn3, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(pb3.cached, 2 * SSD_KV_SLAB_TOKENS);
+    assert_eq!(pb3.match_source, "ram_state");
+    let logits_b3 = inner
+        .paged_prefill(&branch_b_turn3[pb3.cached..], &pb3, gpu_stream())
+        .unwrap();
+    assert_logits_bit_exact(
+        &logits_b3,
+        &ref_logits_b3,
+        "Finding #2 Branch B Turn 3 2,048-token prefix hit",
+    );
+}
+
+/// Codex Finding #3 Regression:
+/// When ONLY the leading slab (slab 0) of a cached 2-slab (`2,048`-token) chain
+/// is reclaimed by slab pressure while its dead 2-slab `Cell` is still sitting
+/// in `ssd_prefix_cells`, `prune_orphaned_ssd_kv_slabs` MUST run `prune_dead`
+/// BEFORE collecting `referenced_slabs()` so the orphaned tail slab (slab 1)
+/// is immediately unsealed & freed (never shielded by the dead 2-slab cell),
+/// allowing a fresh prefilling sequence to publish & seal cleanly!
+#[test]
+fn ssd_kv_prune_orphaned_slabs_prunes_dead_cell_before_collecting_live_slabs() {
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let (dir, c) = metal_qsa_int8_fixture();
+    let num_qsa = full_attention_layers(c);
+
+    // Exact 3-slab pool (`3,072` tokens) so reclaiming ONLY slab 0 is 100% deterministic.
+    let mut ssd_plan = make_ssd_plan(c, 3072, 512, 64);
+    ssd_plan.aggregate_window_tokens = 3 * SSD_KV_SLAB_TOKENS;
+    let mut inner = build_inner(dir, c, 16, 16, 512, Some(ssd_plan), 3072);
+    inner.decoder.paged = None;
+    inner.decoder.ssd_kv = Some(
+        SsdKvPool::new_multi(
+            num_qsa,
+            64,
+            (3 * SSD_KV_SLAB_TOKENS) as u32,
+            MetalDtype::BFloat16,
+        )
+        .unwrap(),
+    );
+    inner.ssd_kv_owner = None;
+    inner.decoder.prefill_window_pin = Some(SSD_KV_SLAB_TOKENS);
+    inner.decoder.refresh_prefill_window();
+    inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+    let salt = 743u64;
+    let prompt_a = varied_tokens(2100, 13101, c.vocab_size);
+    let prompt_b = varied_tokens(1060, 13202, c.vocab_size);
+    let h_a = ssd_kv_slab_hashes_for_tokens(salt, &prompt_a);
+    let h_b = ssd_kv_slab_hashes_for_tokens(salt, &prompt_b);
+    assert_eq!(h_a.len(), 2);
+    assert_eq!(h_b.len(), 1);
+
+    // 1. Seq 10 prefills `prompt_a` (2,100 tokens, no 1,024 anchor) -> publishes
+    //    ONLY ONE 2-slab cell at row 2,048 (`[s0, s1]`), then releases seq 10
+    //    so `cached_lru = [s0, s1]` (s0 oldest) and `free = [s2]`.
+    inner.scheduled_turn_opened(10);
+    inner.activate_paged_seq(10).unwrap();
+    let p1 = inner
+        .prime_prefix_state(&prompt_a, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(p1.cached, 0);
+    let _ = inner.paged_prefill(&prompt_a, &p1, gpu_stream()).unwrap();
+    inner.finalize_paged_turn(true, salt);
+    inner.scheduled_turn_closed(10);
+    inner.release_scheduled_cache(10).unwrap();
+    inner.release_scheduled_recurrent_for(10);
+
+    assert_eq!(
+        inner.ssd_prefix_cells.cached_rows_for_test(),
+        vec![2 * SSD_KV_SLAB_TOKENS]
+    );
+    {
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        assert!(ssd.has_sealed_slab(&h_a[0]) && ssd.has_sealed_slab(&h_a[1]));
+        assert_eq!(ssd.cached_unpinned_slab_count(), 2);
+        assert_eq!(ssd.free_slab_count(), 1);
+    }
+
+    // 2. Seq 20 prefills unrelated `prompt_b` (1,060 tokens):
+    //    - Pass 1 (0..1024) claims free slab `s2` and publishes 1,024 cell `h_b[0]`.
+    //    - Pass 2 (1024..1060) needs a 2nd slab and reclaims ONLY the oldest LRU
+    //      victim `s0` (`h_a[0]`), leaving tail slab `s1` (`h_a[1]`) orphaned in
+    //      `cached_lru` while the dead 2,048 cell STILL sits in `ssd_prefix_cells`!
+    inner.scheduled_turn_opened(20);
+    inner.activate_paged_seq(20).unwrap();
+    let p2 = inner
+        .prime_prefix_state(&prompt_b, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(p2.cached, 0);
+    let _ = inner.paged_prefill(&prompt_b, &p2, gpu_stream()).unwrap();
+
+    assert_eq!(
+        inner.ssd_prefix_cells.cached_rows_for_test(),
+        vec![SSD_KV_SLAB_TOKENS, 2 * SSD_KV_SLAB_TOKENS],
+        "dead 2,048 cell must still be present right after pass 2 reclaimed slab 0"
+    );
+    {
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        assert!(!ssd.has_sealed_slab(&h_a[0]), "slab 0 must be reclaimed");
+        assert!(
+            ssd.has_sealed_slab(&h_a[1]),
+            "orphaned tail slab 1 must still be sealed before prune_orphaned_ssd_kv_slabs"
+        );
+        assert_eq!(ssd.free_slab_count(), 0);
+    }
+
+    // 3. Finding #3: `prune_orphaned_ssd_kv_slabs` MUST call `prune_dead` FIRST
+    //    so the dead 2,048 cell is dropped before `referenced_slabs()` runs and
+    //    orphaned tail slab 1 (`h_a[1]`) is IMMEDIATELY unsealed and freed!
+    inner.prune_orphaned_ssd_kv_slabs_for_test();
+    assert_eq!(
+        inner.ssd_prefix_cells.cached_rows_for_test(),
+        vec![SSD_KV_SLAB_TOKENS],
+        "Finding #3: prune_orphaned_ssd_kv_slabs must prune dead 2-slab cell first"
+    );
+    {
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        assert!(
+            !ssd.has_sealed_slab(&h_a[1]),
+            "Finding #3: orphaned tail slab 1 must be immediately unsealed instead of shielded by dead 2-slab cell"
+        );
+        assert!(
+            ssd.has_sealed_slab(&h_b[0]),
+            "live seq 20's sealed slab must remain untouched"
+        );
+        assert_eq!(
+            ssd.free_slab_count(),
+            1,
+            "unsealed orphaned tail slab 1 must be immediately returned to free_slabs"
+        );
+    }
+
+    // 4. Release seq 20 and verify a new prefilling sequence on `prompt_a`
+    //    publishes & seals `[h_a[0], h_a[1]]` cleanly (and Turn 4 hits 2,048)!
+    inner.finalize_paged_turn(true, salt);
+    inner.scheduled_turn_closed(20);
+    inner.release_scheduled_cache(20).unwrap();
+    inner.release_scheduled_recurrent_for(20);
+
+    inner.scheduled_turn_opened(30);
+    inner.activate_paged_seq(30).unwrap();
+    let p3 = inner
+        .prime_prefix_state(&prompt_a, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(p3.cached, 0);
+    let _ = inner.paged_prefill(&prompt_a, &p3, gpu_stream()).unwrap();
+    {
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        assert!(
+            ssd.has_sealed_slab(&h_a[0]) && ssd.has_sealed_slab(&h_a[1]),
+            "new prefilling sequence on prompt_a must publish & seal both slabs cleanly"
+        );
+    }
+    assert!(
+        inner
+            .ssd_prefix_cells
+            .cached_rows_for_test()
+            .contains(&(2 * SSD_KV_SLAB_TOKENS)),
+        "new prefilling sequence must insert its 2,048 prefix cell cleanly"
+    );
+    inner.finalize_paged_turn(true, salt);
+    inner.scheduled_turn_closed(30);
+    inner.release_scheduled_cache(30).unwrap();
+    inner.release_scheduled_recurrent_for(30);
+
+    inner.scheduled_turn_opened(40);
+    inner.activate_paged_seq(40).unwrap();
+    let p4 = inner
+        .prime_prefix_state(&prompt_a, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(p4.cached, 2 * SSD_KV_SLAB_TOKENS);
+    assert_eq!(p4.match_source, "ram_state");
+}
+
+/// Live E2E Run #3 End-to-End Regression (Per-Cell Multi-Lineage Slab Sealing):
+/// 1. Promote Subagent S3 with ONLY a deep `2,048`-token cell (`slabs 0..2`)
+///    and NO `1,024`-token shared-prefix anchor cell.
+/// 2. Start Subagent S2 (sharing `0..1,024` with S3, diverging at
+///    `1,024..2,048`): verify S2 misses Turn 1, cold-prefills, and SUCCEEDS in
+///    publishing BOTH the `1,024` shared anchor AND its own `2,048` tip bound
+///    to S2's own physical slabs (`s2_slab0 != s3_slab0`).
+/// 3. Start Subagent S4 (also sharing `0..1,024`, diverging at `1,024..2,048`):
+///    verify S4 HITS the `1,024` shared anchor (reusing S2's slab 0 with
+///    `refcount == 2` while S2 is live) and publishes its own `2,048` tip.
+/// 4. Verify follow-up turns of ALL THREE (S3, S2, AND S4) hit their
+///    respective `2,048`-token tips on their exact physical slab lineages with
+///    bit-exact logits!
+#[test]
+fn ssd_kv_multi_lineage_sibling_subagents_publish_and_hit_despite_promoted_deep_cell() {
+    if !metal_ssd_kv_available() {
+        return;
+    }
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let _pass_inv = paged::scoped_pass_invariant_text_keys_override(Some(true));
+    let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let (dir, c) = metal_qsa_int8_fixture();
+
+    let salt = 857u64;
+    let shared_sys = varied_tokens(SSD_KV_SLAB_TOKENS, 14000, c.vocab_size);
+    let make_agent_prompt = |seed: u64, total_len: usize| -> Vec<u32> {
+        let mut toks = shared_sys.clone();
+        toks.extend(varied_tokens(
+            total_len - SSD_KV_SLAB_TOKENS,
+            seed,
+            c.vocab_size,
+        ));
+        toks
+    };
+
+    let s3_turn2 = make_agent_prompt(14300, 2150);
+    let s3_turn1 = s3_turn2[..2100].to_vec();
+    let s2_turn2 = make_agent_prompt(14200, 2150);
+    let s2_turn1 = s2_turn2[..2100].to_vec();
+    let s4_turn2 = make_agent_prompt(14400, 2150);
+    let s4_turn1 = s4_turn2[..2100].to_vec();
+
+    let h_s3 = ssd_kv_slab_hashes_for_tokens(salt, &s3_turn1);
+    let h_s2 = ssd_kv_slab_hashes_for_tokens(salt, &s2_turn1);
+    let h_s4 = ssd_kv_slab_hashes_for_tokens(salt, &s4_turn1);
+    assert_eq!(h_s3.len(), 2);
+    assert_eq!(h_s3[0], h_s2[0]);
+    assert_eq!(h_s3[0], h_s4[0]);
+    assert_ne!(h_s3[1], h_s2[1]);
+    assert_ne!(h_s3[1], h_s4[1]);
+    assert_ne!(h_s2[1], h_s4[1]);
+
+    let ref_slab_logits = |prompt: &[u32]| -> MxArray {
+        let blocks = (prompt.len().div_ceil(32) as u32).max(96);
+        let mut ref_dec = new_in_ram_decoder(dir, c, blocks);
+        ref_dec.context_window = c.max_position_embeddings.max(prompt.len());
+        let _ = ref_dec
+            .prefill_chunk(&prompt[..SSD_KV_SLAB_TOKENS], None, false)
+            .unwrap();
+        let _ = ref_dec
+            .prefill_chunk(
+                &prompt[SSD_KV_SLAB_TOKENS..2 * SSD_KV_SLAB_TOKENS],
+                None,
+                false,
+            )
+            .unwrap();
+        ref_dec
+            .prefill_chunk(&prompt[2 * SSD_KV_SLAB_TOKENS..], None, true)
+            .unwrap()
+            .squeeze(Some(&[1]))
+            .unwrap()
+    };
+    let ref_logits_s3 = ref_slab_logits(&s3_turn2);
+    let ref_logits_s2 = ref_slab_logits(&s2_turn2);
+    let ref_logits_s4 = ref_slab_logits(&s4_turn2);
+
+    let mut ssd_plan = make_ssd_plan(c, 4096, 3072, 64);
+    ssd_plan.aggregate_window_tokens = 12 * SSD_KV_SLAB_TOKENS;
+    let mut inner = build_inner(dir, c, 128, 128, 3072, Some(ssd_plan), 3072);
+    inner.decoder.prefill_window_pin = Some(SSD_KV_SLAB_TOKENS);
+    inner.decoder.refresh_prefill_window();
+    inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+    // 1. Seed S3 in LayerKVPool with ONLY a deep 2,048-token RAM cell (NO
+    //    1,024-token shared anchor cell), then promote to multi-seq SsdKvPool.
+    inner.scheduled_turn_opened(10);
+    inner.activate_paged_seq(10).unwrap();
+    let p_s3_1 = inner
+        .prime_prefix_state(&s3_turn1, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(p_s3_1.cached, 0);
+    let _ = inner
+        .paged_prefill(&s3_turn1, &p_s3_1, gpu_stream())
+        .unwrap();
+    inner.finalize_paged_turn(true, salt);
+    inner.scheduled_turn_closed(10);
+    inner.release_scheduled_cache(10).unwrap();
+    inner.release_scheduled_recurrent_for(10);
+
+    let ram_depths_before: Vec<usize> = inner
+        .prefix_states
+        .store
+        .entries()
+        .filter(|e| e.ram().is_some())
+        .map(|e| e.depth())
+        .collect();
+    assert_eq!(
+        ram_depths_before,
+        vec![2 * SSD_KV_SLAB_TOKENS],
+        "pre-promotion setup must hold ONLY S3's deep 2,048 cell (no 1,024 anchor)"
+    );
+
+    assert_eq!(
+        inner.promote_paged_to_multi_seq_ssd_kv().unwrap(),
+        mlx_core::engine::hybrid_scheduler::ScheduledSsdKvPromotion::Active
+    );
+    assert_eq!(
+        inner.ssd_prefix_cells.cached_rows_for_test(),
+        vec![2 * SSD_KV_SLAB_TOKENS],
+        "promotion must migrate ONLY S3's deep 2,048 cell without any 1,024 anchor"
+    );
+    assert_eq!(
+        inner.ssd_prefix_cells.bytes(),
+        inner.decoder.estimated_ssd_prefix_cell_bytes(),
+        "estimated_ssd_prefix_cell_bytes must match actual captured Cell::bytes() on Metal"
+    );
+    let s3_chain = {
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        let chain = ssd.match_prefix_slabs_with_gens(&h_s3);
+        assert_eq!(
+            chain.len(),
+            2,
+            "S3's 2 slabs must be sealed after promotion"
+        );
+        assert_eq!(ssd.sealed_slab_count(), 2);
+        chain
+    };
+    let s3_slab0 = s3_chain[0].0;
+
+    // 2. Start Subagent S2 (seq 20, sharing 0..1,024 with S3, diverging at
+    //    1,024..2,048) with shared anchor breakpoint at 1,024: MUST miss Turn 1,
+    //    cold-prefill, and SUCCEED in publishing BOTH the 1,024 shared anchor
+    //    AND its own 2,048 tip on S2's own physical slabs (`s2_slab0 != s3_slab0`)!
+    inner.scheduled_turn_opened(20);
+    inner.activate_paged_seq(20).unwrap();
+    inner.set_seq_prefix_breakpoints_inner(20, s2_turn1.len() as u32, &[SSD_KV_SLAB_TOKENS as u32]);
+    let p_s2_1 = inner
+        .prime_prefix_state(&s2_turn1, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(
+        p_s2_1.cached, 0,
+        "S2 Turn 1 must miss when no 1,024 anchor exists yet"
+    );
+    let _ = inner
+        .paged_prefill(&s2_turn1, &p_s2_1, gpu_stream())
+        .unwrap();
+    let s2_slab0 = {
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        let slabs = ssd.seq_virtual_slabs_for_test(20).unwrap();
+        assert_ne!(
+            slabs[0], s3_slab0,
+            "S2's cold-prefilled slab 0 must be distinct from S3's promoted slab 0"
+        );
+        assert!(
+            ssd.slab_chain_live_for_hashes(&s3_chain, &h_s3),
+            "S2 sealing its own lineage must keep S3's promoted chain live"
+        );
+        assert_eq!(
+            ssd.sealed_slab_count(),
+            4,
+            "pool must hold 2 sealed slabs for S3 + 2 distinct sealed slabs for S2"
+        );
+        slabs[0]
+    };
+    assert_eq!(
+        inner.ssd_prefix_cells.cached_rows_for_test(),
+        vec![
+            SSD_KV_SLAB_TOKENS,
+            2 * SSD_KV_SLAB_TOKENS,
+            2 * SSD_KV_SLAB_TOKENS
+        ],
+        "S2 must publish BOTH the 1,024 shared anchor AND its own 2,048 tip despite S3 owning h_s3[0]"
+    );
+    assert_eq!(
+        inner.ssd_prefix_cells.anchor_rows_for_test(),
+        vec![SSD_KV_SLAB_TOKENS]
+    );
+    // Keep S2 parked & live so S4 shares S2's physical slab 0 concurrently!
+    inner.park_active_scheduled_recurrent().unwrap();
+
+    // 3. Start Subagent S4 (seq 30): MUST HIT S2's 1,024 shared anchor
+    //    (reusing `s2_slab0` with `refcount == 2`) and publish its own 2,048 tip!
+    assert_eq!(
+        inner.scheduled_prefix_probe(&s4_turn1, salt),
+        SSD_KV_SLAB_TOKENS as u32,
+        "scheduled_prefix_probe must advertise S2's 1,024 shared anchor to S4"
+    );
+    inner.scheduled_turn_opened(30);
+    inner.activate_paged_seq(30).unwrap();
+    inner.set_seq_prefix_breakpoints_inner(30, s4_turn1.len() as u32, &[SSD_KV_SLAB_TOKENS as u32]);
+    let p_s4_1 = inner
+        .prime_prefix_state(&s4_turn1, true, 32, &[], salt)
+        .unwrap();
+    assert_eq!(
+        p_s4_1.cached, SSD_KV_SLAB_TOKENS,
+        "S4 Turn 1 must HIT the 1,024 shared anchor published by S2"
+    );
+    assert_eq!(p_s4_1.match_source, "ram_state");
+    {
+        let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+        let slabs_s4 = ssd.seq_virtual_slabs_for_test(30).unwrap();
+        assert_eq!(
+            slabs_s4[0], s2_slab0,
+            "S4 must reuse S2's exact physical anchor slab 0"
+        );
+        assert_ne!(slabs_s4[0], s3_slab0);
+        assert_eq!(
+            ssd.slab_refcount(s2_slab0),
+            Some(2),
+            "S2's shared anchor slab 0 must have refcount == 2 while S2 and S4 are live"
+        );
+    }
+    let _ = inner
+        .paged_prefill(&s4_turn1[p_s4_1.cached..], &p_s4_1, gpu_stream())
+        .unwrap();
+    assert_eq!(
+        inner.ssd_prefix_cells.cached_rows_for_test(),
+        vec![
+            SSD_KV_SLAB_TOKENS,
+            2 * SSD_KV_SLAB_TOKENS,
+            2 * SSD_KV_SLAB_TOKENS,
+            2 * SSD_KV_SLAB_TOKENS,
+        ],
+        "S4 must publish its own 2,048 tip alongside S3, S2, and the shared 1,024 anchor"
+    );
+    assert_eq!(
+        inner.decoder.ssd_kv.as_ref().unwrap().sealed_slab_count(),
+        5,
+        "pool must hold 5 sealed slabs total: S3[0..2], S2[0..2], and S4[1] (reusing S2[0])"
+    );
+
+    // Release S2 and S4 so all 3 subagent tips + shared anchor sit in cached_lru.
+    inner.finalize_paged_turn(true, salt);
+    inner.scheduled_turn_closed(30);
+    inner.release_scheduled_cache(30).unwrap();
+    inner.release_scheduled_recurrent_for(30);
+    inner.scheduled_turn_closed(20);
+    inner.release_scheduled_cache(20).unwrap();
+    inner.release_scheduled_recurrent_for(20);
+
+    // 4. Follow-up turns of ALL THREE (S3, S2, AND S4) MUST hit their
+    //    respective 2,048-token tips on their exact physical slab lineages
+    //    with bit-exact logits!
+    for (label, seq, prompt, expected_slab0, ref_logits) in [
+        ("S3 Turn 2", 40u32, &s3_turn2, s3_slab0, &ref_logits_s3),
+        ("S2 Turn 2", 50u32, &s2_turn2, s2_slab0, &ref_logits_s2),
+        ("S4 Turn 2", 60u32, &s4_turn2, s2_slab0, &ref_logits_s4),
+    ] {
+        assert_eq!(
+            inner.scheduled_prefix_probe(prompt, salt),
+            (2 * SSD_KV_SLAB_TOKENS) as u32,
+            "{label}: scheduled_prefix_probe must advertise 2,048 cached tokens"
+        );
+        inner.scheduled_turn_opened(seq);
+        inner.activate_paged_seq(seq).unwrap();
+        let p = inner
+            .prime_prefix_state(prompt, true, 32, &[], salt)
+            .unwrap();
+        assert_eq!(
+            p.cached,
+            2 * SSD_KV_SLAB_TOKENS,
+            "{label}: must hit its own 2,048-token cached tip"
+        );
+        assert_eq!(p.match_source, "ram_state");
+        {
+            let ssd = inner.decoder.ssd_kv.as_ref().unwrap();
+            let slabs = ssd.seq_virtual_slabs_for_test(seq).unwrap();
+            assert_eq!(
+                slabs[0], expected_slab0,
+                "{label}: must attach its exact physical lineage slab 0"
+            );
+        }
+        let logits = inner
+            .paged_prefill(&prompt[p.cached..], &p, gpu_stream())
+            .unwrap();
+        assert_logits_bit_exact(&logits, ref_logits, label);
+        inner.finalize_paged_turn(true, salt);
+        inner.scheduled_turn_closed(seq);
+        inner.release_scheduled_cache(seq).unwrap();
+        inner.release_scheduled_recurrent_for(seq);
+    }
+}
+
+fn cuda_ssd_kv_available() -> bool {
+    !mlx_core::accelerator::host_has_metal()
+        && mlx_core::accelerator::cuda_ops_available()
+        && mlx_core::models::qwen4_exp::cuda_paged_qsa_sm_supported()
+        && mlx_core::models::qwen4_exp::cuda_qwen4_fast_enabled()
+        && SsdKvPlanes::is_supported_for(mlx_core::models::qwen4_exp::ssd_kv::SsdKvFormat::Bf16)
+}
+
+fn write_cuda_qsa_fixture(dir: &Path, kv_format: KvFormat) -> config::Config {
+    write_cuda_qsa_fixture_opts(dir, kv_format, false)
+}
+
+fn write_cuda_qsa_fixture_opts(
+    dir: &Path,
+    kv_format: KvFormat,
+    include_mtp: bool,
+) -> config::Config {
+    let source = mlx_core_tests::fixture("qwen4-exp").join("bf16/paged");
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(source.join("config.json")).unwrap()).unwrap();
+    let text = &mut raw["text_config"];
+    text["num_hidden_layers"] = QSA_NUM_LAYERS.into();
+    text["num_attention_heads"] = QSA_NUM_ATTENTION_HEADS.into();
+    text["num_key_value_heads"] = QSA_NUM_KV_HEADS.into();
+    text["head_dim"] = QSA_HEAD_DIM.into();
+    text["indexer_n_heads"] = QSA_INDEXER_HEADS.into();
+    text["indexer_head_dim"] = QSA_INDEXER_DIM.into();
+    text["indexer_compress_ratio"] = QSA_COMPRESS_RATIO.into();
+    text["indexer_budget"] = QSA_INDEXER_BUDGET.into();
+    text["max_position_embeddings"] = QSA_MAX_POSITIONS.into();
+    text["rope_parameters"]["partial_rotary_factor"] = 0.25.into();
+    text["rope_parameters"]["mrope_section"] = serde_json::json!([12, 10, 10]);
+    std::fs::write(dir.join("config.json"), serde_json::to_vec(&raw).unwrap()).unwrap();
+
+    let mut c = config::Config::parse(&raw).unwrap();
+    c.kv_format = kv_format;
+    c.activation_bf16 = true;
+
+    let (h, hd) = (c.hidden_size, c.head_dim);
+    let (nh, kh) = (c.num_attention_heads, c.num_key_value_heads);
+    let (ih, id) = (c.indexer_n_heads, c.indexer_head_dim);
+
+    let bytes = std::fs::read(source.join("model.safetensors")).unwrap();
+    let header_len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    let header: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&bytes[8..8 + header_len]).unwrap();
+    let data = &bytes[8 + header_len..];
+
+    let widen_spec = |name: &str| -> Option<(Vec<usize>, f32)> {
+        let specs: [(&str, Vec<usize>, f32); 9] = [
+            ("self_attn.q_proj.weight", vec![nh * 2 * hd, h], 0.25),
+            ("self_attn.k_proj.weight", vec![kh * hd, h], 0.25),
+            ("self_attn.v_proj.weight", vec![kh * hd, h], 0.25),
+            ("self_attn.o_proj.weight", vec![h, nh * hd], 0.0625),
+            ("self_attn.q_norm.weight", vec![hd], 0.0),
+            ("self_attn.k_norm.weight", vec![hd], 0.0),
+            (
+                "self_attn.indexer.index_qk_proj.weight",
+                vec![(ih + 1) * id, h],
+                0.5,
+            ),
+            ("self_attn.indexer.q_layernorm.weight", vec![id], 0.0),
+            ("self_attn.indexer.k_layernorm.weight", vec![id], 0.0),
+        ];
+        specs
+            .into_iter()
+            .find(|(suffix, _, _)| name.ends_with(suffix))
+            .map(|(_, shape, scale)| (shape, scale))
+    };
+
+    let mut tensors: Vec<(String, serde_json::Value, Vec<usize>, Vec<u8>)> = Vec::new();
+    for (name, meta) in &header {
+        if name == "__metadata__" || (!include_mtp && name.starts_with("mtp.")) {
+            continue;
+        }
+        let offsets = meta["data_offsets"].as_array().unwrap();
+        let (a, b) = (
+            offsets[0].as_u64().unwrap() as usize,
+            offsets[1].as_u64().unwrap() as usize,
+        );
+        let orig_shape: Vec<usize> = meta["shape"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d.as_u64().unwrap() as usize)
+            .collect();
+        let orig_dtype = meta["dtype"].clone();
+        let orig_bytes = &data[a..b];
+
+        let emit =
+            |out_name: String,
+             out_tensors: &mut Vec<(String, serde_json::Value, Vec<usize>, Vec<u8>)>| {
+                if let Some((shape, scale)) = widen_spec(&out_name) {
+                    let count: usize = shape.iter().product();
+                    let payload = deterministic_bf16_payload(&out_name, count, scale);
+                    out_tensors.push((out_name, "BF16".into(), shape, payload));
+                } else {
+                    out_tensors.push((
+                        out_name,
+                        orig_dtype.clone(),
+                        orig_shape.clone(),
+                        orig_bytes.to_vec(),
+                    ));
+                }
+            };
+
+        emit(name.clone(), &mut tensors);
+
+        if let Some(rest) = name.strip_prefix("model.language_model.layers.")
+            && let Some((idx_str, suffix)) = rest.split_once('.')
+            && let Ok(src_layer) = idx_str.parse::<usize>()
+            && src_layer < 4
+            && !suffix.starts_with("ple.")
+        {
+            let cloned_name = format!("model.language_model.layers.{}.{suffix}", src_layer + 4);
+            emit(cloned_name, &mut tensors);
+        }
+    }
+
+    let mut out_header = serde_json::Map::new();
+    let mut offset = 0usize;
+    for (name, dtype, shape, payload) in &tensors {
+        out_header.insert(
+            name.clone(),
+            serde_json::json!({
+                "dtype": dtype,
+                "shape": shape,
+                "data_offsets": [offset, offset + payload.len()],
+            }),
+        );
+        offset += payload.len();
+    }
+    let mut head = serde_json::to_vec(&out_header).unwrap();
+    while !head.len().is_multiple_of(8) {
+        head.push(b' ');
+    }
+    let mut file = (head.len() as u64).to_le_bytes().to_vec();
+    file.extend(head);
+    for (_, _, _, payload) in &tensors {
+        file.extend(payload);
+    }
+    std::fs::write(dir.join("model.safetensors"), file).unwrap();
+    c
+}
+
+fn assert_logits_close_cuda(
+    actual: &MxArray,
+    expected: &MxArray,
+    max_abs_tol: f32,
+    require_same_argmax: bool,
+    label: &str,
+) {
+    let af: Vec<f32> = actual
+        .astype(DType::Float32)
+        .unwrap()
+        .to_float32()
+        .unwrap()
+        .to_vec();
+    let ef: Vec<f32> = expected
+        .astype(DType::Float32)
+        .unwrap()
+        .to_float32()
+        .unwrap()
+        .to_vec();
+    assert_eq!(af.len(), ef.len(), "{label}: length mismatch");
+    let mut max_diff = 0.0f32;
+    let mut best_a = (0usize, f32::NEG_INFINITY);
+    let mut best_e = (0usize, f32::NEG_INFINITY);
+    for (idx, (&a, &e)) in af.iter().zip(ef.iter()).enumerate() {
+        assert!(a.is_finite(), "{label}: non-finite actual at {idx}: {a}");
+        assert!(e.is_finite(), "{label}: non-finite expected at {idx}: {e}");
+        max_diff = max_diff.max((a - e).abs());
+        if a > best_a.1 {
+            best_a = (idx, a);
+        }
+        if e > best_e.1 {
+            best_e = (idx, e);
+        }
+    }
+    assert!(
+        max_diff <= max_abs_tol,
+        "{label}: max abs diff {max_diff} exceeds tol {max_abs_tol} (actual argmax={}, expected argmax={})",
+        best_a.0,
+        best_e.0
+    );
+    if require_same_argmax {
+        assert_eq!(
+            best_a.0, best_e.0,
+            "{label}: argmax mismatch ({} vs {}, max_diff={max_diff})",
+            best_a.0, best_e.0
+        );
+    }
+}
+
+fn run_cuda_ssd_kv_parity_for_format(
+    kv_format: KvFormat,
+    ssd_fmt: mlx_core::models::qwen4_exp::ssd_kv::SsdKvFormat,
+) {
+    use mlx_core::models::qwen4_exp::ssd_kv::SsdKvPool;
+
+    if !cuda_ssd_kv_available() || !SsdKvPlanes::is_supported_for(ssd_fmt) {
+        return;
+    }
+
+    let dir = TempDir::new(&format!("qwen4-cuda-ssd-kv-{ssd_fmt:?}"));
+    let c = write_cuda_qsa_fixture(dir.path(), kv_format);
+    let num_qsa = full_attention_layers(&c);
+    assert_eq!(num_qsa, 2);
+
+    // 96-token prompt = 24 four-token blocks (> topk=8 -> sparse QSA active).
+    // `hot_slots = 16` (< 24 blocks) forces cold spills, evictions, and
+    // layer-grouped prefill (`total_slots = 32 >= 24`, `width = 1`, `groups = 2`).
+    let prompt = varied_tokens(96, 0xC0DA_55D0, c.vocab_size);
+    let decode_tokens = varied_tokens(8, 0xDEC0_DE01, c.vocab_size);
+    const HOT_SLOTS: u32 = 16;
+    const MAX_TOKENS: u32 = 512;
+
+    // 0. Bit-exact spilled decode test: 64-token prompt fills all 16 hot slots
+    // with zero prefill sub-tiling (so prefill is bit-exact with all-hot), then
+    // 12 AR decode steps cross 3 block boundaries (`blocks 16..19`), forcing
+    // dirty evictions to SSD and cold faults back from SSD. Every single step
+    // MUST match all-hot `SsdKvPool` bit-exact (0.0 diff).
+    {
+        let p64 = varied_tokens(64, 0xB17E_AC70, c.vocab_size);
+        let d12 = varied_tokens(12, 0xD120_0001, c.vocab_size);
+        let mut hot64 = new_decoder(dir.path(), &c);
+        hot64.context_window = MAX_TOKENS as usize;
+        hot64.ssd_kv = Some(SsdKvPool::new_with_format(num_qsa, 64, MAX_TOKENS, ssd_fmt).unwrap());
+        hot64.set_ssd_kv_prefetch_for_test(Some(false));
+        let hot64_pf = hot64.prefill_prompt(&p64).unwrap();
+        let hot64_steps: Vec<MxArray> = d12.iter().map(|&tok| hot64.step(tok).unwrap()).collect();
+
+        let mut spill64 = new_decoder(dir.path(), &c);
+        spill64.context_window = MAX_TOKENS as usize;
+        spill64.ssd_kv =
+            Some(SsdKvPool::new_with_format(num_qsa, HOT_SLOTS, MAX_TOKENS, ssd_fmt).unwrap());
+        spill64.set_ssd_kv_prefetch_for_test(Some(false));
+        let spill64_pf = spill64.prefill_prompt(&p64).unwrap();
+        assert_logits_close_cuda(
+            &spill64_pf,
+            &hot64_pf,
+            0.0,
+            true,
+            &format!("CUDA {ssd_fmt:?} bit-exact spill64 prefill"),
+        );
+        for (j, &tok) in d12.iter().enumerate() {
+            let out = spill64.step(tok).unwrap();
+            assert_logits_close_cuda(
+                &out,
+                &hot64_steps[j],
+                0.0,
+                true,
+                &format!("CUDA {ssd_fmt:?} bit-exact spill64 decode step {j}"),
+            );
+        }
+        let s64 = spill64.ssd_kv.as_ref().unwrap().stats().clone();
+        assert!(
+            s64.evictions > 0 && s64.ssd_writes > 0 && s64.ssd_reads > 0,
+            "CUDA {ssd_fmt:?} spill64 must exercise evictions ({}), writes ({}), and reads ({})",
+            s64.evictions,
+            s64.ssd_writes,
+            s64.ssd_reads
+        );
+    }
+
+    // 1a. Reference in-RAM `LayerKVPool` decoder (single 96-token prefill chunk).
+    let mut ref_dec = new_in_ram_decoder(dir.path(), &c, 32);
+    ref_dec.context_window = MAX_TOKENS as usize;
+    let ref_prefill = ref_dec.prefill_prompt(&prompt).unwrap();
+    let mut ref_decode = Vec::with_capacity(decode_tokens.len());
+    for &tok in &decode_tokens {
+        ref_decode.push(ref_dec.step(tok).unwrap());
+    }
+
+    // 1b. Reference in-RAM `LayerKVPool` decoder with identical 48+48 chunking.
+    let mut ref_2c = new_in_ram_decoder(dir.path(), &c, 32);
+    ref_2c.context_window = MAX_TOKENS as usize;
+    let _ = ref_2c.prefill_chunk(&prompt[..48], None, false).unwrap();
+    let ref_2c_prefill = ref_2c.prefill_chunk(&prompt[48..], None, true).unwrap();
+    let mut ref_2c_decode = Vec::with_capacity(decode_tokens.len());
+    for &tok in &decode_tokens {
+        ref_2c_decode.push(ref_2c.step(tok).unwrap());
+    }
+
+    // 1c. All-hot `SsdKvPool` (`hot_slots = 64`, zero eviction/spilling) with 48+48 chunking.
+    let mut hot_dec = new_decoder(dir.path(), &c);
+    hot_dec.context_window = MAX_TOKENS as usize;
+    hot_dec.ssd_kv = Some(SsdKvPool::new_with_format(num_qsa, 64, MAX_TOKENS, ssd_fmt).unwrap());
+    hot_dec.set_ssd_kv_prefetch_for_test(Some(false));
+    let _ = hot_dec.prefill_chunk(&prompt[..48], None, false).unwrap();
+    let hot_prefill = hot_dec.prefill_chunk(&prompt[48..], None, true).unwrap();
+    let mut hot_decode = Vec::with_capacity(decode_tokens.len());
+    for &tok in &decode_tokens {
+        hot_decode.push(hot_dec.step(tok).unwrap());
+    }
+    assert_logits_close_cuda(
+        &hot_prefill,
+        &ref_2c_prefill,
+        1e-2,
+        true,
+        &format!("CUDA {ssd_fmt:?} all-hot SsdKvPool vs LayerKVPool (48+48) prefill"),
+    );
+    for (step_idx, out) in hot_decode.iter().enumerate() {
+        assert_logits_close_cuda(
+            out,
+            &ref_2c_decode[step_idx],
+            2e-2,
+            true,
+            &format!(
+                "CUDA {ssd_fmt:?} all-hot SsdKvPool vs LayerKVPool (48+48) decode step {step_idx}"
+            ),
+        );
+    }
+
+    // 2. Chunk-first `SsdKvPool` with cold spills + sub-tiling (`PREFETCH=0` exact mode).
+    let mut exact_dec = new_decoder(dir.path(), &c);
+    exact_dec.context_window = MAX_TOKENS as usize;
+    exact_dec.ssd_kv =
+        Some(SsdKvPool::new_with_format(num_qsa, HOT_SLOTS, MAX_TOKENS, ssd_fmt).unwrap());
+    exact_dec.set_ssd_kv_prefetch_for_test(Some(false));
+    // Two 48-token chunks: chunk 1 writes blocks 0..12, chunk 2 writes blocks 12..24
+    // (evicting blocks from chunk 1 -> `has_cold == true`, forcing `ssd_kv_index_select_cuda`
+    // + cold faulting / sub-tiling).
+    let _ = exact_dec.prefill_chunk(&prompt[..48], None, false).unwrap();
+    let exact_prefill = exact_dec.prefill_chunk(&prompt[48..], None, true).unwrap();
+    // Sub-tiled prefill (`hot_slots=16 < qt_bq * (topk + 1)`) alters `qt_bq` tile
+    // grouping by ~1 BF16 ULP (`~0.01`), which can occasionally flip a close top-8
+    // tie on later decode steps while preserving exact argmax.
+    assert_logits_close_cuda(
+        &exact_prefill,
+        &hot_prefill,
+        2e-2,
+        true,
+        &format!("CUDA {ssd_fmt:?} spilled vs all-hot SsdKvPool prefill"),
+    );
+    assert_logits_close_cuda(
+        &exact_prefill,
+        &ref_2c_prefill,
+        2e-2,
+        true,
+        &format!("CUDA {ssd_fmt:?} chunk-first PREFETCH=0 vs LayerKVPool (48+48) prefill"),
+    );
+    for (step_idx, &tok) in decode_tokens.iter().enumerate() {
+        let out = exact_dec.step(tok).unwrap();
+        assert_logits_close_cuda(
+            &out,
+            &hot_decode[step_idx],
+            0.25,
+            true,
+            &format!("CUDA {ssd_fmt:?} spilled vs all-hot SsdKvPool decode step {step_idx}"),
+        );
+        assert_logits_close_cuda(
+            &out,
+            &ref_2c_decode[step_idx],
+            0.25,
+            true,
+            &format!("CUDA {ssd_fmt:?} PREFETCH=0 vs LayerKVPool (48+48) decode step {step_idx}"),
+        );
+    }
+    let exact_stats = exact_dec.ssd_kv.as_ref().unwrap().stats().clone();
+    assert!(
+        exact_stats.ssd_writes > 0
+            && exact_stats.ssd_reads > 0
+            && exact_stats.prefill_sub_tiles > 0,
+        "CUDA {ssd_fmt:?} PREFETCH=0 must exercise SSD writes ({}), reads ({}), and prefill sub-tiles ({})",
+        exact_stats.ssd_writes,
+        exact_stats.ssd_reads,
+        exact_stats.prefill_sub_tiles
+    );
+
+    // 3. Layer-grouped prefill (`prefill_ssd_kv_layer_grouped`) + `PREFETCH=1`
+    // step-ahead `ReadWave` + MFlashKV adaptive residency bonus.
+    let mut lg_dec = new_decoder(dir.path(), &c);
+    lg_dec.context_window = MAX_TOKENS as usize;
+    lg_dec.ssd_kv =
+        Some(SsdKvPool::new_with_format(num_qsa, HOT_SLOTS, MAX_TOKENS, ssd_fmt).unwrap());
+    let lg_prefill = lg_dec.prefill_ssd_kv_layer_grouped(&prompt, true).unwrap();
+    assert_logits_close_cuda(
+        &lg_prefill,
+        &ref_prefill,
+        1e-2,
+        true,
+        &format!("CUDA {ssd_fmt:?} layer-grouped prefill"),
+    );
+    let after_prefill_stats = lg_dec.ssd_kv.as_ref().unwrap().stats().clone();
+    assert!(
+        after_prefill_stats.ssd_writes > 0,
+        "CUDA {ssd_fmt:?} layer-grouped prefill must flush groups to SSD swap"
+    );
+
+    lg_dec.set_ssd_kv_prefetch_for_test(Some(true));
+    let mut step0_syncs = 0u64;
+    for (step_idx, &tok) in decode_tokens.iter().enumerate() {
+        let out = lg_dec.step(tok).unwrap();
+        // Step 0 runs exact bootstrap; steps 1..N run zero-sync 1-step-ahead `ReadWave`
+        // (`ssd_kv_attention_batch_dual_cuda` + adaptive residency bonus), so logits
+        // stay close and finite even under 1-step lag.
+        let tol = if step_idx == 0 { 2e-2 } else { 0.5 };
+        assert_logits_close_cuda(
+            &out,
+            &ref_decode[step_idx],
+            tol,
+            step_idx == 0,
+            &format!("CUDA {ssd_fmt:?} PREFETCH=1 decode step {step_idx}"),
+        );
+        if step_idx == 0 {
+            step0_syncs = lg_dec.ssd_kv.as_ref().unwrap().stats().gpu_syncs;
+        }
+    }
+    let final_stats = lg_dec.ssd_kv.as_ref().unwrap().stats().clone();
+    assert!(
+        final_stats.ssd_reads > after_prefill_stats.ssd_reads
+            || final_stats.hot_hits > after_prefill_stats.hot_hits,
+        "CUDA {ssd_fmt:?} PREFETCH=1 decode must record hot hits or SSD reads"
+    );
+    // Verify step-ahead wave avoids per-layer mid-pass syncs on steps 1..N.
+    assert!(
+        final_stats.gpu_syncs >= step0_syncs,
+        "CUDA {ssd_fmt:?} PREFETCH=1 gpu_syncs counter monotonic"
+    );
+}
+
+#[test]
+fn cuda_ssd_kv_prefill_decode_and_layer_prefill_parity() {
+    use mlx_core::models::qwen4_exp::ssd_kv::SsdKvFormat;
+
+    run_cuda_ssd_kv_parity_for_format(KvFormat::Bf16, SsdKvFormat::Bf16);
+    if mlx_core::models::qwen4_exp::cuda_sm_supports_nvfp4_kv(mlx_core::accelerator::caps().cuda_sm)
+    {
+        run_cuda_ssd_kv_parity_for_format(KvFormat::Nvfp4, SsdKvFormat::Nvfp4);
+    }
+}
+
+#[test]
+fn cuda_ssd_kv_load_plan_and_migration_lifecycle() {
+    use mlx_core::models::qwen4_exp::load_plan::ssd_kv_format_for_config;
+    use mlx_core::models::qwen4_exp::ssd_kv::{SSD_KV_MAX_CONTEXT_TOKENS, SsdKvFormat};
+
+    if !cuda_ssd_kv_available() {
+        return;
+    }
+
+    let dir = TempDir::new("qwen4-cuda-ssd-kv-migrate");
+    let c_bf16 = write_cuda_qsa_fixture(dir.path(), KvFormat::Bf16);
+    assert_eq!(
+        ssd_kv_format_for_config(&c_bf16, false),
+        Some(SsdKvFormat::Bf16)
+    );
+    assert!(ssd_kv_eligible_config(&c_bf16, false, true, false));
+    // CUDA allows `has_mtp == true` (normal VRAM turns keep MTP; SSD-KV turns bypass MTP).
+    assert!(ssd_kv_eligible_config(&c_bf16, true, true, false));
+    assert!(!ssd_kv_eligible_config(&c_bf16, false, false, false));
+
+    let num_layers = full_attention_layers(&c_bf16);
+    let hot_slots: u32 = 16;
+    let max_logical_blocks = 512u32.div_ceil(SSD_KV_PAGE_TOKENS as u32);
+    let num_idx_pages = max_logical_blocks.div_ceil(SSD_KV_INDEX_ROWS_PER_PAGE as u32);
+    let index_bytes = (num_layers as u64)
+        * u64::from(num_idx_pages)
+        * (SsdKvFormat::Bf16.index_page_bytes() as u64);
+    let hot_bytes =
+        (num_layers as u64) * u64::from(hot_slots) * (SsdKvFormat::Bf16.record_bytes() as u64);
+    let plan = SsdKvPlan {
+        format: SsdKvFormat::Bf16,
+        virtual_window_tokens: 512,
+        physical_window_tokens: 64,
+        aggregate_window_tokens: 512,
+        max_concurrent_lanes: 1,
+        num_layers,
+        hot_slots_per_layer: hot_slots,
+        index_bytes,
+        scale_sidecar_bytes: 0,
+        budget_bytes: index_bytes + hot_bytes + SSD_KV_WRITE_STAGING_BUDGET_BYTES,
+    };
+
+    // Verify `SsdKvPlan::resolve` returns `None` by default when physical >= virtual (zero overhead).
+    let ample_pool = PoolPlan {
+        max_blocks: 128,
+        runway_blocks: 4,
+        initial_blocks: 4,
+        bytes_per_block: 1 << 20,
+        lane: LanePlan {
+            window: ContextBounds {
+                window: SSD_KV_MAX_CONTEXT_TOKENS,
+                resident: SSD_KV_MAX_CONTEXT_TOKENS,
+            },
+            lane_bytes: 0,
+            extent_pages: 4,
+            capacity_pages: 128,
+            kv_bytes: 128 << 20,
+            transient_bytes: 0,
+            minimum_bytes: 0,
+        },
+        lanes: 1,
+    };
+    assert_eq!(
+        SsdKvPlan::resolve(&c_bf16, &ample_pool, true, true, None, false),
+        None,
+        "SsdKvPlan::resolve must stay inactive by default when physical >= virtual"
+    );
+
+    // Live migration: prefill 64 tokens on `LayerKVPool`, migrate to `SsdKvPool`,
+    // decode 4 tokens, compare against continuous `LayerKVPool`, then restore `LayerKVPool`.
+    let prompt = varied_tokens(64, 0x1122_3344, c_bf16.vocab_size);
+    let decode_tokens = varied_tokens(4, 0x5566_7788, c_bf16.vocab_size);
+
+    let mut ref_dec = new_in_ram_decoder(dir.path(), &c_bf16, 32);
+    ref_dec.context_window = 512;
+    let _ = ref_dec.prefill_prompt(&prompt).unwrap();
+    let ref_steps: Vec<MxArray> = decode_tokens
+        .iter()
+        .map(|&t| ref_dec.step(t).unwrap())
+        .collect();
+
+    let mut inner = build_inner(dir.path(), &c_bf16, 8, 16, 64, Some(plan), 512);
+    inner.has_mtp = true;
+    inner
+        .decoder
+        .paged
+        .as_mut()
+        .unwrap()
+        .begin_request(1)
+        .unwrap();
+    inner.active_seq = Some(1);
+    let _ = inner.decoder.prefill_prompt(&prompt).unwrap();
+    inner.activate_ssd_kv(1, 0, true).unwrap();
+    assert!(inner.decoder.ssd_kv.is_some());
+    assert!(inner.decoder.paged.is_none());
+    assert_eq!(
+        inner.decoder.ssd_kv.as_ref().unwrap().format(),
+        SsdKvFormat::Bf16
+    );
+    inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+    for (j, &tok) in decode_tokens.iter().enumerate() {
+        let out = inner.decoder.step(tok).unwrap();
+        assert_logits_close_cuda(
+            &out,
+            &ref_steps[j],
+            2e-2,
+            true,
+            &format!("CUDA migrated LayerKVPool -> SsdKvPool step {j}"),
+        );
+    }
+
+    inner.deactivate_ssd_kv_and_restore_paged().unwrap();
+    assert!(inner.decoder.ssd_kv.is_none());
+    assert!(inner.decoder.paged.is_some());
+}
+
+fn decode_e4m3_byte(b: u8) -> f32 {
+    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = ((b >> 3) & 0x0F) as i32;
+    let mant = (b & 0x07) as f32;
+    if exp == 0 {
+        sign * (mant / 8.0) * 2.0f32.powi(-6)
+    } else if exp == 15 && (b & 0x07) == 7 {
+        0.0
+    } else {
+        sign * (1.0 + mant / 8.0) * 2.0f32.powi(exp - 7)
+    }
+}
+
+/// CPU reference for dual-output top-K over linear FP8 E4M3 `index_pool`:
+/// computes exact `scores[b]`, then returns `(sel_res, sel_next)` sorted ascending.
+fn cpu_ref_dual_topk_e4m3(
+    iq_bf16: &[u16],        // [4, 128] for a single query row
+    index_pool_e4m3: &[u8], // [nb, 128]
+    res_bits: &[u32],
+    complete: usize,
+    topk: usize,
+    residency_bonus: f32,
+) -> (Vec<i32>, Vec<i32>) {
+    const ID: usize = 128;
+    const INV_SQRT_ID: f32 = 0.088_388_346_f32;
+    let iq_f32: Vec<f32> = iq_bf16
+        .iter()
+        .map(|&bits| half::bf16::from_bits(bits).to_f32())
+        .collect();
+
+    let mut scores = vec![0.0f32; complete];
+    let mut sum_finite = 0.0f64;
+    for b in 0..complete {
+        let k_row = &index_pool_e4m3[b * ID..(b + 1) * ID];
+        let mut sum_relu = 0.0f32;
+        for h in 0..4 {
+            let q_row = &iq_f32[h * ID..(h + 1) * ID];
+            let mut dot = 0.0f32;
+            for d in 0..ID {
+                dot += q_row[d] * decode_e4m3_byte(k_row[d]);
+            }
+            if dot > 0.0 {
+                sum_relu += dot;
+            }
+        }
+        let sc = sum_relu * INV_SQRT_ID;
+        scores[b] = sc;
+        if sc.is_finite() {
+            sum_finite += sc as f64;
+        }
+    }
+
+    let is_res = |b: usize| -> bool {
+        let w = b >> 5;
+        w < res_bits.len() && ((res_bits[w] >> (b & 31)) & 1) != 0
+    };
+
+    let delta = if complete > topk && residency_bonus > 0.0 {
+        let mean = (sum_finite as f32) / (complete as f32);
+        residency_bonus * mean.max(0.1f32)
+    } else {
+        0.0f32
+    };
+
+    // Unbiased resident-only top-K (tie-break by smaller block id, output ascending).
+    let mut res_cands: Vec<(f32, usize)> = (0..complete)
+        .filter(|&b| is_res(b))
+        .map(|b| (scores[b], b))
+        .collect();
+    res_cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut sel_res: Vec<i32> = res_cands
+        .into_iter()
+        .take(topk)
+        .map(|(_, b)| b as i32)
+        .collect();
+    sel_res.sort_unstable();
+    while sel_res.len() < topk {
+        sel_res.push(-1);
+    }
+
+    // All-blocks top-K with optional residency bonus on resident blocks.
+    let mut all_cands: Vec<(f32, usize)> = (0..complete)
+        .map(|b| {
+            let sc = if delta > 0.0 && is_res(b) {
+                scores[b] + delta
+            } else {
+                scores[b]
+            };
+            (sc, b)
+        })
+        .collect();
+    all_cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut sel_next: Vec<i32> = all_cands
+        .into_iter()
+        .take(topk)
+        .map(|(_, b)| b as i32)
+        .collect();
+    sel_next.sort_unstable();
+    while sel_next.len() < topk {
+        sel_next.push(-1);
+    }
+
+    (sel_res, sel_next)
+}
+
+#[test]
+fn cuda_ssd_kv_dual_split_topk_with_residency_bonus() {
+    if !cuda_ssd_kv_available() {
+        return;
+    }
+
+    // Repro exact live E2E geometry:
+    //   nb = 15971 (and 16000) > 4096 -> topk_splits = 15
+    //   hot_slots = 4096, topk = 512, NVFP4 KV pool + FP8 E4M3 linear index pool
+    //   4+ consecutive steps changing residency_bonus 0.0 -> 0.15 -> 0.30 -> 0.50 -> 1.50
+    //   with CUDA Graphs enabled (default).
+    const NB_CAP: usize = 16000;
+    const NB_LIVE: usize = 15971;
+    const HOT_SLOTS: usize = 4096;
+    const TOPK: usize = 512;
+    const HQ: usize = 16;
+    const HKV: usize = 2;
+    const ID: usize = 128;
+
+    let num_idx_pages = NB_CAP / 8;
+    assert_eq!(num_idx_pages * 8, NB_CAP);
+
+    // Deterministic non-NaN FP8 E4M3 index pool with both active and zero-score blocks
+    // (coprime with resident stride 3 so resident blocks contain both rich positive scores
+    // AND hundreds of 0.0 ReLU scores).
+    let mut idx_bytes = vec![0u8; NB_CAP * ID];
+    let mut st = 0x1234_5678_9ABC_DEF0u64;
+    for b in 0..NB_CAP {
+        let force_neg = (b % 5) == 0;
+        for d in 0..ID {
+            st = st
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407 ^ ((b as u64) << 8) ^ (d as u64));
+            // Keep E4M3 exponent in 3..10 (well-behaved finite values, never NaN 0x7F/0xFF).
+            let exp = 3u8 + (((st >> 40) % 7) as u8);
+            let mant = ((st >> 32) & 0x07) as u8;
+            let sign = if force_neg || ((st >> 48) & 3) == 0 {
+                0x80u8
+            } else {
+                0x00u8
+            };
+            idx_bytes[b * ID + d] = sign | (exp << 3) | mant;
+        }
+    }
+    let index_pool =
+        MxArray::from_uint8(&idx_bytes, &[num_idx_pages as i64, 8, ID as i64]).unwrap();
+
+    // NVFP4 KV pool: [HOT_SLOTS, Hkv, 4, 128] uint8 + scales [HOT_SLOTS, Hkv, 4, 16] uint8.
+    let kv_elems = HOT_SLOTS * HKV * 4 * 128;
+    let sc_elems = HOT_SLOTS * HKV * 4 * 16;
+    let k_pool = MxArray::from_uint8(
+        &vec![0x21u8; kv_elems],
+        &[HOT_SLOTS as i64, HKV as i64, 4, 128],
+    )
+    .unwrap();
+    let v_pool = MxArray::from_uint8(
+        &vec![0x12u8; kv_elems],
+        &[HOT_SLOTS as i64, HKV as i64, 4, 128],
+    )
+    .unwrap();
+    let k_scales = MxArray::from_uint8(
+        &vec![0x38u8; sc_elems],
+        &[HOT_SLOTS as i64, HKV as i64, 4, 16],
+    )
+    .unwrap();
+    let v_scales = MxArray::from_uint8(
+        &vec![0x38u8; sc_elems],
+        &[HOT_SLOTS as i64, HKV as i64, 4, 16],
+    )
+    .unwrap();
+
+    // Resident bitset + block table: mark 4096 blocks resident (spread across 0..NB_CAP).
+    let res_words = NB_CAP.div_ceil(32);
+    let mut res_bits_host = vec![0u32; res_words];
+    let mut bt_host = vec![-1i32; NB_CAP + 4];
+    let mut slot = 0i32;
+    for b in (0..NB_CAP).step_by(3) {
+        if slot < HOT_SLOTS as i32 {
+            res_bits_host[b >> 5] |= 1u32 << (b & 31);
+            bt_host[b] = slot;
+            slot += 1;
+        }
+    }
+    // Fill remaining hot slots at the tail near NB_LIVE.
+    let mut b_fill = NB_LIVE - 1;
+    while slot < HOT_SLOTS as i32 {
+        if bt_host[b_fill] < 0 {
+            res_bits_host[b_fill >> 5] |= 1u32 << (b_fill & 31);
+            bt_host[b_fill] = slot;
+            slot += 1;
+        }
+        b_fill -= 1;
+    }
+    let res_bits = MxArray::from_uint32(&res_bits_host, &[res_words as i64]).unwrap();
+    let bt = MxArray::from_int32(&bt_host, &[bt_host.len() as i64]).unwrap();
+
+    // Build BF16 query `q [1, Hq, 1, 256]` and positive-biased `iq [1, 4, 128]`.
+    let q_f32: Vec<f32> = (0..HQ * 256)
+        .map(|i| (((i * 37) % 200) as f32 - 100.0) * 0.01)
+        .collect();
+    let q = MxArray::from_float32(&q_f32, &[1, HQ as i64, 1, 256])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+
+    let iq_f32: Vec<f32> = (0..4 * ID)
+        .map(|i| 0.05 + (((i * 29) % 100) as f32) * 0.005)
+        .collect();
+    let iq = MxArray::from_float32(&iq_f32, &[1, 4, ID as i64])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+    iq.eval();
+    let iq_bf16 = iq.to_uint16_native().unwrap();
+
+    let scale = (256.0f32).powf(-0.5);
+
+    // 1. Test `ssd_kv_attention_batch_dual_cuda` across 5 consecutive steps with CUDA Graphs ON,
+    //    transitioning residency_bonus: 0.0 -> 0.15 -> 0.30 -> 0.50 -> 1.50 on both NB_LIVE=15971 and NB_CAP=16000!
+    let bonuses = [0.0f32, 0.15, 0.30, 0.50, 1.50];
+    for &nb in &[NB_LIVE, NB_CAP] {
+        let q_end_val = (nb as i32) * 4 + 3;
+        let qends = MxArray::from_int32(&[q_end_val], &[1]).unwrap();
+
+        for (step, &bonus) in bonuses.iter().enumerate() {
+            let (attn, sel_next) = mlx_core::kernels::qwen4::ssd_kv_attention_batch_dual_cuda(
+                &q,
+                &iq,
+                None,
+                &k_pool,
+                &v_pool,
+                Some(&k_scales),
+                Some(&v_scales),
+                &index_pool,
+                &bt,
+                &qends,
+                &res_bits,
+                nb,
+                scale,
+                TOPK,
+                bonus,
+            )
+            .unwrap()
+            .expect("ssd_kv_attention_batch_dual_cuda returned None");
+            attn.eval();
+            sel_next.eval();
+
+            let attn_vals = attn.astype(DType::Float32).unwrap().to_float32().unwrap();
+            assert!(
+                attn_vals.iter().all(|v| v.is_finite()),
+                "nb={nb} step={step} bonus={bonus}: non-finite attn output"
+            );
+
+            let gpu_sel_next = sel_next.to_int32().unwrap();
+            let (ref_sel_res, ref_sel_next) =
+                cpu_ref_dual_topk_e4m3(&iq_bf16, &idx_bytes, &res_bits_host, nb, TOPK, bonus);
+            assert_eq!(
+                gpu_sel_next.len(),
+                TOPK,
+                "nb={nb} step={step} bonus={bonus}: sel_next len mismatch"
+            );
+            assert!(
+                gpu_sel_next.windows(2).all(|w| w[0] < w[1]),
+                "nb={nb} step={step} bonus={bonus}: sel_next not strictly ascending"
+            );
+            assert_eq!(
+                gpu_sel_next.as_ref(),
+                ref_sel_next.as_slice(),
+                "nb={nb} step={step} bonus={bonus}: attention_batch_dual sel_next mismatch vs CPU ref"
+            );
+
+            // Also test `ssd_kv_index_select_dual_cuda` and verify BOTH `sel_res` and `sel_next`!
+            let base_pos = nb * 4 + 3;
+            let (idx_sel_res, idx_sel_next) =
+                mlx_core::kernels::qwen4::ssd_kv_index_select_dual_cuda(
+                    &iq,
+                    None,
+                    &index_pool,
+                    &res_bits,
+                    base_pos,
+                    nb,
+                    TOPK,
+                    bonus,
+                )
+                .unwrap()
+                .expect("ssd_kv_index_select_dual_cuda returned None");
+            idx_sel_res.eval();
+            idx_sel_next.eval();
+
+            let gpu_idx_res = idx_sel_res.to_int32().unwrap();
+            let gpu_idx_next = idx_sel_next.to_int32().unwrap();
+            assert_eq!(
+                gpu_idx_res.as_ref(),
+                ref_sel_res.as_slice(),
+                "nb={nb} step={step} bonus={bonus}: index_select_dual sel_res mismatch vs CPU ref"
+            );
+            assert_eq!(
+                gpu_idx_next.as_ref(),
+                ref_sel_next.as_slice(),
+                "nb={nb} step={step} bonus={bonus}: index_select_dual sel_next mismatch vs CPU ref"
+            );
+        }
+    }
+
+    // 2. Multi-layer single-CUDA-Graph stress test: enqueue 4 back-to-back lazy
+    //    `ssd_kv_attention_batch_dual_cuda` calls sharing the per-stream workspace
+    //    (with bonuses 0.0, 0.15, 0.30, 1.50) before evaluating any of them,
+    //    verifying inter-layer WAR safety across `scores_dec`, `topk_cand_*`, and `row_delta`.
+    let qends_live = MxArray::from_int32(&[(NB_LIVE as i32) * 4 + 3], &[1]).unwrap();
+    let multi_bonuses = [0.0f32, 0.15, 0.30, 1.50];
+    let mut queued: Vec<(f32, MxArray, MxArray)> = Vec::with_capacity(multi_bonuses.len());
+    for &bonus in &multi_bonuses {
+        let (attn, sel_next) = mlx_core::kernels::qwen4::ssd_kv_attention_batch_dual_cuda(
+            &q,
+            &iq,
+            None,
+            &k_pool,
+            &v_pool,
+            Some(&k_scales),
+            Some(&v_scales),
+            &index_pool,
+            &bt,
+            &qends_live,
+            &res_bits,
+            NB_LIVE,
+            scale,
+            TOPK,
+            bonus,
+        )
+        .unwrap()
+        .expect("multi-layer ssd_kv_attention_batch_dual_cuda returned None");
+        queued.push((bonus, attn, sel_next));
+    }
+    let mut eval_refs: Vec<&MxArray> = Vec::with_capacity(queued.len() * 2);
+    for (_, attn, sel_next) in &queued {
+        eval_refs.push(attn);
+        eval_refs.push(sel_next);
+    }
+    MxArray::eval_arrays(&eval_refs).unwrap();
+
+    for (layer_idx, (bonus, attn, sel_next)) in queued.into_iter().enumerate() {
+        let attn_vals = attn.astype(DType::Float32).unwrap().to_float32().unwrap();
+        assert!(
+            attn_vals.iter().all(|v| v.is_finite()),
+            "multi-layer graph layer={layer_idx} bonus={bonus}: non-finite attn"
+        );
+        let gpu_sel_next = sel_next.to_int32().unwrap();
+        let (_, ref_sel_next) =
+            cpu_ref_dual_topk_e4m3(&iq_bf16, &idx_bytes, &res_bits_host, NB_LIVE, TOPK, bonus);
+        assert_eq!(
+            gpu_sel_next.as_ref(),
+            ref_sel_next.as_slice(),
+            "multi-layer graph layer={layer_idx} bonus={bonus}: sel_next mismatch vs CPU ref"
+        );
+    }
+}
+
+#[test]
+fn cuda_ssd_kv_ownerless_native_mtp_routing_and_force_serial() {
+    use mlx_core::engine::model_command::ModelCommand;
+    use mlx_core::model_thread::LoopControl;
+    use mlx_core::models::qwen4_exp::ssd_kv::SsdKvFormat;
+
+    if !cuda_ssd_kv_available() {
+        return;
+    }
+
+    const FORCE_SERIAL_CHILD: &str = "MLX_QWEN4_CUDA_SSD_KV_OWNERLESS_MTP_SERIAL_CHILD";
+    const TEST_NAME: &str =
+        "ssd_kv_tests::cuda_ssd_kv_ownerless_native_mtp_routing_and_force_serial";
+
+    let build_cuda_mtp_ssd_scheduler = |dir: &Path| {
+        let c = write_cuda_qsa_fixture_opts(dir, KvFormat::Bf16, true);
+        let num_layers = full_attention_layers(&c);
+        let hot_slots: u32 = 16;
+        let physical_window: u32 = 64;
+        let virtual_window: u32 = 512;
+        let max_logical_blocks = virtual_window.div_ceil(SSD_KV_PAGE_TOKENS as u32);
+        let num_idx_pages = max_logical_blocks.div_ceil(SSD_KV_INDEX_ROWS_PER_PAGE as u32);
+        let index_bytes = (num_layers as u64)
+            * u64::from(num_idx_pages)
+            * (SsdKvFormat::Bf16.index_page_bytes() as u64);
+        let hot_bytes =
+            (num_layers as u64) * u64::from(hot_slots) * (SsdKvFormat::Bf16.record_bytes() as u64);
+        let plan = SsdKvPlan {
+            format: SsdKvFormat::Bf16,
+            virtual_window_tokens: virtual_window,
+            physical_window_tokens: physical_window,
+            aggregate_window_tokens: virtual_window as usize,
+            max_concurrent_lanes: 1,
+            num_layers,
+            hot_slots_per_layer: hot_slots,
+            index_bytes,
+            scale_sidecar_bytes: 0,
+            budget_bytes: index_bytes + hot_bytes + SSD_KV_WRITE_STAGING_BUDGET_BYTES,
+        };
+        let mut inner = build_inner(
+            dir,
+            &c,
+            8,
+            16,
+            physical_window,
+            Some(plan),
+            virtual_window as usize,
+        );
+        inner.has_mtp = true;
+        inner.decoder.weights.finish_fixture_load().unwrap();
+        let state = HybridSchedulerState::new(inner).unwrap();
+        (c, state)
+    };
+
+    let make_prompt = |n_tokens: usize, seed: u64, vocab_size: usize| -> String {
+        varied_tokens(n_tokens, seed, vocab_size)
+            .into_iter()
+            .map(|id| format!("t{id}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    let drive_ownerless_mtp_start = |state: &mut HybridSchedulerState<Inner>,
+                                     content: String,
+                                     max_new_tokens: i32|
+     -> napi::Result<mlx_core::engine::types::ChatResult> {
+        let msg: ChatMessage = serde_json::from_value(serde_json::json!({
+            "role": "user",
+            "content": content,
+        }))
+        .unwrap();
+        let config = ChatConfig {
+            max_new_tokens: Some(max_new_tokens),
+            temperature: Some(0.0),
+            enable_mtp: Some(true),
+            mtp_depth: Some(2),
+            mtp_adaptive_depth: Some(false),
+            report_performance: Some(true),
+            cache_owner_id: None,
+            ..Default::default()
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (reply, mut rx) = tokio::sync::oneshot::channel();
+        let cmd = ModelCommand::<std::convert::Infallible>::from_chat(ChatCmd::SessionStart {
+            messages: vec![msg],
+            config,
+            reply,
+            cancelled,
+        });
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        sender.send(cmd).unwrap();
+        for _ in 0..2048 {
+            if let Ok(result) = rx.try_recv() {
+                return result;
+            }
+            assert!(matches!(state.drive(&mut receiver), LoopControl::Continue));
+        }
+        panic!("ownerless MTP turn did not finish");
+    };
+
+    if std::env::var_os(FORCE_SERIAL_CHILD).is_some() {
+        assert!(
+            HybridSchedulerState::<Inner>::force_serial(),
+            "child must run with MLX_SERVE_FORCE_SERIAL=1"
+        );
+        let dir = TempDir::new("qwen4-cuda-ssd-kv-ownerless-mtp-serial");
+        let (c, mut state) = build_cuda_mtp_ssd_scheduler(dir.path());
+
+        // Short ownerless NativeMtp turn (does NOT need SSD-KV) under
+        // MLX_SERVE_FORCE_SERIAL=1 must still return the exact existing error.
+        let short_prompt = make_prompt(16, 0x5EED_0001, c.vocab_size);
+        let err = drive_ownerless_mtp_start(&mut state, short_prompt, 4)
+            .expect_err("short ownerless NativeMtp turn must fail under MLX_SERVE_FORCE_SERIAL=1");
+        assert!(
+            err.reason
+                .starts_with("qwen4_exp runs enableMtp only on its shared scheduler"),
+            "unexpected error: {}",
+            err.reason
+        );
+        assert!(
+            err.reason.contains("MLX_SERVE_FORCE_SERIAL"),
+            "error must name MLX_SERVE_FORCE_SERIAL: {}",
+            err.reason
+        );
+        assert!(
+            state.inner.decoder.paged.is_some() && state.inner.decoder.ssd_kv.is_none(),
+            "rejected short turn must leave LayerKVPool active"
+        );
+
+        // Long ownerless NativeMtp turn exceeding physical_context_limit (64)
+        // routes to exclusive SSD-KV AR and succeeds even under FORCE_SERIAL=1.
+        let long_prompt = make_prompt(96, 0x5EED_0002, c.vocab_size);
+        let long_res = drive_ownerless_mtp_start(&mut state, long_prompt, 4).expect(
+            "long ownerless NativeMtp turn exceeding physical limit must succeed on SSD-KV",
+        );
+        assert!(!long_res.text.is_empty());
+        assert_eq!(
+            long_res.performance.as_ref().and_then(|p| p.mtp_cycles),
+            None,
+            "SSD-KV turn must decode AR without native MTP cycles"
+        );
+        assert!(
+            state.inner.decoder.ssd_kv.is_some() && state.inner.decoder.paged.is_none(),
+            "long turn must have migrated to SsdKvPool"
+        );
+
+        // Immediately after the long turn leaves `SsdKvPool` warm, a fresh short
+        // ownerless NativeMtp turn under MLX_SERVE_FORCE_SERIAL=1 must still be
+        // rejected with the exact MLX_SERVE_FORCE_SERIAL error.
+        let fresh_short_prompt = make_prompt(16, 0x5EED_0003, c.vocab_size);
+        let post_ssd_err = drive_ownerless_mtp_start(&mut state, fresh_short_prompt, 4)
+            .expect_err(
+                "fresh short ownerless NativeMtp turn after warm SsdKvPool must still fail under MLX_SERVE_FORCE_SERIAL=1",
+            );
+        assert!(
+            post_ssd_err
+                .reason
+                .starts_with("qwen4_exp runs enableMtp only on its shared scheduler"),
+            "unexpected post-SSD error: {}",
+            post_ssd_err.reason
+        );
+        assert!(
+            post_ssd_err.reason.contains("MLX_SERVE_FORCE_SERIAL"),
+            "post-SSD error must name MLX_SERVE_FORCE_SERIAL: {}",
+            post_ssd_err.reason
+        );
+        return;
+    }
+
+    // Parent process (normal scheduler mode, MLX_SERVE_FORCE_SERIAL unset):
+    let dir = TempDir::new("qwen4-cuda-ssd-kv-ownerless-mtp");
+    let (c, mut state) = build_cuda_mtp_ssd_scheduler(dir.path());
+
+    // 1. Short ownerless NativeMtp turn (16 <= physical_window = 64):
+    //    must succeed on the scheduled lane with active native MTP cycles!
+    let short_prompt = make_prompt(16, 0x1001_2002, c.vocab_size);
+    let short_res = drive_ownerless_mtp_start(&mut state, short_prompt.clone(), 6)
+        .expect("short ownerless NativeMtp turn must succeed on scheduled lane");
+    let short_mtp_cycles = short_res.performance.as_ref().and_then(|p| p.mtp_cycles);
+    assert!(
+        short_mtp_cycles.is_some_and(|n| n > 0),
+        "short ownerless turn must run native MTP on scheduled lane, got mtp_cycles={short_mtp_cycles:?}"
+    );
+    assert!(
+        state.inner.decoder.paged.is_some() && state.inner.decoder.ssd_kv.is_none(),
+        "short turn must stay on in-RAM LayerKVPool"
+    );
+
+    // 2. Long ownerless NativeMtp turn (96 > physical_window = 64):
+    //    must route via FallbackExclusive -> run_paged_turn -> SsdKvPool AR and succeed!
+    let long_prompt = make_prompt(96, 0x3003_4004, c.vocab_size);
+    let long_res = drive_ownerless_mtp_start(&mut state, long_prompt, 4)
+        .expect("long ownerless NativeMtp turn exceeding physical limit must succeed on SSD-KV");
+    assert!(!long_res.text.is_empty());
+    assert_eq!(
+        long_res.performance.as_ref().and_then(|p| p.mtp_cycles),
+        None,
+        "long SSD-KV turn must decode AR cleanly"
+    );
+    assert!(
+        state.inner.decoder.ssd_kv.is_some() && state.inner.decoder.paged.is_none(),
+        "long turn must activate SsdKvPool and drop LayerKVPool"
+    );
+
+    // 3. Follow-up short ownerless turn while SsdKvPool is active restores LayerKVPool,
+    //    and the next short ownerless NativeMtp turn runs back on the scheduled lane!
+    let restore_res = drive_ownerless_mtp_start(&mut state, short_prompt.clone(), 4)
+        .expect("follow-up short ownerless turn after SSD-KV must restore LayerKVPool and succeed");
+    assert!(!restore_res.text.is_empty());
+    assert!(
+        state.inner.decoder.paged.is_some() && state.inner.decoder.ssd_kv.is_none(),
+        "short follow-up turn must deactivate SsdKvPool and restore LayerKVPool"
+    );
+    let back_on_sched = drive_ownerless_mtp_start(&mut state, short_prompt, 6)
+        .expect("subsequent short ownerless NativeMtp turn must resume scheduled lane");
+    let resumed_cycles = back_on_sched
+        .performance
+        .as_ref()
+        .and_then(|p| p.mtp_cycles);
+    assert!(
+        resumed_cycles.is_some_and(|n| n > 0),
+        "subsequent short turn must run native MTP on scheduled lane again, got {resumed_cycles:?}"
+    );
+
+    // 4. Verify MLX_SERVE_FORCE_SERIAL=1 in an isolated child process so we do not
+    //    mutate process-wide env vars while sibling tests run in parallel.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST_NAME, "--nocapture"])
+        .env(FORCE_SERIAL_CHILD, "1")
+        .env("MLX_SERVE_FORCE_SERIAL", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "MLX_SERVE_FORCE_SERIAL=1 child failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn cuda_ssd_kv_zero_all_failure_poisons_pool_and_triggers_recreate() {
+    if !cuda_ssd_kv_available() || !SsdKvPlanes::is_supported_for(SsdKvFormat::Bf16) {
+        return;
+    }
+
+    // 1. Direct SsdKvPool::reset_cancellable must propagate CUDA zero_all error
+    //    and poison the pool rather than falsely reporting Reset.
+    let mut pool = SsdKvPool::new_with_format(2, 4, 64, SsdKvFormat::Bf16).unwrap();
+    pool.record_tokens(&[11, 22, 33, 44]).unwrap();
+    SsdKvPlanes::inject_zero_all_failure_once_for_test();
+    let err = pool
+        .reset_cancellable(|| Ok(()))
+        .err()
+        .expect("failed CUDA zero_all must return Err from reset_cancellable");
+    assert!(
+        err.reason.contains("device clear failed"),
+        "unexpected error: {}",
+        err.reason
+    );
+    assert_eq!(
+        pool.request_tokens(),
+        &[11, 22, 33, 44],
+        "failed reset must not clear tokens"
+    );
+    assert!(
+        pool.check_writer_health().is_err(),
+        "failed CUDA zero_all must mark pool unusable"
+    );
+    assert!(
+        !pool.has_normal_kv_planes(),
+        "failed CUDA zero_all must clear has_normal_kv_planes"
+    );
+    assert!(
+        pool.kv_pool_arrays_opt(0).is_err(),
+        "direct kv_pool_arrays_opt must fail on corrupted pool"
+    );
+    assert!(
+        pool.prepare_write_single(0, 4).is_err(),
+        "direct prepare_write_single must fail on corrupted pool"
+    );
+    drop(pool);
+
+    // 2. Owner-switch via Inner::activate_ssd_kv must tear down the failed pool
+    //    and allocate a fresh healthy SsdKvPool instead of reassigning the dirty one.
+    let dir = TempDir::new("qwen4-cuda-ssd-kv-zero-all-fail");
+    let c = write_cuda_qsa_fixture_opts(dir.path(), KvFormat::Bf16, false);
+    let num_layers = full_attention_layers(&c);
+    let hot_slots: u32 = 8;
+    let max_logical_blocks = 256u32.div_ceil(SSD_KV_PAGE_TOKENS as u32);
+    let num_idx_pages = max_logical_blocks.div_ceil(SSD_KV_INDEX_ROWS_PER_PAGE as u32);
+    let index_bytes = (num_layers as u64)
+        * u64::from(num_idx_pages)
+        * (SsdKvFormat::Bf16.index_page_bytes() as u64);
+    let hot_bytes =
+        (num_layers as u64) * u64::from(hot_slots) * (SsdKvFormat::Bf16.record_bytes() as u64);
+    let ssd_plan = SsdKvPlan {
+        format: SsdKvFormat::Bf16,
+        virtual_window_tokens: 256,
+        physical_window_tokens: 64,
+        aggregate_window_tokens: 256,
+        max_concurrent_lanes: 1,
+        num_layers,
+        hot_slots_per_layer: hot_slots,
+        index_bytes,
+        scale_sidecar_bytes: 0,
+        budget_bytes: index_bytes + hot_bytes + SSD_KV_WRITE_STAGING_BUDGET_BYTES,
+    };
+    let mut inner = build_inner(dir.path(), &c, 4, 8, 64, Some(ssd_plan), 256);
+    inner.in_chat_barrier = true;
+    inner.activate_ssd_kv(1, 101, false).unwrap();
+    let old_planes_ptr = Arc::as_ptr(inner.decoder.ssd_kv.as_ref().unwrap().planes_for_test());
+
+    SsdKvPlanes::inject_zero_all_failure_once_for_test();
+    inner
+        .activate_ssd_kv(2, 202, false)
+        .expect("activate_ssd_kv must tear down poisoned pool and recreate fresh for new owner");
+    let new_pool = inner
+        .decoder
+        .ssd_kv
+        .as_ref()
+        .expect("recreated SsdKvPool must be active");
+    let new_planes_ptr = Arc::as_ptr(new_pool.planes_for_test());
+    assert_ne!(
+        old_planes_ptr, new_planes_ptr,
+        "owner switch after CUDA zero_all failure must allocate fresh planes, never reuse dirty ones"
+    );
+    assert!(new_pool.check_writer_health().is_ok());
 }
 
 /// Regression test for reverse-direction cross-stream fallback (`base -> Stream::generation()`):

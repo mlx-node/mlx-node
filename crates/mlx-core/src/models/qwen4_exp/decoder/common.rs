@@ -1510,6 +1510,49 @@ impl Decoder {
         Ok(AttentionProjections { qg, k, v, iq, ik })
     }
 
+    /// Project a mixed hidden state `[1, M, H]` through QSA layer `layer`'s
+    /// indexer query projection (`[1, M, indexer_n_heads * indexer_head_dim]`).
+    ///
+    /// Supports GGUF (`blk.{L}.indexer.q_proj.weight`), split SafeTensors
+    /// (`layers.{L}.self_attn.indexer.q_proj.weight`), and fused SafeTensors
+    /// (`layers.{L}.self_attn.indexer.index_qk_proj.weight` rows `0..ih*id`).
+    pub(super) fn indexer_q_proj(&mut self, mixed: &MxArray, layer: usize) -> Result<MxArray> {
+        let ih = self.config.indexer_n_heads as i64;
+        let id = self.config.indexer_head_dim as i64;
+        let q_rows = (ih * id) as usize;
+        if self.gguf() {
+            let iq_key: Arc<str> = self
+                .qsa_keys_for(layer)
+                .map(|k| Arc::clone(&k.iq))
+                .unwrap_or_else(|| Arc::from(format!("blk.{layer}.indexer.q_proj.weight")));
+            return self.linear_rows_by_key(mixed, &iq_key);
+        }
+        let split_q_key = format!(
+            "{}layers.{layer}.self_attn.indexer.q_proj.weight",
+            self.scope
+        );
+        if self.weights.tensors.contains_key(&split_q_key) {
+            return self.linear_rows_by_key(mixed, &split_q_key);
+        }
+        let iqk_hf_key: Arc<str> = self
+            .qsa_keys_for(layer)
+            .map(|k| Arc::clone(&k.iqk_hf))
+            .unwrap_or_else(|| {
+                Arc::from(format!(
+                    "{}layers.{layer}.self_attn.indexer.index_qk_proj.weight",
+                    self.scope
+                ))
+            });
+        if let Some(q_bank) = self
+            .weights
+            .resident_dense_row_slice(&iqk_hf_key, 0, q_rows)?
+        {
+            return q_bank.linear(mixed);
+        }
+        self.linear_rows_by_key(mixed, &iqk_hf_key)?
+            .slice_axis(2, 0, ih * id)
+    }
+
     pub(super) fn shared_expert_parts(
         &mut self,
         x: &MxArray,

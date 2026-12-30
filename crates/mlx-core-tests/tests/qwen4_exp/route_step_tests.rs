@@ -810,6 +810,8 @@ fn records_residency_info_reads_each_counter() {
         prefix_closer: None,
         state_tier: Default::default(),
         live_pool: Arc::default(),
+        index_overlay_lead: None,
+        checkpoint_identity: None,
     };
     let info = model.residency_info();
     model.thread.shutdown_and_join().unwrap();

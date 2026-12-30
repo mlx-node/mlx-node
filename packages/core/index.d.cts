@@ -8075,6 +8075,12 @@ export interface Qwen4ExpLoadOptions {
    * `~/.cache/mlx-node/prefix-cache`; needs `persistPagedCache`.
    */
   cacheDir?: string;
+  /**
+   * Optional path to a trained Qwen4-35B-A3B `qwen4-index.safetensors`
+   * lookahead overlay (`scope="qsa"`, `shared="residual"`, `lead="3"`).
+   * Falls back to `MLX_QWEN4_INDEX_OVERLAY` when unset.
+   */
+  indexOverlayPath?: string;
 }
 
 /**

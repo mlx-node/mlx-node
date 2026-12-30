@@ -555,6 +555,31 @@ impl BlockAllocator {
             .map(|entry| Arc::clone(&entry.block))
     }
 
+    /// The block the prefix cache holds under `hash`, verified against its
+    /// stored full block identity `(block_tokens, parent_hash, extra_keys,
+    /// cache_salt, block_index)` to guard against 64-bit SipHash collisions.
+    pub fn cached_block_verified(
+        &self,
+        hash: u64,
+        block_tokens: &[u32],
+        parent_hash: u64,
+        extra_keys: &[u64],
+        cache_salt: u64,
+        block_index: usize,
+    ) -> Option<Arc<PhysicalBlock>> {
+        let entry = self.prefix_cache.get(&hash)?;
+        let identity = entry.identity.as_ref()?;
+        identity
+            .matches(
+                block_tokens,
+                parent_hash,
+                extra_keys,
+                cache_salt,
+                block_index,
+            )
+            .then(|| Arc::clone(&entry.block))
+    }
+
     fn ref_count_of(&self, hash: u64) -> Option<u32> {
         self.prefix_cache
             .get(&hash)
@@ -5959,6 +5984,85 @@ mod tests {
                     &other_hashes[..1],
                 )
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn cached_block_verified_requires_exact_identity_match() {
+        let mut allocator = BlockAllocator::new(8, 8, 4);
+        let tokens: Vec<u32> = (10..18).collect();
+        let salt = 77u64;
+        let extra = [999u64];
+        let hashes = chain_hashes(&tokens, 4, &extra, salt);
+        let [h0, h1] = [hashes[0], hashes[1]];
+
+        let b0 = allocator.allocate().unwrap();
+        let b1 = allocator.allocate().unwrap();
+        assert_eq!(
+            allocator.cache_full_blocks_with_chain(
+                &tokens,
+                &[Arc::clone(&b0), Arc::clone(&b1)],
+                4,
+                PrefixKeys::Uniform(&extra),
+                salt,
+                &hashes,
+            ),
+            Ok(ChainRegistration::Registered { all_owned: true })
+        );
+
+        // Exact identity matches return the cached block.
+        assert_eq!(
+            allocator
+                .cached_block_verified(h0, &tokens[..4], 0, &extra, salt, 0)
+                .map(|b| b.block_id),
+            Some(b0.block_id)
+        );
+        assert_eq!(
+            allocator
+                .cached_block_verified(h1, &tokens[4..8], h0, &extra, salt, 1)
+                .map(|b| b.block_id),
+            Some(b1.block_id)
+        );
+
+        // Any mismatch (tokens, parent_hash, extra_keys, cache_salt, block_index) returns None.
+        let mut wrong_tokens = tokens[4..8].to_vec();
+        wrong_tokens[0] ^= 1;
+        assert!(
+            allocator
+                .cached_block_verified(h1, &wrong_tokens, h0, &extra, salt, 1)
+                .is_none()
+        );
+        assert!(
+            allocator
+                .cached_block_verified(h1, &tokens[4..8], h0 ^ 1, &extra, salt, 1)
+                .is_none()
+        );
+        assert!(
+            allocator
+                .cached_block_verified(h1, &tokens[4..8], h0, &[], salt, 1)
+                .is_none()
+        );
+        assert!(
+            allocator
+                .cached_block_verified(h1, &tokens[4..8], h0, &extra, salt + 1, 1)
+                .is_none()
+        );
+        assert!(
+            allocator
+                .cached_block_verified(h1, &tokens[4..8], h0, &extra, salt, 2)
+                .is_none()
+        );
+
+        // Unverified (identity == None) raw register_prefix entry is rejected.
+        let collider = allocator.allocate().unwrap();
+        let _ = allocator.forget(h0);
+        let _ = b0.decref();
+        assert!(allocator.register_prefix(Arc::clone(&collider), h0));
+        assert!(allocator.cached_block(h0).is_some());
+        assert!(
+            allocator
+                .cached_block_verified(h0, &tokens[..4], 0, &extra, salt, 0)
+                .is_none()
         );
     }
 }

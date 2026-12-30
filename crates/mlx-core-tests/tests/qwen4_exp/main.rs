@@ -49,6 +49,7 @@ mod fix1_mtp_speed_tests;
 mod gguf {
     mod tests;
 }
+mod index_overlay_tests;
 mod kernels {
     mod metal_tests;
     mod metal_varpage_tests;
@@ -87,7 +88,11 @@ mod paged {
     mod gather_block_cache_tests;
 }
 #[cfg(target_os = "macos")]
+mod paged_indexer_fp8_resident_tests;
+#[cfg(target_os = "macos")]
 mod paged_int8;
+#[cfg(target_os = "macos")]
+mod paged_qsa_online_softmax_parity;
 mod precision_tests;
 mod prefix_disk {
     mod v5_tests;

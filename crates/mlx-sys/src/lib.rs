@@ -5380,6 +5380,25 @@ unsafe extern "C" {
         page_size: i32,
         block_size: i32,
     ) -> *mut mlx_array;
+    /// Same as `mlx_qwen4_paged_qsa_attention_batch`, with an explicit
+    /// `logical_max_pages` width hint for split-K selection when `block_tables`
+    /// has padded row-contiguous capacity `shape[1] >= logical_max_pages`.
+    pub fn mlx_qwen4_paged_qsa_attention_batch_strided(
+        queries: *mut mlx_array,
+        k_pool: *mut mlx_array,
+        v_pool: *mut mlx_array,
+        k_scales: *mut mlx_array,
+        v_scales: *mut mlx_array,
+        block_tables: *mut mlx_array,
+        row_to_lane: *mut mlx_array,
+        query_ends: *mut mlx_array,
+        selected_blocks: *mut mlx_array,
+        dense_mode: *mut mlx_array,
+        scale: f32,
+        page_size: i32,
+        block_size: i32,
+        logical_max_pages: i32,
+    ) -> *mut mlx_array;
 }
 
 unsafe extern "C" {
@@ -6076,6 +6095,32 @@ unsafe extern "C" {
         out_all: *mut *mut mlx_array,
     ) -> bool;
 
+    pub fn mlx_qwen4_paged_indexer_select_dual_biased(
+        iq_rot: *mut mlx_array,
+        plane: *mut mlx_array,
+        block_tables: *mut mlx_array,
+        row_to_lane: *mut mlx_array,
+        nb_per_row: *mut mlx_array,
+        resident_bits: *mut mlx_array,
+        topk: i32,
+        max_blocks: i32,
+        residency_bonus: f32,
+        out_resident: *mut *mut mlx_array,
+        out_all: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_paged_indexer_select_resident_only(
+        iq_rot: *mut mlx_array,
+        plane: *mut mlx_array,
+        block_tables: *mut mlx_array,
+        row_to_lane: *mut mlx_array,
+        nb_per_row: *mut mlx_array,
+        resident_bits: *mut mlx_array,
+        topk: i32,
+        max_blocks: i32,
+        out_resident: *mut *mut mlx_array,
+    ) -> bool;
+
     pub fn mlx_qwen4_merge_sparse_tree_topk(
         sel_old: *mut mlx_array,
         scores_old: *mut mlx_array,
@@ -6568,6 +6613,25 @@ unsafe extern "C" {
         block_size: i32,
         gate_buf: *mut mlx_array,
         gate_mode: i32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_qwen4_paged_qsa_attention_gated_batch_strided(
+        queries: *mut mlx_array,
+        k_pool: *mut mlx_array,
+        v_pool: *mut mlx_array,
+        k_scales: *mut mlx_array,
+        v_scales: *mut mlx_array,
+        block_tables: *mut mlx_array,
+        row_to_lane: *mut mlx_array,
+        query_ends: *mut mlx_array,
+        selected_blocks: *mut mlx_array,
+        dense_mode: *mut mlx_array,
+        scale: f32,
+        page_size: i32,
+        block_size: i32,
+        gate_buf: *mut mlx_array,
+        gate_mode: i32,
+        logical_max_pages: i32,
     ) -> *mut mlx_array;
 
     pub fn mlx_qwen4_paged_qsa_attention_tree_gated_batch(

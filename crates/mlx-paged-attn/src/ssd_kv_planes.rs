@@ -5,13 +5,18 @@
 //! planes sized for `hot_slots` 4-token KV slots and `num_idx_pages` 8-row
 //! index pages in one of the supported [`SsdKvFormat`] layouts:
 //!
-//! - [`SsdKvFormat::Int8`] (Metal):
+//! - [`SsdKvFormat::Int8`] (Metal `StorageModeShared`):
 //!   - `key`:      `[hot_slots, 2, 4, 256]` Int8  (`hot_slots * 2,048` B)
 //!   - `value`:    `[hot_slots, 2, 4, 256]` Int8  (`hot_slots * 2,048` B)
 //!   - `k_scales`: `[hot_slots, 2, 4]`      F32   (`hot_slots * 32` B)
 //!   - `v_scales`: `[hot_slots, 2, 4]`      F32   (`hot_slots * 32` B)
 //!   - `index`:    `[num_idx_pages, 8, 128]` BF16 (`num_idx_pages * 2,048` B)
-//!   - Packed 4,160-byte host/SSD record: `K[0..2048) | V[2048..4096) | KS[4096..4128) | VS[4128..4160)`
+//!     or FP8 E4M3FN `Uint8` (`num_idx_pages * 1,024` B)
+//!   - Disk NVMe record (`SSD_KV_DISK_RECORD_BYTES = 4,096` B): `K[0..2048) | V[2048..4096)`
+//!     with 16 F32 scales (`64` B) in resident host-RAM sidecar (`scales_sidecar`) so disk I/O
+//!     stays exact 4 KiB-aligned (`4` blocks = exact 16 KiB `SWAP_IO_ALIGN`).
+//!   - Legacy packed 4,160-byte host record (`SSD_KV_RECORD_BYTES = 4,160`):
+//!     `K[0..2048) | V[2048..4096) | KS[4096..4128) | VS[4128..4160)`
 //! - [`SsdKvFormat::Nvfp4`] (CUDA SM>=12):
 //!   - `key`:      `[hot_slots, 2, 4, 128]` U8    (`hot_slots * 1,024` B)
 //!   - `value`:    `[hot_slots, 2, 4, 128]` U8    (`hot_slots * 1,024` B)
@@ -34,11 +39,25 @@ pub const SSD_KV_HEAD_DIM: usize = 256;
 pub const SSD_KV_K_SLOT_BYTES: usize = SSD_KV_NUM_HEADS * SSD_KV_PAGE_TOKENS * SSD_KV_HEAD_DIM;
 pub const SSD_KV_V_SLOT_BYTES: usize = SSD_KV_K_SLOT_BYTES;
 pub const SSD_KV_SCALE_SLOT_BYTES: usize = SSD_KV_NUM_HEADS * SSD_KV_PAGE_TOKENS * 4;
+/// Exact 4 KiB NVMe-aligned disk record size (`2,048` B Int8 K + `2,048` B Int8 V).
+/// Four records equal exact 16 KiB (`SWAP_IO_ALIGN`).
+pub const SSD_KV_DISK_RECORD_BYTES: usize = SSD_KV_K_SLOT_BYTES + SSD_KV_V_SLOT_BYTES;
+/// Alias for [`SSD_KV_DISK_RECORD_BYTES`] (raw K+V Int8 payload per 4-token slot).
+pub const SSD_KV_SLOT_KV_BYTES: usize = SSD_KV_DISK_RECORD_BYTES;
+/// Number of F32 scale values per 4-token KV slot (`2 heads * 4 tokens * 2 (K+V) = 16`).
+pub const SSD_KV_SCALE_COUNT_PER_SLOT: usize = SSD_KV_NUM_HEADS * SSD_KV_PAGE_TOKENS * 2;
+/// GPU hot-slot byte footprint (`K + V + K_scales + V_scales` = `4,160` B) and
+/// legacy packed 4-token record size for `LayerKVPool::read_page_layer_split_4tok`.
 pub const SSD_KV_RECORD_BYTES: usize =
     SSD_KV_K_SLOT_BYTES + SSD_KV_V_SLOT_BYTES + 2 * SSD_KV_SCALE_SLOT_BYTES;
 pub const SSD_KV_INDEX_ROWS_PER_PAGE: usize = 8;
 pub const SSD_KV_INDEX_DIM: usize = 128;
+/// Byte size of one 8-row BF16 index page (`2,048` B = `256` B/block).
 pub const SSD_KV_INDEX_PAGE_BYTES: usize = SSD_KV_INDEX_ROWS_PER_PAGE * SSD_KV_INDEX_DIM * 2;
+/// Explicit alias for one 8-row BF16 index page (`2,048` B).
+pub const SSD_KV_INDEX_PAGE_BYTES_BF16: usize = SSD_KV_INDEX_PAGE_BYTES;
+/// Byte size of one 8-row FP8 E4M3FN index page (`1,024` B = `128` B/block).
+pub const SSD_KV_INDEX_PAGE_BYTES_FP8: usize = SSD_KV_INDEX_ROWS_PER_PAGE * SSD_KV_INDEX_DIM;
 
 /// On-GPU / on-SSD storage format for 4-token SSD-tiered KV slots and 8-row
 /// index pages.
@@ -149,8 +168,13 @@ const _: () = {
     assert!(SSD_KV_K_SLOT_BYTES == 2048);
     assert!(SSD_KV_V_SLOT_BYTES == 2048);
     assert!(SSD_KV_SCALE_SLOT_BYTES == 32);
+    assert!(SSD_KV_DISK_RECORD_BYTES == 4096);
+    assert!(SSD_KV_SLOT_KV_BYTES == 4096);
+    assert!(SSD_KV_SCALE_COUNT_PER_SLOT == 16);
     assert!(SSD_KV_RECORD_BYTES == 4160);
     assert!(SSD_KV_INDEX_PAGE_BYTES == 2048);
+    assert!(SSD_KV_INDEX_PAGE_BYTES_BF16 == 2048);
+    assert!(SSD_KV_INDEX_PAGE_BYTES_FP8 == 1024);
 
     assert!(SsdKvFormat::Int8.k_slot_bytes() == 2048);
     assert!(SsdKvFormat::Int8.v_slot_bytes() == 2048);
@@ -177,14 +201,156 @@ const _: () = {
     assert!(!SsdKvFormat::Bf16.index_is_fp8());
 };
 
+/// Exact IEEE-754 round-to-nearest-even `f32 -> bf16` (`u16` bits).
+///
+/// Preserves `±0.0`, `±Inf`, subnormals, and quietens NaN payloads so a NaN
+/// with low-only payload bits never truncates to `±Inf`.
+#[inline]
+pub fn f32_to_bf16_rne(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let exp = bits & 0x7F80_0000;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 0x7F80_0000 {
+        if mant != 0 {
+            return ((bits >> 16) as u16) | 0x0040;
+        }
+        return (bits >> 16) as u16;
+    }
+    let lsb = (bits >> 16) & 1;
+    let rounded = bits.wrapping_add(0x7FFF + lsb);
+    (rounded >> 16) as u16
+}
+
+/// Exact lossless `bf16` (`u16` bits) `-> f32` widening.
+#[inline]
+pub const fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+/// Exact round-to-nearest-even FP8 E4M3FN encoder matching Metal
+/// `qwen4_fp8_e4m3_encode` (`qwen4_sparse_qsa.metal` / `mlx_kv_store_metal.cpp`):
+/// - NaN (positive or negative) -> `0x00` (never emits `0x7F`/`0xFF`)
+/// - Finite clamp to `[-448.0, 448.0]` (`+Inf -> 0x7E`, `-Inf -> 0xFE`)
+/// - Exact round-to-nearest-even across normals and subnormals
+/// - Zero magnitude (including `-0.0` and negative underflow) -> `0x00`
+#[inline]
+pub fn f32_to_fp8_e4m3_rne(v: f32) -> u8 {
+    const FP8_MAX: u32 = 543u32 << 21; // 448.0f (0x43E0_0000)
+    const DENORM_MASK: u32 = 141u32 << 23; // 2^14   (0x4680_0000)
+    let mut f_bits = v.to_bits();
+    let sign = f_bits & 0x8000_0000;
+    f_bits ^= sign;
+    if f_bits > 0x7F80_0000 {
+        return 0x00;
+    }
+    let bits: u8 = if f_bits >= FP8_MAX {
+        0x7E
+    } else if f_bits < (121u32 << 23) {
+        let added = f32::from_bits(f_bits) + f32::from_bits(DENORM_MASK);
+        (added.to_bits().wrapping_sub(DENORM_MASK)) as u8
+    } else {
+        let mant_odd = ((f_bits >> 20) & 1) as u8;
+        f_bits = f_bits.wrapping_add(((7u32.wrapping_sub(127)) << 23).wrapping_add(0x7_FFFF));
+        f_bits = f_bits.wrapping_add(u32::from(mant_odd));
+        (f_bits >> 20) as u8
+    };
+    if bits == 0 {
+        0x00
+    } else {
+        bits | ((sign >> 24) as u8)
+    }
+}
+
+const fn compute_fp8_e4m3_to_bf16_lut() -> [u16; 256] {
+    let mut lut = [0u16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        let sign = ((b as u16) & 0x80) << 8;
+        let exp = (b >> 3) & 0x0F;
+        let mant = b & 0x07;
+        lut[i] = if exp == 0 && mant == 0 {
+            sign
+        } else if exp == 0 {
+            // Subnormal: mant * 2^-9, normalize into BF16 normal.
+            let mut m = mant as u16;
+            let mut e: u16 = 121; // 127 - 6
+            while (m & 0x08) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            let bf16_mant = (m & 0x07) << 4;
+            sign | (e << 7) | bf16_mant
+        } else if exp == 0x0F && mant == 0x07 {
+            // E4M3FN NaN -> canonical BF16 qNaN.
+            sign | 0x7FC0
+        } else {
+            let bf16_exp = (exp as u16) + 120; // 127 - 7
+            let bf16_mant = (mant as u16) << 4;
+            sign | (bf16_exp << 7) | bf16_mant
+        };
+        i += 1;
+    }
+    lut
+}
+
+/// Exact 256-entry FP8 E4M3FN -> BF16 bits lookup table.
+pub const FP8_E4M3_TO_BF16_BITS: [u16; 256] = compute_fp8_e4m3_to_bf16_lut();
+
+/// Exact FP8 E4M3FN byte -> BF16 `u16` bits decode via 256-entry LUT.
+#[inline]
+pub const fn fp8_e4m3_to_bf16_bits(bits: u8) -> u16 {
+    FP8_E4M3_TO_BF16_BITS[bits as usize]
+}
+
+/// Exact FP8 E4M3FN byte -> `f32` decode via 256-entry LUT.
+#[inline]
+pub const fn fp8_e4m3_to_f32(bits: u8) -> f32 {
+    bf16_to_f32(FP8_E4M3_TO_BF16_BITS[bits as usize])
+}
+
+/// Quantize one 8-row BF16 index page (`2,048` B = 1,024 little-endian BF16 values)
+/// into one 8-row FP8 E4M3FN index page (`1,024` B) using exact RNE matching Metal.
+pub fn quantize_bf16_index_page_to_fp8(
+    bf16_src: &[u8; SSD_KV_INDEX_PAGE_BYTES_BF16],
+    fp8_dst: &mut [u8; SSD_KV_INDEX_PAGE_BYTES_FP8],
+) {
+    for (i, dst) in fp8_dst.iter_mut().enumerate() {
+        let bits = u16::from_le_bytes([bf16_src[2 * i], bf16_src[2 * i + 1]]);
+        *dst = f32_to_fp8_e4m3_rne(bf16_to_f32(bits));
+    }
+}
+
+/// Dequantize a slice of FP8 E4M3FN index bytes into BF16 `u16` bits.
+pub fn dequantize_fp8_index_bytes_to_bf16_bits(fp8_src: &[u8], bf16_dst: &mut [u16]) {
+    debug_assert_eq!(fp8_src.len(), bf16_dst.len());
+    for (&b, dst) in fp8_src.iter().zip(bf16_dst.iter_mut()) {
+        *dst = FP8_E4M3_TO_BF16_BITS[b as usize];
+    }
+}
+
+/// Byte size of one 8-row index page for `index_dtype`, or `Err` if unsupported.
+pub fn index_page_bytes_for_dtype(index_dtype: MetalDtype) -> Result<usize, String> {
+    match index_dtype {
+        MetalDtype::BFloat16 => Ok(SSD_KV_INDEX_PAGE_BYTES_BF16),
+        MetalDtype::Fp8E4M3 => Ok(SSD_KV_INDEX_PAGE_BYTES_FP8),
+        other => Err(format!(
+            "SsdKvPlanes: unsupported index_dtype {other:?}; expected BFloat16 or Fp8E4M3"
+        )),
+    }
+}
+
 /// Returns `true` when this host supports [`SsdKvPlanes`] (macOS with a
 /// unified-memory Metal device and MLX Metal buffer extraction available, or
 /// non-macOS with CUDA available).
 pub fn is_supported() -> bool {
     #[cfg(target_os = "macos")]
     {
-        metal::Device::system_default().is_some_and(|d| d.has_unified_memory())
-            && crate::metal::is_metal_extraction_supported()
+        static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            metal::Device::system_default().is_some_and(|d| d.has_unified_memory())
+                && crate::metal::is_metal_extraction_supported()
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -242,11 +408,13 @@ pub fn scoped_fail_exit_layer_prefill_at_layer(
 #[cfg(target_os = "macos")]
 mod imp {
     use super::{
-        SSD_KV_HEAD_DIM, SSD_KV_INDEX_DIM, SSD_KV_INDEX_PAGE_BYTES, SSD_KV_INDEX_ROWS_PER_PAGE,
-        SSD_KV_K_SLOT_BYTES, SSD_KV_NUM_HEADS, SSD_KV_PAGE_TOKENS, SSD_KV_RECORD_BYTES,
-        SSD_KV_SCALE_SLOT_BYTES, SSD_KV_V_SLOT_BYTES, SsdKvFormat,
+        SSD_KV_DISK_RECORD_BYTES, SSD_KV_HEAD_DIM, SSD_KV_INDEX_DIM, SSD_KV_INDEX_PAGE_BYTES,
+        SSD_KV_INDEX_ROWS_PER_PAGE, SSD_KV_K_SLOT_BYTES, SSD_KV_NUM_HEADS, SSD_KV_PAGE_TOKENS,
+        SSD_KV_RECORD_BYTES, SSD_KV_SCALE_COUNT_PER_SLOT, SSD_KV_SCALE_SLOT_BYTES,
+        SSD_KV_V_SLOT_BYTES, SsdKvFormat, f32_to_bf16_rne, index_page_bytes_for_dtype,
     };
     use crate::live_pool_bytes::TrackedMetalBuffer;
+    use crate::metal::MetalDtype;
     use metal::{BufferRef, Device, MTLResourceOptions};
     use std::sync::Arc;
 
@@ -256,10 +424,13 @@ mod imp {
     const RECORD_V_SCALE_OFFSET: usize = RECORD_K_SCALE_OFFSET + SSD_KV_SCALE_SLOT_BYTES;
 
     const _: () = assert!(RECORD_V_SCALE_OFFSET + SSD_KV_SCALE_SLOT_BYTES == SSD_KV_RECORD_BYTES);
+    const _: () = assert!(RECORD_V_OFFSET + SSD_KV_V_SLOT_BYTES == SSD_KV_DISK_RECORD_BYTES);
 
     /// `BridgeDType` integer codes from `crates/mlx-sys/src/common/mlx_common.h`.
     const BRIDGE_DTYPE_FLOAT32: i32 = 0;
+    const BRIDGE_DTYPE_INT32: i32 = 1;
     const BRIDGE_DTYPE_BFLOAT16: i32 = 3;
+    const BRIDGE_DTYPE_UINT8: i32 = 5;
     const BRIDGE_DTYPE_INT8: i32 = 6;
 
     struct SsdLayerKvBuffers {
@@ -286,7 +457,7 @@ mod imp {
     }
 
     /// Unified-memory `StorageModeShared` GPU plane backing for SSD-tiered 4-token
-    /// KV blocks and 8-row BF16 index pages across all transformer layers.
+    /// KV blocks and 8-row BF16 or FP8 E4M3FN index pages across all transformer layers.
     pub struct SsdKvPlanes {
         // Declared before `layers` and `prefill_window` so residency ends before
         // the buffers' Rust retains are released on Drop.
@@ -295,6 +466,8 @@ mod imp {
         prefill_window: Option<PrefillWindowBuffers>,
         hot_slots: u32,
         num_idx_pages: u32,
+        index_dtype: MetalDtype,
+        index_page_bytes: usize,
     }
 
     // SAFETY: `metal::Buffer` and `PoolResidency` are thread-safe (`Send + Sync`);
@@ -310,6 +483,17 @@ mod imp {
         len_u64: u64,
         len_usize: usize,
     ) -> Result<TrackedMetalBuffer, String> {
+        alloc_zeroed_shared_with_counter(device, layer, name, len_u64, len_usize, None)
+    }
+
+    fn alloc_zeroed_shared_with_counter(
+        device: &Device,
+        layer: usize,
+        name: &str,
+        len_u64: u64,
+        len_usize: usize,
+        extra_counter: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) -> Result<TrackedMetalBuffer, String> {
         let buf = device
             .try_new_buffer(len_u64, MTLResourceOptions::StorageModeShared)
             .ok_or_else(|| {
@@ -318,7 +502,7 @@ mod imp {
                      ({len_u64} bytes)"
                 )
             })?;
-        let tracked = TrackedMetalBuffer::new(buf);
+        let tracked = TrackedMetalBuffer::new_with_extra_counter(buf, extra_counter);
         if tracked.length() < len_u64 {
             return Err(format!(
                 "SsdKvPlanes::new: layer {layer}: {name} buffer length {} < requested {len_u64}",
@@ -429,7 +613,7 @@ mod imp {
     }
 
     impl SsdKvPlanes {
-        /// Allocate zero-initialized `StorageModeShared` KV, scale, and index
+        /// Allocate zero-initialized `StorageModeShared` KV, scale, and BF16 index
         /// buffers for every layer and wire them into `PoolResidency` on a
         /// best-effort basis using the host's default format ([`SsdKvFormat::Int8`]).
         pub fn new(num_layers: usize, hot_slots: u32, num_idx_pages: u32) -> Result<Self, String> {
@@ -444,6 +628,44 @@ mod imp {
             hot_slots: u32,
             num_idx_pages: u32,
             format: SsdKvFormat,
+        ) -> Result<Self, String> {
+            Self::new_with_format_and_index_dtype(
+                num_layers,
+                hot_slots,
+                num_idx_pages,
+                format,
+                format.index_metal_dtype(),
+            )
+        }
+
+        /// Allocate zero-initialized `StorageModeShared` KV, scale, and index
+        /// buffers (`MetalDtype::BFloat16` = `2,048 B/page` or
+        /// `MetalDtype::Fp8E4M3` = `1,024 B/page`) for every layer and wire them
+        /// into `PoolResidency` on a best-effort basis.
+        pub fn new_with_index_dtype(
+            num_layers: usize,
+            hot_slots: u32,
+            num_idx_pages: u32,
+            index_dtype: MetalDtype,
+        ) -> Result<Self, String> {
+            Self::new_with_format_and_index_dtype(
+                num_layers,
+                hot_slots,
+                num_idx_pages,
+                SsdKvFormat::Int8,
+                index_dtype,
+            )
+        }
+
+        /// Allocate zero-initialized `StorageModeShared` KV, scale, and index
+        /// buffers for every layer in `format` with explicit `index_dtype` and
+        /// wire them into `PoolResidency` on a best-effort basis.
+        pub fn new_with_format_and_index_dtype(
+            num_layers: usize,
+            hot_slots: u32,
+            num_idx_pages: u32,
+            format: SsdKvFormat,
+            index_dtype: MetalDtype,
         ) -> Result<Self, String> {
             if format != SsdKvFormat::Int8 {
                 return Err(format!(
@@ -460,16 +682,17 @@ mod imp {
             if num_idx_pages == 0 {
                 return Err("SsdKvPlanes::new: num_idx_pages must be > 0".to_string());
             }
+            let index_page_bytes = index_page_bytes_for_dtype(index_dtype)?;
 
             let (kv_bytes_u64, kv_bytes, scale_bytes_u64, scale_bytes) =
                 kv_plane_byte_sizes(hot_slots, "SsdKvPlanes::new")?;
 
             let index_bytes_u64 = u64::from(num_idx_pages)
-                .checked_mul(SSD_KV_INDEX_PAGE_BYTES as u64)
+                .checked_mul(index_page_bytes as u64)
                 .ok_or_else(|| {
                     format!(
                         "SsdKvPlanes::new: index buffer size overflows u64 \
-                         (num_idx_pages={num_idx_pages} x {SSD_KV_INDEX_PAGE_BYTES})"
+                         (num_idx_pages={num_idx_pages} x {index_page_bytes})"
                     )
                 })?;
             let index_bytes = usize::try_from(index_bytes_u64).map_err(|_| {
@@ -548,6 +771,8 @@ mod imp {
                 prefill_window: None,
                 hot_slots,
                 num_idx_pages,
+                index_dtype,
+                index_page_bytes,
             })
         }
 
@@ -805,9 +1030,19 @@ mod imp {
             self.hot_slots
         }
 
-        /// Number of 8-row BF16 index pages per layer.
+        /// Number of 8-row index pages per layer.
         pub fn num_idx_pages(&self) -> u32 {
             self.num_idx_pages
+        }
+
+        /// Resident index plane storage dtype (`BFloat16` or `Fp8E4M3`).
+        pub fn index_dtype(&self) -> MetalDtype {
+            self.index_dtype
+        }
+
+        /// Byte size of one 8-row index page (`2,048` for BF16, `1,024` for FP8 E4M3FN).
+        pub fn index_page_bytes(&self) -> usize {
+            self.index_page_bytes
         }
 
         /// Exact sum of `MTLBuffer::length()` across all planes and layers.
@@ -829,6 +1064,11 @@ mod imp {
                 }
             }
             total
+        }
+
+        /// Alias for [`Self::allocated_bytes`].
+        pub fn total_bytes(&self) -> u64 {
+            self.allocated_bytes()
         }
 
         /// Wrap layer `layer`'s K buffer as a zero-copy MLX array view of shape
@@ -917,9 +1157,9 @@ mod imp {
         }
 
         /// Wrap layer `layer`'s index buffer as a zero-copy MLX array view of
-        /// shape `[num_idx_pages, 8, 128]` and dtype `BFloat16`. Caller owns
-        /// the returned handle and must free it with
-        /// `mlx_sys::mlx_array_delete`.
+        /// shape `[num_idx_pages, 8, 128]` and dtype `BFloat16` (or `Uint8`
+        /// when `index_dtype == MetalDtype::Fp8E4M3`). Caller owns the returned
+        /// handle and must free it with `mlx_sys::mlx_array_delete`.
         pub fn index_array_raw(&self, layer: usize) -> Result<*mut mlx_sys::mlx_array, String> {
             let layer_bufs = self.layer(layer, "SsdKvPlanes::index_array_raw")?;
             let dims = [
@@ -927,12 +1167,180 @@ mod imp {
                 SSD_KV_INDEX_ROWS_PER_PAGE as i64,
                 SSD_KV_INDEX_DIM as i64,
             ];
+            let dtype_code = match self.index_dtype {
+                MetalDtype::BFloat16 => BRIDGE_DTYPE_BFLOAT16,
+                MetalDtype::Fp8E4M3 => BRIDGE_DTYPE_UINT8,
+                other => {
+                    return Err(format!(
+                        "SsdKvPlanes::index_array_raw: unsupported index_dtype {other:?}"
+                    ));
+                }
+            };
             wrap_metal_buffer_view(
                 &layer_bufs.index,
                 &dims,
-                BRIDGE_DTYPE_BFLOAT16,
+                dtype_code,
                 "SsdKvPlanes::index_array_raw",
             )
+        }
+
+        /// Read one exact 4,096-byte 4-token KV disk payload (`K | V`) and its
+        /// 16 exact F32 scales (`[0..8]` K scales, `[8..16]` V scales) from
+        /// `(layer, slot)`.
+        ///
+        /// # Safety
+        ///
+        /// Same GPU completion and disjoint-slot CPU synchronization preconditions
+        /// as [`Self::read_kv_slot`].
+        pub unsafe fn read_kv_slot_to_disk(
+            &self,
+            layer: usize,
+            slot: u32,
+            kv_dst: &mut [u8; SSD_KV_DISK_RECORD_BYTES],
+            scales_dst: &mut [f32; SSD_KV_SCALE_COUNT_PER_SLOT],
+        ) -> Result<(), String> {
+            const CTX: &str = "SsdKvPlanes::read_kv_slot_to_disk";
+            let (kv, slots) = self.kv_buffers_and_slots(layer, CTX)?;
+            if slot >= slots {
+                return Err(format!("{CTX}: slot {slot} >= active slots {slots}"));
+            }
+            let k_src = checked_slot_ptr(&kv.key, slot, SSD_KV_K_SLOT_BYTES, CTX)?;
+            let v_src = checked_slot_ptr(&kv.value, slot, SSD_KV_V_SLOT_BYTES, CTX)?;
+            let ks_src = checked_slot_ptr(&kv.k_scales, slot, SSD_KV_SCALE_SLOT_BYTES, CTX)?;
+            let vs_src = checked_slot_ptr(&kv.v_scales, slot, SSD_KV_SCALE_SLOT_BYTES, CTX)?;
+
+            let kv_ptr = kv_dst.as_mut_ptr();
+            let scales_ptr = scales_dst.as_mut_ptr().cast::<u8>();
+            // SAFETY: All four source ranges were bounds-checked against their
+            // retained `StorageModeShared` buffers above; `kv_dst` (4,096 B) and
+            // `scales_dst` (16 * 4 = 64 B) are exclusively borrowed and disjoint
+            // from Metal memory, and caller guarantees GPU completion and no
+            // concurrent writer to `(layer, slot)`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    k_src,
+                    kv_ptr.add(RECORD_K_OFFSET),
+                    SSD_KV_K_SLOT_BYTES,
+                );
+                std::ptr::copy_nonoverlapping(
+                    v_src,
+                    kv_ptr.add(RECORD_V_OFFSET),
+                    SSD_KV_V_SLOT_BYTES,
+                );
+                std::ptr::copy_nonoverlapping(ks_src, scales_ptr, SSD_KV_SCALE_SLOT_BYTES);
+                std::ptr::copy_nonoverlapping(
+                    vs_src,
+                    scales_ptr.add(SSD_KV_SCALE_SLOT_BYTES),
+                    SSD_KV_SCALE_SLOT_BYTES,
+                );
+            }
+            Ok(())
+        }
+
+        /// Write one exact 4,096-byte 4-token KV disk payload (`K | V`) and its
+        /// 16 exact F32 scales (`[0..8]` K scales, `[8..16]` V scales) into
+        /// `(layer, slot)`.
+        ///
+        /// # Safety
+        ///
+        /// Same GPU completion and exclusive-slot CPU synchronization preconditions
+        /// as [`Self::write_kv_slot`].
+        pub unsafe fn write_kv_slot_from_disk(
+            &self,
+            layer: usize,
+            slot: u32,
+            kv_src: &[u8; SSD_KV_DISK_RECORD_BYTES],
+            scales_src: &[f32; SSD_KV_SCALE_COUNT_PER_SLOT],
+        ) -> Result<(), String> {
+            const CTX: &str = "SsdKvPlanes::write_kv_slot_from_disk";
+            let (kv, slots) = self.kv_buffers_and_slots(layer, CTX)?;
+            if slot >= slots {
+                return Err(format!("{CTX}: slot {slot} >= active slots {slots}"));
+            }
+            let k_dst = checked_slot_ptr(&kv.key, slot, SSD_KV_K_SLOT_BYTES, CTX)?;
+            let v_dst = checked_slot_ptr(&kv.value, slot, SSD_KV_V_SLOT_BYTES, CTX)?;
+            let ks_dst = checked_slot_ptr(&kv.k_scales, slot, SSD_KV_SCALE_SLOT_BYTES, CTX)?;
+            let vs_dst = checked_slot_ptr(&kv.v_scales, slot, SSD_KV_SCALE_SLOT_BYTES, CTX)?;
+
+            let kv_ptr = kv_src.as_ptr();
+            let scales_ptr = scales_src.as_ptr().cast::<u8>();
+            // SAFETY: All four destination ranges were bounds-checked against
+            // their retained `StorageModeShared` buffers above; `kv_src` (4,096 B)
+            // and `scales_src` (64 B) are valid and disjoint from Metal memory,
+            // and caller guarantees GPU completion and strictly disjoint slots.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    kv_ptr.add(RECORD_K_OFFSET),
+                    k_dst,
+                    SSD_KV_K_SLOT_BYTES,
+                );
+                std::ptr::copy_nonoverlapping(
+                    kv_ptr.add(RECORD_V_OFFSET),
+                    v_dst,
+                    SSD_KV_V_SLOT_BYTES,
+                );
+                std::ptr::copy_nonoverlapping(scales_ptr, ks_dst, SSD_KV_SCALE_SLOT_BYTES);
+                std::ptr::copy_nonoverlapping(
+                    scales_ptr.add(SSD_KV_SCALE_SLOT_BYTES),
+                    vs_dst,
+                    SSD_KV_SCALE_SLOT_BYTES,
+                );
+            }
+            Ok(())
+        }
+
+        /// Read only the 16 F32 scales (`[0..8]` K, `[8..16]` V) of `(layer, slot)`.
+        ///
+        /// # Safety
+        ///
+        /// Same GPU completion and disjoint-slot CPU preconditions as [`Self::read_kv_slot`].
+        pub unsafe fn read_kv_slot_scales(
+            &self,
+            layer: usize,
+            slot: u32,
+            scales_dst: &mut [f32; SSD_KV_SCALE_COUNT_PER_SLOT],
+        ) -> Result<(), String> {
+            const CTX: &str = "SsdKvPlanes::read_kv_slot_scales";
+            let (kv, slots) = self.kv_buffers_and_slots(layer, CTX)?;
+            if slot >= slots {
+                return Err(format!("{CTX}: slot {slot} >= active slots {slots}"));
+            }
+            let ks_src = checked_slot_ptr(&kv.k_scales, slot, SSD_KV_SCALE_SLOT_BYTES, CTX)?;
+            let vs_src = checked_slot_ptr(&kv.v_scales, slot, SSD_KV_SCALE_SLOT_BYTES, CTX)?;
+            let scales_ptr = scales_dst.as_mut_ptr().cast::<u8>();
+            // SAFETY: Both source ranges were bounds-checked; `scales_dst` is 64 B
+            // and exclusively borrowed; caller upholds GPU completion and no writer.
+            unsafe {
+                std::ptr::copy_nonoverlapping(ks_src, scales_ptr, SSD_KV_SCALE_SLOT_BYTES);
+                std::ptr::copy_nonoverlapping(
+                    vs_src,
+                    scales_ptr.add(SSD_KV_SCALE_SLOT_BYTES),
+                    SSD_KV_SCALE_SLOT_BYTES,
+                );
+            }
+            Ok(())
+        }
+
+        /// Read the 16 scales of `(layer, slot)` rounded to BF16 (`u16` bits).
+        ///
+        /// # Safety
+        ///
+        /// Same GPU completion and disjoint-slot CPU preconditions as [`Self::read_kv_slot`].
+        pub unsafe fn read_kv_slot_scales_bf16(
+            &self,
+            layer: usize,
+            slot: u32,
+            scales_dst: &mut [u16; SSD_KV_SCALE_COUNT_PER_SLOT],
+        ) -> Result<(), String> {
+            let mut f32_scales = [0.0f32; SSD_KV_SCALE_COUNT_PER_SLOT];
+            // SAFETY: Caller upholds the exact preconditions of `read_kv_slot_scales`.
+            unsafe {
+                self.read_kv_slot_scales(layer, slot, &mut f32_scales)?;
+            }
+            for (dst, &val) in scales_dst.iter_mut().zip(f32_scales.iter()) {
+                *dst = f32_to_bf16_rne(val);
+            }
+            Ok(())
         }
 
         /// Read one packed 4,160-byte 4-token KV record (`K | V | K_scales | V_scales`)
@@ -1056,6 +1464,86 @@ mod imp {
             Ok(())
         }
 
+        /// Write one raw index page (`self.index_page_bytes()` bytes: `2,048` B
+        /// for BF16 or `1,024` B for FP8 E4M3FN) from `src` into `(layer, page_idx)`.
+        ///
+        /// # Safety
+        ///
+        /// Same GPU completion and exclusive-page CPU synchronization preconditions
+        /// as [`Self::write_index_page`].
+        pub unsafe fn write_index_page_bytes(
+            &self,
+            layer: usize,
+            page_idx: u32,
+            src: &[u8],
+        ) -> Result<(), String> {
+            const CTX: &str = "SsdKvPlanes::write_index_page_bytes";
+            let layer_bufs = self.layer(layer, CTX)?;
+            if page_idx >= self.num_idx_pages {
+                return Err(format!(
+                    "{CTX}: page_idx {page_idx} >= num_idx_pages {}",
+                    self.num_idx_pages
+                ));
+            }
+            if src.len() != self.index_page_bytes {
+                return Err(format!(
+                    "{CTX}: src len {} != index_page_bytes {} (dtype={:?})",
+                    src.len(),
+                    self.index_page_bytes,
+                    self.index_dtype
+                ));
+            }
+            let idx_dst =
+                checked_slot_ptr(&layer_bufs.index, page_idx, self.index_page_bytes, CTX)?;
+            // SAFETY: Destination range was bounds-checked against the retained
+            // `StorageModeShared` buffer; `src` is disjoint and `index_page_bytes`
+            // long; caller guarantees GPU sync and disjoint `(layer, page_idx)`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), idx_dst, self.index_page_bytes);
+            }
+            Ok(())
+        }
+
+        /// Read one raw index page (`self.index_page_bytes()` bytes: `2,048` B
+        /// for BF16 or `1,024` B for FP8 E4M3FN) from `(layer, page_idx)` into `dst`.
+        ///
+        /// # Safety
+        ///
+        /// Same GPU completion and disjoint-page CPU synchronization preconditions
+        /// as [`Self::read_index_page`].
+        pub unsafe fn read_index_page_bytes(
+            &self,
+            layer: usize,
+            page_idx: u32,
+            dst: &mut [u8],
+        ) -> Result<(), String> {
+            const CTX: &str = "SsdKvPlanes::read_index_page_bytes";
+            let layer_bufs = self.layer(layer, CTX)?;
+            if page_idx >= self.num_idx_pages {
+                return Err(format!(
+                    "{CTX}: page_idx {page_idx} >= num_idx_pages {}",
+                    self.num_idx_pages
+                ));
+            }
+            if dst.len() != self.index_page_bytes {
+                return Err(format!(
+                    "{CTX}: dst len {} != index_page_bytes {} (dtype={:?})",
+                    dst.len(),
+                    self.index_page_bytes,
+                    self.index_dtype
+                ));
+            }
+            let idx_src =
+                checked_slot_ptr(&layer_bufs.index, page_idx, self.index_page_bytes, CTX)?;
+            // SAFETY: Source range was bounds-checked against the retained
+            // `StorageModeShared` buffer; `dst` is exclusively borrowed and
+            // `index_page_bytes` long; caller guarantees GPU sync and no concurrent writer.
+            unsafe {
+                std::ptr::copy_nonoverlapping(idx_src, dst.as_mut_ptr(), self.index_page_bytes);
+            }
+            Ok(())
+        }
+
         /// Write one 2,048-byte BF16 `[8, 128]` index page from `src` into
         /// `(layer, page_idx)`.
         ///
@@ -1075,23 +1563,14 @@ mod imp {
             page_idx: u32,
             src: &[u8; SSD_KV_INDEX_PAGE_BYTES],
         ) -> Result<(), String> {
-            const CTX: &str = "SsdKvPlanes::write_index_page";
-            let layer_bufs = self.layer(layer, CTX)?;
-            if page_idx >= self.num_idx_pages {
+            if self.index_dtype != MetalDtype::BFloat16 {
                 return Err(format!(
-                    "{CTX}: page_idx {page_idx} >= num_idx_pages {}",
-                    self.num_idx_pages
+                    "SsdKvPlanes::write_index_page: requires BFloat16 index plane (got {:?}); use write_index_page_bytes",
+                    self.index_dtype
                 ));
             }
-            let idx_dst =
-                checked_slot_ptr(&layer_bufs.index, page_idx, SSD_KV_INDEX_PAGE_BYTES, CTX)?;
-            // SAFETY: Destination range was bounds-checked against the retained
-            // `StorageModeShared` buffer; `src` is disjoint and 2,048 bytes long;
-            // caller guarantees GPU sync and disjoint `(layer, page_idx)`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(src.as_ptr(), idx_dst, SSD_KV_INDEX_PAGE_BYTES);
-            }
-            Ok(())
+            // SAFETY: Caller upholds GPU sync and exclusive `(layer, page_idx)`.
+            unsafe { self.write_index_page_bytes(layer, page_idx, src) }
         }
 
         /// Read one 2,048-byte BF16 `[8, 128]` index page from `(layer, page_idx)`
@@ -1111,23 +1590,14 @@ mod imp {
             page_idx: u32,
             dst: &mut [u8; SSD_KV_INDEX_PAGE_BYTES],
         ) -> Result<(), String> {
-            const CTX: &str = "SsdKvPlanes::read_index_page";
-            let layer_bufs = self.layer(layer, CTX)?;
-            if page_idx >= self.num_idx_pages {
+            if self.index_dtype != MetalDtype::BFloat16 {
                 return Err(format!(
-                    "{CTX}: page_idx {page_idx} >= num_idx_pages {}",
-                    self.num_idx_pages
+                    "SsdKvPlanes::read_index_page: requires BFloat16 index plane (got {:?}); use read_index_page_bytes",
+                    self.index_dtype
                 ));
             }
-            let idx_src =
-                checked_slot_ptr(&layer_bufs.index, page_idx, SSD_KV_INDEX_PAGE_BYTES, CTX)?;
-            // SAFETY: Source range was bounds-checked against the retained
-            // `StorageModeShared` buffer; `dst` is exclusively borrowed and
-            // 2,048 bytes long; caller guarantees GPU sync and no concurrent writer.
-            unsafe {
-                std::ptr::copy_nonoverlapping(idx_src, dst.as_mut_ptr(), SSD_KV_INDEX_PAGE_BYTES);
-            }
-            Ok(())
+            // SAFETY: Caller upholds GPU sync and no concurrent writer to `(layer, page_idx)`.
+            unsafe { self.read_index_page_bytes(layer, page_idx, dst) }
         }
 
         /// Format-aware slice read of one 4-token KV record from `(layer, slot)`
@@ -1375,13 +1845,14 @@ mod imp {
         ) -> Result<(), String> {
             const CTX: &str = "SsdKvPlanes::write_index_pages_batch";
             let layer_bufs = self.layer(layer, CTX)?;
+            let page_bytes = self.index_page_bytes;
             let expected = pages
                 .len()
-                .checked_mul(SSD_KV_INDEX_PAGE_BYTES)
+                .checked_mul(page_bytes)
                 .ok_or_else(|| format!("{CTX}: src length overflows usize"))?;
             if src.len() != expected {
                 return Err(format!(
-                    "{CTX}: src length {} != expected {} ({} pages x {SSD_KV_INDEX_PAGE_BYTES})",
+                    "{CTX}: src length {} != expected {} ({} pages x {page_bytes})",
                     src.len(),
                     expected,
                     pages.len()
@@ -1396,21 +1867,19 @@ mod imp {
                 }
             }
             for (i, &page_idx) in pages.iter().enumerate() {
-                let idx_dst =
-                    checked_slot_ptr(&layer_bufs.index, page_idx, SSD_KV_INDEX_PAGE_BYTES, CTX)?;
-                let src_ptr =
-                    src[i * SSD_KV_INDEX_PAGE_BYTES..(i + 1) * SSD_KV_INDEX_PAGE_BYTES].as_ptr();
+                let idx_dst = checked_slot_ptr(&layer_bufs.index, page_idx, page_bytes, CTX)?;
+                let src_ptr = src[i * page_bytes..(i + 1) * page_bytes].as_ptr();
                 // SAFETY: Destination range was bounds-checked above; `src` slice
                 // is disjoint from Metal memory.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(src_ptr, idx_dst, SSD_KV_INDEX_PAGE_BYTES);
+                    std::ptr::copy_nonoverlapping(src_ptr, idx_dst, page_bytes);
                 }
             }
             Ok(())
         }
 
         /// Batched format-aware read of `pages.len()` index pages from `layer`
-        /// into `dst` (must have length `pages.len() * format.index_page_bytes()`).
+        /// into `dst` (must have length `pages.len() * self.index_page_bytes()`).
         ///
         /// # Safety
         ///
@@ -1423,13 +1892,14 @@ mod imp {
         ) -> Result<(), String> {
             const CTX: &str = "SsdKvPlanes::read_index_pages_batch";
             let layer_bufs = self.layer(layer, CTX)?;
+            let page_bytes = self.index_page_bytes;
             let expected = pages
                 .len()
-                .checked_mul(SSD_KV_INDEX_PAGE_BYTES)
+                .checked_mul(page_bytes)
                 .ok_or_else(|| format!("{CTX}: dst length overflows usize"))?;
             if dst.len() != expected {
                 return Err(format!(
-                    "{CTX}: dst length {} != expected {} ({} pages x {SSD_KV_INDEX_PAGE_BYTES})",
+                    "{CTX}: dst length {} != expected {} ({} pages x {page_bytes})",
                     dst.len(),
                     expected,
                     pages.len()
@@ -1444,14 +1914,12 @@ mod imp {
                 }
             }
             for (i, &page_idx) in pages.iter().enumerate() {
-                let idx_src =
-                    checked_slot_ptr(&layer_bufs.index, page_idx, SSD_KV_INDEX_PAGE_BYTES, CTX)?;
-                let dst_ptr = dst[i * SSD_KV_INDEX_PAGE_BYTES..(i + 1) * SSD_KV_INDEX_PAGE_BYTES]
-                    .as_mut_ptr();
+                let idx_src = checked_slot_ptr(&layer_bufs.index, page_idx, page_bytes, CTX)?;
+                let dst_ptr = dst[i * page_bytes..(i + 1) * page_bytes].as_mut_ptr();
                 // SAFETY: Source range was bounds-checked above; `dst` slice is
                 // exclusively borrowed and disjoint from Metal memory.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(idx_src, dst_ptr, SSD_KV_INDEX_PAGE_BYTES);
+                    std::ptr::copy_nonoverlapping(idx_src, dst_ptr, page_bytes);
                 }
             }
             Ok(())
@@ -1501,6 +1969,251 @@ mod imp {
         }
     }
 
+    /// Reusable `StorageModeShared` 2D `i32` Metal buffer `[rows, cols]` for
+    /// O(delta) CPU patching of multi-lane KV/index block tables without copying
+    /// the full table to MLX on every decode step.
+    pub struct SsdSharedInt32Table {
+        buffer: TrackedMetalBuffer,
+        ptr: *mut i32,
+        rows: usize,
+        cols: usize,
+    }
+
+    // SAFETY: `TrackedMetalBuffer` wraps a thread-safe `metal::Buffer` whose
+    // `StorageModeShared` `contents()` address (`ptr`) is immutable and valid
+    // for the entire lifetime of `buffer`; callers synchronize GPU command
+    // buffers and exclusive/disjoint CPU accesses before patching entries.
+    unsafe impl Send for SsdSharedInt32Table {}
+    unsafe impl Sync for SsdSharedInt32Table {}
+
+    impl SsdSharedInt32Table {
+        /// Allocate a `StorageModeShared` `[rows, cols]` Int32 buffer filled with `fill`.
+        pub fn new(rows: usize, cols: usize, fill: i32) -> Result<Self, String> {
+            Self::new_with_counter(rows, cols, fill, None)
+        }
+
+        /// Allocate a `StorageModeShared` `[rows, cols]` Int32 buffer filled with `fill`
+        /// and mirror its exact Metal buffer lifetime into `live_bytes` (staying charged
+        /// across table replacement, pool reset, and pool drop until the final MLX view
+        /// releases the underlying `MTLBuffer`).
+        pub fn new_with_counter(
+            rows: usize,
+            cols: usize,
+            fill: i32,
+            live_bytes: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+        ) -> Result<Self, String> {
+            if rows == 0 || cols == 0 {
+                return Err(format!(
+                    "SsdSharedInt32Table::new: rows ({rows}) and cols ({cols}) must be > 0"
+                ));
+            }
+            let elems = rows
+                .checked_mul(cols)
+                .ok_or_else(|| "SsdSharedInt32Table::new: element count overflow".to_string())?;
+            let bytes = elems
+                .checked_mul(std::mem::size_of::<i32>())
+                .ok_or_else(|| "SsdSharedInt32Table::new: byte size overflow".to_string())?;
+            let bytes_u64 = u64::try_from(bytes)
+                .map_err(|_| "SsdSharedInt32Table::new: byte size overflows u64".to_string())?;
+            let device = Device::system_default()
+                .ok_or_else(|| "SsdSharedInt32Table::new: no Metal device found".to_string())?;
+            if !device.has_unified_memory() {
+                return Err(
+                    "SsdSharedInt32Table::new: Metal device does not have unified memory"
+                        .to_string(),
+                );
+            }
+            let buffer = alloc_zeroed_shared_with_counter(
+                &device,
+                0,
+                "kv_block_table",
+                bytes_u64,
+                bytes,
+                live_bytes,
+            )?;
+            let raw_ptr = buffer.contents();
+            if raw_ptr.is_null() {
+                return Err("SsdSharedInt32Table: null Metal buffer contents pointer".to_string());
+            }
+            let ptr = raw_ptr.cast::<i32>();
+            if !ptr.is_aligned() {
+                return Err(
+                    "SsdSharedInt32Table: unaligned Metal buffer contents pointer".to_string(),
+                );
+            }
+            let table = Self {
+                buffer,
+                ptr,
+                rows,
+                cols,
+            };
+            if fill != 0 {
+                // SAFETY: Freshly allocated exclusive buffer with no GPU work referencing it.
+                unsafe {
+                    table.fill_all(fill);
+                }
+            }
+            Ok(table)
+        }
+
+        pub fn rows(&self) -> usize {
+            self.rows
+        }
+
+        pub fn cols(&self) -> usize {
+            self.cols
+        }
+
+        pub fn allocated_bytes(&self) -> u64 {
+            self.buffer.length()
+        }
+
+        /// Returns `true` iff no live MLX `MxArray` views (or unevaluated MLX
+        /// graph nodes) still retain this table's backing Metal buffer.
+        pub fn is_uniquely_owned(&mut self) -> bool {
+            self.buffer.is_uniquely_owned()
+        }
+
+        /// O(1) single-entry CPU patch at `(row, col)`.
+        ///
+        /// # Safety
+        ///
+        /// Caller MUST guarantee no in-flight GPU command buffer or concurrent CPU
+        /// thread is reading or writing `(row, col)`.
+        pub unsafe fn set(&self, row: usize, col: usize, val: i32) -> Result<(), String> {
+            if row >= self.rows || col >= self.cols {
+                return Err(format!(
+                    "SsdSharedInt32Table::set: ({row}, {col}) out of bounds ({}, {})",
+                    self.rows, self.cols
+                ));
+            }
+            // SAFETY: Bounds checked above; `self.ptr` is non-null, aligned for `i32`,
+            // and points into `self.buffer` for `self.rows * self.cols` elements.
+            unsafe {
+                self.ptr.add(row * self.cols + col).write(val);
+            }
+            Ok(())
+        }
+
+        /// Read one entry at `(row, col)`.
+        ///
+        /// # Safety
+        ///
+        /// Caller MUST guarantee no concurrent GPU or CPU writer to `(row, col)`.
+        pub unsafe fn get(&self, row: usize, col: usize) -> Result<i32, String> {
+            if row >= self.rows || col >= self.cols {
+                return Err(format!(
+                    "SsdSharedInt32Table::get: ({row}, {col}) out of bounds ({}, {})",
+                    self.rows, self.cols
+                ));
+            }
+            // SAFETY: Bounds checked above; `self.ptr` is non-null, aligned for `i32`,
+            // and points into `self.buffer` for `self.rows * self.cols` elements.
+            Ok(unsafe { self.ptr.add(row * self.cols + col).read() })
+        }
+
+        /// Copy `vals` into `row` starting at column `col_offset`.
+        ///
+        /// # Safety
+        ///
+        /// Caller MUST guarantee GPU quiescence and no concurrent CPU access to `row`.
+        pub unsafe fn write_row(
+            &self,
+            row: usize,
+            col_offset: usize,
+            vals: &[i32],
+        ) -> Result<(), String> {
+            let end = col_offset.checked_add(vals.len()).ok_or_else(|| {
+                "SsdSharedInt32Table::write_row: col_offset + len overflow".to_string()
+            })?;
+            if row >= self.rows || end > self.cols {
+                return Err(format!(
+                    "SsdSharedInt32Table::write_row: row {row} range {col_offset}..{end} out of bounds ({}, {})",
+                    self.rows, self.cols
+                ));
+            }
+            if vals.is_empty() {
+                return Ok(());
+            }
+            // SAFETY: Bounds checked above; `self.ptr` is valid for `self.rows * self.cols`
+            // elements and `vals` is disjoint from Metal memory.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    vals.as_ptr(),
+                    self.ptr.add(row * self.cols + col_offset),
+                    vals.len(),
+                );
+            }
+            Ok(())
+        }
+
+        /// Fill `row` columns `col_start..col_end` with `val`.
+        ///
+        /// # Safety
+        ///
+        /// Caller MUST guarantee GPU quiescence and no concurrent CPU access to `row`.
+        pub unsafe fn fill_row_range(
+            &self,
+            row: usize,
+            col_start: usize,
+            col_end: usize,
+            val: i32,
+        ) -> Result<(), String> {
+            if row >= self.rows || col_start > col_end || col_end > self.cols {
+                return Err(format!(
+                    "SsdSharedInt32Table::fill_row_range: row {row} range {col_start}..{col_end} out of bounds ({}, {})",
+                    self.rows, self.cols
+                ));
+            }
+            if col_start == col_end {
+                return Ok(());
+            }
+            // SAFETY: Bounds checked above; `self.ptr` is valid for `self.rows * self.cols`
+            // elements and exclusive access is guaranteed by caller.
+            unsafe {
+                let slice = std::slice::from_raw_parts_mut(
+                    self.ptr.add(row * self.cols + col_start),
+                    col_end - col_start,
+                );
+                slice.fill(val);
+            }
+            Ok(())
+        }
+
+        /// Fill every entry in the table with `val`.
+        ///
+        /// # Safety
+        ///
+        /// Caller MUST guarantee GPU quiescence and exclusive CPU access.
+        pub unsafe fn fill_all(&self, val: i32) {
+            let len = self.rows * self.cols;
+            // SAFETY: `self.ptr` is non-null, aligned for `i32`, and valid for `len`
+            // elements matching the allocated count; caller holds exclusive access.
+            unsafe {
+                std::slice::from_raw_parts_mut(self.ptr, len).fill(val);
+            }
+        }
+
+        /// Wrap the first `active_rows` rows (`[active_rows, cols]`) as a zero-copy
+        /// Int32 MLX array view. Caller owns the returned handle and must free it
+        /// with `mlx_sys::mlx_array_delete`.
+        pub fn array_raw(&self, active_rows: usize) -> Result<*mut mlx_sys::mlx_array, String> {
+            if active_rows == 0 || active_rows > self.rows {
+                return Err(format!(
+                    "SsdSharedInt32Table::array_raw: active_rows {active_rows} must be in 1..={}",
+                    self.rows
+                ));
+            }
+            let dims = [active_rows as i64, self.cols as i64];
+            wrap_metal_buffer_view(
+                &self.buffer,
+                &dims,
+                BRIDGE_DTYPE_INT32,
+                "SsdSharedInt32Table::array_raw",
+            )
+        }
+    }
+
     #[cfg(test)]
     impl SsdKvPlanes {
         pub(super) fn layer_buffer_ptrs(&self, layer: usize) -> [*mut std::ffi::c_void; 5] {
@@ -1522,9 +2235,13 @@ mod imp {
 #[cfg(not(target_os = "macos"))]
 mod imp {
     use super::{
-        SSD_KV_HEAD_DIM, SSD_KV_INDEX_DIM, SSD_KV_INDEX_PAGE_BYTES, SSD_KV_INDEX_ROWS_PER_PAGE,
-        SSD_KV_NUM_HEADS, SSD_KV_PAGE_TOKENS, SSD_KV_RECORD_BYTES, SsdKvFormat,
+        SSD_KV_DISK_RECORD_BYTES, SSD_KV_HEAD_DIM, SSD_KV_INDEX_DIM, SSD_KV_INDEX_PAGE_BYTES,
+        SSD_KV_INDEX_ROWS_PER_PAGE, SSD_KV_NUM_HEADS, SSD_KV_PAGE_TOKENS, SSD_KV_RECORD_BYTES,
+        SSD_KV_SCALE_COUNT_PER_SLOT, SsdKvFormat,
     };
+    use crate::metal::MetalDtype;
+
+    const METAL_ONLY_MSG: &str = "this SsdKvPlanes / SsdSharedInt32Table method is only supported on macOS unified-memory Metal";
 
     /// `BridgeDType` integer codes from `crates/mlx-sys/src/common/mlx_common.h`.
     const BRIDGE_DTYPE_INT32: i32 = 1;
@@ -1888,6 +2605,46 @@ mod imp {
             Self::new_with_format(num_layers, hot_slots, num_idx_pages, SsdKvFormat::Bf16)
         }
 
+        /// Allocate zero-initialized CUDA KV and index planes matching
+        /// `index_dtype` (`BFloat16` -> [`SsdKvFormat::Bf16`], `Fp8E4M3` ->
+        /// [`SsdKvFormat::Nvfp4`]).
+        pub fn new_with_index_dtype(
+            num_layers: usize,
+            hot_slots: u32,
+            num_idx_pages: u32,
+            index_dtype: MetalDtype,
+        ) -> Result<Self, String> {
+            let format = match index_dtype {
+                MetalDtype::BFloat16 => SsdKvFormat::Bf16,
+                MetalDtype::Fp8E4M3 => SsdKvFormat::Nvfp4,
+                other => {
+                    return Err(format!(
+                        "SsdKvPlanes::new_with_index_dtype: unsupported index_dtype {other:?} on CUDA"
+                    ));
+                }
+            };
+            Self::new_with_format(num_layers, hot_slots, num_idx_pages, format)
+        }
+
+        /// Allocate zero-initialized CUDA KV, optional scale, and index planes
+        /// in `format` after validating that `index_dtype` matches `format`.
+        pub fn new_with_format_and_index_dtype(
+            num_layers: usize,
+            hot_slots: u32,
+            num_idx_pages: u32,
+            format: SsdKvFormat,
+            index_dtype: MetalDtype,
+        ) -> Result<Self, String> {
+            if index_dtype != format.index_metal_dtype() {
+                return Err(format!(
+                    "SsdKvPlanes::new_with_format_and_index_dtype: index_dtype {index_dtype:?} \
+                     does not match CUDA format {format:?} (expected {:?})",
+                    format.index_metal_dtype()
+                ));
+            }
+            Self::new_with_format(num_layers, hot_slots, num_idx_pages, format)
+        }
+
         /// Allocate zero-initialized CUDA KV, optional scale, and index planes
         /// for every layer in `format` (`Nvfp4` or `Bf16`), batching all async
         /// allocations into a single `cuda_alloc_stream` flush.
@@ -2176,6 +2933,14 @@ mod imp {
                 .saturating_mul(SSD_KV_INDEX_ROWS_PER_PAGE as u32)
         }
 
+        pub fn index_dtype(&self) -> MetalDtype {
+            self.format.index_metal_dtype()
+        }
+
+        pub fn index_page_bytes(&self) -> usize {
+            self.format.index_page_bytes()
+        }
+
         pub fn allocated_bytes(&self) -> u64 {
             let mut total = 0u64;
             for layer in &self.layers {
@@ -2193,6 +2958,10 @@ mod imp {
                 }
             }
             total
+        }
+
+        pub fn total_bytes(&self) -> u64 {
+            self.allocated_bytes()
         }
 
         /// Return a zero-copy cloned MLX array handle referencing layer
@@ -2278,6 +3047,56 @@ mod imp {
 
         /// # Safety
         ///
+        /// See the macOS implementation.
+        pub unsafe fn read_kv_slot_to_disk(
+            &self,
+            _layer: usize,
+            _slot: u32,
+            _kv_dst: &mut [u8; SSD_KV_DISK_RECORD_BYTES],
+            _scales_dst: &mut [f32; SSD_KV_SCALE_COUNT_PER_SLOT],
+        ) -> Result<(), String> {
+            Err(METAL_ONLY_MSG.to_string())
+        }
+
+        /// # Safety
+        ///
+        /// See the macOS implementation.
+        pub unsafe fn write_kv_slot_from_disk(
+            &self,
+            _layer: usize,
+            _slot: u32,
+            _kv_src: &[u8; SSD_KV_DISK_RECORD_BYTES],
+            _scales_src: &[f32; SSD_KV_SCALE_COUNT_PER_SLOT],
+        ) -> Result<(), String> {
+            Err(METAL_ONLY_MSG.to_string())
+        }
+
+        /// # Safety
+        ///
+        /// See the macOS implementation.
+        pub unsafe fn read_kv_slot_scales(
+            &self,
+            _layer: usize,
+            _slot: u32,
+            _scales_dst: &mut [f32; SSD_KV_SCALE_COUNT_PER_SLOT],
+        ) -> Result<(), String> {
+            Err(METAL_ONLY_MSG.to_string())
+        }
+
+        /// # Safety
+        ///
+        /// See the macOS implementation.
+        pub unsafe fn read_kv_slot_scales_bf16(
+            &self,
+            _layer: usize,
+            _slot: u32,
+            _scales_dst: &mut [u16; SSD_KV_SCALE_COUNT_PER_SLOT],
+        ) -> Result<(), String> {
+            Err(METAL_ONLY_MSG.to_string())
+        }
+
+        /// # Safety
+        ///
         /// See the macOS implementation: callers must guarantee GPU completion
         /// for `layer` and no concurrent CPU writes to `(layer, slot)`.
         pub unsafe fn read_kv_slot(
@@ -2302,6 +3121,34 @@ mod imp {
         ) -> Result<(), String> {
             // SAFETY: Preconditions forwarded directly to `write_kv_slot_slice`.
             unsafe { self.write_kv_slot_slice(layer, slot, src) }
+        }
+
+        /// # Safety
+        ///
+        /// See the macOS implementation: callers must guarantee GPU completion
+        /// for `layer` and exclusive CPU access to `(layer, page_idx)`.
+        pub unsafe fn write_index_page_bytes(
+            &self,
+            layer: usize,
+            page_idx: u32,
+            src: &[u8],
+        ) -> Result<(), String> {
+            // SAFETY: Preconditions forwarded directly to `write_index_page_slice`.
+            unsafe { self.write_index_page_slice(layer, page_idx, src) }
+        }
+
+        /// # Safety
+        ///
+        /// See the macOS implementation: callers must guarantee GPU completion
+        /// for `layer` and no concurrent CPU writes to `(layer, page_idx)`.
+        pub unsafe fn read_index_page_bytes(
+            &self,
+            layer: usize,
+            page_idx: u32,
+            dst: &mut [u8],
+        ) -> Result<(), String> {
+            // SAFETY: Preconditions forwarded directly to `read_index_page_slice`.
+            unsafe { self.read_index_page_slice(layer, page_idx, dst) }
         }
 
         /// # Safety
@@ -3150,9 +3997,93 @@ mod imp {
             Ok(())
         }
     }
+
+    /// Cross-platform stub for `SsdSharedInt32Table` on non-macOS hosts.
+    pub struct SsdSharedInt32Table {
+        _private: (),
+    }
+
+    impl SsdSharedInt32Table {
+        pub fn new(_rows: usize, _cols: usize, _fill: i32) -> Result<Self, String> {
+            Err(METAL_ONLY_MSG.to_string())
+        }
+
+        pub fn new_with_counter(
+            _rows: usize,
+            _cols: usize,
+            _fill: i32,
+            _live_bytes: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+        ) -> Result<Self, String> {
+            Err(METAL_ONLY_MSG.to_string())
+        }
+
+        pub fn rows(&self) -> usize {
+            0
+        }
+
+        pub fn cols(&self) -> usize {
+            0
+        }
+
+        pub fn allocated_bytes(&self) -> u64 {
+            0
+        }
+
+        pub fn is_uniquely_owned(&mut self) -> bool {
+            true
+        }
+
+        /// # Safety
+        ///
+        /// See the macOS implementation.
+        pub unsafe fn set(&self, _row: usize, _col: usize, _val: i32) -> Result<(), String> {
+            Err(METAL_ONLY_MSG.to_string())
+        }
+
+        /// # Safety
+        ///
+        /// See the macOS implementation.
+        pub unsafe fn get(&self, _row: usize, _col: usize) -> Result<i32, String> {
+            Err(METAL_ONLY_MSG.to_string())
+        }
+
+        /// # Safety
+        ///
+        /// See the macOS implementation.
+        pub unsafe fn write_row(
+            &self,
+            _row: usize,
+            _col_offset: usize,
+            _vals: &[i32],
+        ) -> Result<(), String> {
+            Err(METAL_ONLY_MSG.to_string())
+        }
+
+        /// # Safety
+        ///
+        /// See the macOS implementation.
+        pub unsafe fn fill_row_range(
+            &self,
+            _row: usize,
+            _col_start: usize,
+            _col_end: usize,
+            _val: i32,
+        ) -> Result<(), String> {
+            Err(METAL_ONLY_MSG.to_string())
+        }
+
+        /// # Safety
+        ///
+        /// See the macOS implementation.
+        pub unsafe fn fill_all(&self, _val: i32) {}
+
+        pub fn array_raw(&self, _active_rows: usize) -> Result<*mut mlx_sys::mlx_array, String> {
+            Err(METAL_ONLY_MSG.to_string())
+        }
+    }
 }
 
-pub use imp::SsdKvPlanes;
+pub use imp::{SsdKvPlanes, SsdSharedInt32Table};
 
 impl SsdKvPlanes {
     /// Returns `true` when this host supports [`SsdKvPlanes`] (macOS with a
@@ -3894,6 +4825,184 @@ mod tests {
             unsafe {
                 mlx_sys::mlx_array_delete(raw);
             }
+        }
+    }
+    #[test]
+    fn bf16_and_fp8_e4m3_rne_conversions_exact() {
+        // F32 <-> BF16 RNE edge cases: +/-0, +/-Inf, NaN, tie-to-even, subnormal.
+        assert_eq!(f32_to_bf16_rne(0.0), 0x0000);
+        assert_eq!(f32_to_bf16_rne(-0.0), 0x8000);
+        assert_eq!(f32_to_bf16_rne(f32::INFINITY), 0x7F80);
+        assert_eq!(f32_to_bf16_rne(f32::NEG_INFINITY), 0xFF80);
+        let qnan = f32_to_bf16_rne(f32::from_bits(0x7F80_0001));
+        assert!(bf16_to_f32(qnan).is_nan(), "NaN must not truncate to Inf");
+        // Tie to even vs tie to odd around 1.0 (0x3F80_0000):
+        assert_eq!(f32_to_bf16_rne(f32::from_bits(0x3F80_8000)), 0x3F80);
+        assert_eq!(f32_to_bf16_rne(f32::from_bits(0x3F81_8000)), 0x3F82);
+        // Subnormal rounding:
+        assert_eq!(f32_to_bf16_rne(f32::from_bits(0x0000_8001)), 0x0001);
+
+        // FP8 E4M3FN encoder & 256-entry LUT round-trip across every non-NaN bit pattern.
+        assert_eq!(f32_to_fp8_e4m3_rne(0.0), 0x00);
+        assert_eq!(f32_to_fp8_e4m3_rne(-0.0), 0x00);
+        assert_eq!(f32_to_fp8_e4m3_rne(f32::NAN), 0x00);
+        assert_eq!(f32_to_fp8_e4m3_rne(-f32::NAN), 0x00);
+        assert_eq!(f32_to_fp8_e4m3_rne(f32::INFINITY), 0x7E);
+        assert_eq!(f32_to_fp8_e4m3_rne(f32::NEG_INFINITY), 0xFE);
+        assert_eq!(f32_to_fp8_e4m3_rne(1000.0), 0x7E);
+        assert_eq!(f32_to_fp8_e4m3_rne(-1000.0), 0xFE);
+        assert_eq!(f32_to_fp8_e4m3_rne(448.0), 0x7E);
+        assert_eq!(f32_to_fp8_e4m3_rne(-448.0), 0xFE);
+        assert_eq!(f32_to_fp8_e4m3_rne(1.0), 0x38);
+        assert_eq!(fp8_e4m3_to_f32(0x38), 1.0);
+        assert_eq!(fp8_e4m3_to_f32(0x7E), 448.0);
+        assert_eq!(fp8_e4m3_to_f32(0xFE), -448.0);
+        assert_eq!(fp8_e4m3_to_f32(0x01), 1.0 / 512.0);
+        assert_eq!(fp8_e4m3_to_f32(0x08), 1.0 / 64.0);
+        assert!(fp8_e4m3_to_f32(0x7F).is_nan());
+        assert!(fp8_e4m3_to_f32(0xFF).is_nan());
+
+        for b in 0u8..=255u8 {
+            if b == 0x7F || b == 0xFF {
+                continue;
+            }
+            let f = fp8_e4m3_to_f32(b);
+            let re = f32_to_fp8_e4m3_rne(f);
+            let expected = if b == 0x80 { 0x00 } else { b };
+            assert_eq!(
+                re, expected,
+                "FP8 E4M3 round-trip mismatch for 0x{b:02x} (f={f})"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ssd_kv_planes_fp8_index_disk_split_and_shared_block_table() {
+        const NUM_LAYERS: usize = 2;
+        const HOT_SLOTS: u32 = 8;
+        const NUM_IDX_PAGES: u32 = 16;
+
+        let bf16_planes = match SsdKvPlanes::new_with_index_dtype(
+            NUM_LAYERS,
+            HOT_SLOTS,
+            NUM_IDX_PAGES,
+            MetalDtype::BFloat16,
+        ) {
+            Ok(p) => p,
+            Err(e) if e.contains("no Metal device") || e.contains("unified memory") => return,
+            Err(e) => panic!("unexpected BF16 SsdKvPlanes failure: {e}"),
+        };
+        let fp8_planes = SsdKvPlanes::new_with_index_dtype(
+            NUM_LAYERS,
+            HOT_SLOTS,
+            NUM_IDX_PAGES,
+            MetalDtype::Fp8E4M3,
+        )
+        .unwrap();
+
+        assert_eq!(bf16_planes.index_dtype(), MetalDtype::BFloat16);
+        assert_eq!(bf16_planes.index_page_bytes(), SSD_KV_INDEX_PAGE_BYTES_BF16);
+        assert_eq!(fp8_planes.index_dtype(), MetalDtype::Fp8E4M3);
+        assert_eq!(fp8_planes.index_page_bytes(), SSD_KV_INDEX_PAGE_BYTES_FP8);
+
+        let expected_saving =
+            (NUM_LAYERS as u64) * u64::from(NUM_IDX_PAGES) * (SSD_KV_INDEX_PAGE_BYTES_FP8 as u64);
+        assert_eq!(
+            bf16_planes.total_bytes() - fp8_planes.total_bytes(),
+            expected_saving,
+            "FP8 index planes must use exact half the index bytes of BF16"
+        );
+
+        // Verify Uint8 MLX view on FP8 index plane (`BridgeDType::UINT8 = 5`).
+        let [_, _, _, _, fp8_idx_ptr] = fp8_planes.layer_buffer_ptrs(1);
+        assert_array_meta(
+            fp8_planes.index_array_raw(1).unwrap(),
+            &[NUM_IDX_PAGES as i64, 8, 128],
+            5,
+            (NUM_IDX_PAGES as usize) * SSD_KV_INDEX_PAGE_BYTES_FP8,
+            fp8_idx_ptr,
+        );
+
+        // Verify 4,096 B KV + 16 F32 scales split round-trip.
+        let mut kv_in = [0u8; SSD_KV_DISK_RECORD_BYTES];
+        for (i, b) in kv_in.iter_mut().enumerate() {
+            *b = ((i * 37 + 19) % 251) as u8;
+        }
+        let scales_in: [f32; SSD_KV_SCALE_COUNT_PER_SLOT] =
+            std::array::from_fn(|i| ((i as f32) + 1.0) * 0.123_456_79);
+        let mut kv_out = [0u8; SSD_KV_DISK_RECORD_BYTES];
+        let mut scales_out = [0.0f32; SSD_KV_SCALE_COUNT_PER_SLOT];
+        let mut packed = [0u8; SSD_KV_RECORD_BYTES];
+        // SAFETY: Single-threaded test with exclusive ownership and no GPU work.
+        unsafe {
+            fp8_planes
+                .write_kv_slot_from_disk(1, 5, &kv_in, &scales_in)
+                .unwrap();
+            fp8_planes
+                .read_kv_slot_to_disk(1, 5, &mut kv_out, &mut scales_out)
+                .unwrap();
+            fp8_planes.read_kv_slot(1, 5, &mut packed).unwrap();
+        }
+        assert_eq!(kv_out, kv_in);
+        for i in 0..SSD_KV_SCALE_COUNT_PER_SLOT {
+            assert_eq!(scales_out[i].to_bits(), scales_in[i].to_bits());
+            let off = SSD_KV_DISK_RECORD_BYTES + i * 4;
+            assert_eq!(
+                &packed[off..off + 4],
+                &scales_in[i].to_ne_bytes(),
+                "packed read_kv_slot must agree bit-for-bit with scales sidecar"
+            );
+        }
+
+        // Verify FP8 index page byte read/write round-trip and BF16-only rejection.
+        let mut fp8_page = [0u8; SSD_KV_INDEX_PAGE_BYTES_FP8];
+        for (i, b) in fp8_page.iter_mut().enumerate() {
+            *b = (i % 126) as u8;
+        }
+        let mut fp8_readback = [0u8; SSD_KV_INDEX_PAGE_BYTES_FP8];
+        let dummy_bf16 = [0u8; SSD_KV_INDEX_PAGE_BYTES];
+        // SAFETY: Single-threaded test with exclusive ownership and no GPU work.
+        unsafe {
+            assert!(fp8_planes.write_index_page(0, 0, &dummy_bf16).is_err());
+            fp8_planes.write_index_page_bytes(0, 3, &fp8_page).unwrap();
+            fp8_planes
+                .read_index_page_bytes(0, 3, &mut fp8_readback)
+                .unwrap();
+        }
+        assert_eq!(fp8_readback, fp8_page);
+
+        // Verify reusable StorageModeShared Int32 block table helper (cached ptr path).
+        let shared_bt = SsdSharedInt32Table::new(4, 32, -1).unwrap();
+        // SAFETY: Single-threaded test with exclusive ownership and no GPU work.
+        unsafe {
+            assert_eq!(shared_bt.get(2, 15).unwrap(), -1);
+            shared_bt.set(2, 15, 77).unwrap();
+            assert_eq!(shared_bt.get(2, 15).unwrap(), 77);
+            shared_bt.write_row(1, 4, &[10, 11, 12]).unwrap();
+            assert_eq!(shared_bt.get(1, 5).unwrap(), 11);
+            shared_bt.fill_row_range(0, 2, 6, 42).unwrap();
+            assert_eq!(shared_bt.get(0, 1).unwrap(), -1);
+            assert_eq!(shared_bt.get(0, 2).unwrap(), 42);
+            assert_eq!(shared_bt.get(0, 5).unwrap(), 42);
+            assert_eq!(shared_bt.get(0, 6).unwrap(), -1);
+            assert!(shared_bt.set(4, 0, 1).is_err());
+            assert!(shared_bt.get(0, 32).is_err());
+            assert!(shared_bt.write_row(0, 30, &[1, 2, 3]).is_err());
+            assert!(shared_bt.fill_row_range(0, 5, 4, 1).is_err());
+            shared_bt.fill_all(9);
+            assert_eq!(shared_bt.get(3, 31).unwrap(), 9);
+            assert_eq!(shared_bt.get(0, 0).unwrap(), 9);
+        }
+        // Repeated `is_supported()` calls hit the cached `OnceLock` deterministically.
+        assert_eq!(is_supported(), SsdKvPlanes::is_supported());
+        assert_eq!(is_supported(), SsdKvPlanes::is_supported());
+        let raw = shared_bt.array_raw(3).unwrap();
+        assert!(!raw.is_null());
+        unsafe {
+            assert_eq!(mlx_sys::mlx_array_dtype(raw), 1); // Int32
+            assert_eq!(mlx_sys::mlx_array_nbytes(raw), 3 * 32 * 4);
+            mlx_sys::mlx_array_delete(raw);
         }
     }
 

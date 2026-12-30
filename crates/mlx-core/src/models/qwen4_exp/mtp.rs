@@ -3006,7 +3006,7 @@ impl Inner {
         if rows.len() >= 2
             && rows.len() <= super::decoder::LANE_ROWS
             && rows.iter().all(|r| r.tokens.len() == 1)
-            && self.decoder.weights.plan.direct
+            && (self.decoder.weights.plan.direct || self.decoder.ssd_kv.is_some())
             && fast_path_1_headroom
         {
             for row in rows {
@@ -3091,7 +3091,9 @@ impl Inner {
             && rows
                 .iter()
                 .all(|r| (1..=super::decoder::DRAFT_VERIFY_ROWS).contains(&r.tokens.len()))
-            && (rows.len() == 1 || self.decoder.weights.plan.direct)
+            && (rows.len() == 1
+                || self.decoder.weights.plan.direct
+                || self.decoder.ssd_kv.is_some())
         {
             for row in rows {
                 self.validate_verify_row(row)?;
@@ -3388,7 +3390,7 @@ impl Inner {
         // `prepare_commit`, `cell_from_prepared_commit`, `rollback_last_tokens`,
         // and Design-B BF16 decode checkpointing are NEVER attributed to
         // `verify_ms[L][T]`.
-        let any_valid_keep = self.decoder.paged.is_some()
+        let any_valid_keep = (self.decoder.paged.is_some() || self.decoder.ssd_kv.is_some())
             && rows.iter().any(|row| {
                 row.keep > 0
                     && self
@@ -3466,7 +3468,7 @@ impl Inner {
             results.push((|| {
                 // Phase 1: validate pending transaction & `row.keep` BEFORE
                 // removing `pending`, rolling back paged KV, or mutating decoder.
-                let (tokens_len, needs_sync, gdn_in_place_mutated, row_verify_failed) = {
+                let (base_pos, tokens_len, needs_sync, gdn_in_place_mutated, row_verify_failed) = {
                     let pending = self.mtp.pending.get(&row.seq_id).ok_or_else(|| {
                         Error::from_reason("Qwen4 verifier commit has no transaction")
                     })?;
@@ -3478,13 +3480,14 @@ impl Inner {
                     let needs_sync = !synced
                         && !unsafe { mlx_sys::mlx_array_is_available(pending.logits.as_raw_ptr()) };
                     (
+                        pending.base_pos,
                         pending.tokens.len(),
                         needs_sync,
                         pending.gdn_in_place_mutated,
                         pending.verify_failed_reason.clone(),
                     )
                 };
-                if self.decoder.paged.is_none() {
+                if self.decoder.paged.is_none() && self.decoder.ssd_kv.is_none() {
                     return Err(Error::from_reason(
                         "Qwen4 verifier commit has no paged cache",
                     ));
@@ -3505,6 +3508,9 @@ impl Inner {
                         let _ = self.activate_paged_seq(row.seq_id);
                         if let Some(adapter) = self.decoder.paged.as_mut() {
                             let _ = adapter.rollback_last_tokens(tokens_len as u32);
+                        } else if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
+                            let _ = ssd_kv.rollback_seq_to_len(row.seq_id, base_pos);
+                            self.decoder.clear_ssd_kv_prefetch_for_seq(row.seq_id);
                         }
                         self.mtp.remove_pending(row.seq_id);
                         self.decoder.clear_active_gdn_caches();
@@ -3533,6 +3539,9 @@ impl Inner {
                     let _ = self.activate_paged_seq(row.seq_id);
                     if let Some(adapter) = self.decoder.paged.as_mut() {
                         let _ = adapter.rollback_last_tokens(tokens_len as u32);
+                    } else if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
+                        let _ = ssd_kv.rollback_seq_to_len(row.seq_id, base_pos);
+                        self.decoder.clear_ssd_kv_prefetch_for_seq(row.seq_id);
                     }
                     if let Some(pending) = self.mtp.remove_pending(row.seq_id)
                         && let PendingTarget::SingleStep { base, .. } = pending.target
@@ -3659,6 +3668,9 @@ impl Inner {
                 if let Some(err) = phase2_boundary_err {
                     if let Some(adapter) = self.decoder.paged.as_mut() {
                         let _ = adapter.rollback_last_tokens(tokens_len as u32);
+                    } else if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
+                        let _ = ssd_kv.rollback_seq_to_len(row.seq_id, base_pos);
+                        self.decoder.clear_ssd_kv_prefetch_for_seq(row.seq_id);
                     }
                     self.mtp.remove_pending(row.seq_id);
                     if gdn_in_place_mutated {
@@ -3670,14 +3682,26 @@ impl Inner {
                     return Err(err);
                 }
 
-                // Phase 3: roll back rejected paged KV tokens BEFORE removing
+                // Phase 3: roll back rejected paged / SSD KV tokens BEFORE removing
                 // `pending` or mutating `self.decoder`.
-                self.decoder
-                    .paged
-                    .as_mut()
-                    .ok_or_else(|| Error::from_reason("Qwen4 verifier commit has no paged cache"))?
-                    .rollback_last_tokens((tokens_len - row.keep) as u32)
-                    .map_err(Error::from_reason)?;
+                if let Some(adapter) = self.decoder.paged.as_mut() {
+                    adapter
+                        .rollback_last_tokens((tokens_len - row.keep) as u32)
+                        .map_err(Error::from_reason)?;
+                } else if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
+                    let _ = ssd_kv
+                        .confirm_submitted_gpu_completed_checked("qwen4::mtp::commit_ssd_kv")?;
+                    if row.keep == tokens_len {
+                        ssd_kv.check_writer_health()?;
+                    } else {
+                        ssd_kv.rollback_seq_to_len(row.seq_id, base_pos + row.keep)?;
+                    }
+                    self.decoder.note_ssd_kv_accepted_rows_for(row.seq_id, row.keep);
+                } else {
+                    return Err(Error::from_reason(
+                        "Qwen4 verifier commit has no paged cache",
+                    ));
+                }
 
                 // Phase 4: infallible commit point — remove `pending`, apply
                 // state in-place, and update `saved_history`.

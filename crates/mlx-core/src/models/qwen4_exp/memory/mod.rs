@@ -1256,6 +1256,16 @@ pub fn state_room(dynamic: u64, transient: u64, pool: &PoolCharge, held: u64) ->
         .saturating_sub(held)
 }
 
+/// Live stored-state room against the pool's current allocated size
+/// (`pool.bytes()`, including the one-layer growth copy while
+/// `total_blocks < max_blocks`) rather than charging the worst-case
+/// `max_blocks` up front. Preserves 1:1 linearity in `dynamic` and `-held` so
+/// multi-subagent workloads retain positive room while the live KV pool is
+/// small; pre-grow trimming reclaims durable RAM states before the pool grows.
+pub fn live_state_room(dynamic: u64, transient: u64, pool: &PoolCharge, held: u64) -> u64 {
+    scheduled_state_budget(dynamic, transient, pool).saturating_sub(held)
+}
+
 /// Minimum host available bytes required before admitting new stored state.
 pub(super) fn state_live_floor(host: &HostMemory, direct_gate: bool) -> u64 {
     if direct_gate {

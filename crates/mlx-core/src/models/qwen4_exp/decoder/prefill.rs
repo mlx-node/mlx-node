@@ -374,6 +374,32 @@ impl Decoder {
         self.prefill_chunk_ahead_with_views(tokens, next, embeddings, project_logits, true)
     }
 
+    fn drain_ssd_kv_on_prefill_error(&mut self, error: &Error, context: &str) {
+        let Some(ssd_kv) = &mut self.ssd_kv else {
+            super::super::paged::synchronize_gpu_streams();
+            return;
+        };
+        if let Err(sync_err) =
+            crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(context)
+        {
+            ssd_kv.latch_gpu_fault(&sync_err);
+        }
+        let is_capacity_or_cancel =
+            crate::engine::scheduler::is_paged_allocation_blocked(&error.reason)
+                || super::super::ssd_kv::SsdKvPool::is_slab_exhausted_error(error)
+                || error.reason == "prefill cancelled"
+                || error.reason.contains("prefill cancelled");
+        let is_gpu_eval_or_sync_err = error.reason.starts_with("MLX eval failed")
+            || error.reason.starts_with("MLX async_eval failed")
+            || error.reason.starts_with("MLX synchronize failed")
+            || error.reason.starts_with("Failed to copy array to ")
+            || error.reason.contains("MTLCommandBuffer");
+        if !is_capacity_or_cancel && is_gpu_eval_or_sync_err {
+            ssd_kv.latch_gpu_fault(error);
+        }
+        ssd_kv.discard_pending_gpu_writes();
+    }
+
     fn prefill_chunk_ahead_with_views(
         &mut self,
         tokens: &[u32],
@@ -408,10 +434,10 @@ impl Decoder {
                 if let Some(adapter) = &mut self.paged {
                     super::super::paged::drain_paged_writes_before_release(adapter);
                 } else {
-                    super::super::paged::synchronize_gpu_streams();
-                }
-                if let Some(ssd_kv) = &mut self.ssd_kv {
-                    ssd_kv.discard_pending_gpu_writes();
+                    self.drain_ssd_kv_on_prefill_error(
+                        error,
+                        "qwen4::decoder::prefill::error_drain",
+                    );
                 }
                 self.reset();
             }
@@ -735,10 +761,10 @@ impl Decoder {
                     if let Some(adapter) = &mut self.paged {
                         super::super::paged::drain_paged_writes_before_release(adapter);
                     } else {
-                        super::super::paged::synchronize_gpu_streams();
-                    }
-                    if let Some(ssd_kv) = &mut self.ssd_kv {
-                        ssd_kv.discard_pending_gpu_writes();
+                        self.drain_ssd_kv_on_prefill_error(
+                            &error,
+                            "qwen4::decoder::prefill_group::error_drain",
+                        );
                     }
                     self.reset();
                 }
@@ -911,10 +937,13 @@ impl Decoder {
                     let pending = ssd_kv.pending_gpu_write_arrays();
                     if !pending.is_empty() {
                         let refs: Vec<&MxArray> = pending.iter().collect();
-                        MxArray::flush_graph_barrier_with_context(
+                        if let Err(err) = MxArray::flush_graph_barrier_with_context(
                             &refs,
                             "ssd_kv_async_pool_writes",
-                        )?;
+                        ) {
+                            ssd_kv.latch_gpu_fault(&err);
+                            return Err(err);
+                        }
                     }
                     ssd_kv.mark_pending_gpu_writes_submitted();
                 } else if super::super::cuda_qwen4_fast_enabled() {
@@ -1162,7 +1191,16 @@ impl Decoder {
         keep_hidden_views: bool,
     ) -> Result<MxArray> {
         if self.verification.is_none() {
-            self.clear_ssd_kv_prefetch_history();
+            if self
+                .ssd_kv
+                .as_ref()
+                .is_some_and(|pool| pool.active_seq_count() > 1)
+            {
+                self.abort_ssd_kv_prefetch();
+                self.clear_ssd_kv_prefetch_for_seq(self.active_ssd_seq_id());
+            } else {
+                self.clear_ssd_kv_prefetch_history();
+            }
         }
         if let [[token]] = windows
             && self.verification.is_none()
@@ -1229,16 +1267,34 @@ impl Decoder {
             } else {
                 adapter.record_tokens(tokens).map_err(Error::from_reason)?;
             }
-        } else if let Some(ssd_kv) = &mut self.ssd_kv {
-            if ssd_kv.request_tokens() != self.history {
-                return Err(Error::from_reason(
-                    "Qwen4 SSD KV/recurrent frontier mismatch",
-                ));
-            }
-            if group {
-                ssd_kv.record_tokens(&windows.concat())?;
+        } else if self.ssd_kv.is_some() {
+            let seq_id = self.active_ssd_seq_id();
+            let ssd_kv = self
+                .ssd_kv
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
+            if seq_id == super::super::ssd_kv::PRIMARY_SEQ_ID && !ssd_kv.has_seq(seq_id) {
+                if !self.history.is_empty() {
+                    return Err(Error::from_reason(
+                        "Qwen4 SSD KV/recurrent frontier mismatch",
+                    ));
+                }
+                if group {
+                    ssd_kv.record_tokens(&windows.concat())?;
+                } else {
+                    ssd_kv.record_tokens(tokens)?;
+                }
             } else {
-                ssd_kv.record_tokens(tokens)?;
+                if ssd_kv.seq_tokens(seq_id) != Some(self.history.as_slice()) {
+                    return Err(Error::from_reason(
+                        "Qwen4 SSD KV/recurrent frontier mismatch",
+                    ));
+                }
+                if group {
+                    ssd_kv.record_seq_tokens(seq_id, &windows.concat())?;
+                } else {
+                    ssd_kv.record_seq_tokens(seq_id, tokens)?;
+                }
             }
         }
         let carry = tokens.len() > 1 && self.verification.is_none();
@@ -1412,30 +1468,35 @@ impl Decoder {
                     let (stream, next_normed, saved) =
                         self.verify_layer(&input, tokens, i, &mut cache, verify_normed.as_ref())?;
                     self.clear_ssd_kv_layer_ready();
-                    let should_submit = if self.ssd_kv_prefetch_pre_wait_submit_due(i) {
-                        true
-                    } else if deferred_verify {
-                        // Submit Layer 0 right away so GPU overlaps with Layer 1 PLE
-                        // reads, Layer 3 to keep GPU saturated while Layers 4..11
-                        // build, then every 12 layers (5 async batches vs 48).
-                        i == 0 || i == 3 || ((i + 1).is_multiple_of(12) && i + 1 < layers)
-                    } else if self.weights.direct_identity_ready(layers)
-                        && crate::engine::persistence::compiled_forward_backend_available()
-                    {
-                        // On Metal direct verify: submit right after Layer 0 so GPU
-                        // overlaps with Layer 1 PLE + L1..L3, then after Layer 3 so
-                        // L1..L3 hide L4..L23 build, then once at the midpoint
-                        // (Layer 23) before the end-of-step merged barrier.
-                        matches!(i, 0 | 3 | 23)
-                    } else {
-                        true
-                    };
+                    let lookahead_kick_due = self.ssd_kv_lookahead_kick_due(i);
+                    let should_submit =
+                        if self.ssd_kv_prefetch_pre_wait_submit_due(i) || lookahead_kick_due {
+                            true
+                        } else if deferred_verify {
+                            // Submit Layer 0 right away so GPU overlaps with Layer 1 PLE
+                            // reads, Layer 3 to keep GPU saturated while Layers 4..11
+                            // build, then every 12 layers (5 async batches vs 48).
+                            i == 0 || i == 3 || ((i + 1).is_multiple_of(12) && i + 1 < layers)
+                        } else if self.weights.direct_identity_ready(layers)
+                            && crate::engine::persistence::compiled_forward_backend_available()
+                        {
+                            // On Metal direct verify: submit right after Layer 0 so GPU
+                            // overlaps with Layer 1 PLE + L1..L3, then after Layer 3 so
+                            // L1..L3 hide L4..L23 build, then once at the midpoint
+                            // (Layer 23) before the end-of-step merged barrier.
+                            matches!(i, 0 | 3 | 23)
+                        } else {
+                            true
+                        };
                     if should_submit {
                         if let Some(ref normed) = next_normed {
                             self.submit(&[&stream, normed], "qwen4::decoder::verify")?;
                         } else {
                             self.submit(&[&stream], "qwen4::decoder::verify")?;
                         }
+                    }
+                    if lookahead_kick_due {
+                        self.kick_pending_ssd_kv_lookahead()?;
                     }
                     #[cfg(any(test, feature = "test-hooks"))]
                     if let Some(passes) = &mut self.pass_outputs {
@@ -1624,7 +1685,14 @@ impl Decoder {
             if let Some(taps) = &self.hidden_taps {
                 completed.extend(taps.last_pass_arrays().iter());
             }
-            MxArray::eval_arrays_with_context(&completed, "qwen4::decoder::logits")?;
+            if let Err(err) =
+                MxArray::eval_arrays_with_context(&completed, "qwen4::decoder::logits")
+            {
+                if let Some(ssd_kv) = self.ssd_kv.as_mut() {
+                    ssd_kv.latch_gpu_fault(&err);
+                }
+                return Err(err);
+            }
             if super::super::cuda_qwen4_fast_enabled()
                 && let Some(adapter) = self.paged.as_mut()
             {
@@ -1701,7 +1769,16 @@ impl Decoder {
                 "Qwen4 resumable prefill pass cannot run during verification",
             ));
         }
-        self.clear_ssd_kv_prefetch_history();
+        if self
+            .ssd_kv
+            .as_ref()
+            .is_some_and(|pool| pool.active_seq_count() > 1)
+        {
+            self.abort_ssd_kv_prefetch();
+            self.clear_ssd_kv_prefetch_for_seq(self.active_ssd_seq_id());
+        } else {
+            self.clear_ssd_kv_prefetch_history();
+        }
         let prefill_ckpt = self.prefill_ckpt.take();
         if tokens.len() <= 1 {
             return self
@@ -1736,13 +1813,27 @@ impl Decoder {
                 ));
             }
             adapter.record_tokens(tokens).map_err(Error::from_reason)?;
-        } else if let Some(ssd_kv) = &mut self.ssd_kv {
-            if ssd_kv.request_tokens() != self.history {
-                return Err(Error::from_reason(
-                    "Qwen4 SSD KV/recurrent frontier mismatch",
-                ));
+        } else if self.ssd_kv.is_some() {
+            let seq_id = self.active_ssd_seq_id();
+            let ssd_kv = self
+                .ssd_kv
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
+            if seq_id == super::super::ssd_kv::PRIMARY_SEQ_ID && !ssd_kv.has_seq(seq_id) {
+                if !self.history.is_empty() {
+                    return Err(Error::from_reason(
+                        "Qwen4 SSD KV/recurrent frontier mismatch",
+                    ));
+                }
+                ssd_kv.record_tokens(tokens)?;
+            } else {
+                if ssd_kv.seq_tokens(seq_id) != Some(self.history.as_slice()) {
+                    return Err(Error::from_reason(
+                        "Qwen4 SSD KV/recurrent frontier mismatch",
+                    ));
+                }
+                ssd_kv.record_seq_tokens(seq_id, tokens)?;
             }
-            ssd_kv.record_tokens(tokens)?;
         }
         let embedding_key = self.embed_key();
         let token_rows: Vec<usize> = tokens.iter().map(|&t| t as usize).collect();
@@ -1898,14 +1989,15 @@ impl Decoder {
                 adapter.request_tokens().len()
             )));
         }
-        if let Some(ssd_kv) = &self.ssd_kv
-            && ssd_kv.request_tokens().len() != run.end
-        {
-            return Err(Error::from_reason(format!(
-                "Qwen4 resumable prefill SSD KV recorded-token mismatch: expected {}, got {}",
-                run.end,
-                ssd_kv.request_tokens().len()
-            )));
+        if let Some(ssd_kv) = &self.ssd_kv {
+            let seq_id = self.active_ssd_seq_id();
+            let recorded = ssd_kv.seq_len(seq_id);
+            if recorded != Some(run.end) {
+                return Err(Error::from_reason(format!(
+                    "Qwen4 resumable prefill SSD KV recorded-token mismatch: expected {}, got {recorded:?}",
+                    run.end
+                )));
+            }
         }
         let pass_started = std::time::Instant::now();
         let _cuda_graphs_guard = Self::cuda_prefill_graphs_guard(run.tokens.len() > 1);
@@ -2173,10 +2265,15 @@ impl Decoder {
                             curr.extend(ssd_writes);
                             if !curr.is_empty() {
                                 let curr_refs: Vec<&MxArray> = curr.iter().collect();
-                                MxArray::async_eval_arrays_with_context(
+                                if let Err(err) = MxArray::async_eval_arrays_with_context(
                                     &curr_refs,
                                     "qwen4::prefill::gpu_window",
-                                )?;
+                                ) {
+                                    if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
+                                        ssd_kv.latch_gpu_fault(&err);
+                                    }
+                                    return Err(err);
+                                }
                             }
                             let submitted_at = std::time::Instant::now();
                             if had_pool_writes
@@ -2192,10 +2289,15 @@ impl Decoder {
                             if let Some(prev) = prev_barrier.take() {
                                 if !prev.is_empty() {
                                     let prev_refs: Vec<&MxArray> = prev.iter().collect();
-                                    MxArray::eval_arrays_with_context(
+                                    if let Err(err) = MxArray::eval_arrays_with_context(
                                         &prev_refs,
                                         "qwen4::prefill::gpu_window_wait",
-                                    )?;
+                                    ) {
+                                        if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
+                                            ssd_kv.latch_gpu_fault(&err);
+                                        }
+                                        return Err(err);
+                                    }
                                 }
                                 let after_prev = std::time::Instant::now();
                                 let prev_ple_start_ns = prev_window_ple_start_ns
@@ -2310,13 +2412,24 @@ impl Decoder {
                                 flush.push(t);
                             }
                         }
-                        if !flush.is_empty() {
-                            MxArray::eval_arrays_with_context(&flush, "qwen4::prefill::pause")?;
+                        if !flush.is_empty()
+                            && let Err(err) =
+                                MxArray::eval_arrays_with_context(&flush, "qwen4::prefill::pause")
+                        {
+                            if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
+                                ssd_kv.latch_gpu_fault(&err);
+                            }
+                            return Err(err);
                         }
-                        if metal_paced || direct_identity {
-                            crate::array::memory::synchronize_checked(
+                        if (metal_paced || direct_identity)
+                            && let Err(err) = crate::array::memory::synchronize_checked(
                                 "qwen4::prefill::pause::sync",
-                            )?;
+                            )
+                        {
+                            if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
+                                ssd_kv.latch_gpu_fault(&err);
+                            }
+                            return Err(err);
                         }
                         match pause_timing {
                             Some(PauseTiming::SingleWindow {
@@ -2448,11 +2561,24 @@ impl Decoder {
             if let Some(taps) = &decoder.hidden_taps {
                 completed.extend(taps.last_pass_arrays().iter());
             }
-            MxArray::eval_arrays_with_context(&completed, "qwen4::decoder::logits")?;
+            if let Err(err) = MxArray::eval_arrays_with_context(&completed, "qwen4::decoder::logits")
+            {
+                if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
+                    ssd_kv.latch_gpu_fault(&err);
+                }
+                return Err(err);
+            }
             if metal_paced || direct_identity {
-                crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
-                    "qwen4::decoder::logits::sync",
-                )?;
+                if let Err(err) =
+                    crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                        "qwen4::decoder::logits::sync",
+                    )
+                {
+                    if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
+                        ssd_kv.latch_gpu_fault(&err);
+                    }
+                    return Err(err);
+                }
                 decoder.last_resumable_prefill_synced_gpu_streams = true;
             }
             if bundle_deferred
@@ -2462,6 +2588,9 @@ impl Decoder {
             }
             if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
                 ssd_kv.mark_pending_gpu_writes_submitted();
+                if metal_paced || direct_identity {
+                    ssd_kv.note_gpu_streams_synced_checked();
+                }
             }
             decoder.history.extend_from_slice(&run.tokens);
             decoder.observe_pass(run.tokens.len(), run.started.elapsed());
@@ -2476,16 +2605,13 @@ impl Decoder {
             *self.rotary_cos_sin_cache.borrow_mut() = None;
             *self.sparse_qsa_meta_cache.borrow_mut() = None;
         }
-        if result.is_err() {
+        if let Err(ref error) = result {
             self.clear_prefill_ckpt();
             self.next_chunk_ple = None;
             if let Some(adapter) = &mut self.paged {
                 super::super::paged::drain_paged_writes_before_release(adapter);
             } else {
-                super::super::paged::synchronize_gpu_streams();
-            }
-            if let Some(ssd_kv) = &mut self.ssd_kv {
-                ssd_kv.discard_pending_gpu_writes();
+                self.drain_ssd_kv_on_prefill_error(error, "qwen4::decoder::prefill::error_drain");
             }
             self.reset();
         }
@@ -2574,9 +2700,16 @@ impl Decoder {
         self.prefill_decision(tokens, None)
     }
 
-    /// Whether zero-extra-RAM layer-grouped SSD KV prefill is enabled and
-    /// applicable for `tokens` on this decoder.
-    pub(in super::super) fn can_use_ssd_kv_layer_prefill(&self, tokens: &[u32]) -> bool {
+    /// Shared env, backend, decoder-mode, pool-health, and geometry checks
+    /// for zero-extra-RAM layer-grouped SSD KV prefill (used by both
+    /// [`Self::can_use_ssd_kv_layer_prefill`] at execution time and
+    /// `Inner::eligible_scheduled_ssd_kv_layer_prefill` at scheduling time so
+    /// the two predicates never drift).
+    pub(in super::super) fn ssd_kv_layer_prefill_eligible_for(
+        &self,
+        seq_id: u32,
+        prompt_tokens: usize,
+    ) -> bool {
         if std::env::var("MLX_QWEN4_SSD_KV_LAYER_PREFILL")
             .ok()
             .as_deref()
@@ -2588,20 +2721,28 @@ impl Decoder {
         let Some(ssd_kv) = &self.ssd_kv else {
             return false;
         };
+        if !ssd_kv.has_normal_kv_planes()
+            || ssd_kv.is_gpu_faulted()
+            || ssd_kv.check_writer_health().is_err()
+        {
+            return false;
+        }
+        if ssd_kv.seq_tokens(seq_id).is_some_and(|t| !t.is_empty())
+            || ssd_kv.seq_materialized_blocks(seq_id) != 0
+        {
+            return false;
+        }
         let metal_ok = !super::super::cuda_qwen4_fast_enabled()
             && crate::engine::persistence::compiled_forward_backend_available()
             && ssd_kv.format() == super::super::ssd_kv::SsdKvFormat::Int8;
         let cuda_ok = super::super::cuda_qwen4_fast_enabled()
             && ssd_kv.format() != super::super::ssd_kv::SsdKvFormat::Int8
             && self.can_use_cuda_ssd_kv_qsa(DType::BFloat16);
-        if !self.history.is_empty()
-            || !ssd_kv.request_tokens().is_empty()
-            || self.has_media_rope()
+        if self.has_media_rope()
             || !self.media_digests.is_empty()
             || self.verification.is_some()
             || self.in_mtp()
             || self.prefill_ckpt.is_some()
-            || self.capture_chunk_hidden != ChunkHiddenCapture::Off
             || !self.config.activation_bf16
             || !self.weights.embedding_is_bf16()
             || !(metal_ok || cuda_ok)
@@ -2610,9 +2751,10 @@ impl Decoder {
         }
         let page = super::super::ssd_kv::SSD_KV_PAGE_TOKENS;
         let hot_tokens = (ssd_kv.hot_slots() as usize).saturating_mul(page);
-        if tokens.len() <= hot_tokens
-            || tokens.len() > self.context_window
-            || tokens.len() > ssd_kv.max_tokens() as usize
+        if prompt_tokens == 0
+            || prompt_tokens <= hot_tokens
+            || prompt_tokens > self.context_window
+            || prompt_tokens > ssd_kv.max_tokens() as usize
         {
             return false;
         }
@@ -2625,9 +2767,29 @@ impl Decoder {
         {
             return false;
         }
-        let prompt_blocks = tokens.len().div_ceil(page);
+        let prompt_blocks = prompt_tokens.div_ceil(page);
         let total_slots = (num_qsa as u64).saturating_mul(u64::from(ssd_kv.hot_slots()));
-        prompt_blocks > 0 && (prompt_blocks as u64) <= total_slots
+        prompt_blocks > 0
+            && (prompt_blocks as u64) <= total_slots
+            && prompt_blocks.div_ceil(super::super::ssd_kv::SSD_KV_SLAB_BLOCKS)
+                <= ssd_kv.total_slab_count()
+    }
+
+    /// Whether zero-extra-RAM layer-grouped SSD KV prefill is enabled and
+    /// applicable for `tokens` on this decoder.
+    pub(in super::super) fn can_use_ssd_kv_layer_prefill(&self, tokens: &[u32]) -> bool {
+        if !self.history.is_empty() || self.capture_chunk_hidden != ChunkHiddenCapture::Off {
+            return false;
+        }
+        let seq_id = self.active_ssd_seq_id();
+        if !self.ssd_kv_layer_prefill_eligible_for(seq_id, tokens.len()) {
+            return false;
+        }
+        let Some(ssd_kv) = &self.ssd_kv else {
+            return false;
+        };
+        ssd_kv.slabs_needed_for_len(seq_id, tokens.len())
+            <= ssd_kv.free_and_reclaimable_slab_count()
     }
 
     /// Zero-extra-RAM layer-grouped SSD KV prefill (MFlashKV §5 adapted for
@@ -2642,10 +2804,29 @@ impl Decoder {
         tokens: &[u32],
         project_final: bool,
     ) -> Result<Option<MxArray>> {
+        self.try_prefill_ssd_kv_layer_grouped_with_captures(tokens, project_final, &[])
+    }
+
+    /// Like [`Self::try_prefill_ssd_kv_layer_grouped`], also splitting chunks
+    /// cleanly at each valid 1,024-token slab boundary in `capture_rows` and
+    /// capturing complete per-layer recurrent [`super::super::prefix_state::Cell`]s
+    /// into `self.last_layer_prefill_ssd_cells` for multi-seq prefix caching.
+    pub(in super::super) fn try_prefill_ssd_kv_layer_grouped_with_captures(
+        &mut self,
+        tokens: &[u32],
+        project_final: bool,
+        capture_rows: &[usize],
+    ) -> Result<Option<MxArray>> {
+        if let Some(ssd_kv) = self.ssd_kv.as_mut()
+            && !ssd_kv.is_gpu_faulted()
+            && ssd_kv.check_writer_health().is_ok()
+            && ssd_kv.is_layer_prefill_warm_incomplete()
+        {
+            let _ = ssd_kv.abort_layer_prefill();
+        }
         if !self.can_use_ssd_kv_layer_prefill(tokens) {
             return Ok(None);
         }
-        let _cuda_graphs_guard = Self::cuda_prefill_graphs_guard(tokens.len() > 1);
         let prev_skip = self.hidden_taps_skip_before_row();
         let applied_auto_skip = if prev_skip.is_none()
             && let Some(keep) = self.hidden_taps_keep()
@@ -2660,7 +2841,8 @@ impl Decoder {
         } else {
             false
         };
-        let result = self.try_prefill_ssd_kv_layer_grouped_inner(tokens, project_final);
+        let result =
+            self.try_prefill_ssd_kv_layer_grouped_inner(tokens, project_final, capture_rows);
         if applied_auto_skip {
             self.set_hidden_taps_skip_before_row(prev_skip);
         }
@@ -2671,8 +2853,21 @@ impl Decoder {
         &mut self,
         tokens: &[u32],
         project_final: bool,
+        capture_rows: &[usize],
     ) -> Result<Option<MxArray>> {
-        self.clear_ssd_kv_prefetch_history();
+        let _cuda_graphs_guard = Self::cuda_prefill_graphs_guard(tokens.len() > 1);
+        self.last_layer_prefill_ssd_cells.clear();
+        let seq_id = self.active_ssd_seq_id();
+        if self
+            .ssd_kv
+            .as_ref()
+            .is_some_and(|pool| pool.active_seq_count() > 1)
+        {
+            self.abort_ssd_kv_prefetch();
+            self.clear_ssd_kv_prefetch_for_seq(seq_id);
+        } else {
+            self.clear_ssd_kv_prefetch_history();
+        }
         if tokens.iter().any(|&t| t as usize >= self.config.vocab_size) {
             return Err(Error::from_reason(
                 "Qwen4 SSD KV layer prefill token id exceeds vocab_size",
@@ -2760,6 +2955,26 @@ impl Decoder {
                 chunks[last_idx].0 -= page;
             }
         }
+        // Normalize requested 1,024-token slab prefix capture boundaries and
+        // split any straddling chunk cleanly at each boundary (multiples of
+        // 1,024 are automatically 4-token aligned).
+        let slab_tokens = super::super::ssd_kv::SSD_KV_SLAB_TOKENS;
+        let mut effective_captures: Vec<usize> = capture_rows
+            .iter()
+            .copied()
+            .filter(|&row| {
+                row >= slab_tokens && row < tokens.len() && row.is_multiple_of(slab_tokens)
+            })
+            .collect();
+        effective_captures.sort_unstable();
+        effective_captures.dedup();
+        for &cap_row in &effective_captures {
+            if let Some(pos_idx) = chunks.iter().position(|&(s, e)| s < cap_row && cap_row < e) {
+                let (s, e) = chunks[pos_idx];
+                chunks[pos_idx] = (s, cap_row);
+                chunks.insert(pos_idx + 1, (cap_row, e));
+            }
+        }
 
         // Open the unlinked `F_NOCACHE` boundary file BEFORE mutating `SsdKvPool`
         // so low disk space falls back cleanly without disturbing Metal planes.
@@ -2792,32 +3007,34 @@ impl Decoder {
             .ssd_kv
             .as_mut()
             .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?
-            .enter_layer_prefill(tokens.len())?;
+            .enter_layer_prefill_for_seq(seq_id, tokens.len())?;
         let Some(width) = entered_width else {
             return Ok(None);
         };
         if width != planned_width {
             if let Some(ssd_kv) = &mut self.ssd_kv
-                && let Err(abort_err) = ssd_kv.abort_layer_prefill()
+                && let Err(abort_err) = ssd_kv.abort_layer_prefill_for_seq(seq_id)
             {
                 tracing::warn!(
-                    "Qwen4Exp ssd_kv_layer_prefill: abort_layer_prefill failed on width mismatch: {abort_err}"
+                    "Qwen4Exp ssd_kv_layer_prefill: abort_layer_prefill_for_seq failed on width mismatch: {abort_err}"
                 );
             }
-            return Ok(None);
+            return Err(Error::from_reason(format!(
+                "Qwen4Exp ssd_kv_layer_prefill: entered width {width} != planned width {planned_width}"
+            )));
         }
 
         if let Err(err) = self
             .ssd_kv
             .as_mut()
             .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?
-            .record_tokens(tokens)
+            .record_seq_tokens(seq_id, tokens)
         {
             if let Some(ssd_kv) = &mut self.ssd_kv
-                && let Err(abort_err) = ssd_kv.abort_layer_prefill()
+                && let Err(abort_err) = ssd_kv.abort_layer_prefill_for_seq(seq_id)
             {
                 tracing::warn!(
-                    "Qwen4Exp ssd_kv_layer_prefill: abort_layer_prefill failed after record_tokens error: {abort_err}"
+                    "Qwen4Exp ssd_kv_layer_prefill: abort_layer_prefill_for_seq failed after record_seq_tokens error: {abort_err}"
                 );
             }
             return Err(err);
@@ -2842,10 +3059,10 @@ impl Decoder {
                 Ok(ready) => ready,
                 Err(err) => {
                     if let Some(ssd_kv) = &mut self.ssd_kv
-                        && let Err(abort_err) = ssd_kv.abort_layer_prefill()
+                        && let Err(abort_err) = ssd_kv.abort_layer_prefill_for_seq(seq_id)
                     {
                         tracing::warn!(
-                            "Qwen4Exp ssd_kv_layer_prefill: abort_layer_prefill failed after complete_device_readers error: {abort_err}"
+                            "Qwen4Exp ssd_kv_layer_prefill: abort_layer_prefill_for_seq failed after complete_device_readers error: {abort_err}"
                         );
                     }
                     self.reset();
@@ -2857,7 +3074,8 @@ impl Decoder {
         };
 
         tracing::info!(
-            "Qwen4Exp ssd_kv_layer_prefill: tokens={} blocks={} hot_slots={} groups={} width={} chunk_size={} chunks={} direct_identity={}",
+            "Qwen4Exp ssd_kv_layer_prefill: seq_id={} tokens={} blocks={} hot_slots={} groups={} width={} chunk_size={} chunks={} direct_identity={}",
+            seq_id,
             tokens.len(),
             prompt_blocks,
             hot_slots,
@@ -2872,6 +3090,9 @@ impl Decoder {
         let hc = self.config.hc_count as i32;
         let hidden_size = self.config.hidden_size as i64;
         let submit_span = self.decode_submit_span();
+        const LARGE_RAM_BYTES: u64 = 64u64 << 30;
+        let tight_memory =
+            self.weights.plan.budget > 0 && self.weights.plan.budget < LARGE_RAM_BYTES;
         let can_async_ple = !self.in_mtp()
             && ((self.gguf() && self.weights.can_direct_inline(ple::GGUF_PLE_KEY))
                 || (!self.gguf() && self.can_async_safe_ple()));
@@ -2892,6 +3113,14 @@ impl Decoder {
             } else {
                 vec![None; chunks.len()]
             };
+
+        let fp32_opt_out = super::prefix_state_fp32_enabled();
+        let mut captured_layers: Vec<(usize, Vec<Option<super::super::prefix_state::LayerCell>>)> =
+            effective_captures
+                .iter()
+                .map(|&row| (row, (0..layers).map(|_| None).collect()))
+                .collect();
+        let grid_for_cells = self.prefill_slice_size();
 
         let result = self.count_prefill(|decoder| -> Result<MxArray> {
             let cancel_flag = decoder.cancelled.clone();
@@ -3059,7 +3288,12 @@ impl Decoder {
                                 }
                                 _ => decoder.weights.pinned_ple_bytes() > 0,
                             };
-                            let fuse_next = carry_next_norm && (i + 1 < layer_end);
+                            let mid_eval_boundary = tight_memory
+                                && use_direct
+                                && (i - layer_start + 1).is_multiple_of(4)
+                                && i + 1 < layer_end;
+                            let fuse_next =
+                                carry_next_norm && (i + 1 < layer_end) && !mid_eval_boundary;
                             let (next_stream, next_norm) = decoder.mlp_matrix_for_attention_next(
                                 &after_attn,
                                 i,
@@ -3081,6 +3315,38 @@ impl Decoder {
                             }
                             decoder.tap_layer(i, std::slice::from_ref(&stream))?;
                             decoder.caches[i] = cache;
+                            if mid_eval_boundary {
+                                let mid_ssd_writes = decoder
+                                    .ssd_kv
+                                    .as_ref()
+                                    .map(super::super::ssd_kv::SsdKvPool::pending_gpu_write_arrays)
+                                    .unwrap_or_default();
+                                let mut mid_refs: Vec<&MxArray> = Vec::new();
+                                mid_refs.push(&stream);
+                                for c in &decoder.caches[layer_start..=i] {
+                                    for arr in c.arrays() {
+                                        if !arr.is_available() {
+                                            mid_refs.push(arr);
+                                        }
+                                    }
+                                }
+                                mid_refs.extend(mid_ssd_writes.iter());
+                                if let Err(err) = MxArray::eval_arrays_with_context(
+                                    &mid_refs,
+                                    "qwen4::ssd_kv::layer_prefill_mid",
+                                ) {
+                                    if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
+                                        ssd_kv.latch_gpu_fault(&err);
+                                    }
+                                    return Err(err);
+                                }
+                                if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
+                                    ssd_kv.mark_pending_gpu_writes_submitted();
+                                }
+                                if crate::array::memory::cache_memory_bytes() > (256u64 << 20) {
+                                    crate::array::memory::clear_cache();
+                                }
+                            }
 
                             if group_last_ple_prev == Some(i) && !next_chunk_tokens.is_empty() {
                                 let mut ple_armed = false;
@@ -3140,10 +3406,15 @@ impl Decoder {
                             // Launch chunk `c_idx` on GPU asynchronously so the dedicated
                             // reader worker + pooled CUDA H2D upload of chunk `c_idx + 1`
                             // overlap 100% with GPU compute of chunk `c_idx`.
-                            MxArray::async_eval_arrays_with_context(
+                            if let Err(err) = MxArray::async_eval_arrays_with_context(
                                 &eval_refs,
                                 "qwen4::ssd_kv::layer_prefill_chunk",
-                            )?;
+                            ) {
+                                if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
+                                    ssd_kv.latch_gpu_fault(&err);
+                                }
+                                return Err(err);
+                            }
                             if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
                                 ssd_kv.mark_pending_gpu_writes_submitted();
                             }
@@ -3159,15 +3430,25 @@ impl Decoder {
                                     })?
                                     .read_chunk_and_prefetch(c_idx + 1, next_next_c)?,
                             );
-                            MxArray::eval_arrays_with_context(
+                            if let Err(err) = MxArray::eval_arrays_with_context(
                                 &eval_refs,
                                 "qwen4::ssd_kv::layer_prefill_chunk_wait",
-                            )?;
+                            ) {
+                                if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
+                                    ssd_kv.latch_gpu_fault(&err);
+                                }
+                                return Err(err);
+                            }
                         } else {
-                            MxArray::eval_arrays_with_context(
+                            if let Err(err) = MxArray::eval_arrays_with_context(
                                 &eval_refs,
                                 "qwen4::ssd_kv::layer_prefill_chunk",
-                            )?;
+                            ) {
+                                if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
+                                    ssd_kv.latch_gpu_fault(&err);
+                                }
+                                return Err(err);
+                            }
                             if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
                                 ssd_kv.mark_pending_gpu_writes_submitted();
                             }
@@ -3198,24 +3479,60 @@ impl Decoder {
                                     }
                                 }
                             }
-                            if !curr_eval.is_empty() {
-                                let refs: Vec<&MxArray> = curr_eval.iter().collect();
-                                MxArray::async_eval_arrays_with_context(
-                                    &refs,
-                                    "qwen4::ssd_kv::layer_prefill_final_chunk",
-                                )?;
-                            }
-                            if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
-                                ssd_kv.mark_pending_gpu_writes_submitted();
-                            }
-                            if let Some(prev) = prev_final_eval.replace(curr_eval)
-                                && !prev.is_empty()
-                            {
-                                let prev_refs: Vec<&MxArray> = prev.iter().collect();
-                                MxArray::eval_arrays_with_context(
-                                    &prev_refs,
-                                    "qwen4::ssd_kv::layer_prefill_prev_chunk",
-                                )?;
+                            if tight_memory {
+                                if !curr_eval.is_empty() || decoder.ssd_kv.is_some() {
+                                    if let Some(ssd_kv) = decoder.ssd_kv.as_ref() {
+                                        curr_eval.extend(ssd_kv.pending_gpu_reader_arrays());
+                                    }
+                                    if !curr_eval.is_empty() {
+                                        let refs: Vec<&MxArray> = curr_eval.iter().collect();
+                                        if let Err(err) = MxArray::eval_arrays_with_context(
+                                            &refs,
+                                            "qwen4::ssd_kv::layer_prefill_final_chunk",
+                                        ) {
+                                            if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
+                                                ssd_kv.latch_gpu_fault(&err);
+                                            }
+                                            return Err(err);
+                                        }
+                                    }
+                                }
+                                if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
+                                    ssd_kv.mark_pending_gpu_writes_submitted();
+                                }
+                                if crate::array::memory::cache_memory_bytes() > (256u64 << 20) {
+                                    crate::array::memory::clear_cache();
+                                }
+                            } else {
+                                if !curr_eval.is_empty() {
+                                    let refs: Vec<&MxArray> = curr_eval.iter().collect();
+                                    if let Err(err) = MxArray::async_eval_arrays_with_context(
+                                        &refs,
+                                        "qwen4::ssd_kv::layer_prefill_final_chunk",
+                                    ) {
+                                        if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
+                                            ssd_kv.latch_gpu_fault(&err);
+                                        }
+                                        return Err(err);
+                                    }
+                                }
+                                if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
+                                    ssd_kv.mark_pending_gpu_writes_submitted();
+                                }
+                                if let Some(prev) = prev_final_eval.replace(curr_eval)
+                                    && !prev.is_empty()
+                                {
+                                    let prev_refs: Vec<&MxArray> = prev.iter().collect();
+                                    if let Err(err) = MxArray::eval_arrays_with_context(
+                                        &prev_refs,
+                                        "qwen4::ssd_kv::layer_prefill_prev_chunk",
+                                    ) {
+                                        if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
+                                            ssd_kv.latch_gpu_fault(&err);
+                                        }
+                                        return Err(err);
+                                    }
+                                }
                             }
                         } else {
                             let n = chunk_len as i64;
@@ -3237,14 +3554,63 @@ impl Decoder {
                             if let Some(taps) = &decoder.hidden_taps {
                                 completed.extend(taps.last_pass_arrays().iter());
                             }
-                            MxArray::eval_arrays_with_context(
+                            if let Err(err) = MxArray::eval_arrays_with_context(
                                 &completed,
                                 "qwen4::ssd_kv::layer_prefill_logits",
-                            )?;
+                            ) {
+                                if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
+                                    ssd_kv.latch_gpu_fault(&err);
+                                }
+                                return Err(err);
+                            }
                             if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
                                 ssd_kv.mark_pending_gpu_writes_submitted();
                             }
                             final_logits = Some(out);
+                        }
+                    }
+
+                    if let Some(cap_idx) = effective_captures.iter().position(|&r| r == c_end) {
+                        // Snapshot this group's layers (`layer_start..layer_end`)
+                        // at exact boundary `c_end` BEFORE the next chunk mutates
+                        // `decoder.caches[layer_start..layer_end]`. Because every
+                        // group partitions `0..layers` disjointly, by the end of
+                        // `is_last_group` every slot `0..layers` holds the exact
+                        // recurrent/conv/PLE/index_blocks state at `c_end`.
+                        let mut group_cells: Vec<(usize, super::super::prefix_state::LayerCell)> =
+                            Vec::with_capacity(layer_end - layer_start);
+                        let mut all_ok = true;
+                        for (offset, cache) in
+                            decoder.caches[layer_start..layer_end].iter().enumerate()
+                        {
+                            let i = layer_start + offset;
+                            match Self::layer_cell_from_cache(cache, fp32_opt_out)? {
+                                Some(lc) => group_cells.push((i, lc)),
+                                None => {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if all_ok {
+                            let eval_cell_refs: Vec<&MxArray> = group_cells
+                                .iter()
+                                .flat_map(|(_, lc)| lc.arrays())
+                                .collect();
+                            if !eval_cell_refs.is_empty()
+                                && let Err(err) = MxArray::eval_arrays_with_context(
+                                    &eval_cell_refs,
+                                    "qwen4::ssd_kv::layer_prefill_cell",
+                                )
+                            {
+                                if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
+                                    ssd_kv.latch_gpu_fault(&err);
+                                }
+                                return Err(err);
+                            }
+                            for (i, lc) in group_cells {
+                                captured_layers[cap_idx].1[i] = Some(lc);
+                            }
                         }
                     }
 
@@ -3263,6 +3629,9 @@ impl Decoder {
                         prompt_blocks,
                         cancel_flag.as_deref(),
                     )?;
+                if tight_memory {
+                    crate::array::memory::clear_cache();
+                }
 
                 if is_last_group {
                     decoder.check_cancelled()?;
@@ -3293,6 +3662,26 @@ impl Decoder {
 
         match result {
             Ok(logits) => {
+                for (row, layer_opts) in captured_layers {
+                    if let Some(complete_layers) =
+                        layer_opts.into_iter().collect::<Option<Vec<_>>>()
+                        && complete_layers.len() == layers
+                    {
+                        self.last_layer_prefill_ssd_cells.push((
+                            row,
+                            super::super::prefix_state::Cell {
+                                grid: grid_for_cells,
+                                layers: complete_layers,
+                                draft: None,
+                                is_media: false,
+                                rope_delta: 0,
+                                media_digests: Vec::new(),
+                                media_prompt_len: 0,
+                                media_splits_image: false,
+                            },
+                        ));
+                    }
+                }
                 self.observe_pass(tokens.len(), started.elapsed());
                 tracing::info!(
                     "Qwen4Exp ssd_kv_layer_prefill: finished {} tokens in {:.2}s",
@@ -3302,11 +3691,12 @@ impl Decoder {
                 Ok(Some(logits))
             }
             Err(err) => {
+                self.last_layer_prefill_ssd_cells.clear();
                 self.clear_prefill_ckpt();
                 if let Some(ssd_kv) = &mut self.ssd_kv {
-                    if let Err(abort_err) = ssd_kv.abort_layer_prefill() {
+                    if let Err(abort_err) = ssd_kv.abort_layer_prefill_for_seq(seq_id) {
                         tracing::warn!(
-                            "Qwen4Exp ssd_kv_layer_prefill: abort_layer_prefill failed during cleanup: {abort_err}"
+                            "Qwen4Exp ssd_kv_layer_prefill: abort_layer_prefill_for_seq failed during cleanup: {abort_err}"
                         );
                     }
                 } else {

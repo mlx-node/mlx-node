@@ -481,10 +481,20 @@ impl Decoder {
                 .map_err(Error::from_reason)?;
         }
         if self.ssd_kv.is_some() {
-            self.clear_ssd_kv_prefetch_history();
+            let seq_id = self.active_ssd_seq_id();
+            if self
+                .ssd_kv
+                .as_ref()
+                .is_some_and(|pool| pool.active_seq_count() > 1)
+            {
+                self.abort_ssd_kv_prefetch();
+                self.clear_ssd_kv_prefetch_for_seq(seq_id);
+            } else {
+                self.clear_ssd_kv_prefetch_history();
+            }
             if let Some(ssd_kv) = &mut self.ssd_kv {
                 ssd_kv.eval_pending_gpu_writes()?;
-                ssd_kv.rollback_to_len(base.history().len())?;
+                ssd_kv.rollback_seq_to_len(seq_id, base.history().len())?;
             }
         }
         self.restore_state(base);
