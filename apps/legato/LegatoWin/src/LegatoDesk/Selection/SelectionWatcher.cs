@@ -31,7 +31,7 @@ public sealed class SelectionWatcher : ISelectionWatcher
         ForegroundChanged
     }
 
-    private readonly record struct HookEvent(HookEventKind Kind, int X, int Y, bool IsShift, long TimestampMs);
+    private readonly record struct HookEvent(HookEventKind Kind, int X, int Y, bool IsShift, long TimestampMs, bool IsOwnWindow = false);
 
     private readonly object _stateLock = new();
     private readonly Win32.LowLevelHookProc _mouseHookDelegate;
@@ -212,18 +212,18 @@ public sealed class SelectionWatcher : ISelectionWatcher
             switch ((uint)wParam)
             {
                 case Win32.WM_LBUTTONDOWN:
-                    TryEnqueue(new HookEvent(HookEventKind.LeftDown, ms.pt.X, ms.pt.Y, Win32.IsKeyDown(Win32.VK_SHIFT), now));
+                    TryEnqueue(new HookEvent(HookEventKind.LeftDown, ms.pt.X, ms.pt.Y, Win32.IsKeyDown(Win32.VK_SHIFT), now, IsPointInOwnProcess(ms.pt.X, ms.pt.Y)));
                     break;
                 case Win32.WM_LBUTTONUP:
                     TryEnqueue(new HookEvent(HookEventKind.LeftUp, ms.pt.X, ms.pt.Y, Win32.IsKeyDown(Win32.VK_SHIFT), now));
                     break;
                 case Win32.WM_RBUTTONDOWN:
                 case Win32.WM_MBUTTONDOWN:
-                    TryEnqueue(new HookEvent(HookEventKind.OtherMouseDown, ms.pt.X, ms.pt.Y, false, now));
+                    TryEnqueue(new HookEvent(HookEventKind.OtherMouseDown, ms.pt.X, ms.pt.Y, false, now, IsPointInOwnProcess(ms.pt.X, ms.pt.Y)));
                     break;
                 case Win32.WM_MOUSEWHEEL:
                 case Win32.WM_MOUSEHWHEEL:
-                    TryEnqueue(new HookEvent(HookEventKind.Scroll, ms.pt.X, ms.pt.Y, false, now));
+                    TryEnqueue(new HookEvent(HookEventKind.Scroll, ms.pt.X, ms.pt.Y, false, now, IsPointInOwnProcess(ms.pt.X, ms.pt.Y)));
                     break;
             }
         }
@@ -299,7 +299,7 @@ public sealed class SelectionWatcher : ISelectionWatcher
         {
             case HookEventKind.LeftDown:
                 // Never dismiss the Pill when the user clicks inside one of Legato's own windows (Pill, Menu, Panel).
-                if (IsPointInOwnProcess(ev.X, ev.Y))
+                if (ev.IsOwnWindow)
                 {
                     _pointerIsDown = false;
                     break;
@@ -313,7 +313,6 @@ public sealed class SelectionWatcher : ISelectionWatcher
             case HookEventKind.LeftUp:
                 if (!_pointerIsDown) break;
                 _pointerIsDown = false;
-                if (IsPointInOwnProcess(ev.X, ev.Y)) break;
 
                 var upPoint = new PointF(ev.X, ev.Y);
                 var dragDist = double.Hypot(upPoint.X - _downPoint.X, upPoint.Y - _downPoint.Y);
@@ -343,7 +342,7 @@ public sealed class SelectionWatcher : ISelectionWatcher
                 break;
 
             case HookEventKind.OtherMouseDown:
-                if (!IsPointInOwnProcess(ev.X, ev.Y))
+                if (!ev.IsOwnWindow)
                     EndActive();
                 break;
 
@@ -352,7 +351,7 @@ public sealed class SelectionWatcher : ISelectionWatcher
                 break;
 
             case HookEventKind.Scroll:
-                if (!IsPointInOwnProcess(ev.X, ev.Y))
+                if (!ev.IsOwnWindow)
                     HideIfShown();
                 break;
 

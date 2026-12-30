@@ -42,6 +42,7 @@ public sealed class TryStep : UserControl
     private readonly SwitchRow _doubleCopySwitch;
     private bool _suppressSwitch;
     private bool _isPointerDown;
+    private uint? _activePointerId;
 
     public TryStep(DeskModel app, PortatoWatch portato, Action onOpenModel)
     {
@@ -68,35 +69,50 @@ public sealed class TryStep : UserControl
         FieldBox.StripInputChrome(_practiceBox);
         AutomationProperties.SetName(_practiceBox, "A text to select");
 
-        _practiceBox.AddHandler(PointerPressedEvent, new PointerEventHandler((_, _) =>
+        _practiceBox.AddHandler(PointerPressedEvent, new PointerEventHandler((_, e) =>
         {
             _isPointerDown = true;
+            _activePointerId = e.Pointer.PointerId;
             _recorder.Stop(_app);
         }), true);
 
-        _practiceBox.AddHandler(PointerReleasedEvent, new PointerEventHandler((_, _) =>
+        _practiceBox.AddHandler(PointerReleasedEvent, new PointerEventHandler((_, e) =>
         {
-            _isPointerDown = false;
-            EmitSelection();
+            if (_activePointerId is null || _activePointerId == e.Pointer.PointerId)
+            {
+                _isPointerDown = false;
+                _activePointerId = null;
+                EmitSelection();
+            }
         }), true);
 
-        _practiceBox.AddHandler(PointerCaptureLostEvent, new PointerEventHandler((_, _) =>
+        _practiceBox.AddHandler(PointerCaptureLostEvent, new PointerEventHandler((_, e) =>
         {
-            _isPointerDown = false;
-            EmitSelection();
+            if (_activePointerId is null || _activePointerId == e.Pointer.PointerId)
+            {
+                _isPointerDown = false;
+                _activePointerId = null;
+                EmitSelection();
+            }
         }), true);
 
-        _practiceBox.AddHandler(PointerCanceledEvent, new PointerEventHandler((_, _) =>
+        _practiceBox.AddHandler(PointerCanceledEvent, new PointerEventHandler((_, e) =>
         {
-            _isPointerDown = false;
-            EmitSelection();
+            if (_activePointerId is null || _activePointerId == e.Pointer.PointerId)
+            {
+                _isPointerDown = false;
+                _activePointerId = null;
+                EmitSelection();
+            }
         }), true);
 
         _practiceBox.SelectionChanged += (_, _) =>
         {
-            if (_isPointerDown && (GetAsyncKeyState(VkLButton) & 0x8000) == 0)
+            int primaryVk = GetSystemMetrics(SmSwapButton) != 0 ? VkRButton : VkLButton;
+            if (_isPointerDown && (GetAsyncKeyState(primaryVk) & 0x8000) == 0)
             {
                 _isPointerDown = false;
+                _activePointerId = null;
             }
             if (!_isPointerDown)
             {
@@ -284,6 +300,11 @@ public sealed class TryStep : UserControl
     }
 
     private const int VkLButton = 0x01;
+    private const int VkRButton = 0x02;
+    private const int SmSwapButton = 23;
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int nIndex);
 
     [DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int vKey);

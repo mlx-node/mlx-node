@@ -9,6 +9,7 @@ using LegatoCore.Shared;
 using LegatoWin.Windows;
 using Microsoft.UI;
 using Microsoft.UI.Input;
+using Microsoft.UI.Windowing;
 using DispatcherQueue = Microsoft.UI.Dispatching.DispatcherQueue;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -127,6 +128,7 @@ public sealed class MenuCenter
     private MenuKeyboard _keyboard;
     private IntPtr _parentHwnd;
     private DeskPanelWindow? _parentDeskWindow;
+    private Window? _parentWindow;
     private UIElement? _parentRoot;
     private DispatcherQueue? _dispatcher;
 
@@ -235,6 +237,7 @@ public sealed class MenuCenter
         _keyboard = keyboard;
         _parentHwnd = parentHwnd;
         _parentDeskWindow = DeskPanelWindow.FromHwnd(parentHwnd);
+        _parentWindow = _parentDeskWindow is null ? DeskPanelWindow.FromWindowHwnd(parentHwnd) : null;
         _parentRoot = anchor.Element?.XamlRoot?.Content;
         _lastClosedOwner = null;
         _menuWasActive = false;
@@ -318,6 +321,7 @@ public sealed class MenuCenter
         _list = null;
         _parentHwnd = IntPtr.Zero;
         _parentDeskWindow = null;
+        _parentWindow = null;
         _parentRoot = null;
 
         OwnerChanged?.Invoke(this, null);
@@ -463,6 +467,12 @@ public sealed class MenuCenter
             _parentDeskWindow.ActivationChanged += OnParentActivationChanged;
             _parentDeskWindow.Closed += OnParentClosed;
         }
+        else if (_parentWindow is not null)
+        {
+            _parentWindow.Activated += OnParentWindowActivated;
+            _parentWindow.Closed += OnParentClosed;
+            _parentWindow.AppWindow.Changed += OnParentAppWindowChanged;
+        }
 
         InstallMouseHook();
     }
@@ -490,6 +500,27 @@ public sealed class MenuCenter
             _parentDeskWindow.FrameMoved -= OnParentFrameMoved;
             _parentDeskWindow.ActivationChanged -= OnParentActivationChanged;
             _parentDeskWindow.Closed -= OnParentClosed;
+        }
+        else if (_parentWindow is not null)
+        {
+            _parentWindow.Activated -= OnParentWindowActivated;
+            _parentWindow.Closed -= OnParentClosed;
+            try { _parentWindow.AppWindow.Changed -= OnParentAppWindowChanged; }
+            catch { }
+        }
+    }
+
+    private void OnParentWindowActivated(object sender, Microsoft.UI.Xaml.WindowActivatedEventArgs args)
+    {
+        bool isActive = args.WindowActivationState != WindowActivationState.Deactivated;
+        OnParentActivationChanged(sender, isActive);
+    }
+
+    private void OnParentAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs args)
+    {
+        if (args.DidPositionChange || args.DidSizeChange)
+        {
+            Follow();
         }
     }
 

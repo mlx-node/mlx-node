@@ -334,6 +334,18 @@ public class DeskPanelWindow : Window
         ApplyDwmAttributes();
     }
 
+    /// <summary>Looks up a registered ordinary WinUI 3 <see cref="Window"/> by its native HWND.</summary>
+    public static Window? FromWindowHwnd(IntPtr hwnd)
+    {
+        if (hwnd != IntPtr.Zero &&
+            RegisteredWindows.TryGetValue(hwnd, out WeakReference<Window>? weak) &&
+            weak.TryGetTarget(out Window? window))
+        {
+            return window;
+        }
+        return null;
+    }
+
     /// <summary>Looks up a live <see cref="DeskPanelWindow"/> by its native HWND.</summary>
     public static DeskPanelWindow? FromHwnd(IntPtr hwnd)
     {
