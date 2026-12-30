@@ -4,8 +4,8 @@
 //! Muse-Glimmer's 52-layer hybrid decoder splits into two physical KV groups at
 //! `block_size = 16` using vLLM [`PageLayout::default()`] (never KTM):
 //! - Group 0: **13 Global (full-attention, NoPE) layers**, elastic extent-grown pool
-//!   defaulting to **INT8** (`KvFormat::Int8`, ~1.94× smaller than BF16) with
-//!   `KvFormat::Bf16` opt-in, registered with the unified [`Governor`] ledger.
+//!   defaulting to **BF16** (`KvFormat::Bf16`, native trained precision) with
+//!   `KvFormat::Int8` opt-in (~1.94× smaller), registered with the unified [`Governor`] ledger.
 //! - Group 1: **39 SWA (`sliding_window = 2048`) layers** in **BF16**, bounded
 //!   extent-grown pool whose max blocks scale linearly with concurrent `lanes`
 //!   so multi-lane scheduling at full window never exhausts Group 1.
@@ -51,7 +51,7 @@ pub const DRAFT_WINDOW_HEADER_BYTES: u64 = 8;
 #[derive(Debug, Clone)]
 pub struct MuseGlimmerPoolPlan {
     pub memory_plan: MemoryPlan,
-    /// Group 0 (Global full-attention) KV format: `KvFormat::Int8` default, `KvFormat::Bf16` opt-in.
+    /// Group 0 (Global full-attention) KV format: `KvFormat::Bf16` default, `KvFormat::Int8` opt-in.
     pub kv_format: KvFormat,
     pub block_size: u32,
     pub max_chunk: u32,
@@ -286,18 +286,14 @@ pub fn decode_transient_bytes(config: &MuseGlimmerConfig, lanes: usize) -> u64 {
     .max(16 << 20)
 }
 
-/// Parse and validate `kvFormat` load option (defaults to `KvFormat::Int8` when GPU paged
-/// is active, `KvFormat::Bf16` otherwise; rejects `nvfp4` and rejects `int8` without paged).
+/// Parse and validate `kvFormat` load option (defaults to `KvFormat::Bf16`; accepts opt-in
+/// `int8` when GPU paged is active; rejects `fp8`/`nvfp4` and rejects `int8` without paged).
 pub fn resolve_kv_format(
     label: &str,
     requested: Option<&str>,
     gpu_paged: bool,
 ) -> Result<KvFormat> {
-    let default_fmt = if gpu_paged {
-        KvFormat::Int8
-    } else {
-        KvFormat::Bf16
-    };
+    let default_fmt = KvFormat::Bf16;
     resolve_kv_format_shared(
         &format!("{label} load"),
         requested,
@@ -347,7 +343,7 @@ pub fn resolve_decode_share(label: &str, raw: Option<f64>) -> Result<f64> {
 /// Evaluate Muse-Glimmer's unified [`MemoryPlan`] after weights are materialized.
 ///
 /// Sizes:
-/// - Group 0 (13 Global layers, `kv_format`: INT8 default or BF16): elastic extent-grown pool
+/// - Group 0 (13 Global layers, `kv_format`: BF16 default or INT8 opt-in): elastic extent-grown pool
 ///   from a compact initial runway up to the dynamic budget remainder.
 /// - Group 1 (39 SWA layers, BF16): bounded extent-grown pool sized linearly for `lanes`
 ///   concurrent sliding windows + per-lane prefill chunks + null sentinel.

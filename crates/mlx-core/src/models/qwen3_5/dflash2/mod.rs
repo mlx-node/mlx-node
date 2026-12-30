@@ -463,6 +463,30 @@ pub struct DFlash2Model {
 }
 
 impl DFlash2Model {
+    /// Release any cached CUDA dense-prefill copies held by the draft projections.
+    pub(crate) fn clear_cuda_dense_prefill(&self) {
+        self.fc.clear_cuda_dense_prefill();
+        if let Some(context_kv) = &self.context_kv {
+            context_kv.clear_cuda_dense_prefill();
+        }
+        self.selector.hidden_projection.clear_cuda_dense_prefill();
+        for layer in &self.layers {
+            layer.attention.q_proj.clear_cuda_dense_prefill();
+            layer.attention.k_proj.clear_cuda_dense_prefill();
+            layer.attention.v_proj.clear_cuda_dense_prefill();
+            layer.attention.o_proj.clear_cuda_dense_prefill();
+            if let Some(qkv) = &layer.attention.qkv_proj {
+                qkv.clear_cuda_dense_prefill();
+            }
+            layer.mlp.gate_proj.clear_cuda_dense_prefill();
+            layer.mlp.up_proj.clear_cuda_dense_prefill();
+            layer.mlp.down_proj.clear_cuda_dense_prefill();
+            if let Some((gate_up, _)) = &layer.mlp.gate_up {
+                gate_up.clear_cuda_dense_prefill();
+            }
+        }
+    }
+
     /// Whether the draft attention layers apply GGUF interleaved RoPE
     /// (`traditional = true`) rather than HF split-half RoPE (`false`).
     pub fn traditional_rope(&self) -> bool {

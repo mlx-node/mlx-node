@@ -6933,4 +6933,376 @@ mod state_disk_breakpoint_tests {
         drop(restarted);
         let _ = std::fs::remove_dir_all(&work);
     }
+
+    #[test]
+    fn muse_victim_units_and_take_victim_reclaim_swa_tail_extents_and_respect_guards() {
+        use mlx_core::engine::governor::ledger::{
+            CertainReuse, FreeOutcome, Need, Reserves, TakeRights, UnitKey, VictimQuery,
+        };
+        use mlx_core::engine::hybrid_scheduler::{
+            HybridSchedulerBackend, ScheduledPrefillPass, ScheduledPrefixAdmission,
+        };
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::tests::seeded_inner;
+        use mlx_core::stream::{DeviceType, Stream};
+
+        let Some(mut inner) = seeded_inner(3091) else {
+            return;
+        };
+        inner
+            .expand_tiny_paged_runtime_with_swa_for_test(16, 20, 256)
+            .unwrap();
+
+        let (swa_free, full_free) = {
+            let rt = inner.paged.as_mut().unwrap();
+            {
+                let full = rt.coordinator.full_adapter_mut();
+                full.set_extent_growth(4);
+                full.set_extent_runway_blocks(4);
+            }
+            {
+                let swa = rt.coordinator.sliding_adapter_mut().unwrap();
+                swa.set_extent_growth(4);
+                swa.set_extent_runway_blocks(4);
+            }
+            let swa_free = rt
+                .coordinator
+                .sliding_adapter()
+                .unwrap()
+                .free_extent_bytes(false);
+            let full_free = rt.coordinator.full_adapter().free_extent_bytes(false);
+            (swa_free, full_free)
+        };
+        assert!(swa_free > 0, "SWA group must expose free tail extent bytes");
+        assert!(
+            full_free > 0,
+            "Full group must expose free tail extent bytes"
+        );
+
+        let query = VictimQuery {
+            rights: TakeRights {
+                units: true,
+                waits_for_writes: false,
+                waits_for_landings: false,
+                in_use: false,
+                certain_reuse: CertainReuse::None,
+                reserves: Reserves::NextExtent,
+                rebuilt_pools: false,
+            },
+            need: Need {
+                bytes: swa_free + full_free,
+                host_refused: false,
+                pages: 0,
+                kv: true,
+            },
+        };
+
+        // 1. Both groups contribute to `UnitKey::Extent`.
+        let runs = HybridSchedulerBackend::victim_units(&inner, &query, &[]);
+        let extent = runs
+            .ahead
+            .iter()
+            .find(|v| v.key == UnitKey::Extent)
+            .expect("UnitKey::Extent must be reported in ahead run");
+        assert_eq!(
+            extent.bytes,
+            swa_free + full_free,
+            "UnitKey::Extent must sum Group 1 (SWA) + Group 0 (Full) free tail extents"
+        );
+
+        // 2. Per-group `growth_hold` excludes only that group's free tail bytes.
+        inner
+            .paged
+            .as_mut()
+            .unwrap()
+            .coordinator
+            .sliding_adapter_mut()
+            .unwrap()
+            .set_growth_hold(true);
+        let runs_swa_held = HybridSchedulerBackend::victim_units(&inner, &query, &[]);
+        let extent_swa_held = runs_swa_held
+            .ahead
+            .iter()
+            .find(|v| v.key == UnitKey::Extent)
+            .expect("Full group extent should still be reported when only SWA holds growth");
+        assert_eq!(extent_swa_held.bytes, full_free);
+
+        inner
+            .paged
+            .as_mut()
+            .unwrap()
+            .coordinator
+            .full_adapter_mut()
+            .set_growth_hold(true);
+        let runs_both_held = HybridSchedulerBackend::victim_units(&inner, &query, &[]);
+        assert!(
+            runs_both_held
+                .ahead
+                .iter()
+                .all(|v| v.key != UnitKey::Extent),
+            "UnitKey::Extent must be suppressed when both groups have growth_hold"
+        );
+        let taken_held = HybridSchedulerBackend::take_victim(&mut inner, &query, extent, &[]);
+        assert_eq!(taken_held.now_bytes, 0);
+
+        // Release both holds.
+        {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.coordinator
+                .sliding_adapter_mut()
+                .unwrap()
+                .set_growth_hold(false);
+            rt.coordinator.full_adapter_mut().set_growth_hold(false);
+        }
+
+        // 3. Active mid-step `prefill_runs` suppresses `UnitKey::Extent` in BOTH
+        //    `victim_units` and `take_victim`.
+        let prefill_prompt: Vec<u32> = (1..=32).collect();
+        let prefill_prefix = match inner
+            .prepare_scheduled_prefix(7, &prefill_prompt, &[], true, 0, 8)
+            .unwrap()
+        {
+            ScheduledPrefixAdmission::Ready(p) => p,
+            ScheduledPrefixAdmission::Waiting { .. } => panic!("expected Ready"),
+        };
+        inner.activate_paged_seq(7).unwrap();
+        let pass = inner
+            .run_scheduled_prefill_pass(
+                7,
+                &prefill_prompt,
+                &prefill_prefix,
+                0,
+                prefill_prompt.len(),
+                Stream::default(DeviceType::Gpu),
+                true,
+                Some(0.0),
+            )
+            .unwrap();
+        assert!(matches!(pass, ScheduledPrefillPass::Paused));
+        assert!(inner.has_active_prefill_run_for_test(7));
+
+        let runs_paused = HybridSchedulerBackend::victim_units(&inner, &query, &[]);
+        assert!(
+            runs_paused.ahead.iter().all(|v| v.key != UnitKey::Extent),
+            "active prefill_runs must suppress UnitKey::Extent in victim_units"
+        );
+        let taken_paused = HybridSchedulerBackend::take_victim(&mut inner, &query, extent, &[]);
+        assert_eq!(
+            taken_paused.now_bytes, 0,
+            "active prefill_runs must block UnitKey::Extent in take_victim"
+        );
+
+        // Clean up paused prefill run and sequence so both pools are completely free again.
+        inner.release_scheduled_cache(7).unwrap();
+        assert!(!inner.has_active_prefill_run_for_test(7));
+
+        // 4. `take_victim(UnitKey::Extent)` reclaims Group 1 (SWA) FIRST, then Group 0 (Full)
+        //    for any remaining bytes.
+        let mut swa_only_victim = extent.clone();
+        swa_only_victim.bytes = swa_free;
+        let full_cap_before = inner
+            .paged
+            .as_ref()
+            .unwrap()
+            .coordinator
+            .full_adapter()
+            .block_capacity();
+        let swa_cap_before = inner
+            .paged
+            .as_ref()
+            .unwrap()
+            .coordinator
+            .sliding_adapter()
+            .unwrap()
+            .block_capacity();
+        let taken_swa =
+            HybridSchedulerBackend::take_victim(&mut inner, &query, &swa_only_victim, &[]);
+        assert_eq!(taken_swa.outcome, FreeOutcome::Met);
+        assert_eq!(taken_swa.now_bytes, swa_free);
+        let swa_cap_after = inner
+            .paged
+            .as_ref()
+            .unwrap()
+            .coordinator
+            .sliding_adapter()
+            .unwrap()
+            .block_capacity();
+        let full_cap_after_swa = inner
+            .paged
+            .as_ref()
+            .unwrap()
+            .coordinator
+            .full_adapter()
+            .block_capacity();
+        assert!(
+            swa_cap_after < swa_cap_before,
+            "Group 1 (SWA) must shrink first on UnitKey::Extent reclaim"
+        );
+        assert_eq!(
+            full_cap_after_swa, full_cap_before,
+            "Group 0 (Full) must remain untouched when SWA tail extents satisfy victim.bytes"
+        );
+
+        // Now reclaim remaining Group 0 (Full) tail extents.
+        let taken_full = HybridSchedulerBackend::take_victim(&mut inner, &query, extent, &[]);
+        assert_eq!(taken_full.outcome, FreeOutcome::Met);
+        assert_eq!(taken_full.now_bytes, full_free);
+        let full_cap_after = inner
+            .paged
+            .as_ref()
+            .unwrap()
+            .coordinator
+            .full_adapter()
+            .block_capacity();
+        assert!(
+            full_cap_after < full_cap_before,
+            "Group 0 (Full) must shrink for remaining bytes after SWA tail is exhausted"
+        );
+    }
+
+    #[test]
+    fn reset_caches_command_vs_prefix_miss_lifecycle() {
+        use mlx_core::engine::backend::{ChatBackend, ResetScope};
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::tests::seeded_inner;
+
+        let Some(mut inner) = seeded_inner(3092) else {
+            return;
+        };
+        inner
+            .expand_tiny_paged_runtime_with_swa_for_test(16, 16, 256)
+            .unwrap();
+
+        // Populate a live peer (seq 1) and active_scheduled_seqs, plus exclusive_turn_active.
+        let peer_tokens: Vec<u32> = (1..=24).collect();
+        inner
+            .reserve_swa_blocks_for_peer_for_test(1, &peer_tokens)
+            .unwrap();
+        inner.set_active_scheduled_seqs(&[1]);
+        inner.cached_token_history = vec![1, 2, 3, 4];
+
+        // 1. PrefixMiss is lightweight: clears cached_token_history for active_paged_seq
+        //    without purging peer 1's live blocks or clearing active_scheduled_seqs.
+        ChatBackend::reset_caches(&mut inner, ResetScope::PrefixMiss).unwrap();
+        assert!(inner.cached_token_history.is_empty());
+        assert_eq!(
+            inner.request_token_counts_for_test(1),
+            (24, 24),
+            "ResetScope::PrefixMiss must leave other peers' paged blocks intact"
+        );
+
+        // 2. ResetScope::Command purges all paged blocks on both Group 0 and Group 1.
+        ChatBackend::reset_caches(&mut inner, ResetScope::Command).unwrap();
+        assert_eq!(inner.request_token_counts_for_test(1), (0, 0));
+        let rt = inner.paged.as_ref().unwrap();
+        let full_tel = rt.coordinator.full_adapter().block_telemetry().unwrap();
+        assert_eq!(full_tel.allocated_blocks, 0);
+        assert_eq!(full_tel.free_blocks, full_tel.total_blocks);
+        let swa_tel = rt
+            .coordinator
+            .sliding_adapter()
+            .unwrap()
+            .block_telemetry()
+            .unwrap();
+        assert_eq!(swa_tel.free_blocks, swa_tel.total_blocks - 1);
+    }
+
+    #[test]
+    fn reset_caches_command_fails_closed_on_gpu_sync_failure() {
+        use mlx_core::engine::backend::{ChatBackend, ResetScope};
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::tests::seeded_inner;
+
+        let Some(mut inner) = seeded_inner(3093) else {
+            return;
+        };
+        inner
+            .expand_tiny_paged_runtime_with_swa_for_test(16, 16, 256)
+            .unwrap();
+
+        let seq_id = 1u32;
+        let peer_tokens: Vec<u32> = (1..=24).collect();
+        inner
+            .reserve_swa_blocks_for_peer_for_test(seq_id, &peer_tokens)
+            .unwrap();
+        inner.set_active_scheduled_seqs(&[seq_id]);
+
+        let (full_alloc_before, full_free_before, swa_alloc_before, swa_free_before) = {
+            let coord = &inner.paged.as_ref().unwrap().coordinator;
+            let full = coord.full_adapter();
+            let swa = coord.sliding_adapter().unwrap();
+            let full_tel = full.block_telemetry().unwrap();
+            let swa_tel = swa.block_telemetry().unwrap();
+            assert!(full_tel.allocated_blocks > 0);
+            assert!(swa_tel.allocated_blocks > 0);
+            assert!(!full.is_gpu_sync_faulted_for_test());
+            assert!(!swa.is_gpu_sync_faulted_for_test());
+            (
+                full_tel.allocated_blocks,
+                full_tel.free_blocks,
+                swa_tel.allocated_blocks,
+                swa_tel.free_blocks,
+            )
+        };
+
+        let err = {
+            let _fail = mlx_core::array::fail_native_call_at(
+                "muse_reset_caches",
+                "simulated reset_caches gpu sync failure",
+            );
+            ChatBackend::reset_caches(&mut inner, ResetScope::Command)
+                .expect_err("reset_caches(Command) must fail closed on GPU sync error")
+        };
+        assert!(
+            err.reason
+                .contains("simulated reset_caches gpu sync failure"),
+            "unexpected error: {}",
+            err.reason
+        );
+
+        assert_eq!(inner.request_token_counts_for_test(seq_id), (24, 24));
+        {
+            let coord = &inner.paged.as_ref().unwrap().coordinator;
+            let full = coord.full_adapter();
+            let swa = coord.sliding_adapter().unwrap();
+            let full_tel = full.block_telemetry().unwrap();
+            let swa_tel = swa.block_telemetry().unwrap();
+            assert_eq!(
+                full_tel.allocated_blocks, full_alloc_before,
+                "Group 0 active blocks must remain allocated on sync failure"
+            );
+            assert_eq!(
+                full_tel.free_blocks, full_free_before,
+                "Group 0 active blocks must NOT return to free_blocks on sync failure"
+            );
+            assert_eq!(
+                swa_tel.allocated_blocks, swa_alloc_before,
+                "Group 1 active blocks must remain allocated on sync failure"
+            );
+            assert_eq!(
+                swa_tel.free_blocks, swa_free_before,
+                "Group 1 active blocks must NOT return to free_blocks on sync failure"
+            );
+            assert!(
+                full.is_gpu_sync_faulted_for_test(),
+                "Group 0 adapter must be marked gpu_sync_faulted"
+            );
+            assert!(
+                swa.is_gpu_sync_faulted_for_test(),
+                "Group 1 adapter must be marked gpu_sync_faulted"
+            );
+        }
+
+        // Recovery: once GPU sync succeeds again, a subsequent Command reset purges
+        // active blocks and clears the fault latch on both groups.
+        ChatBackend::reset_caches(&mut inner, ResetScope::Command).unwrap();
+        assert_eq!(inner.request_token_counts_for_test(seq_id), (0, 0));
+        {
+            let coord = &inner.paged.as_ref().unwrap().coordinator;
+            let full = coord.full_adapter();
+            let swa = coord.sliding_adapter().unwrap();
+            assert!(!full.is_gpu_sync_faulted_for_test());
+            assert!(!swa.is_gpu_sync_faulted_for_test());
+            assert_eq!(full.block_telemetry().unwrap().allocated_blocks, 0);
+            let swa_tel = swa.block_telemetry().unwrap();
+            assert_eq!(swa_tel.free_blocks, swa_tel.total_blocks - 1);
+        }
+    }
 }

@@ -292,6 +292,18 @@ pub(crate) struct DFlashModel {
 }
 
 impl DFlashModel {
+    /// Release any cached CUDA dense-prefill copies held by the legacy DFlash projections.
+    pub(crate) fn clear_cuda_dense_prefill(&self) {
+        self.fc.clear_cuda_dense_prefill();
+        for layer in &self.layers {
+            layer.attention.q_proj.clear_cuda_dense_prefill();
+            layer.attention.k_proj.clear_cuda_dense_prefill();
+            layer.attention.v_proj.clear_cuda_dense_prefill();
+            layer.attention.o_proj.clear_cuda_dense_prefill();
+            layer.mlp.clear_cuda_dense_prefill();
+        }
+    }
+
     pub(crate) fn from_loaded(
         config: MuseGlimmerDFlashConfig,
         fc: LinearProj,

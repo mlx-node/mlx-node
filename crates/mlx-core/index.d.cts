@@ -6783,7 +6783,7 @@ export interface MuseGlimmerLoadOptions {
    * is unset (default `true`).
    */
   autoLoadDraft?: boolean;
-  /** Group 0 (Global full-attention) KV cache format: `'int8'` (default on GPU paged) or `'bf16'`. */
+  /** Group 0 (Global full-attention) KV cache format: `'bf16'` (default) or `'int8'` (opt-in on GPU paged). */
   kvFormat?: 'int8' | 'bf16' | undefined;
   /** GPU/host memory budget ceiling in bytes (`--max-memory`). */
   maxMemoryBytes?: number | undefined;

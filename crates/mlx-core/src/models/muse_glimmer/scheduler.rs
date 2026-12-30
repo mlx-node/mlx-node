@@ -3096,20 +3096,33 @@ impl MuseGlimmerInner {
         let states_only = query.need.pages == 0;
         let keep_one = query.rights.reserves == Reserves::None;
 
-        // 1. Free / dead-leaf extents on Group 0 (when reclaiming bytes only).
+        // 1. Free extents on Group 1 (SWA) + Group 0 (Full) and dead-leaf extents
+        //    on Group 0 (when reclaiming bytes only).
         let mut extent = None;
         let mut dead_leaves = None;
         if !host_refused && query.need.bytes > 0 && query.need.pages == 0 {
-            let free_bytes = full.free_extent_bytes(keep_one);
-            if free_bytes > 0 {
-                extent = Some(Victim {
-                    key: UnitKey::Extent,
-                    stamp: 0,
-                    bytes: free_bytes,
-                    pages: 0,
-                    stage: Stage::FreeNow,
-                    later: false,
-                });
+            if !self.has_active_mid_step_state() {
+                let swa_free_bytes = rt
+                    .coordinator
+                    .sliding_adapter()
+                    .filter(|swa| !swa.growth_hold())
+                    .map_or(0, |swa| swa.free_extent_bytes(keep_one));
+                let full_free_bytes = if full.growth_hold() {
+                    0
+                } else {
+                    full.free_extent_bytes(keep_one)
+                };
+                let free_bytes = swa_free_bytes.saturating_add(full_free_bytes);
+                if free_bytes > 0 {
+                    extent = Some(Victim {
+                        key: UnitKey::Extent,
+                        stamp: 0,
+                        bytes: free_bytes,
+                        pages: 0,
+                        stage: Stage::FreeNow,
+                        later: false,
+                    });
+                }
             }
             let lookups = Self::muse_kept_lookups(kept, &wanted, query.rights.certain_reuse);
             let cached_bytes = full.cached_extent_bytes(keep_one, &lookups);
@@ -3415,19 +3428,37 @@ impl MuseGlimmerInner {
             .memory_governor()
             .map(|g| g.wanted_chains(self.memory_model()))
             .unwrap_or_default();
+        let mid_step_active = self.has_active_mid_step_state();
         let Some(rt) = self.paged.as_mut() else {
             return LedgerTaken::default();
         };
         let keep_one = query.rights.reserves == Reserves::None;
         match victim.key {
             UnitKey::Extent => {
-                if query.need.pages > 0 {
+                if query.need.pages > 0
+                    || query.need.bytes == 0
+                    || query.need.host_refused
+                    || mid_step_active
+                {
                     return LedgerTaken::default();
                 }
-                let pool_bytes = rt
+                let swa_freed = rt
                     .coordinator
-                    .full_adapter_mut()
-                    .release_free_extents(victim.bytes, keep_one);
+                    .sliding_adapter_mut()
+                    .filter(|swa| !swa.growth_hold())
+                    .map_or(0, |swa| swa.release_free_extents(victim.bytes, keep_one));
+                let remaining = victim.bytes.saturating_sub(swa_freed);
+                let full_freed = if remaining > 0 {
+                    let full = rt.coordinator.full_adapter_mut();
+                    if full.growth_hold() {
+                        0
+                    } else {
+                        full.release_free_extents(remaining, keep_one)
+                    }
+                } else {
+                    0
+                };
+                let pool_bytes = swa_freed.saturating_add(full_freed);
                 if pool_bytes > 0 {
                     LedgerTaken {
                         outcome: FreeOutcome::Met,
@@ -4295,14 +4326,21 @@ impl MuseGlimmerInner {
         if bs == 0 || sw == 0 {
             return;
         }
-        let prompt_u32 = u32::try_from(total_prompt_tokens).unwrap_or(u32::MAX);
-        // Prompts up to `sw + chunk` (4,096) already fit inside the initial 261-block runway.
-        if prompt_u32 <= sw.saturating_add(chunk_tokens) {
-            return;
-        }
         // Only pre-grow when Group 1 has no in-flight native writes so `try_grow_pool`
         // cannot trigger a GPU sync stall.
         if !swa.pending_pool_write_arrays_for_eval().is_empty() {
+            return;
+        }
+        let Ok(tel) = swa.block_telemetry() else {
+            return;
+        };
+        let prompt_u32 = u32::try_from(total_prompt_tokens).unwrap_or(u32::MAX);
+        // Prompts up to `sw + chunk` only skip pre-grow when the current SWA pool already
+        // has enough free blocks for the prompt (on CUDA VMM the 256-block floor holds 255
+        // usable blocks = 4,080 tokens, so prompts >= 4,081 pre-grow cleanly before Chunk 0).
+        if prompt_u32 <= sw.saturating_add(chunk_tokens)
+            && prompt_u32.div_ceil(bs) <= tel.free_blocks
+        {
             return;
         }
         let cap_tokens = sw.saturating_add(chunk_tokens.saturating_mul(2));
@@ -4317,9 +4355,6 @@ impl MuseGlimmerInner {
         if needed_blocks == 0 {
             return;
         }
-        let Ok(tel) = swa.block_telemetry() else {
-            return;
-        };
         if needed_blocks > tel.free_blocks && tel.total_blocks < tel.max_total_blocks {
             let shortfall = needed_blocks
                 .saturating_sub(tel.free_blocks)
@@ -6304,9 +6339,12 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
     fn release_scheduled_cache(&mut self, seq_id: SeqId) -> Result<()> {
         self.abort_scheduled_solo_verify_tree_dflash2(seq_id);
         self.release_scheduled_dflash_for(seq_id);
-        self.release_paged_request(seq_id)
+        let result = self
+            .release_paged_request(seq_id)
             .map(|_| ())
-            .map_err(Error::from_reason)
+            .map_err(Error::from_reason);
+        self.maybe_trim_cuda_on_idle();
+        result
     }
 
     fn scheduled_turn_closed(&mut self, seq_id: SeqId) {
@@ -6323,6 +6361,7 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
             .as_ref()
             .is_some_and(|rt| !rt.active_scheduled_seqs.is_empty() || rt.exclusive_turn_active);
         let _ = self.tick_state_disk_inner(Tick::Full { command_pages: 0 }, !has_other_active);
+        self.maybe_trim_cuda_on_idle();
     }
 
     fn preempt_scheduled_cache(
@@ -7123,6 +7162,7 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
         }
         if !prev {
             let _ = self.tick_state_disk_inner(Tick::Full { command_pages: 0 }, true);
+            self.maybe_trim_cuda_on_idle();
         }
     }
 }

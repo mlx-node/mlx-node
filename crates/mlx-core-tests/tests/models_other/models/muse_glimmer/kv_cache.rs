@@ -1900,4 +1900,178 @@ mod tests {
             "128g INT8 global_initial_blocks must stay strictly below global_max_blocks"
         );
     }
+
+    #[test]
+    fn resolve_kv_format_defaults_to_bf16_and_supports_opt_in_int8() {
+        use mlx_core::models::muse_glimmer::memory::resolve_kv_format;
+        use mlx_core::transformer::KvFormat;
+
+        // Default is BF16 regardless of whether GPU paged is active.
+        assert_eq!(
+            resolve_kv_format("Muse-Glimmer", None, true).unwrap(),
+            KvFormat::Bf16
+        );
+        assert_eq!(
+            resolve_kv_format("Muse-Glimmer", None, false).unwrap(),
+            KvFormat::Bf16
+        );
+        assert_eq!(
+            resolve_kv_format("Muse-Glimmer", Some("bf16"), true).unwrap(),
+            KvFormat::Bf16
+        );
+        assert_eq!(
+            resolve_kv_format("Muse-Glimmer", Some("BF16"), false).unwrap(),
+            KvFormat::Bf16
+        );
+
+        // Opt-in INT8 succeeds when GPU paged is active and errors when it is not.
+        assert_eq!(
+            resolve_kv_format("Muse-Glimmer", Some("int8"), true).unwrap(),
+            KvFormat::Int8
+        );
+        assert_eq!(
+            resolve_kv_format("Muse-Glimmer", Some("INT8"), true).unwrap(),
+            KvFormat::Int8
+        );
+        assert!(
+            resolve_kv_format("Muse-Glimmer", Some("int8"), false).is_err(),
+            "explicit int8 must fail when gpu_paged == false"
+        );
+
+        // Unsupported formats remain rejected.
+        assert!(
+            resolve_kv_format("Muse-Glimmer", Some("fp8"), true).is_err(),
+            "fp8 must remain rejected for Muse-Glimmer"
+        );
+        assert!(
+            resolve_kv_format("Muse-Glimmer", Some("nvfp4"), true).is_err(),
+            "nvfp4 must remain rejected for Muse-Glimmer"
+        );
+    }
+
+    #[test]
+    fn clamp_cuda_vmm_pool_blocks_clamps_only_when_vmm_active() {
+        use mlx_core::transformer::KvFormat;
+
+        // Non-VMM (Metal / CPU / legacy non-VMM CUDA) preserves inputs verbatim.
+        assert_eq!(
+            clamp_cuda_vmm_pool_blocks(
+                AttentionKind::Full,
+                KvFormat::Bf16,
+                4096,
+                512,
+                32768,
+                false
+            ),
+            (4096, 512)
+        );
+        assert_eq!(
+            clamp_cuda_vmm_pool_blocks(
+                AttentionKind::Full,
+                KvFormat::Int8,
+                8192,
+                1024,
+                65536,
+                false
+            ),
+            (8192, 1024)
+        );
+        assert_eq!(
+            clamp_cuda_vmm_pool_blocks(
+                AttentionKind::SlidingWindow {
+                    sliding_window: 2048
+                },
+                KvFormat::Bf16,
+                389,
+                389,
+                389,
+                false,
+            ),
+            (389, 389)
+        );
+
+        // Zero-copy CUDA VMM clamps growable pools (`initial_blocks < max_blocks`)
+        // to exact 2 MiB-aligned floors without touching `max_blocks`.
+        assert_eq!(
+            clamp_cuda_vmm_pool_blocks(AttentionKind::Full, KvFormat::Bf16, 4096, 512, 32768, true),
+            (256, 256)
+        );
+        assert_eq!(
+            clamp_cuda_vmm_pool_blocks(
+                AttentionKind::Full,
+                KvFormat::Int8,
+                8192,
+                1024,
+                65536,
+                true
+            ),
+            (512, 512)
+        );
+        assert_eq!(
+            clamp_cuda_vmm_pool_blocks(
+                AttentionKind::SlidingWindow {
+                    sliding_window: 2048
+                },
+                KvFormat::Bf16,
+                389,
+                389,
+                778,
+                true,
+            ),
+            (256, 256)
+        );
+
+        // Fixed-capacity pools (`initial_blocks == max_blocks`, e.g. 1-lane SWA
+        // `389 == 389` or fixed Full `256 == 256` / `512 == 512`) stay unchanged even
+        // when `zero_copy_cuda_vmm == true`, avoiding converting a Legacy pool into a
+        // larger 2 MiB-rounded VMM pool.
+        assert_eq!(
+            clamp_cuda_vmm_pool_blocks(
+                AttentionKind::SlidingWindow {
+                    sliding_window: 2048
+                },
+                KvFormat::Bf16,
+                389,
+                389,
+                389,
+                true,
+            ),
+            (389, 389)
+        );
+        assert_eq!(
+            clamp_cuda_vmm_pool_blocks(AttentionKind::Full, KvFormat::Bf16, 256, 256, 256, true),
+            (256, 256)
+        );
+        assert_eq!(
+            clamp_cuda_vmm_pool_blocks(AttentionKind::Full, KvFormat::Bf16, 512, 512, 512, true),
+            (512, 512)
+        );
+        assert_eq!(
+            clamp_cuda_vmm_pool_blocks(AttentionKind::Full, KvFormat::Int8, 1024, 1024, 1024, true),
+            (1024, 1024)
+        );
+
+        // Safely clamps growable pools when `max_blocks < target` or `runway_blocks < target`.
+        assert_eq!(
+            clamp_cuda_vmm_pool_blocks(AttentionKind::Full, KvFormat::Bf16, 64, 128, 128, true),
+            (64, 128)
+        );
+        assert_eq!(
+            clamp_cuda_vmm_pool_blocks(AttentionKind::Full, KvFormat::Int8, 1024, 128, 4096, true),
+            (128, 128)
+        );
+        assert_eq!(
+            clamp_cuda_vmm_pool_blocks(
+                AttentionKind::SlidingWindow {
+                    sliding_window: 2048
+                },
+                KvFormat::Bf16,
+                200,
+                160,
+                400,
+                true,
+            ),
+            (160, 160)
+        );
+    }
 }
