@@ -2090,7 +2090,7 @@ __metadata:
     happy-dom: "npm:21.0.4"
     lucide-react: "npm:^1.70.0"
     markstream-react: "npm:2.0.45"
-    motion: "npm:15.0.3"
+    motion: "npm:15.0.4"
     oxc-parser: "npm:^0.165.0"
     pdfjs-dist: "npm:^6.5.438"
     playwright-core: "npm:1.66.1"
@@ -9316,12 +9316,12 @@ __metadata:
   languageName: node
   linkType: hard
 
-"framer-motion@npm:15.0.3":
-  version: 15.0.3
-  resolution: "framer-motion@npm:15.0.3"
+"framer-motion@npm:15.0.4":
+  version: 15.0.4
+  resolution: "framer-motion@npm:15.0.4"
   dependencies:
-    motion-dom: "npm:15.0.3"
-    motion-utils: "npm:15.0.0"
+    motion-dom: "npm:15.0.4"
+    motion-utils: "npm:15.0.4"
   peerDependencies:
     react: ^18.0.0 || ^19.0.0
     react-dom: ^18.0.0 || ^19.0.0
@@ -9333,7 +9333,7 @@ __metadata:
       optional: true
     remix:
       optional: true
-  checksum: 10c0/3ed5ab67bb31d3a3542f422a6286263b6adc99950a57a425506c195d41a5f45fdca6b7bd64fb12404ab35efeac6dc5d78ab951f7fa614a8d1f3bcfc4c181a503
+  checksum: 10c0/1278629412e85e0dd30589e76a9707c206bf4688787504603598e9b603f24ab07045cea436cfd8b6dc110eaa7ff9eb6e140dca570adca8d444516c1584443151
   languageName: node
   linkType: hard
 
@@ -10750,7 +10750,7 @@ __metadata:
     "@void/md": "npm:1.22.0"
     "@void/react": "npm:1.22.0"
     lucide-react: "npm:1.97.0"
-    motion: "npm:15.0.3"
+    motion: "npm:15.0.4"
     react: "npm:19.3.1"
     react-dom: "npm:19.3.1"
     satori: "npm:0.67.2"
@@ -10791,27 +10791,27 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"motion-dom@npm:15.0.3":
-  version: 15.0.3
-  resolution: "motion-dom@npm:15.0.3"
+"motion-dom@npm:15.0.4":
+  version: 15.0.4
+  resolution: "motion-dom@npm:15.0.4"
   dependencies:
-    motion-utils: "npm:15.0.0"
-  checksum: 10c0/3b7aa1a03e300f83f5369e17184d2947fb394db1b528e74ea215071fd23aaddc566bc42be70ed4fa72778305bd7d1327263353576916f5a2094e2f62477d25df
+    motion-utils: "npm:15.0.4"
+  checksum: 10c0/2980fd57ed280ff124883f1f997a22f2a7443b679ba0cb23daada011c83bede11914987a48c7fb94e04f1a7ec15ec41e0a2cef5a90b424843eaae194120c6b23
   languageName: node
   linkType: hard
 
-"motion-utils@npm:15.0.0":
-  version: 15.0.0
-  resolution: "motion-utils@npm:15.0.0"
-  checksum: 10c0/caa96496d2ccfbfbcc4dc177a1629c50068d566dfcffe4217c4e5eccdcd54430e39ebae1252c068d4d882d5c7e981291b082b81995f8f27cd798c79cfd0e1b17
+"motion-utils@npm:15.0.4":
+  version: 15.0.4
+  resolution: "motion-utils@npm:15.0.4"
+  checksum: 10c0/3ba9daf7bef839e496c70d6f8a8770c8358d77056c303eca6dcdc2e4a7450ae4412b3b4ba137d56f0678f71a3685a896def78a7f5cecb1a449d31a442137e607
   languageName: node
   linkType: hard
 
-"motion@npm:15.0.3":
-  version: 15.0.3
-  resolution: "motion@npm:15.0.3"
+"motion@npm:15.0.4":
+  version: 15.0.4
+  resolution: "motion@npm:15.0.4"
   dependencies:
-    framer-motion: "npm:15.0.3"
+    framer-motion: "npm:15.0.4"
   peerDependencies:
     react: ^18.0.0 || ^19.0.0
     react-dom: ^18.0.0 || ^19.0.0
@@ -10823,7 +10823,7 @@ __metadata:
       optional: true
     remix:
       optional: true
-  checksum: 10c0/6abfceb7e1fa554b3d82e5c8cbd6310ed29a903a59dfdb1e7150815d6bc1805ae1f6d868fc8e9db1e6c16c687b014208eefd2c6f2778a0285063bfbc5b25e914
+  checksum: 10c0/73a09858b90fdb96cf3381361f491fcd37ea284b8e972aba86fc000fa066825ea5e71cc72ed3c8b82ec6b3fcdb7abbe7f7ab7704b64fcba66ba7f660de2d020e
   languageName: node
   linkType: hard
 
