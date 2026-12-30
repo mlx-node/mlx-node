@@ -14,7 +14,7 @@
     /// So often Legato still has the keys when it looks.
     var looksWithKeys = 0
     var pressed: [Character] = []
-    var ways: [KeyPress.Way] = []
+    var pressedIn: [SourceApp] = []
     /// What the app does with a key.
     var onPress: (Character, FakeBoard) -> Void = { _, _ in }
     var time = 100.0
@@ -55,9 +55,9 @@
             mac.looksWithKeys -= 1
             return mac.looksWithKeys >= 0
           }, root: { _ in focus.next() },
-          press: { [mac] letter, _, way in
+          press: { [mac] letter, app in
             mac.pressed.append(letter)
-            mac.ways.append(way)
+            mac.pressedIn.append(app)
             mac.onPress(letter, mac.fake)
           }, screens: { (900, [CGRect(x: 0, y: 0, width: 1440, height: 900)]) },
           copies: .init(
@@ -326,12 +326,11 @@
       #expect(desk.mac.fake.text == "mine")
     }
 
-    @Test func withAListOfAppsTheKeyGoesToTheAppOnly() async {
-      for (control, way) in [(ControlAccess.someApps, KeyPress.Way.toApp), (.allApps, .everywhere)] {
-        let desk = Desk(access: PreviewAccess(control: control, allowed: [notes.bundleId]))
-        _ = await desk.problem(isAsked: true)
-        #expect(desk.mac.ways == [way])
-      }
+    @Test func theCopyKeyGoesToTheAppThatWasAsked() async {
+      let desk = Desk()
+      desk.mac.front = mail
+      _ = await desk.problem(isAsked: true)
+      #expect(desk.mac.pressed == ["c"] && desk.mac.pressedIn == [mail])
     }
 
     @Test func withoutAPermissionTheLastCopyOfThatAppCounts() async throws {
