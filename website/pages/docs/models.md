@@ -15,7 +15,7 @@ The first-run picker in Portato and `mlx agent` offers five chat models. Qwen4-3
 | Inkling-2-Mini     | 17.7 to 20.2 GB        | Every supported machine                                                             | The default where Qwen4-35B-A3B is not offered. A 1.0 GB draft model comes with it      |
 | Qwen3.8-27B        | 17.5 to 18.6 GB        | Every supported machine                                                             | A 3.85 GB draft model comes with it                                                     |
 | Qwen3.8-Flash-Next | 112.2 GB               | 96 GiB of RAM or more                                                               | Experts are read from the SSD                                                           |
-| Hy4-flash          | 169.4 GB (macOS build) | 96 GiB of RAM or more                                                               | Experts are read from the SSD. A 6.24 GB draft model comes with it on macOS             |
+| Hy4.1-flash        | 169.4 GB (macOS build) | 96 GiB of RAM or more                                                               | Experts are read from the SSD. Inline MTP head built in                                 |
 
 ## Chat models
 
@@ -34,27 +34,27 @@ The first-run picker in Portato and `mlx agent` offers five chat models. Qwen4-3
 | K2-Horizon              | No     | Yes                            | None                                      | No         |
 | Inkling-2-Mini          | Yes    | Yes, text turns                | DFlash2 draft or its bundled DSpark draft | Yes        |
 | DeepSeek V4.1 Flash     | No     | One                            | None                                      | Yes        |
-| Hy4-flash               | Yes    | Up to 4                        | MTP heads, DFly2 draft                    | Yes        |
+| Hy4.1-flash             | Yes    | Up to 4                        | MTP heads, DFly2 draft                    | Yes        |
 
 Images need the model's vision file. Gemma 4 also takes audio.
 
 <!-- caption: Context window by family when the config names none -->
 
-| Family                                                         | Context window when the model's config names none |
-| -------------------------------------------------------------- | ------------------------------------------------- |
-| Qwen3                                                          | 40,960                                            |
-| Qwen3.5, 3.6, 3.8 dense and MoE, Qwen3.8-Flash-Next, Hy4-flash | 262,144                                           |
-| Gemma 4, Muse-Glimmer                                          | 131,072                                           |
-| LFM2, LFM2.5                                                   | 128,000                                           |
-| K2-Horizon                                                     | 524,288                                           |
-| Inkling-2-Mini, Nemotron 3.5 Lightning                         | 1,048,576                                         |
-| DeepSeek V4.1 Flash                                            | 16,384 (a hard cap)                               |
+| Family                                                           | Context window when the model's config names none |
+| ---------------------------------------------------------------- | ------------------------------------------------- |
+| Qwen3                                                            | 40,960                                            |
+| Qwen3.5, 3.6, 3.8 dense and MoE, Qwen3.8-Flash-Next, Hy4.1-flash | 262,144                                           |
+| Gemma 4, Muse-Glimmer                                            | 131,072                                           |
+| LFM2, LFM2.5                                                     | 128,000                                           |
+| K2-Horizon                                                       | 524,288                                           |
+| Inkling-2-Mini, Nemotron 3.5 Lightning                           | 1,048,576                                         |
+| DeepSeek V4.1 Flash                                              | 16,384 (a hard cap)                               |
 
 Qwen4-35B-A3B's config names a window of 1,048,576 tokens. A load gets as much of it as the memory allows.
 
 ## GGUF files {#gguf-files}
 
-These families load a GGUF file as it is: Qwen3.5, 3.6 and 3.8 (dense, and 3.5 and 3.6 MoE), Qwen3.8-Flash-Next, Qwen4-35B-A3B, Gemma 4, Muse-Glimmer, Inkling-2, DeepSeek V4.1 Flash and Hy4-flash.
+These families load a GGUF file as it is: Qwen3.5, 3.6 and 3.8 (dense, and 3.5 and 3.6 MoE), Qwen3.8-Flash-Next, Qwen4-35B-A3B, Gemma 4, Muse-Glimmer, Inkling-2, DeepSeek V4.1 Flash and Hy4.1-flash.
 
 K-quant weights are repacked into MLX layout in memory on each load. Only a small folder with the config and tokenizer is cached. No second copy of the model is written to disk.
 
@@ -74,7 +74,7 @@ Three models keep their experts on the SSD and read only the ones each token nee
 | Model               | On disk                | Notes                                                          |
 | ------------------- | ---------------------- | -------------------------------------------------------------- |
 | Qwen3.8-Flash-Next  | 112.2 GB               | Offered from 96 GiB of RAM. Up to 4 chats at once              |
-| Hy4-flash           | 169.4 GB (macOS build) | Offered from 96 GiB of RAM. Up to 262,144 tokens of context    |
+| Hy4.1-flash         | 169.4 GB (macOS build) | Offered from 96 GiB of RAM. Up to 262,144 tokens of context    |
 | DeepSeek V4.1 Flash | about 500 GB, 9 files  | Text only, one chat at a time, context capped at 16,384 tokens |
 
 Reading experts from the SSD is slow. DeepSeek V4.1 Flash decoded at 2.09 to 2.50 tokens per second on an M5 Max with 128 GB. The numbers and their setup are on the [performance page](/docs/performance#a-500-gb-model-on-a-128-gb-mac).
@@ -98,7 +98,7 @@ There are two ways to guess. Some models carry extra prediction heads (MTP). Oth
 | Gemma 4                 | A DSpark draft or an assistant draft        |
 | Muse-Glimmer            | A DFlash draft                              |
 | Inkling-2-Mini          | A DFlash2 draft or its bundled DSpark draft |
-| Hy4-flash               | MTP heads (on by default), or a DFly2 draft |
+| Hy4.1-flash             | MTP heads (on by default), or a DFly2 draft |
 | Nemotron 3.5 Lightning  | MTP heads, off by default                   |
 
 This page gives no speedup figure. How much it helps depends on the prompt.

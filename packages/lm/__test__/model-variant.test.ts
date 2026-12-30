@@ -121,6 +121,13 @@ describe('the name tail', () => {
     ['Hy4-flash-SPARK-4Bit-Fast', { base: 'Hy4-flash', tag: 'SPARK-4Bit-Fast', qualifiers: [], saysGguf: false }],
     ['hy4-flash-gguf-spark-4bit', { base: 'hy4-flash', tag: 'SPARK-4Bit', qualifiers: [], saysGguf: true }],
     ['hy4-flash-gguf-spark-4bit-fast', { base: 'hy4-flash', tag: 'SPARK-4Bit-Fast', qualifiers: [], saysGguf: true }],
+    ['Hy4.1-flash-SPARK-4Bit', { base: 'Hy4.1-flash', tag: 'SPARK-4Bit', qualifiers: [], saysGguf: false }],
+    ['Hy4.1-flash-SPARK-4Bit-Fast', { base: 'Hy4.1-flash', tag: 'SPARK-4Bit-Fast', qualifiers: [], saysGguf: false }],
+    ['hy4.1-flash-gguf-spark-4bit', { base: 'hy4.1-flash', tag: 'SPARK-4Bit', qualifiers: [], saysGguf: true }],
+    [
+      'hy4.1-flash-gguf-spark-4bit-fast',
+      { base: 'hy4.1-flash', tag: 'SPARK-4Bit-Fast', qualifiers: [], saysGguf: true },
+    ],
     ['SPARK-4Bit', { base: '', tag: 'SPARK-4Bit', qualifiers: [], saysGguf: false }],
     ['SPARK-4Bit-Fast', { base: '', tag: 'SPARK-4Bit-Fast', qualifiers: [], saysGguf: false }],
     ['qwen4-35b-a3b-nvfp4-mxfp8', { base: 'qwen4-35b-a3b', tag: 'NVFP4-MXFP8', qualifiers: [], saysGguf: false }],
@@ -414,6 +421,48 @@ describe('a GGUF', () => {
     });
     expect(gguf('hy4-flash-gguf/Hy4-flash-SPARK-4Bit.gguf', 'hy_v4_flash').variant).toBe('SPARK-4Bit');
     expect(gguf('hy4-flash-gguf/Hy4-flash-SPARK-4Bit-Fast.gguf', 'hy_v4_flash').variant).toBe('SPARK-4Bit-Fast');
+    expect(gguf('hy4.1-flash-gguf-spark-4bit-fast/Hy4.1-flash-SPARK-4Bit-Fast.gguf', 'hy_v4_flash')).toEqual({
+      name: 'Hy4.1-flash-SPARK-4Bit-Fast',
+      format: 'gguf',
+      modelType: 'hy_v4_flash',
+      base: 'Hy4.1-flash',
+      variant: 'SPARK-4Bit-Fast',
+    });
+    expect(gguf('hy4.1-flash-gguf-spark-4bit/Hy4.1-flash-SPARK-4Bit.gguf', 'hy_v4_flash')).toEqual({
+      name: 'Hy4.1-flash-SPARK-4Bit',
+      format: 'gguf',
+      modelType: 'hy_v4_flash',
+      base: 'Hy4.1-flash',
+      variant: 'SPARK-4Bit',
+    });
+    expect(gguf('hy4.1-flash-gguf/Hy4.1-flash-Q4_K_M-00001-of-00002.gguf', 'hy_v4_flash')).toEqual({
+      name: 'Hy4.1-flash-Q4_K_M',
+      format: 'gguf',
+      modelType: 'hy_v4_flash',
+      base: 'Hy4.1-flash',
+      variant: 'Q4_K_M',
+    });
+    expect(gguf('Hy4.1-flash-SPARK-4Bit-Fast.gguf', 'hy_v4_flash')).toEqual({
+      name: 'Hy4.1-flash-SPARK-4Bit-Fast',
+      format: 'gguf',
+      modelType: 'hy_v4_flash',
+      base: 'Hy4.1-flash',
+      variant: 'SPARK-4Bit-Fast',
+    });
+    expect(gguf('Hy4.1-flash-SPARK-4Bit.gguf', 'hy_v4_flash')).toEqual({
+      name: 'Hy4.1-flash-SPARK-4Bit',
+      format: 'gguf',
+      modelType: 'hy_v4_flash',
+      base: 'Hy4.1-flash',
+      variant: 'SPARK-4Bit',
+    });
+    expect(gguf('Hy4.1-flash-Q4_K_M-00001-of-00002.gguf', 'hy_v4_flash')).toEqual({
+      name: 'Hy4.1-flash-Q4_K_M',
+      format: 'gguf',
+      modelType: 'hy_v4_flash',
+      base: 'Hy4.1-flash',
+      variant: 'Q4_K_M',
+    });
     expect(gguf('lumen-12b-gguf/Lumen-12B-Spark-Q5_K_M.gguf', 'lfm2')).toMatchObject({
       base: 'Lumen-12B-Spark',
       variant: 'Q5_K_M',

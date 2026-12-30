@@ -30,7 +30,7 @@ Portato has preview builds for both machines. The [Portato guide](/docs/portato#
 
 What works: inference with custom CUDA kernels. On Windows, the paged KV cache, batching of many chats and the disk prefix cache are enabled for Qwen3, LFM2, Nemotron, Gemma 4, Muse-Glimmer, Qwen3.5, Inkling-2-Mini, Qwen3.8-Flash-Next and Qwen4-35B-A3B. The two Qwen models need an NVIDIA GPU from the Ampere generation or newer. The recorded device runs are Inkling-2-Mini and Qwen3.8-Flash-Next on an RTX Spark; Flash Next ran 4 chats at once there.
 
-What does not work yet: training, the DFlash2 draft for Qwen3.5 MoE (Metal only), and the paged cache for Hy4-flash on CUDA, where it runs one chat at a time. On Linux the paged cache is compiled in but has not been verified on a device.
+What does not work yet: training, the DFlash2 draft for Qwen3.5 MoE (Metal only), and the paged cache for Hy4.1-flash on CUDA, where it runs one chat at a time. On Linux the paged cache is compiled in but has not been verified on a device.
 
 The full list and the build steps are in the [CUDA notes](https://github.com/mlx-node/mlx-node/blob/main/docs/cuda.md).
 

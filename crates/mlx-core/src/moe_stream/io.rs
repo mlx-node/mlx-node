@@ -274,6 +274,91 @@ impl ShardSet {
         })
     }
 
+    /// Re-opens a per-worker buffered `FILE_FLAG_RANDOM_ACCESS` handle (without
+    /// `FILE_FLAG_NO_BUFFERING`) directly from the shard's validated kernel
+    /// handle via Win32 `ReOpenFile`, avoiding NTFS `SharedCacheMap` /
+    /// `Fcb->MainResource` exclusive cache-flush serialization while remaining
+    /// bound to the exact underlying `FCB`/inode independent of filesystem path
+    /// replacements. Verifies the handle's [`ShardIdentity`] still matches
+    /// `s.stat` so in-place mutations are rejected.
+    #[cfg(windows)]
+    pub fn open_random_access(&self, shard: usize) -> Option<File> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_RANDOM_ACCESS, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, ReOpenFile,
+        };
+        let s = self.shards.get(shard)?;
+        // SAFETY: `s.file.as_raw_handle()` is a live Win32 file handle for the
+        // duration of this call; `ReOpenFile` creates an independent kernel
+        // `FILE_OBJECT` referencing the exact same underlying `FCB`/inode.
+        let handle = unsafe {
+            ReOpenFile(
+                s.file.as_raw_handle() as HANDLE,
+                FILE_GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_FLAG_RANDOM_ACCESS,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return None;
+        }
+        // SAFETY: `handle` is a fresh owned Win32 file handle returned by `ReOpenFile`.
+        let f = unsafe { File::from_raw_handle(handle as _) };
+        let meta = f.metadata().ok()?;
+        if ShardIdentity::from_metadata(&meta) == s.stat {
+            Some(f)
+        } else {
+            None
+        }
+    }
+
+    /// Reads exact `e.len` bytes at `e.offset` from a caller-owned handle
+    /// (such as a per-worker `FILE_FLAG_RANDOM_ACCESS` handle on Windows) into
+    /// `buf`, delegating to [`Self::read_aligned`] when test fault/delay hooks
+    /// are active.
+    #[cfg(windows)]
+    pub fn read_aligned_with_handle<'b>(
+        &self,
+        file: &File,
+        e: Extent,
+        buf: &'b mut AlignedBuf,
+    ) -> Result<&'b [u8]> {
+        use std::os::windows::fs::FileExt;
+
+        self.check(&e)?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.delay_ms.load(std::sync::atomic::Ordering::Relaxed) > 0
+            || lock(&self.fault).is_some()
+        {
+            return self.read_aligned(e, buf);
+        }
+
+        let len = usize::try_from(e.len).map_err(|_| bad("extent length exceeds usize"))?;
+        let bytes = buf.get(len)?;
+        let mut done = 0usize;
+        while done < len {
+            match file.seek_read(&mut bytes[done..len], e.offset + done as u64) {
+                Ok(0) => {
+                    return Err(bad(format!(
+                        "read {} bytes at {} of shard {}: unexpected EOF at {done}",
+                        e.len, e.offset, e.shard
+                    )));
+                }
+                Ok(n) => done += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => {
+                    return Err(bad(format!(
+                        "read {} bytes at {} of shard {}: {err}",
+                        e.len, e.offset, e.shard
+                    )));
+                }
+            }
+        }
+        Ok(&bytes[..len])
+    }
+
     /// Reads `e` through a caller-owned `FILE_FLAG_NO_BUFFERING` handle on
     /// Windows using 4 KiB sector-aligned offset, buffer, and length (note
     /// `AlignedBuf` is 16 KiB-aligned). Falls back to [`Self::read_aligned`]
@@ -1008,5 +1093,105 @@ fn run(shared: &Shared, read: &Read, buf: &mut AlignedBuf) -> Result<(u64, u64, 
             f(bytes)?;
             Ok((e.len, read_ns, t.elapsed().as_nanos() as u64))
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn open_random_access_verifies_shard_identity_and_reads_exact_extent() {
+        let dir = std::env::temp_dir().join(format!(
+            "mlx_node_io_rand_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shard.bin");
+        let payload: Vec<u8> = (0..8192u32)
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
+        std::fs::write(&path, &payload).unwrap();
+        let orig_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        let shards = ShardSet::open(&[&path]).unwrap();
+        let handle = shards
+            .open_random_access(0)
+            .expect("matching shard must open random-access handle");
+        let mut buf = AlignedBuf::new();
+        let got = shards
+            .read_aligned_with_handle(
+                &handle,
+                Extent {
+                    shard: 0,
+                    offset: 137,
+                    len: 4096,
+                },
+                &mut buf,
+            )
+            .unwrap();
+        assert_eq!(got, &payload[137..137 + 4096]);
+        drop(handle);
+
+        // Atomically displace the original file at `path` and write a different
+        // payload of the EXACT same length and preserved modification time.
+        // `ReOpenFile` must stay bound to the original FCB and still read the
+        // original bytes rather than the replacement at `path`.
+        let displaced = dir.join("shard.old.bin");
+        std::fs::rename(&path, &displaced).unwrap();
+        let replacement: Vec<u8> = payload.iter().map(|b| !b).collect();
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&replacement).unwrap();
+            f.sync_all().unwrap();
+            f.set_modified(orig_mtime).unwrap();
+        }
+        assert!(
+            ShardIdentity::from_metadata(&std::fs::metadata(&path).unwrap())
+                == ShardIdentity::from_metadata(&std::fs::metadata(&displaced).unwrap()),
+            "replacement file should spoof both length and mtime"
+        );
+        let reopened = shards
+            .open_random_access(0)
+            .expect("ReOpenFile must stay bound to original shard after path replacement");
+        let got_after_replace = shards
+            .read_aligned_with_handle(
+                &reopened,
+                Extent {
+                    shard: 0,
+                    offset: 137,
+                    len: 4096,
+                },
+                &mut buf,
+            )
+            .unwrap();
+        assert_eq!(
+            got_after_replace,
+            &payload[137..137 + 4096],
+            "ReOpenFile handle must still read original shard bytes, not replacement path"
+        );
+        drop(reopened);
+
+        // Modify the original underlying shard in place so ShardIdentity no longer matches.
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&displaced)
+                .unwrap();
+            f.write_all(&[0xAA; 16]).unwrap();
+            f.sync_all().unwrap();
+        }
+        assert!(
+            shards.open_random_access(0).is_none(),
+            "in-place modified shard must fail identity check and return None"
+        );
+
+        drop(shards);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

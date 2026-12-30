@@ -1083,7 +1083,7 @@ impl Model {
         let Some((start, end, ids)) = next_req else {
             return;
         };
-        if let Ok(Some(handle)) = self.table.prefetch(e, &ids) {
+        if let Ok(Some(handle)) = self.table.prefetch_low(e, &ids) {
             let mut g = self
                 .engram_lookahead
                 .lock()
@@ -1137,10 +1137,16 @@ impl Model {
             });
             rows.extend(call_engram_rows(&self.hasher, back, history, ids)?);
         }
-        let mut handles = Vec::with_capacity(n_engram);
+        let mut per_layer = Vec::with_capacity(n_engram);
         for e in 0..n_engram {
-            handles.push(self.table.prefetch(e, &self.hasher.layer_ids(&rows, e)?)?);
+            per_layer.push(self.hasher.layer_ids(&rows, e)?);
         }
+        let reqs: Vec<(usize, &[u32])> = per_layer
+            .iter()
+            .enumerate()
+            .map(|(e, ids)| (e, ids.as_slice()))
+            .collect();
+        let handles = self.table.prefetch_all(&reqs)?;
         if handles.iter().all(Option::is_none) {
             return Ok(None);
         }
@@ -1151,18 +1157,19 @@ impl Model {
         }))
     }
 
-    /// Pre-warms the Engram LRU cache for each lane's anchor token
-    /// `(history, anchor)` across all Engram layers (e.g. while a drafter runs
-    /// on the GPU). Keep the returned handles alive until the draft pass
-    /// finishes so workers populate the LRU cache; dropping them early cancels
-    /// any unfinished reads without blocking.
+    /// Pre-warms the Engram cache (user LRU or OS page cache) for each lane's
+    /// anchor token `(history, anchor)` across all Engram layers (e.g. while a
+    /// drafter runs on the GPU). Keep the returned handles alive until the
+    /// draft pass finishes so workers populate the cache; dropping them early
+    /// cancels any unfinished reads without blocking.
     pub fn warm_engram_anchors(
         &self,
         owner_anchors: &[(&[u32], u32)],
     ) -> Result<Vec<PrefetchHandle>> {
         let n_engram = self.hasher.n_layers();
         let n_cols = self.hasher.n_cols();
-        if owner_anchors.is_empty() || n_engram == 0 || n_cols == 0 || !self.table.cache_enabled() {
+        if owner_anchors.is_empty() || n_engram == 0 || n_cols == 0 || !self.table.warm_supported()
+        {
             return Ok(Vec::new());
         }
         let back = self.cfg.engram.max_ngram.saturating_sub(1);
@@ -1176,12 +1183,21 @@ impl Model {
             }
             rows.extend(call_engram_rows(&self.hasher, back, history, &[anchor])?);
         }
-        let mut handles = Vec::with_capacity(n_engram);
+        let mut per_layer = Vec::with_capacity(n_engram);
         for e in 0..n_engram {
-            if let Some(h) = self.table.prefetch(e, &self.hasher.layer_ids(&rows, e)?)? {
-                handles.push(h);
-            }
+            per_layer.push(self.hasher.layer_ids(&rows, e)?);
         }
+        let reqs: Vec<(usize, &[u32])> = per_layer
+            .iter()
+            .enumerate()
+            .map(|(e, ids)| (e, ids.as_slice()))
+            .collect();
+        let handles = self
+            .table
+            .prefetch_all_low(&reqs)?
+            .into_iter()
+            .flatten()
+            .collect();
         Ok(handles)
     }
 
@@ -1727,9 +1743,16 @@ impl Model {
                 }
             }
             if all_keep {
+                let mut per_layer = Vec::with_capacity(n_engram);
                 for e in 0..n_engram {
-                    handles.push(self.table.prefetch(e, &self.hasher.layer_ids(&rows, e)?)?);
+                    per_layer.push(self.hasher.layer_ids(&rows, e)?);
                 }
+                let reqs: Vec<(usize, &[u32])> = per_layer
+                    .iter()
+                    .enumerate()
+                    .map(|(e, ids)| (e, ids.as_slice()))
+                    .collect();
+                handles = self.table.prefetch_all(&reqs)?;
             } else if any_keep {
                 let mut per_layer = Vec::with_capacity(n_engram);
                 for e in 0..n_engram {
@@ -1741,9 +1764,14 @@ impl Model {
                             kept_e.extend_from_slice(&all_e[base..base + n_cols]);
                         }
                     }
-                    handles.push(self.table.prefetch(e, &kept_e)?);
                     per_layer.push(kept_e);
                 }
+                let reqs: Vec<(usize, &[u32])> = per_layer
+                    .iter()
+                    .enumerate()
+                    .map(|(e, ids)| (e, ids.as_slice()))
+                    .collect();
+                handles = self.table.prefetch_all(&reqs)?;
                 filtered_kept_ids = Some(per_layer);
             } else {
                 // Every position in this chunk has `!keep` (e.g., 100% image tokens):

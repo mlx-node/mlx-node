@@ -3,10 +3,11 @@ use super::*;
 use engine::backend::DsparkProposal;
 use engine::dspark_timeline::{self as timeline, Mark};
 use engine::dspark_turn::{
-    BatchedSampledRows, BatchedSampledRowsHost, CycleStop, DenseSampledLane, GreedyLane,
-    SampledRows, clamp_dspark_cycle, reasoning_tracker_cuts_after_prefix, sampled_rows_take,
-    submit_dense_sampled_lane_with_prompt_len, submit_greedy_lane_with_prompt_len,
-    submit_sampled_rows, submit_sampled_rows_batched_group,
+    BatchedDenseSampled, BatchedDenseSampledHost, BatchedSampledRows, BatchedSampledRowsHost,
+    CycleStop, DenseSampledLane, GreedyLane, SampledRows, clamp_dspark_cycle,
+    reasoning_tracker_cuts_after_prefix, sampled_rows_take,
+    submit_dense_sampled_lane_with_prompt_len, submit_dense_sampled_lanes_batched,
+    submit_greedy_lane_with_prompt_len, submit_sampled_rows, submit_sampled_rows_batched_group,
 };
 use engine::penalties::ThinkingCut;
 use engine::scheduler::SpeculativeRowResult;
@@ -1909,11 +1910,13 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
         // and execute ONE GPU eval across the entire wave.
         let mut prepared: Vec<Result<PreparedAccept>> = Vec::with_capacity(active_work.len());
         let mut batched_sampled_host: Option<BatchedSampledRowsHost> = None;
+        let mut batched_dense_host: Option<BatchedDenseSampledHost> = None;
         if greedy_tokens.is_none() {
             let build_t0 = wave_prof_enabled.then(Instant::now);
             let rows_route = self.inner.scheduled_sampled_rows();
             let mut batched_done = false;
             let mut batched_sampled: Option<BatchedSampledRows> = None;
+            let mut batched_dense_sampled: Option<BatchedDenseSampled> = None;
             if rows_route && active_work.len() >= 2 && total_rows <= 64 {
                 let first_turn = &running[active_work[0].turn_index];
                 let first_params = &first_turn.payload.params;
@@ -1975,6 +1978,105 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                     match batched_res {
                         Ok(Some(batched)) => {
                             batched_sampled = Some(batched);
+                            batched_done = true;
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            for _ in 0..active_work.len() {
+                                prepared.push(Err(Error::from_reason(error.reason.clone())));
+                            }
+                            batched_done = true;
+                        }
+                    }
+                }
+            }
+            if !batched_done && active_work.len() >= 2 {
+                let first_turn = &running[active_work[0].turn_index];
+                let first_params = &first_turn.payload.params;
+                let first_suppressed = first_turn.payload.reasoning_tracker.suppressed_open_token();
+                let sampling_key = |params: &engine::params::ChatParams| {
+                    let cfg = params.sampling_config.unwrap_or_default();
+                    (
+                        (cfg.temperature.unwrap_or(1.0) as f32).to_bits(),
+                        cfg.top_k.unwrap_or(0),
+                        (cfg.top_p.unwrap_or(1.0) as f32).to_bits(),
+                        (cfg.min_p.unwrap_or(0.0) as f32).to_bits(),
+                    )
+                };
+                let dense_eligible = |params: &engine::params::ChatParams| {
+                    let temp = params
+                        .sampling_config
+                        .and_then(|c| c.temperature)
+                        .unwrap_or(1.0);
+                    !crate::sampling::is_greedy_temperature(temp)
+                        && params.repetition_penalty == 1.0
+                        && params.presence_penalty == 0.0
+                        && params.frequency_penalty == 0.0
+                };
+                // Preserve per-lane SampledRows (and solo-vs-batch seed parity) when
+                // `rows_route` only skipped the batched SampledRows fast path because
+                // `total_rows > 64` while every lane still fits per-lane SampledRows.
+                let skip_for_per_lane_sampled_rows = rows_route
+                    && total_rows > 64
+                    && sampled_rows_take(first_params)
+                    && active_work.iter().zip(&verify_rows).all(|(item, verify)| {
+                        verify.tokens.len() <= 64
+                            && (verify.tokens.len() <= 1
+                                || item.proposal.device_draft_sparse.is_some()
+                                || !item.proposal.draft_sparse_dists.is_empty())
+                    });
+                let first_key = sampling_key(first_params);
+                let all_match = !skip_for_per_lane_sampled_rows
+                    && dense_eligible(first_params)
+                    && active_work.iter().zip(&verify_rows).all(|(item, verify)| {
+                        let turn = &running[item.turn_index];
+                        let draft_len = verify.tokens.len().saturating_sub(1);
+                        let cut_touches = item.cut.as_ref().is_some_and(|c| c.touches(draft_len));
+                        turn.payload.scheduled_speculation.is_some()
+                            && dense_eligible(&turn.payload.params)
+                            && sampling_key(&turn.payload.params) == first_key
+                            && turn.payload.reasoning_tracker.suppressed_open_token()
+                                == first_suppressed
+                            && !cut_touches
+                    });
+                if all_match {
+                    let shared_params = first_params.clone();
+                    let proposals: Vec<&DsparkProposal> =
+                        active_work.iter().map(|item| &item.proposal).collect();
+                    let expected_rows: Vec<usize> =
+                        verify_rows.iter().map(|row| row.tokens.len()).collect();
+                    let batched_res: Result<Option<BatchedDenseSampled>> = (|| {
+                        let batched_logits = match first_suppressed {
+                            Some(open_id) => {
+                                engine::penalties::mask_suppressed_token(&logits, open_id)?
+                            }
+                            None => logits.clone(),
+                        };
+                        submit_dense_sampled_lanes_batched(
+                            &batched_logits,
+                            &proposals,
+                            &expected_rows,
+                            &shared_params,
+                            |idx, draft_len| {
+                                use rand::RngExt;
+                                let rng = running[active_work[idx].turn_index]
+                                    .payload
+                                    .scheduled_speculation
+                                    .as_mut()
+                                    .ok_or_else(|| {
+                                        Error::from_reason("missing scheduled speculation RNG")
+                                    })?;
+                                let coins: Vec<f32> =
+                                    (0..draft_len).map(|_| rng.random::<f32>()).collect();
+                                let seeds: Vec<u64> =
+                                    (0..=draft_len).map(|_| rng.random::<u64>()).collect();
+                                Ok((coins, seeds))
+                            },
+                        )
+                    })();
+                    match batched_res {
+                        Ok(Some(batched)) => {
+                            batched_dense_sampled = Some(batched);
                             batched_done = true;
                         }
                         Ok(None) => {}
@@ -2065,6 +2167,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 let mut ok_to_pack = true;
                 for (lane_idx, item) in active_work.iter().enumerate() {
                     let lane_ok = batched_sampled.is_some()
+                        || batched_dense_sampled.is_some()
                         || prepared.get(lane_idx).is_some_and(Result::is_ok);
                     if !lane_ok {
                         continue;
@@ -2106,6 +2209,8 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             if let Some(ref batched) = batched_sampled {
                 has_sampled_rows = true;
                 eval_refs.push(batched.records());
+            } else if let Some(ref batched) = batched_dense_sampled {
+                eval_refs.push(batched.results());
             } else {
                 for prep in prepared.iter().flatten() {
                     match prep {
@@ -2122,6 +2227,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 eval_refs.push(packed_arr);
                 for (lane_idx, item) in active_work.iter().enumerate() {
                     let lane_ok = batched_sampled.is_some()
+                        || batched_dense_sampled.is_some()
                         || prepared.get(lane_idx).is_some_and(Result::is_ok);
                     if lane_ok
                         && dev_ranges[lane_idx].is_none()
@@ -2134,6 +2240,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             } else {
                 for (lane_idx, item) in active_work.iter().enumerate() {
                     let lane_ok = batched_sampled.is_some()
+                        || batched_dense_sampled.is_some()
                         || prepared.get(lane_idx).is_some_and(Result::is_ok);
                     if lane_ok
                         && let Some(ref ids) = item.proposal.device_draft_ids
@@ -2169,7 +2276,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 let failed_seqs: Vec<SeqId> = verify_rows.iter().map(|r| r.seq_id).collect();
                 self.inner
                     .note_scheduled_verify_failed(&failed_seqs, &error.reason);
-                if batched_sampled.take().is_some() {
+                if batched_sampled.take().is_some() || batched_dense_sampled.take().is_some() {
                     for _ in 0..active_work.len() {
                         prepared.push(Err(Error::from_reason(error.reason.clone())));
                     }
@@ -2193,6 +2300,19 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 if let Some(batched) = batched_sampled.take() {
                     match batched.read_host() {
                         Ok(host) => batched_sampled_host = Some(host),
+                        Err(error) => {
+                            let failed_seqs: Vec<SeqId> =
+                                verify_rows.iter().map(|r| r.seq_id).collect();
+                            self.inner
+                                .note_scheduled_verify_failed(&failed_seqs, &error.reason);
+                            for _ in 0..active_work.len() {
+                                prepared.push(Err(Error::from_reason(error.reason.clone())));
+                            }
+                        }
+                    }
+                } else if let Some(batched) = batched_dense_sampled.take() {
+                    match batched.read_host() {
+                        Ok(host) => batched_dense_host = Some(host),
                         Err(error) => {
                             let failed_seqs: Vec<SeqId> =
                                 verify_rows.iter().map(|r| r.seq_id).collect();
@@ -2280,6 +2400,16 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                             ));
                         }
                         batched_host.accept_lane(lane_idx, &mut item.proposal, item.cut.as_ref())
+                    })
+            } else if let Some(ref batched_host) = batched_dense_host {
+                materialize_lane_draft_ids(&mut item.proposal, batched_draft_ids.as_ref(), lane_idx)
+                    .and_then(|()| {
+                        if item.proposal.draft_ids.len() + 1 != verify.tokens.len() {
+                            return Err(Error::from_reason(
+                                "device draft proposal width mismatch after verify",
+                            ));
+                        }
+                        batched_host.accept_lane(lane_idx, &mut item.proposal)
                     })
             } else {
                 prepared_iter

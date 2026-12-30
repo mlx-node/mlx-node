@@ -36,18 +36,21 @@ pub struct PageSpan {
     pub rows: Vec<u32>,
 }
 
-/// Coalesces unique miss row IDs into 16 KiB-aligned windows clipped at
+/// Coalesces unique miss row IDs into `align`-byte aligned windows clipped at
 /// `file_len`, bridging gaps up to [`MAX_COALESCE_GAP`] (32 KiB) whenever the
 /// merged span length stays at most [`MAX_COALESCE_BYTES`] (256 KiB).
-pub fn coalesce_spans(
+pub fn coalesce_spans_aligned(
     miss_ids: &[u32],
     base: u64,
     row_bytes: usize,
     file_len: u64,
+    align: u64,
 ) -> Vec<PageSpan> {
     if miss_ids.is_empty() || row_bytes == 0 {
         return Vec::new();
     }
+    let align = align.max(1);
+    let pow2 = align.is_power_of_two();
     let mut sorted = miss_ids.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
@@ -55,9 +58,13 @@ pub fn coalesce_spans(
     let mut spans: Vec<PageSpan> = Vec::new();
     for id in sorted {
         let off = base + u64::from(id) * stride;
-        let win_start = off & !(ROW_IO_ALIGN - 1);
+        let win_start = if pow2 {
+            off & !(align - 1)
+        } else {
+            off - (off % align)
+        };
         let win_end = (off + stride)
-            .checked_next_multiple_of(ROW_IO_ALIGN)
+            .checked_next_multiple_of(align)
             .unwrap_or(file_len)
             .min(file_len);
         if let Some(cur) = spans.last_mut()
@@ -77,6 +84,18 @@ pub fn coalesce_spans(
         });
     }
     spans
+}
+
+/// Coalesces unique miss row IDs into 16 KiB-aligned windows clipped at
+/// `file_len`, bridging gaps up to [`MAX_COALESCE_GAP`] (32 KiB) whenever the
+/// merged span length stays at most [`MAX_COALESCE_BYTES`] (256 KiB).
+pub fn coalesce_spans(
+    miss_ids: &[u32],
+    base: u64,
+    row_bytes: usize,
+    file_len: u64,
+) -> Vec<PageSpan> {
+    coalesce_spans_aligned(miss_ids, base, row_bytes, file_len, ROW_IO_ALIGN)
 }
 
 /// One coalesced unaligned byte span `[start_off, end_off)` covering a
@@ -443,5 +462,105 @@ impl FileIdentityGuard {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesce_spans_aligned_4k_vs_16k() {
+        const A4: u64 = 4096;
+        const A16: u64 = 16384;
+        let row_bytes = 64usize;
+        let base = 16_300u64; // row 1 straddles 16384 (both 4 KiB and 16 KiB boundary)
+        let file_len = 512 * 1024u64;
+
+        // Single non-straddling row: 4 KiB window is 4x smaller than 16 KiB window.
+        let s4_single = coalesce_spans_aligned(&[0], base, row_bytes, file_len, A4);
+        let s16_single = coalesce_spans_aligned(&[0], base, row_bytes, file_len, A16);
+        assert_eq!(
+            s4_single,
+            vec![PageSpan {
+                start: 3 * A4,
+                end: 4 * A4,
+                rows: vec![0],
+            }]
+        );
+        assert_eq!(
+            s16_single,
+            vec![PageSpan {
+                start: 0,
+                end: A16,
+                rows: vec![0],
+            }]
+        );
+        assert_eq!(s16_single, coalesce_spans(&[0], base, row_bytes, file_len));
+
+        // Straddling [0, 1, 2]: 2 x 4 KiB = 8 KiB vs 2 x 16 KiB = 32 KiB.
+        let s4 = coalesce_spans_aligned(&[2, 0, 1, 2, 0], base, row_bytes, file_len, A4);
+        let s16 = coalesce_spans_aligned(&[2, 0, 1, 2, 0], base, row_bytes, file_len, A16);
+        assert_eq!(
+            s4,
+            vec![PageSpan {
+                start: 3 * A4,
+                end: 5 * A4,
+                rows: vec![0, 1, 2],
+            }]
+        );
+        assert_eq!(
+            s16,
+            vec![PageSpan {
+                start: 0,
+                end: 2 * A16,
+                rows: vec![0, 1, 2],
+            }]
+        );
+        assert_eq!(
+            s16,
+            coalesce_spans(&[2, 0, 1, 2, 0], base, row_bytes, file_len)
+        );
+
+        // Two isolated rows separated by 40 KiB (> MAX_COALESCE_GAP = 32 KiB):
+        // 4 KiB alignment keeps two 4 KiB spans (8 KiB total), while 16 KiB
+        // alignment widens the windows and bridges the remaining 16 KiB gap.
+        let row_far = (40 * 1024 / row_bytes) as u32;
+        let s4_gap = coalesce_spans_aligned(&[0, row_far], 0, row_bytes, file_len, A4);
+        let s16_gap = coalesce_spans_aligned(&[0, row_far], 0, row_bytes, file_len, A16);
+        assert_eq!(
+            s4_gap,
+            vec![
+                PageSpan {
+                    start: 0,
+                    end: A4,
+                    rows: vec![0],
+                },
+                PageSpan {
+                    start: 10 * A4,
+                    end: 11 * A4,
+                    rows: vec![row_far],
+                },
+            ]
+        );
+        assert_eq!(
+            s16_gap,
+            vec![PageSpan {
+                start: 0,
+                end: 3 * A16,
+                rows: vec![0, row_far],
+            }]
+        );
+
+        // align = 0 clamps to 1 (exact row bytes).
+        let s1 = coalesce_spans_aligned(&[0], base, row_bytes, file_len, 0);
+        assert_eq!(
+            s1,
+            vec![PageSpan {
+                start: base,
+                end: base + row_bytes as u64,
+                rows: vec![0],
+            }]
+        );
     }
 }

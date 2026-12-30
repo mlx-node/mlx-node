@@ -393,6 +393,12 @@ unsafe extern "C-unwind" {
         uniforms: *mut mlx_array,
     ) -> *mut mlx_array;
     pub fn mlx_array_sample_probabilities(handle: *mut mlx_array, seed: u64) -> *mut mlx_array;
+    /// Batched lazy device categorical draw over `[M, V]` float32 probability
+    /// rows using `[M, 2]` uint32 explicit keys; returns int32 `[M]` (`-1` = no valid mass).
+    pub fn mlx_array_sample_probabilities_batch(
+        probs: *mut mlx_array,
+        keys: *mut mlx_array,
+    ) -> *mut mlx_array;
     /// Lazy keyed draw from a [1, V] logits row (temperature, top-k, softmax,
     /// then the draw above); int32 [1, 1], -1 means no valid mass.
     pub fn mlx_array_sample_logits(

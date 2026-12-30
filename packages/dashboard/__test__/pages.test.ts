@@ -1051,16 +1051,16 @@ describe('Models page — the Install affordance', () => {
     const first = catalog.items[0]!;
     const streamed: CatalogItem = {
       ...first,
-      label: 'Hy4-flash',
+      label: 'Hy4.1-flash',
       description: '512-expert MoE streamed from SSD',
       minMemoryGb: 96,
       builds: [
         {
           ...first.builds[0],
           id: 'Q4_K_M',
-          hfRepo: 'AngelSlim/Hy4-flash-GGUF',
-          slug: 'hy4-flash-gguf',
-          sizeGb: 168.3,
+          hfRepo: 'AngelSlim/Hy4.1-flash-GGUF',
+          slug: 'hy4.1-flash-gguf',
+          sizeGb: 169.4,
         },
       ],
     };
@@ -1073,27 +1073,27 @@ describe('Models page — the Install affordance', () => {
     await mount(createElement(MemoryRouter, null, createElement(Models)), floorRoutes(64), LABEL);
     await settle();
     expect(mounted!.container.querySelector(`[data-model="${SLUG}"]`)).not.toBeNull();
-    expect(mounted!.container.querySelector('[data-model="hy4-flash-gguf"]')).toBeNull();
+    expect(mounted!.container.querySelector('[data-model="hy4.1-flash-gguf"]')).toBeNull();
   });
 
-  it('hides Hy4-flash SPARK on Windows with 128 GiB RAM + 24 GiB CUDA GPU and offers it on 102 GiB CUDA Spark', async () => {
+  it('hides Hy4.1-flash SPARK on Windows with 128 GiB RAM + 24 GiB CUDA GPU and offers it on 102 GiB CUDA Spark', async () => {
     const sparkRoutes = (gpu?: HostResponse['gpu']): Record<string, unknown> => {
       const routes = catalogRoutes({});
       const catalog = routes['/catalog'] as CatalogResponse;
       const first = catalog.items[0]!;
       const hy4Spark: CatalogItem = {
         ...first,
-        label: 'Hy4-flash',
+        label: 'Hy4.1-flash',
         description: '512-expert MoE streamed from SSD',
         minMemoryGb: 96,
         platforms: ['darwin', 'win32', 'linux'],
         builds: [
           {
             ...first.builds[0],
-            id: 'SPARK-4Bit',
-            hfRepo: 'AngelSlim/Hy4-flash-GGUF',
-            slug: 'hy4-flash-gguf-spark-4bit',
-            sizeGb: 162.5,
+            id: 'SPARK-4Bit-Fast',
+            hfRepo: 'AngelSlim/Hy4.1-flash-GGUF',
+            slug: 'hy4.1-flash-gguf-spark-4bit-fast',
+            sizeGb: 160.7,
             minGpuMemoryGb: 96,
           },
         ],
@@ -1114,21 +1114,21 @@ describe('Models page — the Install affordance', () => {
       LABEL,
     );
     await settle();
-    expect(mounted!.container.querySelector('[data-model="hy4-flash-gguf-spark-4bit"]')).toBeNull();
+    expect(mounted!.container.querySelector('[data-model="hy4.1-flash-gguf-spark-4bit-fast"]')).toBeNull();
     mounted!.unmount();
     restoreApi?.();
 
     await mount(
       createElement(MemoryRouter, null, createElement(Models)),
       sparkRoutes({ backend: 'cuda', totalMemoryBytes: 102 * 1024 ** 3 }),
-      'Hy4-flash',
+      'Hy4.1-flash',
     );
-    expect(mounted!.container.querySelector('[data-model="hy4-flash-gguf-spark-4bit"]')).not.toBeNull();
+    expect(mounted!.container.querySelector('[data-model="hy4.1-flash-gguf-spark-4bit-fast"]')).not.toBeNull();
   });
 
   it('offers a streamed model at its memory floor, with no weights-larger-than-memory note', async () => {
-    const text = await mount(createElement(MemoryRouter, null, createElement(Models)), floorRoutes(96), 'Hy4-flash');
-    expect(mounted!.container.querySelector('[data-model="hy4-flash-gguf"]')).not.toBeNull();
+    const text = await mount(createElement(MemoryRouter, null, createElement(Models)), floorRoutes(96), 'Hy4.1-flash');
+    expect(mounted!.container.querySelector('[data-model="hy4.1-flash-gguf"]')).not.toBeNull();
     expect(text).toContain(LABEL);
     expect(text).not.toContain("larger than this computer's memory");
     const installs = Array.from(mounted!.container.querySelectorAll('button')).filter(
@@ -1154,7 +1154,7 @@ describe('Models page — the Install affordance', () => {
     mounted = await renderPage(createElement(MemoryRouter, null, createElement(Models)), (text) =>
       text.includes(' installed'),
     );
-    expect(mounted.container.querySelector('[data-model="hy4-flash-gguf"]') !== null).toBe(floored);
+    expect(mounted.container.querySelector('[data-model="hy4.1-flash-gguf"]') !== null).toBe(floored);
     expect(mounted.text()).toContain(floored ? '0 of 2 installed' : '0 of 1 installed');
   });
 
@@ -1234,9 +1234,9 @@ describe('Models page — the Install affordance', () => {
     expect(hostNote({ sizeGb: 168.3, present: false }, 96, host)).toBeNull();
   });
 
-  it.each([96, 128])('hostNote gives Qwen3.8-Flash-Next and Hy4-flash no note on a %i GiB Mac', (gib) => {
+  it.each([96, 128])('hostNote gives Qwen3.8-Flash-Next and Hy4.1-flash no note on a %i GiB Mac', (gib) => {
     const host = { totalMemBytes: gib * 1024 ** 3, diskFreeBytes: null };
-    for (const label of ['Qwen3.8-Flash-Next', 'Hy4-flash']) {
+    for (const label of ['Qwen3.8-Flash-Next', 'Hy4.1-flash']) {
       const entry = MODEL_CATALOG.find((item) => item.label === label)!;
       expect(hostNote({ sizeGb: entry.builds[0].sizeGb, present: false }, entry.minMemoryGb, host), label).toBeNull();
     }
@@ -3735,7 +3735,7 @@ describe('Models page — the Install affordance', () => {
 
     it('says the other disk and the install record in the confirmation, and leaves out an empty download', () => {
       const handlers = { onLocate: () => Promise.resolve(), onStarted: () => {} };
-      const linked = locateContent('Hy4-flash', { ...LOCATE_PLAN, mode: 'linked' }, handlers);
+      const linked = locateContent('Hy4.1-flash', { ...LOCATE_PLAN, mode: 'linked' }, handlers);
       const record = locateContent(
         'Qwen3.8-27B UD-Q4_K_XL',
         {
@@ -3756,7 +3756,7 @@ describe('Models page — the Install affordance', () => {
           .replaceAll(`<span class="font-medium text-foreground" title="${FOLDER}">`, '')
           .replaceAll('</span>', '');
       expect(words(linked.description)).toBe(
-        `The app found 1 file (17.6 GB) of Hy4-flash in ${truncateMiddle(FOLDER, 48)}. So far it checked names and sizes. Next it reads each file once to check its content. This can take a few minutes. Nothing is copied: the app links to these files. The model works only while this disk is connected. It downloads 5 files (11.4 MB) into the models folder.`,
+        `The app found 1 file (17.6 GB) of Hy4.1-flash in ${truncateMiddle(FOLDER, 48)}. So far it checked names and sizes. Next it reads each file once to check its content. This can take a few minutes. Nothing is copied: the app links to these files. The model works only while this disk is connected. It downloads 5 files (11.4 MB) into the models folder.`,
       );
       expect(words(record.description)).toBe(
         `The app found 1 file (17.6 GB) of Qwen3.8-27B UD-Q4_K_XL in ${truncateMiddle(FOLDER, 48)}. This folder has this app&#x27;s install record for Qwen3.8-27B UD-Q4_K_XL. The app trusts the record: it checks that the files are there and does not read them. Nothing is copied: the models folder shares these files on disk, so they take no extra space.`,

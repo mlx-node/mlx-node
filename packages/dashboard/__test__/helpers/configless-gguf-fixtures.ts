@@ -1,5 +1,5 @@
 /**
- * The two layouts of a GGUF model that Chat loads with no `config.json`, as the user has them: Hy4-flash (split set at
+ * The two layouts of a GGUF model that Chat loads with no `config.json`, as the user has them: Hy4.1-flash (split set at
  * the root, LICENSE, README and a `partial` record from `mlx download`) and Qwen3.8-Flash-Next (split set in a
  * variant folder, an MTP GGUF in another, no record). Each folder also holds a link to itself.
  */
@@ -49,11 +49,11 @@ export interface ConfiglessLayout {
   plant: (dir: string, header?: Buffer) => void;
 }
 
-const HY4_PARTS = [1, 2].map((part) => `Hy4-flash-Q4_K_M-0000${part}-of-00002.gguf`);
+const HY4_PARTS = [1, 2].map((part) => `Hy4.1-flash-Q4_K_M-0000${part}-of-00002.gguf`);
 
 export const HY4: ConfiglessLayout = {
-  label: 'Hy4-flash',
-  slug: catalogBuildSlug(catalogBuildOf('Hy4-flash', 'Q4_K_M')),
+  label: 'Hy4.1-flash',
+  slug: catalogBuildSlug(catalogBuildOf('Hy4.1-flash', 'Q4_K_M')),
   family: 'hy_v4_flash',
   architecture: 'hy_v4_flash',
   quant: 'Q4_K_M',
@@ -63,18 +63,18 @@ export const HY4: ConfiglessLayout = {
     writeFileSync(join(dir, HY4_PARTS[0]!), header);
     writeFileSync(join(dir, HY4_PARTS[1]!), 'engram rows');
     writeFileSync(join(dir, 'LICENSE'), 'license');
-    writeFileSync(join(dir, 'README.md'), '# Hy4-flash');
+    writeFileSync(join(dir, 'README.md'), '# Hy4.1-flash');
     writeFileSync(
       join(dir, DOWNLOAD_COMPLETE_MARKER),
       JSON.stringify({
-        repo: 'AngelSlim/Hy4-flash-GGUF',
+        repo: 'AngelSlim/Hy4.1-flash-GGUF',
         revision: '6'.repeat(40),
         files: [...HY4_PARTS, 'LICENSE', 'README.md'],
         scope: 'partial',
         completedAt: '2026-11-18T11:30:13.744Z',
       }),
     );
-    symlinkSync(dir, join(dir, 'hy4-flash-gguf'));
+    symlinkSync(dir, join(dir, 'hy4.1-flash-gguf'));
   },
 };
 

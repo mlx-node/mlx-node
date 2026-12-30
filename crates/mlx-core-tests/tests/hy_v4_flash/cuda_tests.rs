@@ -9697,7 +9697,7 @@ fn cuda_paged_admission_multi_lane_and_env_toggle() {
     assert_eq!(d_spark_real.ctx, 262_144);
     assert_eq!(
         d_spark_real.chunk, CUDA_PAGED_PREFILL_CHUNK_MAX,
-        "CUDA paged admission must cap prefill chunk at CUDA_PAGED_PREFILL_CHUNK_MAX (2048)"
+        "CUDA paged admission must cap prefill chunk at CUDA_PAGED_PREFILL_CHUNK_MAX (1024)"
     );
     let (spark_lanes, spark_kv) =
         pick_cuda_paged_lanes(&p, &cfg, mtp, &d_spark_real, 4, page_bytes)
@@ -9715,7 +9715,8 @@ fn cuda_paged_admission_multi_lane_and_env_toggle() {
     );
 
     // Even on an idle 128 GiB Spark, `pick_cuda_paged_plan` must cap prefill chunk at
-    // `CUDA_PAGED_PREFILL_CHUNK_MAX` (2048) so `begin_turn` compute headroom stays bounded.
+    // `CUDA_PAGED_PREFILL_CHUNK_MAX` (1024) so `begin_turn` compute headroom stays bounded
+    // and canonical `Grid` prefill slices stay short.
     let (plan_idle, plan_idle_lanes) = pick_cuda_paged_plan(
         &p,
         &cfg,
@@ -9736,21 +9737,21 @@ fn cuda_paged_admission_multi_lane_and_env_toggle() {
     assert_eq!(plan_idle.chunk, CUDA_PAGED_PREFILL_CHUNK_MAX);
     assert_eq!(plan_idle_lanes, 4);
 
-    // Budget-boundary test 1: when budget sits strictly between the 1024-row
-    // and 2048-row totals for (ctx=262_144, lanes=4), `pick_cuda_paged_plan(..., None)`
-    // must step down to `chunk=1024` instead of dropping a lane, halving context,
+    // Budget-boundary test 1: when budget sits strictly between the 512-row
+    // and 1024-row totals for (ctx=262_144, lanes=4), `pick_cuda_paged_plan(..., None)`
+    // must step down to `chunk=512` instead of dropping a lane, halving context,
     // or failing paged mode.
     {
         let kv_4_262k = cuda_paged_kv_bytes(&p, &cfg, mtp, 262_144, 4, page_bytes);
+        let scratch_512 = direct_scratch_bytes(&p, 512, 262_144);
         let scratch_1024 = direct_scratch_bytes(&p, 1024, 262_144);
-        let scratch_2048 = direct_scratch_bytes(&p, 2048, 262_144);
-        assert!(scratch_1024 < scratch_2048);
+        assert!(scratch_512 < scratch_1024);
+        let need_512 = spark_dense + spark_experts + kv_4_262k + scratch_512;
         let need_1024 = spark_dense + spark_experts + kv_4_262k + scratch_1024;
-        let need_2048 = spark_dense + spark_experts + kv_4_262k + scratch_2048;
-        let mid_budget = need_1024 + (need_2048 - need_1024) / 2;
-        assert!(mid_budget > need_1024 && mid_budget < need_2048);
+        let mid_budget = need_512 + (need_1024 - need_512) / 2;
+        assert!(mid_budget > need_512 && mid_budget < need_1024);
 
-        let (plan_1024, lanes_1024) = pick_cuda_paged_plan(
+        let (plan_512, lanes_512) = pick_cuda_paged_plan(
             &p,
             &cfg,
             mtp,
@@ -9766,45 +9767,18 @@ fn cuda_paged_admission_multi_lane_and_env_toggle() {
             None,
         );
         assert!(
-            plan_1024.admitted,
-            "mid-budget between 1024 and 2048 must admit paged plan: {plan_1024:?}"
+            plan_512.admitted,
+            "mid-budget between 512 and 1024 must admit paged plan: {plan_512:?}"
         );
-        assert_eq!(
-            plan_1024.ctx, 262_144,
-            "1024-row fallback must preserve ctx"
-        );
-        assert_eq!(lanes_1024, 4, "1024-row fallback must preserve all 4 lanes");
-        assert_eq!(plan_1024.chunk, 1024, "must admit chunk=1024");
-        assert_eq!(plan_1024.scratch_bytes, scratch_1024);
-        assert_eq!(plan_1024.need, need_1024);
+        assert_eq!(plan_512.ctx, 262_144, "512-row fallback must preserve ctx");
+        assert_eq!(lanes_512, 4, "512-row fallback must preserve all 4 lanes");
+        assert_eq!(plan_512.chunk, 512, "must admit chunk=512");
+        assert_eq!(plan_512.scratch_bytes, scratch_512);
+        assert_eq!(plan_512.need, need_512);
 
-        // Budget-boundary test 2: explicit `chunk_cap = Some(1024)` (and `Some(512)`)
+        // Budget-boundary test 2: explicit `chunk_cap = Some(512)` (and `Some(256)`)
         // must be honored directly during admission and charge the capped scratch
-        // even when 2048 would easily fit.
-        let (plan_cap_1024, lanes_cap_1024) = pick_cuda_paged_plan(
-            &p,
-            &cfg,
-            mtp,
-            page_geom,
-            page_bytes,
-            262_144,
-            4,
-            CudaMemorySnapshot::idle(128 * GIB),
-            spark_dense,
-            spark_experts,
-            None,
-            None,
-            Some(1024),
-        );
-        assert!(plan_cap_1024.admitted);
-        assert_eq!(plan_cap_1024.ctx, 262_144);
-        assert_eq!(lanes_cap_1024, 4);
-        assert_eq!(plan_cap_1024.chunk, 1024);
-        assert_eq!(plan_cap_1024.scratch_bytes, scratch_1024);
-
-        let scratch_512 = direct_scratch_bytes(&p, 512, 262_144);
-        let need_512 = spark_dense + spark_experts + kv_4_262k + scratch_512;
-        let mid_512 = need_512 + (need_1024 - need_512) / 2;
+        // even when 1024 would easily fit.
         let (plan_cap_512, lanes_cap_512) = pick_cuda_paged_plan(
             &p,
             &cfg,
@@ -9817,7 +9791,7 @@ fn cuda_paged_admission_multi_lane_and_env_toggle() {
             spark_dense,
             spark_experts,
             None,
-            Some(mid_512),
+            None,
             Some(512),
         );
         assert!(plan_cap_512.admitted);
@@ -9825,11 +9799,35 @@ fn cuda_paged_admission_multi_lane_and_env_toggle() {
         assert_eq!(lanes_cap_512, 4);
         assert_eq!(plan_cap_512.chunk, 512);
         assert_eq!(plan_cap_512.scratch_bytes, scratch_512);
+
+        let scratch_256 = direct_scratch_bytes(&p, 256, 262_144);
+        let need_256 = spark_dense + spark_experts + kv_4_262k + scratch_256;
+        let mid_256 = need_256 + (need_512 - need_256) / 2;
+        let (plan_cap_256, lanes_cap_256) = pick_cuda_paged_plan(
+            &p,
+            &cfg,
+            mtp,
+            page_geom,
+            page_bytes,
+            262_144,
+            4,
+            CudaMemorySnapshot::idle(128 * GIB),
+            spark_dense,
+            spark_experts,
+            None,
+            Some(mid_256),
+            Some(256),
+        );
+        assert!(plan_cap_256.admitted);
+        assert_eq!(plan_cap_256.ctx, 262_144);
+        assert_eq!(lanes_cap_256, 4);
+        assert_eq!(plan_cap_256.chunk, 256);
+        assert_eq!(plan_cap_256.scratch_bytes, scratch_256);
     }
 
     // Under ~19 GiB co-resident pressure, flat admission steps ctx down to 131_072
     // due to 12-layer LatentBuf doubling overlap, whereas paged admission caps
-    // chunk at 2048 (compute ~1.99 GiB), preserves full ctx=262_144, and admits all 4 lanes.
+    // chunk at 1024 (compute ~1.61 GiB), preserves full ctx=262_144, and admits all 4 lanes.
     let spark_19g_snap = CudaMemorySnapshot::with_pressure(gib(102.03), gib(118.49), gib(19.0));
     let d_flat_19g = pick_cuda_direct_with_reserve(
         &p,
@@ -15004,4 +15002,213 @@ fn cuda_real_dfly2_b6_checkpoint_parity_and_latency() {
             );
         }
     }
+}
+
+/// Verifies CUDA `hy_v4_flash` concurrency hooks:
+/// 1. `scheduler_whole_prompt_prefill` is true (preserving canonical `Grid`
+///    chunk identity across cold and contended prefills), `measured_prefill_cut()`
+///    is `None`, and `prefill_slice_already_synchronized() == true` under
+///    `cuda_fast_enabled()`.
+/// 2. NativeMtp `run_scheduled_verify` (`async_head = true`) emits 0 blocking
+///    `stats::thread_evals()` inside verify, leaves `stats::deferred() == 0`, matches
+///    synchronous `verify_scheduled` logits tightly, and rewinds cleanly on `keep = 0`.
+#[test]
+fn cuda_hy4_measured_prefill_and_native_mtp_async_head_verify_parity() {
+    if !hy4_cuda::available() {
+        return;
+    }
+    let _gpu = gpu_mem_shared();
+
+    use mlx_core::engine::backend::{PagedBackend, PagedPrefix};
+    use mlx_core::engine::hybrid_scheduler::{
+        HybridSchedulerBackend, ScheduledProposalRequest, ScheduledVerifyCommit, ScheduledVerifyRow,
+    };
+    use mlx_core::engine::types::ChatConfig;
+    use mlx_core::models::hy_v4_flash::chat::{Inner, generation_defaults, resolve};
+    use mlx_core::models::hy_v4_flash::cuda_forward::CUDA_FAST_ENV;
+    use mlx_core::models::hy_v4_flash::prefill::Grid;
+    use mlx_core::models::hy_v4_flash::sched::Paged;
+    use mlx_core::models::hy_v4_flash::stats;
+    use mlx_core::models::hy_v4_flash::store::CUDA_PAGED_ENV;
+    use mlx_core::stream::Stream;
+    use rand::{SeedableRng, rngs::StdRng};
+
+    let _env = MultiEnvGuard::apply(&[(CUDA_PAGED_ENV, None), (CUDA_FAST_ENV, Some("1"))]);
+
+    let tmp = Temp::new("spark-cuda-mtp-async-head");
+    let bytes = build_synthetic_spark_paged_gguf(true, 202_609);
+    let path = tmp.write("mini-paged-mtp-async.gguf", &bytes);
+    let opts = Options {
+        max_context: Some(256),
+        mtp: true,
+        chunk_cap: None,
+        lanes: 4,
+        serial: false,
+        plan: CachePlan::Admit,
+        max_memory: None,
+        direct: DirectMode::Auto,
+        mmap: MmapMode::Off,
+        mmap_prewarm: MmapMode::Off,
+        mmap_chunk_max: MMAP_PREFILL_CHUNK_MAX,
+        extra_fixed_bytes: 0,
+    };
+
+    let mut rng = Rng::new(2_026_091);
+    let p1 = rng.ids(36, 62);
+    let p2 = rng.ids(20, 62);
+    let depth = 3usize;
+    let params = resolve(
+        &ChatConfig {
+            temperature: Some(0.0),
+            mtp_depth: Some(depth as i32),
+            ..Default::default()
+        },
+        &generation_defaults(),
+    );
+
+    let greedy_ids = |logits: &MxArray| -> Vec<u32> {
+        let ids = logits.argmax(-1, Some(false)).unwrap();
+        ids.eval();
+        ids.to_int32().unwrap().iter().map(|&t| t as u32).collect()
+    };
+
+    let open_prefilled = || -> (Inner, [u32; 2]) {
+        let store = Store::open(std::slice::from_ref(&path), &opts).unwrap();
+        let mtp = MtpLayer::load(&store.scan, &store.shards, &store.model).unwrap();
+        assert!(mtp.cuda_fast_active());
+        let paged = Paged::open(&store).unwrap();
+        let grid = Grid::new(64, Vec::new()).unwrap();
+        let mut inner = Inner::for_paged_test(store, Some(mtp), grid, paged).unwrap();
+
+        let mut anchors = [0u32; 2];
+        for (idx, (seq, prompt)) in [(1u32, &p1), (2u32, &p2)].into_iter().enumerate() {
+            inner.activate_paged_seq(seq).unwrap();
+            let prefix = inner.prime_prefix_state(prompt, false, 32, &[], 0).unwrap();
+            assert_eq!(prefix.effective_cached_prefix_len(), 0);
+            assert!(inner.begin_scheduled_speculation(seq, 0).unwrap());
+            let logits = inner
+                .paged_prefill(prompt, &prefix, Stream::generation())
+                .unwrap();
+            anchors[idx] = greedy_ids(&logits.reshape(&[1, 1, -1]).unwrap())[0];
+        }
+        (inner, anchors)
+    };
+
+    let (mut async_inner, async_anchors) = open_prefilled();
+    let (mut sync_inner, sync_anchors) = open_prefilled();
+    let (mut rb_inner, rb_anchors) = open_prefilled();
+    assert_eq!(async_anchors, sync_anchors);
+    assert_eq!(rb_anchors, sync_anchors);
+
+    // 1. Check canonical Grid prefill pinning and CUDA slice-sync hooks.
+    assert!(
+        async_inner.scheduler_whole_prompt_prefill(256, 0),
+        "scheduler_whole_prompt_prefill must be true in paged mode to preserve canonical Grid chunk identity"
+    );
+    assert!(
+        async_inner.measured_prefill_cut().is_none(),
+        "paged hy_v4_flash must leave measured_prefill_cut off so contended prefills cut strictly on Grid boundaries"
+    );
+    assert!(async_inner.prefill_slice_already_synchronized());
+
+    let make_verify_rows = |inner: &mut Inner, anchors: [u32; 2]| -> Vec<ScheduledVerifyRow> {
+        for seq in [1u32, 2u32] {
+            assert!(inner.reserve_scheduled_speculation(seq, depth + 1).unwrap());
+        }
+        let mut r1 = StdRng::seed_from_u64(31);
+        let mut r2 = StdRng::seed_from_u64(37);
+        let mut reqs = vec![
+            ScheduledProposalRequest {
+                seq_id: 1,
+                anchor: anchors[0],
+                max_drafts: depth,
+                params: &params,
+                rng: &mut r1,
+                confidence: false,
+            },
+            ScheduledProposalRequest {
+                seq_id: 2,
+                anchor: anchors[1],
+                max_drafts: depth,
+                params: &params,
+                rng: &mut r2,
+                confidence: false,
+            },
+        ];
+        let drafts: Vec<Vec<i32>> = inner
+            .propose_scheduled_batch(&mut reqs)
+            .into_iter()
+            .map(|r| r.unwrap().draft_ids)
+            .collect();
+        [1u32, 2u32]
+            .into_iter()
+            .enumerate()
+            .map(|(idx, seq)| ScheduledVerifyRow {
+                seq_id: seq,
+                first_position: inner.owner_len(seq) as u32,
+                tokens: std::iter::once(anchors[idx])
+                    .chain(drafts[idx].iter().map(|&t| t as u32))
+                    .collect(),
+                speculative: true,
+            })
+            .collect()
+    };
+
+    let rows_a = make_verify_rows(&mut async_inner, async_anchors);
+    let rows_s = make_verify_rows(&mut sync_inner, sync_anchors);
+    let rows_rb = make_verify_rows(&mut rb_inner, rb_anchors);
+    assert_eq!(rows_a[0].tokens, rows_s[0].tokens);
+    assert_eq!(rows_a[1].tokens, rows_s[1].tokens);
+
+    // 2. NativeMtp `run_scheduled_verify` (`async_head = true`): 0 blocking stats::evals inside verify.
+    let ev_a0 = stats::thread_evals();
+    let logits_a = async_inner.run_scheduled_verify(&rows_a).unwrap();
+    let ev_a_delta = stats::thread_evals() - ev_a0;
+    assert_eq!(
+        ev_a_delta, 0,
+        "NativeMtp run_scheduled_verify (async_head=true) must emit 0 blocking stats::evals"
+    );
+    assert_eq!(
+        stats::deferred(),
+        0,
+        "NativeMtp async_head=true verify must flush all deferred arrays non-blockingly"
+    );
+    let f32_a = read_f32(&logits_a);
+
+    // Synchronous baseline (`verify_scheduled` uses `async_head = false`).
+    let ev_s0 = stats::thread_evals();
+    let logits_s = sync_inner.verify_scheduled(&rows_s).unwrap();
+    let ev_s_delta = stats::thread_evals() - ev_s0;
+    assert_eq!(
+        ev_s_delta, 1,
+        "sync verify_scheduled must keep its 1 blocking head eval"
+    );
+    let f32_s = read_f32(&logits_s);
+    assert_eq!(
+        f32_a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        f32_s.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "NativeMtp async_head=true verify logits must match sync verify bit-for-bit"
+    );
+
+    // 3. Rollback safety after NativeMtp async_head=true verify: keep=0 rewinds cleanly.
+    let _in_flight = rb_inner.run_scheduled_verify(&rows_rb).unwrap();
+    mlx_core::array::synchronize();
+    let rb_res = rb_inner
+        .commit_scheduled_verify(&[
+            ScheduledVerifyCommit { seq_id: 1, keep: 0 },
+            ScheduledVerifyCommit { seq_id: 2, keep: 0 },
+        ])
+        .unwrap();
+    assert!(rb_res.iter().all(Result::is_ok));
+    assert_eq!(rb_inner.owner_len(1), p1.len());
+    assert_eq!(rb_inner.owner_len(2), p2.len());
+    let logits_after_rb = rb_inner.run_scheduled_verify(&rows_rb).unwrap();
+    assert_eq!(
+        read_f32(&logits_after_rb)
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        f32_s.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "re-verify after NativeMtp async_head keep=0 rollback must match sync bit-for-bit"
+    );
 }

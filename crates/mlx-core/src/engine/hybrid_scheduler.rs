@@ -6954,7 +6954,9 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         self.idle_owners(seq_id).first().copied()
     }
 
-    /// Every owner [`Self::idle_memory_victim`] may pick, lowest first.
+    /// Every owner [`Self::idle_memory_victim`] may pick, ordered least
+    /// recently used first (by [`Self::owner_stamp`], with `SeqId` ascending
+    /// as tie-breaker).
     fn idle_owners(&self, seq_id: SeqId) -> Vec<SeqId> {
         let mut candidates: Vec<SeqId> = self.owner_sequences.values().copied().collect();
         if let Some(adapter) = self.inner.paged_adapter() {
@@ -6973,6 +6975,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                         .paged_adapter()
                         .is_some_and(|adapter| adapter.block_table_for(candidate).is_some()))
         });
+        candidates.sort_unstable_by_key(|&candidate| (self.owner_stamp(candidate), candidate));
         candidates
     }
 

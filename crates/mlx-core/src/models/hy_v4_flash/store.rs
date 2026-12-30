@@ -79,11 +79,12 @@ pub const CHUNKS: [usize; 3] = [8192, 4096, 2048];
 /// Maximum prefill chunk rows for mmap expert residency so peak Metal scratch
 /// stays below macOS's working set limit.
 pub const MMAP_PREFILL_CHUNK_MAX: usize = 4096;
-/// Maximum prefill chunk rows for CUDA paged mode so peak compute scratch stays
-/// bounded (~1.99 GiB at 2048 vs 4.24 GiB at 8192), keeping `begin_turn`
-/// headroom comfortable and fitting 4 concurrent lanes at 262K without
-/// sacrificing prefill throughput (~826 tok/s at 2048 vs ~840 tok/s at 8192).
-pub const CUDA_PAGED_PREFILL_CHUNK_MAX: usize = 2048;
+/// Maximum default prefill chunk rows for CUDA paged mode so peak compute
+/// scratch stays bounded while keeping prefill throughput high, decode ITL
+/// latency low, `begin_turn` headroom comfortable, 4 concurrent lanes at 262K,
+/// and 100% alignment to `CHUNK_ALIGN` (256) and canonical `Grid` (`BLOCK_ROWS`
+/// = 32) chunk boundaries.
+pub const CUDA_PAGED_PREFILL_CHUNK_MAX: usize = 1536;
 /// The context ladder's floor.
 pub const MIN_CONTEXT: usize = 16_384;
 /// Most lanes a load admits.
@@ -856,6 +857,13 @@ pub fn pick_cuda_paged_lanes(
     Some((lanes, kv))
 }
 
+/// Minimum VRAM/RAM headroom cushion reserved above dynamic multi-lane KV +
+/// MTP state expansion so Engram row tables and transient scratch spikes never
+/// collide with [`Store::hard_budget`] (which already excludes the OS memory
+/// reserve, while `fixed_bytes` already includes dense, experts, compute
+/// scratch, fixed per-lane state, and ladder).
+pub const POOL_HEADROOM_CUSHION_BYTES: u64 = GIB;
+
 /// Maximum paged KV pool bytes `Paged::open` can grow to for `ctx` tokens
 /// across `lanes` lanes (`(ctx.div_ceil(BLOCK) + lanes + 1) * page_bytes`).
 pub fn paged_pool_max_bytes(page_bytes: u64, ctx: usize, lanes: usize) -> u64 {
@@ -864,6 +872,48 @@ pub fn paged_pool_max_bytes(page_bytes: u64, ctx: usize, lanes: usize) -> u64 {
         .saturating_add(lanes)
         .saturating_add(1)) as u64;
     max_blocks.saturating_mul(page_bytes)
+}
+
+/// Dynamic paged KV pool ceiling in blocks for `ctx` tokens across `lanes`
+/// lanes.
+///
+/// Always allows at least `base_blocks = ctx.div_ceil(BLOCK) + lanes + 1`
+/// (matching minimum single-context admission). When `allow_growth` is true
+/// (direct-residency extent-grown pools where `initial_blocks < max_blocks`)
+/// and `lanes > 1`, expands up to
+/// `multi_lane_blocks = (ctx * lanes).div_ceil(BLOCK) + lanes + 1` using spare
+/// headroom below `hard_budget` after reserving `fixed_bytes` (dense, experts,
+/// prefill scratch, per-lane fixed state, and ladder) plus
+/// [`POOL_HEADROOM_CUSHION_BYTES`], charging BOTH `page_bytes` and the paired
+/// incremental MTP draft state (`2 * mtp_row_bytes * BLOCK`) per block.
+#[allow(clippy::too_many_arguments)]
+pub fn paged_pool_max_blocks(
+    ctx: usize,
+    lanes: usize,
+    page_bytes: u64,
+    mtp_row_bytes: u64,
+    allow_growth: bool,
+    hard_budget: u64,
+    fixed_bytes: u64,
+) -> usize {
+    let block = super::paged::BLOCK as usize;
+    let lanes = lanes.max(1);
+    let base_blocks = ctx.div_ceil(block).saturating_add(lanes).saturating_add(1);
+    if !allow_growth || lanes <= 1 || page_bytes == 0 {
+        return base_blocks;
+    }
+    let multi_lane_blocks = ctx
+        .saturating_mul(lanes)
+        .div_ceil(block)
+        .saturating_add(lanes)
+        .saturating_add(1);
+    let available = hard_budget
+        .saturating_sub(fixed_bytes)
+        .saturating_sub(POOL_HEADROOM_CUSHION_BYTES);
+    let mtp_per_block = mtp_row_bytes.saturating_mul(block as u64).saturating_mul(2);
+    let cost_per_block = page_bytes.saturating_add(mtp_per_block);
+    let headroom_blocks = usize::try_from(available / cost_per_block).unwrap_or(usize::MAX);
+    base_blocks.max(headroom_blocks.min(multi_lane_blocks))
 }
 
 /// Full-context KV reservation for `MmapMode::Auto` residency-set budgeting:
@@ -1635,23 +1685,28 @@ pub fn pick_cuda_direct_with_pressure(
 }
 
 /// Candidate prefill chunk sizes for CUDA paged admission, largest first:
-/// `[2048, 1024]` capped at `min(chunk_cap, CUDA_PAGED_PREFILL_CHUNK_MAX)`
-/// (clamped `>= CHUNK_ALIGN` when non-zero), including the effective cap itself
-/// in descending order if not already in the ladder so explicit
-/// `MLX_HY4_PREFILL_CHUNK` caps (e.g. `1536`, `1024`, `512`, `256`) are honored
-/// directly during admission rather than over-charging for `2048` rows.
+/// - When `chunk_cap` is `None` (or `Some(0)`): `[1536, 1024, 512]` starting at
+///   [`CUDA_PAGED_PREFILL_CHUNK_MAX`].
+/// - When `chunk_cap` is an explicit `MLX_HY4_PREFILL_CHUNK` override (`Some(c)`
+///   with `c > 0`): clamped to `[CHUNK_ALIGN, CHUNKS[0]]` (`[256, 8192]`) and
+///   aligned down to `CHUNK_ALIGN`, followed by descending fallback rungs
+///   `[2048, 1536, 1024, 512]` `<= effective_cap` (deduped), so admission
+///   charges scratch bytes for the user's explicit chunk and only steps down
+///   when VRAM does not fit.
 fn cuda_paged_chunk_candidates(chunk_cap: Option<usize>) -> Vec<usize> {
-    const PAGED_CHUNKS: [usize; 2] = [CUDA_PAGED_PREFILL_CHUNK_MAX, 1024];
-    let effective_cap = chunk_cap
-        .filter(|&c| c > 0)
-        .map_or(CUDA_PAGED_PREFILL_CHUNK_MAX, |c| {
-            c.clamp(CHUNK_ALIGN, CUDA_PAGED_PREFILL_CHUNK_MAX)
-        });
-    let mut cands = Vec::with_capacity(PAGED_CHUNKS.len() + 1);
-    if !PAGED_CHUNKS.contains(&effective_cap) {
+    const PAGED_FALLBACK_RUNGS: [usize; 4] = [2048, CUDA_PAGED_PREFILL_CHUNK_MAX, 1024, 512];
+    let effective_cap = match chunk_cap.filter(|&c| c > 0) {
+        Some(c) => {
+            let clamped = c.clamp(CHUNK_ALIGN, CHUNKS[0]);
+            (clamped / CHUNK_ALIGN) * CHUNK_ALIGN
+        }
+        None => CUDA_PAGED_PREFILL_CHUNK_MAX,
+    };
+    let mut cands = Vec::with_capacity(PAGED_FALLBACK_RUNGS.len() + 1);
+    if !PAGED_FALLBACK_RUNGS.contains(&effective_cap) {
         cands.push(effective_cap);
     }
-    for &chunk in &PAGED_CHUNKS {
+    for &chunk in &PAGED_FALLBACK_RUNGS {
         if chunk <= effective_cap {
             cands.push(chunk);
         }
@@ -1774,9 +1829,10 @@ pub fn pick_cuda_direct_with_reserve(
 
 /// Evaluates CUDA direct full-expert residency for 1-lane paged mode using
 /// [`cuda_paged_kv_bytes`] instead of flat doubling-overlap KV
-/// ([`cuda_direct_kv_bytes`]), capped at `chunk_cap` (or
-/// [`CUDA_PAGED_PREFILL_CHUNK_MAX`]) with 1024-row fallback so paged mode
-/// preserves full `ctx`, headroom, and multi-lane concurrency.
+/// ([`cuda_direct_kv_bytes`]), using [`cuda_paged_chunk_candidates`] (default
+/// `[1536, 1024, 512]`, or explicit `chunk_cap` up to `CHUNKS[0]` with
+/// descending fallback rungs) so paged mode preserves full `ctx`, headroom,
+/// and multi-lane concurrency.
 #[allow(clippy::too_many_arguments)]
 pub fn pick_cuda_paged_with_reserve(
     p: &Profile,
@@ -1808,13 +1864,14 @@ pub fn pick_cuda_paged_with_reserve(
 /// Evaluates CUDA paged full-expert residency maximizing `(ctx, lanes, chunk)`:
 /// at each context rung from `max_ctx` down to [`MIN_CONTEXT`], tries `lanes`
 /// from `want.max(1)` down to `1` and picks the largest chunk in the paged
-/// ladder (`[2048, 1024]` capped at `chunk_cap` / [`CUDA_PAGED_PREFILL_CHUNK_MAX`])
-/// that fits `budget` and passes `geom.config(max_blocks, ctx)`.
+/// ladder (`[1536, 1024, 512]` by default, or explicit `chunk_cap` up to
+/// `CHUNKS[0]` with `[2048, 1536, 1024, 512]` fallback rungs) that fits
+/// `budget` and passes `geom.config(max_blocks, ctx)`.
 ///
-/// Capping paged prefill chunks at [`CUDA_PAGED_PREFILL_CHUNK_MAX`] (with
-/// 1024-row fallback and explicit `chunk_cap` support) keeps peak compute
-/// scratch bounded (~1.99 GiB at 2048, ~1.61 GiB at 1024 vs 4.24 GiB at 8192)
-/// so `begin_turn` retains headroom and multi-lane concurrency stays maximized.
+/// Capping default paged prefill chunks at [`CUDA_PAGED_PREFILL_CHUNK_MAX`]
+/// (1536, with 1024/512 fallbacks and explicit `chunk_cap` override support)
+/// keeps peak compute scratch bounded so `begin_turn` retains headroom and
+/// multi-lane concurrency stays maximized.
 /// Returns `(decision, admitted_lanes)` where `admitted_lanes` is `0` when no
 /// paged plan fits at any rung.
 #[allow(clippy::too_many_arguments)]
@@ -3098,12 +3155,28 @@ impl EngramRows for TableRows {
         self.0.prefetch(layer, ids)
     }
 
+    fn prefetch_all(&self, layers: &[(usize, &[u32])]) -> Result<Vec<Option<PrefetchHandle>>> {
+        self.0.prefetch_all(layers)
+    }
+
+    fn prefetch_low(&self, layer: usize, ids: &[u32]) -> Result<Option<PrefetchHandle>> {
+        self.0.prefetch_low(layer, ids)
+    }
+
+    fn prefetch_all_low(&self, layers: &[(usize, &[u32])]) -> Result<Vec<Option<PrefetchHandle>>> {
+        self.0.prefetch_all_low(layers)
+    }
+
     fn take_prefetched(&self, handle: PrefetchHandle) -> Result<Vec<f32>> {
         self.0.take_prefetched(handle)
     }
 
     fn cache_enabled(&self) -> bool {
         self.0.cache_enabled()
+    }
+
+    fn warm_supported(&self) -> bool {
+        self.0.warm_supported()
     }
 }
 
@@ -4019,6 +4092,40 @@ impl Store {
             .unwrap_or_else(|| capped_ws(working_set(), self.max_memory))
     }
 
+    /// Dynamic paged KV pool ceiling in blocks for this loaded store.
+    pub fn paged_pool_max_blocks(&self, lanes: usize, page_bytes: u64) -> usize {
+        let cfg = self.model.cfg();
+        let mtp_row = kv_per_token(cfg, self.mtp).saturating_sub(kv_per_token(cfg, false));
+        let dense = self
+            .dense_bytes
+            .max(self.admission().map_or(0, |a| a.terms.dense));
+        let experts = if self.is_direct() {
+            self.bank.nbytes().max(self.sizes.direct_expert_bytes())
+        } else {
+            self.bank.nbytes()
+        };
+        let scratch = self.admission().map_or_else(
+            || direct_scratch_bytes(&self.profile, self.chunk, self.ctx),
+            |a| a.terms.compute,
+        );
+        let fixed_state = (lanes.max(1) as u64)
+            .saturating_mul(lane_bytes(cfg, self.mtp, self.ctx))
+            .saturating_add(ladder_bytes_for(lanes));
+        let fixed_bytes = dense
+            .saturating_add(experts)
+            .saturating_add(scratch)
+            .saturating_add(fixed_state);
+        paged_pool_max_blocks(
+            self.ctx,
+            lanes,
+            page_bytes,
+            mtp_row,
+            self.is_direct(),
+            self.hard_budget(),
+            fixed_bytes,
+        )
+    }
+
     /// Bytes pinned outside MLX's allocator that the memory governor must count
     /// against [`Self::hard_budget`]: `rset_pinned_bytes` when `MmapMode::Auto`
     /// bounded `MetalResidencySet` pinning against `gate.budget`, 0 otherwise.
@@ -4079,4 +4186,154 @@ fn unchanged_since_open_inner(shards: &ShardSet) -> Result<()> {
             e.reason
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cuda_paged_chunk_candidates_default_and_overrides() {
+        assert_eq!(CUDA_PAGED_PREFILL_CHUNK_MAX, 1536);
+        assert_eq!(CUDA_PAGED_PREFILL_CHUNK_MAX % CHUNK_ALIGN, 0);
+        assert_eq!(
+            CUDA_PAGED_PREFILL_CHUNK_MAX % super::super::prefill::BLOCK_ROWS,
+            0
+        );
+
+        // Default (None / Some(0)) starts at 1536 and steps down through 1024, 512.
+        assert_eq!(cuda_paged_chunk_candidates(None), vec![1536, 1024, 512]);
+        assert_eq!(cuda_paged_chunk_candidates(Some(0)), vec![1536, 1024, 512]);
+
+        // Explicit overrides above CUDA_PAGED_PREFILL_CHUNK_MAX are NOT silently
+        // clamped down to 1536; they clamp to CHUNKS[0] (8192) and step down
+        // through [2048, 1536, 1024, 512].
+        assert_eq!(
+            cuda_paged_chunk_candidates(Some(2048)),
+            vec![2048, 1536, 1024, 512]
+        );
+        assert_eq!(
+            cuda_paged_chunk_candidates(Some(4096)),
+            vec![4096, 2048, 1536, 1024, 512]
+        );
+        assert_eq!(
+            cuda_paged_chunk_candidates(Some(16_384)),
+            vec![CHUNKS[0], 2048, 1536, 1024, 512]
+        );
+
+        // Overrides at or below CUDA_PAGED_PREFILL_CHUNK_MAX are honored directly
+        // with deduped descending fallbacks.
+        assert_eq!(
+            cuda_paged_chunk_candidates(Some(1536)),
+            vec![1536, 1024, 512]
+        );
+        assert_eq!(cuda_paged_chunk_candidates(Some(1024)), vec![1024, 512]);
+        assert_eq!(cuda_paged_chunk_candidates(Some(768)), vec![768, 512]);
+        assert_eq!(cuda_paged_chunk_candidates(Some(512)), vec![512]);
+        assert_eq!(cuda_paged_chunk_candidates(Some(256)), vec![256]);
+
+        // Unaligned overrides clamp & align down to CHUNK_ALIGN without duplicates.
+        assert_eq!(cuda_paged_chunk_candidates(Some(100)), vec![256]);
+        assert_eq!(cuda_paged_chunk_candidates(Some(700)), vec![512]);
+        assert_eq!(cuda_paged_chunk_candidates(Some(900)), vec![768, 512]);
+
+        for cap in [
+            None,
+            Some(0),
+            Some(100),
+            Some(256),
+            Some(512),
+            Some(700),
+            Some(768),
+            Some(1024),
+            Some(1536),
+            Some(2048),
+            Some(3072),
+            Some(8192),
+            Some(16_384),
+        ] {
+            let cands = cuda_paged_chunk_candidates(cap);
+            assert!(!cands.is_empty());
+            for w in cands.windows(2) {
+                assert!(
+                    w[0] > w[1],
+                    "candidates must be strictly descending: {cands:?}"
+                );
+            }
+            for &c in &cands {
+                assert_eq!(
+                    c % CHUNK_ALIGN,
+                    0,
+                    "candidate {c} not aligned to {CHUNK_ALIGN}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn paged_pool_max_blocks_scales_with_headroom_and_respects_floor_and_cap() {
+        let ctx = 262_144usize;
+        let lanes = 4usize;
+        let block = super::super::paged::BLOCK as usize;
+        let page_bytes = 466_944u64; // real Hy4 12-layer page (456 KiB)
+        let mtp_row = 1_216u64; // real Hy4 MTP row (576*2 + 128*2/4)
+        let base_blocks = ctx.div_ceil(block) + lanes + 1;
+        let multi_lane_blocks = (ctx * lanes).div_ceil(block) + lanes + 1;
+        let fixed = 92 * GIB;
+
+        assert_eq!(base_blocks, 8_197);
+        assert_eq!(multi_lane_blocks, 32_773);
+
+        // Non-direct (pre-allocated whole pool) and 1-lane never expand above base_blocks.
+        assert_eq!(
+            paged_pool_max_blocks(ctx, lanes, page_bytes, mtp_row, false, 128 * GIB, fixed),
+            base_blocks
+        );
+        assert_eq!(
+            paged_pool_max_blocks(ctx, 1, page_bytes, mtp_row, true, 128 * GIB, fixed),
+            ctx.div_ceil(block) + 2
+        );
+
+        // Tight budget (95 GiB vs 92 GiB fixed + 1 GiB cushion -> 2 GiB left) clamps to base_blocks.
+        assert_eq!(
+            paged_pool_max_blocks(ctx, lanes, page_bytes, mtp_row, true, 95 * GIB, fixed),
+            base_blocks
+        );
+
+        // Spark 100 GiB budget (100 GiB - 92 GiB fixed - 1 GiB cushion = 7 GiB available)
+        // expands to ~13.8K blocks (~441K tokens) strictly within budget.
+        let spark_budget = 100 * GIB;
+        let spark_blocks =
+            paged_pool_max_blocks(ctx, lanes, page_bytes, mtp_row, true, spark_budget, fixed);
+        assert!(
+            spark_blocks > 13_500 && spark_blocks < multi_lane_blocks,
+            "expected Spark 100 GiB headroom blocks > 13.5K, got {spark_blocks}"
+        );
+        let spark_cost = (spark_blocks as u64) * (page_bytes + 2 * mtp_row * block as u64);
+        assert!(
+            fixed + spark_cost + POOL_HEADROOM_CUSHION_BYTES <= spark_budget,
+            "expanded pool + MTP state + 1 GiB cushion must stay within Spark hard_budget"
+        );
+
+        // Mid Spark headroom (108 GiB budget - 92 GiB fixed - 1 GiB cushion = 15 GiB available)
+        // scales smoothly into ~29,565 blocks (~946K tokens) strictly within budget.
+        let mid_budget = 108 * GIB;
+        let mid_blocks =
+            paged_pool_max_blocks(ctx, lanes, page_bytes, mtp_row, true, mid_budget, fixed);
+        assert!(
+            mid_blocks > 16_384 && mid_blocks < multi_lane_blocks,
+            "expected mid headroom blocks between 16K and 32K, got {mid_blocks}"
+        );
+        let mid_cost = (mid_blocks as u64) * (page_bytes + 2 * mtp_row * block as u64);
+        assert!(
+            fixed + mid_cost + POOL_HEADROOM_CUSHION_BYTES <= mid_budget,
+            "expanded pool + MTP state + 1 GiB cushion must stay within hard_budget"
+        );
+
+        // Very roomy budget caps cleanly at multi_lane_blocks (4 * ctx).
+        assert_eq!(
+            paged_pool_max_blocks(ctx, lanes, page_bytes, mtp_row, true, 256 * GIB, fixed),
+            multi_lane_blocks
+        );
+    }
 }

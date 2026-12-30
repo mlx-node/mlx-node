@@ -1309,52 +1309,15 @@ describe('catalog companion state', () => {
     expect(draft).toMatchObject({ present: true, installed: false, blockedByForeignDir: false });
   });
 
-  it('tracks Hy4-flash DFly2-B6 companion state and rejects cross-family DFlash2 checkpoints', () => {
-    const state = () => catalogWithState(modelsDir, 'darwin').find((item) => item.label === 'Hy4-flash')!.draft;
-    expect(state()).toMatchObject({
-      slug: 'hy4-flash-dfly2-b6',
-      hfRepo: 'AngelSlim/Hy4-flash-DFly2-B6',
-      sizeGb: 6.24,
-      autoInstall: true,
-      present: false,
-      installed: false,
-      blockedByForeignDir: false,
-    });
-
-    // A DFlash2DraftModel directory at the Hy4-flash companion slug must NOT satisfy DFly2-B6.
+  it('omits catalog draft on Hy4.1-flash (uses inline MTP rather than Hy4.0 DFly2-B6)', () => {
     const draft = join(modelsDir, 'hy4-flash-dfly2-b6');
     mkdirSync(draft);
-    writeFileSync(join(draft, 'config.json'), JSON.stringify({ architectures: ['DFlash2DraftModel'] }));
-    writeFileSync(join(draft, 'model.safetensors'), 'wrong-family');
-    expect(state()).toMatchObject({ present: false, installed: false, blockedByForeignDir: true });
-
-    // An incomplete HY4DFlyDraftModel dir (missing model.safetensors) reports blocked.
     writeFileSync(
       join(draft, 'config.json'),
       JSON.stringify({ model_type: 'hy4_angelspec_draft', architectures: ['HY4DFlyDraftModel'], block_size: 6 }),
     );
-    rmSync(join(draft, 'model.safetensors'));
-    expect(state()).toMatchObject({ present: false, installed: false, blockedByForeignDir: true });
-
-    // Completing the DFly2-B6 companion marks it present (still unowned without completion marker).
     writeFileSync(join(draft, 'model.safetensors'), 'dfly2-weights');
-    expect(state()).toMatchObject({
-      present: true,
-      installed: false,
-      blockedByForeignDir: false,
-      localRevision: null,
-    });
-
-    // Also recognize an embedded `<modelsDir>/hy4-flash-gguf/draft/` when canonical sibling is absent.
-    rmSync(draft, { recursive: true, force: true });
-    const embedded = join(modelsDir, 'hy4-flash-gguf', 'draft');
-    mkdirSync(embedded, { recursive: true });
-    writeFileSync(
-      join(embedded, 'config.json'),
-      JSON.stringify({ model_type: 'hy4_angelspec_draft', architectures: ['HY4DFlyDraftModel'], block_size: 6 }),
-    );
-    writeFileSync(join(embedded, 'model.safetensors'), 'dfly2-weights');
-    expect(state()).toMatchObject({ present: true, installed: false, blockedByForeignDir: false });
+    expect(catalogWithState(modelsDir, 'darwin').find((item) => item.label === 'Hy4.1-flash')!.draft).toBeUndefined();
   });
 });
 
@@ -1545,7 +1508,7 @@ describe('catalogWithState — sidecar provenance reaches update discovery', () 
     // Update discovery compares BOTH repo/revision pairs: a tokenizer fix in
     // the base model moves nothing in the primary repo, so without this
     // provenance the badge never appears and the repair job cannot run.
-    const build = catalogBuild('Hy4-flash', 'Q4_K_M');
+    const build = catalogBuild('Hy4.1-flash', 'Q4_K_M');
     const slug = catalogBuildSlug(build);
     writeModel(modelsDir, slug, CONFIG_A, 2048);
     writeCompletion(slug, catalogBuildRepo(build), ['config.json', 'model.safetensors'], {

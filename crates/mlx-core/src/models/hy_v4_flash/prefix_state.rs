@@ -227,6 +227,15 @@ impl Turn {
         self.held.as_ref().map_or(0, Stored::bytes)
     }
 
+    /// Record shared segment identities held by the pending turn candidate.
+    pub(crate) fn insert_held_shared_ids(&self, seen: &mut HashSet<usize>) {
+        if let Some(h) = &self.held {
+            for (id, _) in h.shared() {
+                seen.insert(id);
+            }
+        }
+    }
+
     /// The sequence was cut to `len`: a held state past it goes.
     pub fn cut(&mut self, len: usize) {
         if self.held.as_ref().is_some_and(|h| h.row > len) {
@@ -372,14 +381,21 @@ impl<S: Stored> States<S> {
         extra
     }
 
+    /// Bytes the RAM copies hold, shared parts once, also recording their
+    /// shared part identities into `seen` so callers can charge external
+    /// references (e.g. disk writeback cursors) without double-counting.
+    pub(crate) fn held_bytes_into(&self, seen: &mut HashSet<usize>) -> u64 {
+        let mut total = 0u64;
+        for Held { state: s, .. } in self.store.entries().filter_map(|e| e.ram()) {
+            total = total.saturating_add(Self::delta_bytes(seen, s));
+        }
+        total
+    }
+
     /// Bytes the RAM copies hold, shared parts once.
     pub fn held_bytes(&self) -> u64 {
         let mut seen = HashSet::new();
-        let mut total = 0u64;
-        for Held { state: s, .. } in self.store.entries().filter_map(|e| e.ram()) {
-            total = total.saturating_add(Self::delta_bytes(&mut seen, s));
-        }
-        total
+        self.held_bytes_into(&mut seen)
     }
 
     /// Incremental RAM bytes adding `state` would add to [`Self::held_bytes`],

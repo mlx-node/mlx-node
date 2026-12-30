@@ -24,10 +24,11 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use rand::Rng;
+use rand::{Rng, RngExt};
 
 use napi::{Error, Result};
 
@@ -45,7 +46,7 @@ use super::owner::{CellLayer, OwnerCell, Owners};
 use super::paged::{self, BLOCK, PageGeometry, SlotMap, create};
 use super::persist::{Disk, FlatTier, PoolBlocks, Read, SEGMENT_BOUND};
 use super::prefill::{BLOCK_ROWS, Grid, is_checkpoint};
-use super::prefix_state::{Key, States, Turn, WRITE_TAG, prompt_keys, turn_keys};
+use super::prefix_state::{Key, Segment, States, Turn, WRITE_TAG, prompt_keys, turn_keys};
 use super::restore::Hy4RestoreTicket;
 use super::sparse::{KeyRows, gather_sink_attention_rows_split_q_for};
 use super::spec::{self, LOOKAHEAD_MAX, extract_ordered_topk, last_row_copy, row_slice};
@@ -736,9 +737,26 @@ impl Paged {
         let lanes = lanes(store.lanes, store.row_cap);
         let splitk_override = splitk_min_m(std::env::var(SPLITK_ENV).ok().as_deref()).is_some();
         let row_cap = mtp_wave_row_cap(store.row_cap, lanes, max_lookahead, splitk_override);
-        let max_blocks = store.ctx.div_ceil(BLOCK as usize) + lanes + 1;
-        let max_blocks = u32::try_from(max_blocks).map_err(|_| bad("pool blocks exceed u32"))?;
+        let base_blocks = store
+            .ctx
+            .div_ceil(BLOCK as usize)
+            .saturating_add(lanes)
+            .saturating_add(1);
+        let base_blocks = u32::try_from(base_blocks).map_err(|_| bad("pool blocks exceed u32"))?;
         let page = g.block_bytes()?;
+        let max_blocks = u32::try_from(store.paged_pool_max_blocks(lanes, page))
+            .ok()
+            .filter(|&mb| g.config(mb, store.ctx).is_ok())
+            .unwrap_or(base_blocks);
+        if max_blocks > base_blocks {
+            tracing::info!(
+                "hy_v4_flash paged pool ceiling expanded from {base_blocks} to {max_blocks} blocks \
+                 ({} tokens, {:.2} GiB max KV) across {lanes} lanes (hard_budget {:.2} GiB)",
+                u64::from(max_blocks).saturating_mul(u64::from(BLOCK)),
+                (u64::from(max_blocks).saturating_mul(page)) as f64 / (1024.0 * 1024.0 * 1024.0),
+                store.hard_budget() as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+        }
         let initial_blocks = if store.is_direct() {
             crate::models::qwen3_5::dflash2_decode::runway_pool_extent_blocks(page)
                 .max(u32::try_from(lanes).unwrap_or(1).saturating_add(4))
@@ -912,6 +930,29 @@ impl Paged {
         disk.poll_landings(states.store_mut(), &mut PoolBlocks(adapter))
     }
 
+    /// Active-turn SSD tick used on live CUDA fast mode: drains completed
+    /// landings without touching open cursors, and once per `STEP_TOP_UP`
+    /// cadence advances any remaining closed cursors by a small bounded batch
+    /// (at most 32 blocks) so finished prompts keep draining to SSD under
+    /// sustained multi-lane overlap without stalling active peers.
+    pub fn tick_disk_active(&mut self) -> bool {
+        let Paged {
+            disk,
+            states,
+            adapter,
+            ..
+        } = self;
+        let Some(disk) = disk.as_mut() else {
+            return false;
+        };
+        disk.drops(states.dropped());
+        if disk.closed_step_due() {
+            disk.step_closed_bounded(states.store_mut(), &mut PoolBlocks(adapter), 32)
+        } else {
+            disk.poll_landings(states.store_mut(), &mut PoolBlocks(adapter))
+        }
+    }
+
     /// Immediate SSD pass once all turns are idle on live CUDA fast mode.
     #[cfg(not(feature = "test-hooks"))]
     pub(super) fn flush_disk_when_idle(&mut self) {
@@ -966,23 +1007,45 @@ impl Paged {
     }
 
     /// Bytes outside the pool: owner cells, RAM states, open turns' held turn
-    /// candidates, and raw host payloads currently held in flight by async SSD
-    /// restore tickets.
+    /// candidates, uncopied disk writeback cursor segments not shared with live
+    /// RAM states/turns, and raw host payloads currently held in flight by async
+    /// SSD restore tickets.
     pub fn state_bytes(&self) -> u64 {
-        let held: u64 = self.turns.values().map(|t| t.turn.held_bytes()).sum();
         let inflight = self
             .disk
             .as_ref()
             .map_or(0, Disk::inflight_state_bytes_count);
-        self.owners.bytes() + self.states.held_bytes() + held + inflight
+        state_bytes_with(
+            self.owners.bytes(),
+            &self.states,
+            &self.turns,
+            self.disk
+                .as_ref()
+                .into_iter()
+                .flat_map(|d| d.retained_cursor_segments()),
+            inflight,
+        )
     }
 
     /// Byte budget left for RAM prefix states under `total_budget`, after
-    /// subtracting live owner cells and open turns' held turn candidates (before
-    /// deducting `inflight_state_bytes`).
+    /// subtracting live owner cells, open turns' held turn candidates, and
+    /// uncopied disk writeback cursor segments not already counted in live
+    /// turns (before deducting `inflight_state_bytes`).
+    ///
+    /// Unlike [`Self::state_bytes`], this intentionally does NOT seed `seen`
+    /// with `self.states` so segments shared between an evictable RAM state
+    /// and a deferred disk writeback cursor remain reserved against the cursor:
+    /// evicting that RAM state will not free those cursor-owned bytes.
     pub(crate) fn state_ram_budget_base(&self, total_budget: u64) -> u64 {
-        let held: u64 = self.turns.values().map(|t| t.turn.held_bytes()).sum();
-        total_budget.saturating_sub(self.owners.bytes().saturating_add(held))
+        state_ram_budget_base_with(
+            total_budget,
+            self.owners.bytes(),
+            &self.turns,
+            self.disk
+                .as_ref()
+                .into_iter()
+                .flat_map(|d| d.retained_cursor_segments()),
+        )
     }
 
     /// Byte budget left for RAM prefix states under `total_budget`, after
@@ -1067,6 +1130,64 @@ impl Paged {
             None => Err(bad(format!("owner {seq} has no cell"))),
         }
     }
+}
+
+/// Uncopied draft segment bytes retained by disk writeback cursors that are
+/// not already counted in `seen` (deduplicated by `Arc<Segment>` pointer
+/// identity so shared segments are never double-counted).
+fn cursor_exclusive_bytes<'a>(
+    cursor_segments: impl IntoIterator<Item = &'a Arc<Segment>>,
+    seen: &mut HashSet<usize>,
+) -> u64 {
+    let mut total = 0u64;
+    for seg in cursor_segments {
+        if seen.insert(Arc::as_ptr(seg) as usize) {
+            total = total.saturating_add(seg.nbytes() as u64);
+        }
+    }
+    total
+}
+
+fn state_bytes_with<'a>(
+    owners_bytes: u64,
+    states: &States,
+    turns: &HashMap<SeqId, TurnPlan>,
+    cursor_segments: impl IntoIterator<Item = &'a Arc<Segment>>,
+    inflight: u64,
+) -> u64 {
+    let mut seen = HashSet::new();
+    let states_bytes = states.held_bytes_into(&mut seen);
+    let mut held = 0u64;
+    for t in turns.values() {
+        held = held.saturating_add(t.turn.held_bytes());
+        t.turn.insert_held_shared_ids(&mut seen);
+    }
+    let cursor_extra = cursor_exclusive_bytes(cursor_segments, &mut seen);
+    owners_bytes
+        .saturating_add(states_bytes)
+        .saturating_add(held)
+        .saturating_add(cursor_extra)
+        .saturating_add(inflight)
+}
+
+fn state_ram_budget_base_with<'a>(
+    total_budget: u64,
+    owners_bytes: u64,
+    turns: &HashMap<SeqId, TurnPlan>,
+    cursor_segments: impl IntoIterator<Item = &'a Arc<Segment>>,
+) -> u64 {
+    let mut seen_turns = HashSet::new();
+    let mut held = 0u64;
+    for t in turns.values() {
+        held = held.saturating_add(t.turn.held_bytes());
+        t.turn.insert_held_shared_ids(&mut seen_turns);
+    }
+    let cursor_extra = cursor_exclusive_bytes(cursor_segments, &mut seen_turns);
+    total_budget.saturating_sub(
+        owners_bytes
+            .saturating_add(held)
+            .saturating_add(cursor_extra),
+    )
 }
 
 /// Bytes of `adapter`'s blocks.
@@ -1530,36 +1651,127 @@ impl Run<'_> {
             let use_lazy = m.cuda_fast_active();
             let mut rollbacks: Vec<(usize, DraftRollback)> = Vec::new();
             let mut staged_seeds: Vec<(usize, Vec<(usize, MxArray)>)> = Vec::new();
-            let mtp_res: Result<()> = (|| {
-                for (i, ((cell, r), (out, &start))) in cells
-                    .iter_mut()
+            let lazy_commit_lanes = if use_lazy {
+                cells
+                    .iter()
                     .zip(rows)
-                    .zip(outs.iter().zip(starts))
-                    .enumerate()
-                {
-                    let Some(d) = cell.draft_mut() else {
-                        continue;
-                    };
-                    if d.len() + 1 != start.max(1) {
-                        return Err(bad(format!(
-                            "owner {}: {} draft rows for a step at {start}",
-                            r.seq,
-                            d.len()
-                        )));
-                    }
-                    let h = out
-                        .hidden
-                        .as_ref()
-                        .ok_or_else(|| bad("the wave returned no hidden rows"))?;
-                    if use_lazy {
-                        let lag_rows = lag(start, r.ids.len()).rows;
-                        if lag_rows > 0 {
-                            rollbacks.push((i, DraftRollback::capture(d, lag_rows, true)?));
+                    .zip(starts)
+                    .filter(|((cell, r), start)| {
+                        cell.draft().is_some() && lag(**start, r.ids.len()).rows > 0
+                    })
+                    .count()
+            } else {
+                0
+            };
+            let mtp_res: Result<()> = (|| {
+                if use_lazy && lazy_commit_lanes >= 2 {
+                    let mut pending_commits: Vec<(usize, MxArray, &[u32])> =
+                        Vec::with_capacity(lazy_commit_lanes);
+                    for (i, ((cell, r), (out, &start))) in cells
+                        .iter()
+                        .zip(rows)
+                        .zip(outs.iter().zip(starts))
+                        .enumerate()
+                    {
+                        let Some(d) = cell.draft() else {
+                            continue;
+                        };
+                        if d.len() + 1 != start.max(1) {
+                            return Err(bad(format!(
+                                "owner {}: {} draft rows for a step at {start}",
+                                r.seq,
+                                d.len()
+                            )));
                         }
-                        let seeds = lag_chunk_lazy_staged(m, self.model, d, start, r.ids, h)?;
+                        let h = out
+                            .hidden
+                            .as_ref()
+                            .ok_or_else(|| bad("the wave returned no hidden rows"))?;
+                        let n = r.ids.len();
+                        let l = lag(start, n);
+                        let seeds = super::mtp::Seeds::copies(h, start)?;
                         staged_seeds.push((i, seeds));
-                    } else {
-                        lag_chunk(m, self.model, d, start, r.ids, h)?;
+                        if l.rows > 0 {
+                            let dim = h.shape_at(1)?;
+                            let body = (n > 1)
+                                .then(|| h.slice(&[0, 0], &[n as i64 - 1, dim]))
+                                .transpose()?;
+                            let hs = match (l.seed, body) {
+                                (true, body) => {
+                                    let seed = d.seed(l.at).ok_or_else(|| {
+                                        bad(format!("no seed for trunk row {}", l.at))
+                                    })?;
+                                    match body {
+                                        Some(b) => MxArray::concatenate(seed, &b, 0)?,
+                                        None => seed.clone(),
+                                    }
+                                }
+                                (false, Some(b)) => b,
+                                (false, None) => {
+                                    return Err(bad("a lag of rows without hidden rows"));
+                                }
+                            };
+                            rollbacks.push((i, DraftRollback::capture(d, l.rows, true)?));
+                            pending_commits.push((i, hs, &r.ids[n - l.rows..]));
+                        }
+                    }
+                    let mut drafts: Vec<&mut super::mtp::Draft> =
+                        Vec::with_capacity(pending_commits.len());
+                    let mut cursor = 0usize;
+                    for (cell_idx, cell) in cells.iter_mut().enumerate() {
+                        if cursor < pending_commits.len() && pending_commits[cursor].0 == cell_idx {
+                            let d = cell
+                                .draft_mut()
+                                .ok_or_else(|| bad("owner lost draft during batched MTP commit"))?;
+                            drafts.push(d);
+                            cursor += 1;
+                        }
+                    }
+                    let commit_hs: Vec<MxArray> = pending_commits
+                        .iter()
+                        .map(|(_, hs, _)| hs.clone())
+                        .collect();
+                    let commit_ids: Vec<&[u32]> =
+                        pending_commits.iter().map(|(_, _, ids)| *ids).collect();
+                    super::cuda_forward::mtp_commit_batch_cuda_with_flush(
+                        m,
+                        self.model,
+                        &mut drafts,
+                        &commit_hs,
+                        &commit_ids,
+                        false,
+                    )?;
+                } else {
+                    for (i, ((cell, r), (out, &start))) in cells
+                        .iter_mut()
+                        .zip(rows)
+                        .zip(outs.iter().zip(starts))
+                        .enumerate()
+                    {
+                        let Some(d) = cell.draft_mut() else {
+                            continue;
+                        };
+                        if d.len() + 1 != start.max(1) {
+                            return Err(bad(format!(
+                                "owner {}: {} draft rows for a step at {start}",
+                                r.seq,
+                                d.len()
+                            )));
+                        }
+                        let h = out
+                            .hidden
+                            .as_ref()
+                            .ok_or_else(|| bad("the wave returned no hidden rows"))?;
+                        if use_lazy {
+                            let lag_rows = lag(start, r.ids.len()).rows;
+                            if lag_rows > 0 {
+                                rollbacks.push((i, DraftRollback::capture(d, lag_rows, true)?));
+                            }
+                            let seeds = lag_chunk_lazy_staged(m, self.model, d, start, r.ids, h)?;
+                            staged_seeds.push((i, seeds));
+                        } else {
+                            lag_chunk(m, self.model, d, start, r.ids, h)?;
+                        }
                     }
                 }
                 if self.kind.is_decode() && !stats::profiling() {
@@ -1729,7 +1941,15 @@ pub(super) fn publish_turn(
             disk_published(p, seq, row, id, Some(id), false);
             Some(id)
         }
-        Ok(None) => None,
+        Ok(None) => {
+            tracing::debug!(
+                "hy_v4_flash turn state at {row} skipped: state_ram_budget={cap} \
+                 (total={state_budget}, owners={}, held={})",
+                p.owners.bytes(),
+                p.turns.values().map(|t| t.turn.held_bytes()).sum::<u64>(),
+            );
+            None
+        }
         Err(e) => {
             tracing::warn!("hy_v4_flash turn state at {row}: {}", e.reason);
             None
@@ -2025,18 +2245,24 @@ fn evict_idle_owner_parts(
     waves: &mut WaveLog,
     victim: SeqId,
 ) -> bool {
-    if let Some(disk) = p.disk.as_mut() {
-        disk.close(victim);
-    }
     let had_table = p.adapter.block_table_for(victim).is_some();
     if had_table {
         drain_paged_writes_before_release(&mut p.adapter);
-        if let Err(err) = p.adapter.release_request_for(victim) {
-            tracing::warn!(
-                "hy_v4_flash: could not release idle owner {victim} during barrier eviction: {err}"
-            );
-            return false;
+    }
+    {
+        let Paged { disk, adapter, .. } = p;
+        if let Some(disk) = disk.as_mut() {
+            disk.close(victim);
+            if had_table && disk.owes_seq(victim) {
+                disk.drain_seq_now(victim, &mut PoolBlocks(adapter));
+            }
         }
+    }
+    if had_table && let Err(err) = p.adapter.release_request_for(victim) {
+        tracing::warn!(
+            "hy_v4_flash: could not release idle owner {victim} during barrier eviction: {err}"
+        );
+        return false;
     }
     if let Some(t) = p.turns.remove(&victim) {
         store.model.clear_prefill_engram_for_prompt(&t.prompt);
@@ -2817,7 +3043,14 @@ impl Inner {
                 }
                 disk_published(p, seq, row, id, replay, kind == Kind::Prompt);
             }
-            Ok(None) => {}
+            Ok(None) => {
+                tracing::debug!(
+                    "hy_v4_flash {kind:?} state at {row} skipped: state_ram_budget={cap} \
+                     (total={state_budget}, owners={}, held={})",
+                    p.owners.bytes(),
+                    p.turns.values().map(|t| t.turn.held_bytes()).sum::<u64>(),
+                );
+            }
             Err(e) => tracing::warn!("hy_v4_flash state at {row}: {}", e.reason),
         }
     }
@@ -3496,6 +3729,7 @@ impl Inner {
         let expedite = final_id.filter(|_| {
             !cfg!(any(test, feature = "test-hooks")) && super::cuda_forward::cuda_fast_enabled()
         });
+        let defer = defer_active_disk_top_up(p);
         let Paged {
             disk,
             states,
@@ -3508,7 +3742,11 @@ impl Inner {
                 disk.expedite_point(id);
             }
             disk.close(seq);
-            disk.step_now(states.store_mut(), &mut PoolBlocks(adapter));
+            if defer {
+                disk.step_closed_bounded(states.store_mut(), &mut PoolBlocks(adapter), 256);
+            } else {
+                disk.step_now(states.store_mut(), &mut PoolBlocks(adapter));
+            }
         }
     }
 
@@ -3626,8 +3864,8 @@ impl Inner {
     }
 
     /// Bytes outside the pool the admission charged for: every lane's
-    /// floor and draft keys, the RAM states, and the MTP rows of the
-    /// admitted context.
+    /// floor and draft keys, the RAM states, and the MTP rows scaled with the
+    /// admitted KV pool token capacity.
     fn state_budget(&self) -> u64 {
         #[cfg(feature = "test-hooks")]
         if let Some(budget) = self.paged.as_ref().and_then(|p| p.test_state_budget) {
@@ -3636,10 +3874,11 @@ impl Inner {
         let cfg = self.store.model.cfg();
         let mtp = self.drafter.is_mtp();
         let lanes = self.paged.as_ref().map_or(1, |p| p.lanes);
-        let mtp_row = kv_per_token(cfg, mtp).saturating_sub(kv_per_token(cfg, false));
-        (lanes as u64) * lane_bytes(cfg, mtp, self.store.ctx)
-            + ladder_bytes_for(lanes)
-            + mtp_row * self.store.ctx as u64
+        let max_blocks = self
+            .paged
+            .as_ref()
+            .map(|p| p.adapter.layer_kv_pool().max_num_blocks() as usize);
+        state_budget_for(cfg, mtp, self.store.ctx, lanes, max_blocks)
     }
 
     /// MTP rows `tokens` adds to a sequence.
@@ -3725,6 +3964,16 @@ impl Inner {
         rng: &mut dyn Rng,
     ) -> Result<DsparkProposal> {
         if n == 0 {
+            if let Ok(p) = self.paged() {
+                let hist = p.live_tokens(seq);
+                if let Ok(Some(prefetched)) = self
+                    .store
+                    .model
+                    .prefetch_engram_tokens(&[(hist, &[anchor])])
+                {
+                    self.store.model.arm_decode_engram(prefetched);
+                }
+            }
             return Ok(empty_proposal());
         }
         self.settle(seq)?;
@@ -3732,18 +3981,51 @@ impl Inner {
             .owner_len(seq)
             .checked_sub(1)
             .ok_or_else(|| bad(format!("owner {seq} proposes on an empty cell")))?;
-        let seed = self
-            .paged()?
-            .owners
-            .get(seq)
-            .and_then(OwnerCell::draft)
-            .and_then(|d| d.seed(last))
-            .cloned()
-            .ok_or_else(|| bad(format!("owner {seq} has no seed for row {last}")))?;
+        let (seed, anchor_warm) = {
+            let p = self.paged()?;
+            let seed = p
+                .owners
+                .get(seq)
+                .and_then(OwnerCell::draft)
+                .and_then(|d| d.seed(last))
+                .cloned()
+                .ok_or_else(|| bad(format!("owner {seq} has no seed for row {last}")))?;
+            // Stage 1 early Engram prefetch: warm anchor token rows while MTP runs on GPU.
+            let hist = p.live_tokens(seq);
+            let warm = self.store.model.warm_engram_anchors(&[(hist, anchor)]).ok();
+            (seed, warm)
+        };
         let drawn = self.draw(seq, seed, anchor, n, params, rng);
+        drop(anchor_warm);
         let settled = self.settle(seq);
         let out = drawn?;
-        settled.map(|()| out)
+        settled?;
+        // Stage 2 early Engram prefetch: kick off [anchor, drafts..] reads before verify.
+        if let Ok(p) = self.paged() {
+            let mut verify_ids = Vec::with_capacity(1 + out.draft_ids.len());
+            verify_ids.push(anchor);
+            let mut ids_ok = true;
+            for &d in &out.draft_ids {
+                match u32::try_from(d) {
+                    Ok(id) => verify_ids.push(id),
+                    Err(_) => {
+                        ids_ok = false;
+                        break;
+                    }
+                }
+            }
+            if ids_ok {
+                let hist = p.live_tokens(seq);
+                if let Ok(Some(prefetched)) = self
+                    .store
+                    .model
+                    .prefetch_engram_tokens(&[(hist, &verify_ids)])
+                {
+                    self.store.model.arm_decode_engram(prefetched);
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn draw(
@@ -3796,13 +4078,27 @@ impl Inner {
                 }
                 step_ids.push(id_1d);
             }
-            let mut eval_targets: Vec<&MxArray> =
-                Vec::with_capacity(step_ids.len() + step_dists.len());
-            eval_targets.extend(step_ids.iter());
+            if step_ids.is_empty() {
+                return Ok(out);
+            }
+            let packed_ids = if step_ids.len() == 1 {
+                step_ids[0].clone()
+            } else {
+                MxArray::concatenate_many(step_ids.iter().collect(), Some(0))?
+            };
+            let mut eval_targets: Vec<&MxArray> = Vec::with_capacity(1 + step_dists.len());
+            eval_targets.push(&packed_ids);
             eval_targets.extend(step_dists.iter());
             stats::eval(&eval_targets, "hy_v4_flash MTP proposal")?;
-            for id in &step_ids {
-                let v = id.item_at_int32(0)?;
+            let host_ids = packed_ids.to_int32()?;
+            if host_ids.len() != step_ids.len() {
+                return Err(bad(format!(
+                    "draft id count mismatch: got {}, expected {}",
+                    host_ids.len(),
+                    step_ids.len()
+                )));
+            }
+            for &v in host_ids.as_ref() {
                 u32::try_from(v).map_err(|_| bad(format!("draft id {v}")))?;
                 out.draft_ids.push(v);
             }
@@ -3937,8 +4233,23 @@ impl Inner {
         }
 
         if active.is_empty() {
+            if let Ok(p) = self.paged() {
+                arm_decode_engram_prefetch(&self.store, p, requests, &results);
+            }
             return results;
         }
+
+        // Stage 1 early Engram prefetch: warm anchor token rows across all
+        // succeeding lanes while the MTP drafter runs on GPU.
+        let anchor_warm = self.paged().ok().and_then(|p| {
+            let owner_anchors: Vec<(&[u32], u32)> = requests
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| results[*i].is_ok())
+                .map(|(_, req)| (p.live_tokens(req.seq_id), req.anchor))
+                .collect();
+            self.store.model.warm_engram_anchors(&owner_anchors).ok()
+        });
 
         let max_depth = active.iter().map(|l| l.grant).max().unwrap_or(0);
         let dim = self.store.model.cfg().dim as i64;
@@ -3995,7 +4306,7 @@ impl Inner {
                 Vec::new()
             };
 
-        let run_res: Result<()> = (|| {
+        let run_res: Result<Vec<i32>> = (|| {
             let tp_mtp = stats::prof_start();
             let _scope = stats::DeferScope::enter();
             let m = self.drafter.as_mtp().ok_or_else(no_mtp)?;
@@ -4057,86 +4368,73 @@ impl Inner {
                     &emb_batch,
                     &persist_lanes,
                 )?;
-                let all_greedy = step_indices.iter().all(|&idx| active[idx].greedy);
-                let vocab = logits.shape_at(1)?;
+                let lane_specs: Vec<(bool, crate::sampling::SamplingConfig)> = step_indices
+                    .iter()
+                    .map(|&idx| (active[idx].greedy, active[idx].cfg))
+                    .collect();
+                let mut rngs: Vec<&mut dyn Rng> = Vec::with_capacity(b);
+                let mut step_cursor = 0usize;
+                for (req_idx, req) in requests.iter_mut().enumerate() {
+                    if step_cursor < b && active[step_indices[step_cursor]].req_idx == req_idx {
+                        rngs.push(&mut *req.rng);
+                        step_cursor += 1;
+                    }
+                }
+                if rngs.len() != b {
+                    return Err(bad("MTP proposal batch rng index mismatch"));
+                }
+                let (step_ids, step_dists) =
+                    sample_mtp_step_batch(&logits, &lane_specs, &mut rngs)?;
 
-                if all_greedy {
-                    let argmax_all = logits.argmax(-1, None)?.astype(DType::Int32)?;
-                    for (j, &idx) in step_indices.iter().enumerate() {
-                        let lo = j as i64;
-                        let hi = lo + 1;
-                        let id_1d = if b == 1 {
-                            argmax_all.reshape(&[1])?
-                        } else {
-                            argmax_all.slice(&[lo], &[hi])?
-                        };
-                        let lane = &mut active[idx];
-                        if step + 1 < lane.grant {
-                            lane.tok = id_1d.clone();
-                            lane.h = if b == 1 {
-                                h_next.clone()
-                            } else {
-                                h_next.slice(&[lo, 0], &[hi, dim])?
-                            };
-                        }
-                        lane.step_ids.push(id_1d);
+                for (j, ((&idx, id_1d), dist)) in step_indices
+                    .iter()
+                    .zip(step_ids)
+                    .zip(step_dists)
+                    .enumerate()
+                {
+                    let lo = j as i64;
+                    let hi = lo + 1;
+                    let lane = &mut active[idx];
+                    if let Some(d) = dist {
+                        lane.step_dists.push(d);
                     }
-                } else {
-                    for (j, &idx) in step_indices.iter().enumerate() {
-                        let lo = j as i64;
-                        let hi = lo + 1;
-                        let row_logits = if b == 1 {
-                            logits.reshape(&[-1])?
+                    if step + 1 < lane.grant {
+                        lane.tok = id_1d.clone();
+                        lane.h = if b == 1 {
+                            h_next.clone()
                         } else {
-                            logits.slice(&[lo, 0], &[hi, vocab])?.reshape(&[-1])?
+                            h_next.slice(&[lo, 0], &[hi, dim])?
                         };
-                        let lane = &mut active[idx];
-                        let (id_1d, dist) = if lane.greedy {
-                            (
-                                row_logits
-                                    .argmax(-1, None)?
-                                    .astype(DType::Int32)?
-                                    .reshape(&[1])?,
-                                None,
-                            )
-                        } else {
-                            let dist = crate::sampling::sampling_distribution(
-                                &row_logits,
-                                Some(lane.cfg),
-                            )?
-                            .astype(DType::Float32)?;
-                            let id = crate::sampling::sample_dense_distribution_array(
-                                &dist,
-                                &mut *requests[lane.req_idx].rng,
-                            )?
-                            .reshape(&[1])?;
-                            (id, Some(dist))
-                        };
-                        if let Some(d) = dist {
-                            lane.step_dists.push(d);
-                        }
-                        if step + 1 < lane.grant {
-                            lane.tok = id_1d.clone();
-                            lane.h = if b == 1 {
-                                h_next.clone()
-                            } else {
-                                h_next.slice(&[lo, 0], &[hi, dim])?
-                            };
-                        }
-                        lane.step_ids.push(id_1d);
                     }
+                    lane.step_ids.push(id_1d);
                 }
             }
 
+            let all_id_refs: Vec<&MxArray> = active
+                .iter()
+                .flat_map(|lane| lane.step_ids.iter())
+                .collect();
+            if all_id_refs.is_empty() {
+                stats::prof_end(stats::Phase::Mtp, tp_mtp, &[])?;
+                return Ok(Vec::new());
+            }
+            let packed_ids = if all_id_refs.len() == 1 {
+                all_id_refs[0].clone()
+            } else {
+                MxArray::concatenate_many(all_id_refs, Some(0))?
+            };
             let mut eval_targets: Vec<&MxArray> = Vec::new();
+            eval_targets.push(&packed_ids);
             for lane in &active {
-                eval_targets.extend(lane.step_ids.iter());
                 eval_targets.extend(lane.step_dists.iter());
             }
             stats::eval(&eval_targets, "hy_v4_flash MTP proposal batch")?;
+            let host_ids = packed_ids.to_int32()?;
             stats::prof_end(stats::Phase::Mtp, tp_mtp, &[])?;
-            Ok(())
+            Ok(host_ids.to_vec())
         })();
+
+        drop(anchor_warm);
 
         if run_res.is_err() && !rollbacks.is_empty() {
             crate::array::synchronize();
@@ -4156,37 +4454,55 @@ impl Inner {
             let _ = reactivate(p, was);
         }
 
+        let mut id_cursor = 0usize;
         for lane in &active {
+            let count = lane.step_ids.len();
             let settle_res = self.settle(lane.seq);
-            if let Err(e) = &run_res {
-                results[lane.req_idx] = Err(Error::from_reason(e.reason.clone()));
-                continue;
-            }
+            let host_ids = match &run_res {
+                Ok(ids) => ids,
+                Err(e) => {
+                    results[lane.req_idx] = Err(Error::from_reason(e.reason.clone()));
+                    id_cursor += count;
+                    continue;
+                }
+            };
             if let Err(e) = settle_res {
                 results[lane.req_idx] = Err(e);
+                id_cursor += count;
+                continue;
+            }
+            let end = id_cursor + count;
+            if end > host_ids.len() {
+                results[lane.req_idx] = Err(bad(format!(
+                    "draft id count mismatch: need {end}, got {}",
+                    host_ids.len()
+                )));
+                id_cursor = end;
                 continue;
             }
             let mut proposal = empty_proposal();
             let mut lane_err = None;
-            for id in &lane.step_ids {
-                match id.item_at_int32(0) {
-                    Ok(v) if u32::try_from(v).is_ok() => proposal.draft_ids.push(v),
-                    Ok(v) => {
-                        lane_err = Some(bad(format!("draft id {v}")));
-                        break;
-                    }
-                    Err(e) => {
-                        lane_err = Some(e);
-                        break;
-                    }
+            for &v in &host_ids[id_cursor..end] {
+                if u32::try_from(v).is_ok() {
+                    proposal.draft_ids.push(v);
+                } else {
+                    lane_err = Some(bad(format!("draft id {v}")));
+                    break;
                 }
             }
+            id_cursor = end;
             if let Some(e) = lane_err {
                 results[lane.req_idx] = Err(e);
             } else {
                 proposal.draft_dists = lane.step_dists.clone();
                 results[lane.req_idx] = Ok(proposal);
             }
+        }
+        // Stage 2 early Engram prefetch: arm verify batch tokens across all
+        // succeeding lanes so SSD/mmap reads overlap with speculative setup +
+        // trunk layers 0..1.
+        if let Ok(p) = self.paged() {
+            arm_decode_engram_prefetch(&self.store, p, requests, &results);
         }
         results
     }
@@ -4453,7 +4769,7 @@ impl Inner {
             }
 
             if active.is_empty() {
-                arm_dfly2_engram_prefetch(store, p, requests, &results);
+                arm_decode_engram_prefetch(store, p, requests, &results);
                 return results;
             }
 
@@ -4562,7 +4878,7 @@ impl Inner {
                         results[lane.req_idx] = Ok(from_dfly2_proposal(prop));
                     }
                     // Stage 2 early Engram prefetch across all succeeding lanes.
-                    arm_dfly2_engram_prefetch(store, p, requests, &results);
+                    arm_decode_engram_prefetch(store, p, requests, &results);
                     return results;
                 }
                 Err(e) => {
@@ -4581,7 +4897,7 @@ impl Inner {
                 results[retry_list[0].0] = Err(e);
             }
             if let Some(p) = self.paged.as_ref() {
-                arm_dfly2_engram_prefetch(&self.store, p, requests, &results);
+                arm_decode_engram_prefetch(&self.store, p, requests, &results);
             }
             return results;
         }
@@ -4604,7 +4920,7 @@ impl Inner {
             );
         }
         if let Some(p) = self.paged.as_ref() {
-            arm_dfly2_engram_prefetch(&self.store, p, requests, &results);
+            arm_decode_engram_prefetch(&self.store, p, requests, &results);
         }
         results
     }
@@ -4618,6 +4934,16 @@ impl Inner {
         rows: &[(SeqId, &[u32])],
         logits: Logits,
         hold_turn: bool,
+    ) -> Result<Vec<Output>> {
+        self.mtp_wave_inner(rows, logits, hold_turn, false)
+    }
+
+    fn mtp_wave_inner(
+        &mut self,
+        rows: &[(SeqId, &[u32])],
+        logits: Logits,
+        hold_turn: bool,
+        async_head: bool,
     ) -> Result<Vec<Output>> {
         let lanes = self.paged()?.lanes;
         if rows.len() > lanes {
@@ -4640,7 +4966,15 @@ impl Inner {
                 topk: false,
             })
             .collect();
-        self.wave_rows(&wave, RowKind::Decode, true, hold_turn, None, None, false)
+        self.wave_rows(
+            &wave,
+            RowKind::Decode,
+            true,
+            hold_turn,
+            None,
+            None,
+            async_head,
+        )
     }
 
     /// `seq`'s pool rows and cell cut to `len`; an owner that cannot go
@@ -4683,7 +5017,8 @@ impl Inner {
     }
 
     /// Scheduled verify with optional deferred head/pool sync (`async_head = true`
-    /// for DFly2 scheduled verify waves, collapsing verify + accept into one GPU sync).
+    /// for DFly2 and NativeMtp scheduled verify waves, collapsing verify + accept
+    /// into one GPU sync).
     pub fn verify_scheduled_inner(
         &mut self,
         rows: &[ScheduledVerifyRow],
@@ -4811,7 +5146,7 @@ impl Inner {
             }
             return res;
         }
-        let outs = self.mtp_wave(&spans, Logits::All, false)?;
+        let outs = self.mtp_wave_inner(&spans, Logits::All, false, async_head)?;
         let joined = join_logits(outs, rows);
         let p = self.paged_mut()?;
         for r in rows {
@@ -4824,6 +5159,9 @@ impl Inner {
             );
         }
         if joined.is_err() {
+            if async_head {
+                crate::array::synchronize();
+            }
             for r in rows {
                 let _ = self.close_verify(r.seq_id, 0);
             }
@@ -4938,10 +5276,10 @@ impl Inner {
     }
 }
 
-/// Stage-2 early Engram prefetch across all succeeding DFly2 proposal lanes in
-/// `requests` order (`[anchor, draft_ids...]`), arming `Model` for the upcoming
-/// verify wave.
-fn arm_dfly2_engram_prefetch(
+/// Stage-2 early Engram prefetch across all succeeding proposal lanes (DFly2
+/// or NativeMtp) in `requests` order (`[anchor, draft_ids...]`), arming
+/// `Model` for the upcoming verify wave.
+fn arm_decode_engram_prefetch(
     store: &Store,
     p: &Paged,
     requests: &[ScheduledProposalRequest<'_>],
@@ -5721,7 +6059,7 @@ impl HybridSchedulerBackend for Inner {
     }
 
     fn run_scheduled_verify(&mut self, rows: &[ScheduledVerifyRow]) -> Result<MxArray> {
-        self.verify_scheduled_inner(rows, self.drafter.is_dfly2())
+        self.verify_scheduled_inner(rows, self.drafter.is_dfly2() || self.drafter.is_mtp())
     }
 
     fn commit_scheduled_verify(
@@ -5779,25 +6117,45 @@ impl HybridSchedulerBackend for Inner {
         p.media_specs.remove(&seq);
         p.spec.open.remove(&seq);
         p.spec.dfly2_lanes.remove(&seq);
-        if let Some(disk) = p.disk.as_mut() {
-            disk.close(seq);
+        let had_table = p.adapter.block_table_for(seq).is_some();
+        {
+            let Paged {
+                disk,
+                states,
+                adapter,
+                ..
+            } = p;
+            if let Some(disk) = disk.as_mut() {
+                disk.close(seq);
+                if had_table && disk.owes_seq(seq) {
+                    disk.drain_seq_now(seq, &mut PoolBlocks(adapter));
+                }
+                disk.drops(states.dropped());
+            }
         }
         if let Some(cell) = p.owners.get_mut(seq) {
             cell.bump_block_table_gen();
         }
-        if p.adapter.block_table_for(seq).is_some() {
+        if had_table {
             p.adapter.release_request_for(seq).map_err(bad)?;
         }
         self.waves.forget(seq);
         Ok(())
     }
 
-    fn tick_state_disk(&mut self, _: crate::models::qwen3_5::dflash2_state::disk::Tick) -> bool {
+    fn tick_state_disk(&mut self, tick: crate::models::qwen3_5::dflash2_state::disk::Tick) -> bool {
         let Some(p) = self.paged.as_mut() else {
             return false;
         };
         if defer_active_disk_top_up(p) {
-            p.poll_disk_landings()
+            if matches!(
+                tick,
+                crate::models::qwen3_5::dflash2_state::disk::Tick::Full { .. }
+            ) {
+                p.tick_disk_active()
+            } else {
+                p.poll_disk_landings()
+            }
         } else {
             p.top_up_disk()
         }
@@ -5807,11 +6165,15 @@ impl HybridSchedulerBackend for Inner {
         u32::try_from(self.grid.chunk()).unwrap_or(u32::MAX)
     }
 
-    /// A prefill slice is one chunk a cold prefill of the prompt runs (C
-    /// rows on its grid), outside the engine's step row budget, whatever
-    /// rows the decoding lanes take.
+    /// Keep whole-prompt pinning on in paged mode so contended prefills cut
+    /// strictly on `self.grid.ends(...)` canonical chunk boundaries, preserving
+    /// exact prefix-cache chunk identity across cold and contended prefills.
     fn scheduler_whole_prompt_prefill(&self, _: u32, _: u32) -> bool {
         self.paged.is_some()
+    }
+
+    fn prefill_slice_already_synchronized(&self) -> bool {
+        self.paged.is_some() && super::cuda_forward::cuda_fast_enabled()
     }
 
     /// The slice ends of the active owner's turn: the engine reads them
@@ -6352,4 +6714,634 @@ fn spend_cold_skip(adapter: &mut PagedKVCacheAdapter) -> Result<()> {
     let looked = adapter.find_cached_prefix_per_block(&[], &[], 0, true);
     adapter.release_request_for(0).map_err(bad)?;
     looked.map(|_| ()).map_err(bad)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SamplingBatchKey {
+    temperature_bits: u32,
+    top_k: i32,
+    top_p_bits: u32,
+    min_p_bits: u32,
+}
+
+impl SamplingBatchKey {
+    fn canonical_f32_bits(v: f64) -> u32 {
+        let f = v as f32;
+        if f == 0.0 {
+            0.0f32.to_bits()
+        } else {
+            f.to_bits()
+        }
+    }
+
+    fn of(cfg: crate::sampling::SamplingConfig) -> Self {
+        Self {
+            temperature_bits: Self::canonical_f32_bits(cfg.temperature.unwrap_or(1.0)),
+            top_k: cfg.top_k.unwrap_or(0),
+            top_p_bits: Self::canonical_f32_bits(cfg.top_p.unwrap_or(1.0)),
+            min_p_bits: Self::canonical_f32_bits(cfg.min_p.unwrap_or(0.0)),
+        }
+    }
+}
+
+/// Samples one NativeMtp draft step across `B` lanes (`logits: [B, V]`):
+/// - All-greedy steps run one batched `argmax(-1)`.
+/// - Stochastic lanes sharing identical `(temperature, top_k, top_p, min_p)`
+///   run one batched 2D `[G, V]` `sampling_distribution` call (with zero
+///   gather/copy when all `B` lanes share the same config), then draw each
+///   lane's `[1]` Int32 token via `sample_dense_distribution_array` using that
+///   lane's own `Rng` so both token IDs and `q(x)` draft distributions match
+///   single-lane sampling identically for rejection-sampling exactness.
+fn sample_mtp_step_batch(
+    logits: &MxArray,
+    lane_specs: &[(bool, crate::sampling::SamplingConfig)],
+    rngs: &mut [&mut dyn Rng],
+) -> Result<(Vec<MxArray>, Vec<Option<MxArray>>)> {
+    let b = lane_specs.len();
+    if rngs.len() != b {
+        return Err(bad(format!(
+            "sample_mtp_step_batch got {} rngs for {b} lanes",
+            rngs.len()
+        )));
+    }
+    if b == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let vocab = logits.shape_at(1)?;
+    let all_greedy = lane_specs.iter().all(|&(greedy, _)| greedy);
+    if all_greedy {
+        let argmax_all = logits.argmax(-1, None)?.astype(DType::Int32)?;
+        let mut ids = Vec::with_capacity(b);
+        for j in 0..b {
+            let id_1d = if b == 1 {
+                argmax_all.reshape(&[1])?
+            } else {
+                let lo = j as i64;
+                argmax_all.slice(&[lo], &[lo + 1])?
+            };
+            ids.push(id_1d);
+        }
+        return Ok((ids, vec![None; b]));
+    }
+
+    // Fast path: all B >= 2 lanes are stochastic with identical sampling config
+    // (common multi-lane case). Avoids gather/concat and runs one 2D [B, V]
+    // sampling_distribution pass.
+    if b >= 2 && !lane_specs[0].0 {
+        let key0 = SamplingBatchKey::of(lane_specs[0].1);
+        if lane_specs
+            .iter()
+            .skip(1)
+            .all(|&(greedy, cfg)| !greedy && SamplingBatchKey::of(cfg) == key0)
+        {
+            let dists_2d = crate::sampling::sampling_distribution(logits, Some(lane_specs[0].1))?
+                .astype(DType::Float32)?;
+            let seeds: Vec<u64> = rngs.iter_mut().map(|rng| rng.random::<u64>()).collect();
+            let keys = crate::sampling::explicit_keys_batch(&seeds)?;
+            let ids_batch =
+                crate::sampling::sample_dense_distribution_batch_array(&dists_2d, &keys)?;
+            let mut ids = Vec::with_capacity(b);
+            let mut dists = Vec::with_capacity(b);
+            for j in 0..b {
+                let lo = j as i64;
+                let dist = dists_2d
+                    .slice(&[lo, 0], &[lo + 1, vocab])?
+                    .reshape(&[vocab])?;
+                let id_1d = ids_batch.slice(&[lo], &[lo + 1])?;
+                ids.push(id_1d);
+                dists.push(Some(dist));
+            }
+            return Ok((ids, dists));
+        }
+    }
+
+    // General heterogeneous path: group greedy lanes and matching stochastic
+    // configs so any group with G >= 2 still executes one batched kernel.
+    let mut greedy_pos: Vec<usize> = Vec::new();
+    let mut groups: Vec<(
+        SamplingBatchKey,
+        crate::sampling::SamplingConfig,
+        Vec<usize>,
+    )> = Vec::new();
+    for (j, &(greedy, cfg)) in lane_specs.iter().enumerate() {
+        if greedy {
+            greedy_pos.push(j);
+        } else {
+            let key = SamplingBatchKey::of(cfg);
+            if let Some(g) = groups.iter_mut().find(|(k, _, _)| *k == key) {
+                g.2.push(j);
+            } else {
+                groups.push((key, cfg, vec![j]));
+            }
+        }
+    }
+
+    let mut ids_opt: Vec<Option<MxArray>> = vec![None; b];
+    let mut dists_out: Vec<Option<MxArray>> = vec![None; b];
+
+    if greedy_pos.len() >= 2 {
+        let pos_i32: Vec<i32> = greedy_pos.iter().map(|&j| j as i32).collect();
+        let idx = MxArray::from_int32(&pos_i32, &[pos_i32.len() as i64])?;
+        let g_logits = logits.take(&idx, 0)?;
+        let argmax_g = g_logits.argmax(-1, None)?.astype(DType::Int32)?;
+        for (k, &j) in greedy_pos.iter().enumerate() {
+            let lo = k as i64;
+            ids_opt[j] = Some(argmax_g.slice(&[lo], &[lo + 1])?);
+        }
+    } else if let Some(&j) = greedy_pos.first() {
+        let row_logits = if b == 1 {
+            logits.reshape(&[-1])?
+        } else {
+            let lo = j as i64;
+            logits.slice(&[lo, 0], &[lo + 1, vocab])?.reshape(&[-1])?
+        };
+        ids_opt[j] = Some(
+            row_logits
+                .argmax(-1, None)?
+                .astype(DType::Int32)?
+                .reshape(&[1])?,
+        );
+    }
+
+    for (_, cfg, positions) in groups {
+        if positions.len() >= 2 {
+            let pos_i32: Vec<i32> = positions.iter().map(|&j| j as i32).collect();
+            let idx = MxArray::from_int32(&pos_i32, &[pos_i32.len() as i64])?;
+            let group_logits = logits.take(&idx, 0)?;
+            let dists_2d = crate::sampling::sampling_distribution(&group_logits, Some(cfg))?
+                .astype(DType::Float32)?;
+            let seeds: Vec<u64> = positions.iter().map(|&j| rngs[j].random::<u64>()).collect();
+            let keys = crate::sampling::explicit_keys_batch(&seeds)?;
+            let ids_batch =
+                crate::sampling::sample_dense_distribution_batch_array(&dists_2d, &keys)?;
+            for (k, &j) in positions.iter().enumerate() {
+                let lo = k as i64;
+                let dist = dists_2d
+                    .slice(&[lo, 0], &[lo + 1, vocab])?
+                    .reshape(&[vocab])?;
+                let id_1d = ids_batch.slice(&[lo], &[lo + 1])?;
+                ids_opt[j] = Some(id_1d);
+                dists_out[j] = Some(dist);
+            }
+        } else {
+            let j = positions[0];
+            let row_logits = if b == 1 {
+                logits.reshape(&[-1])?
+            } else {
+                let lo = j as i64;
+                logits.slice(&[lo, 0], &[lo + 1, vocab])?.reshape(&[-1])?
+            };
+            let dist = crate::sampling::sampling_distribution(&row_logits, Some(cfg))?
+                .astype(DType::Float32)?;
+            let id_1d = crate::sampling::sample_dense_distribution_array(&dist, &mut *rngs[j])?
+                .reshape(&[1])?;
+            ids_opt[j] = Some(id_1d);
+            dists_out[j] = Some(dist);
+        }
+    }
+
+    let mut ids_out = Vec::with_capacity(b);
+    for slot in ids_opt {
+        ids_out.push(slot.ok_or_else(|| bad("sample_mtp_step_batch missing lane id"))?);
+    }
+    Ok((ids_out, dists_out))
+}
+
+/// Off-pool state budget for `lanes` lanes and optional paged pool ceiling
+/// `max_blocks`.
+///
+/// Matches the base single-context budget (`lanes * lane_bytes + ladder +
+/// mtp_row * ctx`) whenever `max_blocks` is `None` or at/below `base_blocks`.
+/// When dynamic headroom expands `max_blocks` above `base_blocks`, scales the
+/// MTP draft allowance smoothly with `pool_tokens` (from `1 * ctx` at
+/// `base_blocks` up to `2 * pool_tokens - ctx`, always bounded by
+/// `2 * max_blocks * BLOCK` so it stays strictly within the per-block MTP
+/// allowance reserved by [`super::store::paged_pool_max_blocks`]).
+pub(crate) fn state_budget_for(
+    cfg: &super::config::HyV4FlashConfig,
+    mtp: bool,
+    ctx: usize,
+    lanes: usize,
+    max_blocks: Option<usize>,
+) -> u64 {
+    let lanes = lanes.max(1);
+    let block = BLOCK as usize;
+    let base_blocks = ctx.div_ceil(block).saturating_add(lanes).saturating_add(1);
+    let mtp_row = kv_per_token(cfg, mtp).saturating_sub(kv_per_token(cfg, false));
+    let mtp_tokens = match max_blocks {
+        Some(mb) if mb > base_blocks => {
+            let pool_tokens = mb
+                .saturating_sub(lanes.saturating_add(1))
+                .saturating_mul(block)
+                .max(ctx);
+            pool_tokens.saturating_add(pool_tokens.saturating_sub(ctx))
+        }
+        _ => ctx,
+    };
+    (lanes as u64)
+        .saturating_mul(lane_bytes(cfg, mtp, ctx))
+        .saturating_add(ladder_bytes_for(lanes))
+        .saturating_add(mtp_row.saturating_mul(mtp_tokens as u64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::{SeedableRng, rngs::StdRng};
+
+    fn make_test_logits(rows: usize, vocab: usize) -> MxArray {
+        let mut data = Vec::with_capacity(rows * vocab);
+        for r in 0..rows {
+            for v in 0..vocab {
+                let x = ((r as f32 + 1.0) * 0.37 + (v as f32) * 0.13).sin() * 3.5
+                    + ((r * 31 + v * 17) % 19) as f32 * 0.11;
+                data.push(x);
+            }
+        }
+        MxArray::from_float32(&data, &[rows as i64, vocab as i64]).unwrap()
+    }
+
+    fn verify_batch_vs_per_lane(
+        logits: &MxArray,
+        specs: &[(bool, crate::sampling::SamplingConfig)],
+        seeds: &[u64],
+    ) {
+        let b = specs.len();
+        let vocab = logits.shape_at(1).unwrap();
+
+        let mut batch_rngs: Vec<StdRng> = seeds.iter().map(|&s| StdRng::seed_from_u64(s)).collect();
+        let mut batch_rng_refs: Vec<&mut dyn Rng> =
+            batch_rngs.iter_mut().map(|r| r as &mut dyn Rng).collect();
+        let (batch_ids, batch_dists) =
+            sample_mtp_step_batch(logits, specs, &mut batch_rng_refs).unwrap();
+
+        let mut single_ids = Vec::with_capacity(b);
+        let mut single_dists = Vec::with_capacity(b);
+        for (j, &(greedy, cfg)) in specs.iter().enumerate() {
+            let mut rng = StdRng::seed_from_u64(seeds[j]);
+            let row = logits
+                .slice(&[j as i64, 0], &[j as i64 + 1, vocab])
+                .unwrap()
+                .reshape(&[-1])
+                .unwrap();
+            if greedy {
+                single_ids.push(
+                    row.argmax(-1, None)
+                        .unwrap()
+                        .astype(DType::Int32)
+                        .unwrap()
+                        .reshape(&[1])
+                        .unwrap(),
+                );
+                single_dists.push(None);
+            } else {
+                let dist = crate::sampling::sampling_distribution(&row, Some(cfg))
+                    .unwrap()
+                    .astype(DType::Float32)
+                    .unwrap();
+                let id = crate::sampling::sample_dense_distribution_array(&dist, &mut rng)
+                    .unwrap()
+                    .reshape(&[1])
+                    .unwrap();
+                single_ids.push(id);
+                single_dists.push(Some(dist));
+            }
+        }
+
+        // Verify packed single-readback matches per-lane item_at_int32(0).
+        let packed = if batch_ids.len() == 1 {
+            batch_ids[0].clone()
+        } else {
+            MxArray::concatenate_many(batch_ids.iter().collect(), Some(0)).unwrap()
+        };
+        let mut targets: Vec<&MxArray> = vec![&packed];
+        targets.extend(single_ids.iter());
+        for d in batch_dists.iter().flatten() {
+            targets.push(d);
+        }
+        for d in single_dists.iter().flatten() {
+            targets.push(d);
+        }
+        MxArray::eval_arrays_with_context(&targets, "test sample_mtp_step_batch").unwrap();
+
+        let packed_host = packed.to_int32().unwrap();
+        assert_eq!(packed_host.len(), b);
+        for j in 0..b {
+            let want_id = single_ids[j].item_at_int32(0).unwrap();
+            assert_eq!(
+                packed_host[j], want_id,
+                "lane {j} sampled token ID diverged between batched and per-lane paths"
+            );
+            match (&batch_dists[j], &single_dists[j]) {
+                (Some(bd), Some(sd)) => {
+                    let bv = bd.to_float32().unwrap();
+                    let sv = sd.to_float32().unwrap();
+                    assert_eq!(bv.len(), sv.len());
+                    for (k, (&a, &c)) in bv.iter().zip(sv.iter()).enumerate() {
+                        assert!(
+                            (a - c).abs() <= 1e-6,
+                            "lane {j} q({k}) diverged: batched={a} vs per-lane={c}"
+                        );
+                    }
+                    // Verify exact probability q(x) at the drawn token ID.
+                    let tok = packed_host[j] as usize;
+                    assert!((bv[tok] - sv[tok]).abs() <= 1e-6);
+                    assert!(bv[tok] > 0.0, "drawn token must have positive probability");
+                }
+                (None, None) => {}
+                _ => panic!("lane {j} dist presence mismatch"),
+            }
+        }
+    }
+
+    #[test]
+    fn sample_mtp_step_batch_matches_per_lane_sampling() {
+        let logits = make_test_logits(4, 256);
+        let seeds = [101u64, 202, 303, 404];
+
+        // 1. All-same unfiltered stochastic (common c=4 live_e2e case: temp=0.9, top_p=1.0).
+        let cfg_t09 = crate::sampling::SamplingConfig {
+            temperature: Some(0.9),
+            top_k: Some(0),
+            top_p: Some(1.0),
+            min_p: Some(0.0),
+        };
+        verify_batch_vs_per_lane(&logits, &[(false, cfg_t09); 4], &seeds);
+
+        // 2. All-same filtered stochastic (temp=0.8, top_k=32, top_p=0.9, min_p=0.05).
+        let cfg_filtered = crate::sampling::SamplingConfig {
+            temperature: Some(0.8),
+            top_k: Some(32),
+            top_p: Some(0.9),
+            min_p: Some(0.05),
+        };
+        verify_batch_vs_per_lane(&logits, &[(false, cfg_filtered); 4], &seeds);
+
+        // 3. Mixed batch: greedy + 2 matching stochastic + 1 unique stochastic.
+        let cfg_t07 = crate::sampling::SamplingConfig {
+            temperature: Some(0.7),
+            top_k: Some(0),
+            top_p: Some(0.95),
+            min_p: Some(0.0),
+        };
+        verify_batch_vs_per_lane(
+            &logits,
+            &[
+                (true, crate::sampling::SamplingConfig::default()),
+                (false, cfg_t09),
+                (false, cfg_t07),
+                (false, cfg_t09),
+            ],
+            &seeds,
+        );
+
+        // 4. All-greedy batch.
+        verify_batch_vs_per_lane(
+            &logits,
+            &[(true, crate::sampling::SamplingConfig::default()); 4],
+            &seeds,
+        );
+    }
+
+    #[test]
+    fn state_budget_scales_with_dynamic_pool_blocks_and_matches_base_floor() {
+        use super::super::config::{
+            Attn, HcConfig, HyV4FlashConfig, IndexerConfig, LayerConfig, MlaConfig, MoeConfig,
+        };
+        use super::super::store::{POOL_HEADROOM_CUSHION_BYTES, paged_pool_max_blocks};
+        use crate::models::engram_hash::EngramConfig;
+
+        let cfg = HyV4FlashConfig {
+            n_layers: 42,
+            layers: (0..43)
+                .map(|il| {
+                    let is_mtp = il == 42;
+                    let is_idx = is_mtp || il >= 30;
+                    LayerConfig {
+                        attn: if is_idx { Attn::Indexed } else { Attn::Sliding },
+                        n_heads: 32,
+                        rope_theta: if is_idx { 1e7 } else { 1e4 },
+                        swiglu_limit: 7.0,
+                        dense_ffn: il == 0,
+                        engram: None,
+                        mtp: is_mtp,
+                    }
+                })
+                .collect(),
+            vocab_size: 128_000,
+            context_length: 262_144,
+            dim: 3072,
+            dense_ff: 8192,
+            n_dense_lead: 1,
+            norm_eps: 1e-6,
+            window: 512,
+            rope_theta: 1e7,
+            rope_theta_swa: 1e4,
+            rope_sections: [12, 10, 10],
+            mla: MlaConfig {
+                q_lora_rank: 1536,
+                kv_lora_rank: 512,
+                qk_nope_dim: 128,
+                rope_dim: 64,
+                head_dim_qk: 192,
+                head_dim_v: 128,
+                scale: 1.0,
+            },
+            moe: MoeConfig {
+                n_experts: 64,
+                n_used: 4,
+                n_shared: 1,
+                ff: 1024,
+                latent: 512,
+                route_scale: 1.0,
+                norm_topk: true,
+            },
+            hc: HcConfig {
+                count: 4,
+                eps: 1e-6,
+                magnitude: 1.0,
+            },
+            indexer: IndexerConfig {
+                n_heads: 8,
+                head_dim: 128,
+                top_k: 2048,
+                kpool: 4,
+                select_tail: true,
+            },
+            engram: EngramConfig {
+                layers: Vec::new(),
+                max_ngram: 2,
+                n_heads: 1,
+                head_dim: 64,
+                multipliers: Vec::new(),
+                head_offsets: Vec::new(),
+                head_vocab_sizes: Vec::new(),
+                pad_token_id: 0,
+                token_map: Vec::new(),
+                compressed_vocab_size: 0,
+                vocab_size: None,
+            },
+        };
+
+        let ctx = 262_144usize;
+        let lanes = 4usize;
+        let block = BLOCK as usize;
+        let base_blocks = ctx.div_ceil(block) + lanes + 1;
+        let page_bytes = 466_944u64;
+        let mtp_row = kv_per_token(&cfg, true).saturating_sub(kv_per_token(&cfg, false));
+        let fixed_state = (lanes as u64) * lane_bytes(&cfg, true, ctx) + ladder_bytes_for(lanes);
+
+        // None and <= base_blocks preserve the exact historical single-context formula.
+        let base_budget = fixed_state + mtp_row * ctx as u64;
+        assert_eq!(state_budget_for(&cfg, true, ctx, lanes, None), base_budget);
+        assert_eq!(
+            state_budget_for(&cfg, true, ctx, lanes, Some(base_blocks)),
+            base_budget
+        );
+
+        // Expanded pool on 128 GiB Spark (hard_budget = 108 GiB, fixed_model = 91 GiB):
+        // state_budget scales smoothly above 1.2 GiB (fitting 4x100K OwnerCell + Turn::held)
+        // while pool + state_budget + fixed_model + 4 GiB cushion stays <= hard_budget!
+        let gib = 1u64 << 30;
+        let hard_budget = 108 * gib;
+        let fixed_model = 91 * gib;
+        let max_blocks = paged_pool_max_blocks(
+            ctx,
+            lanes,
+            page_bytes,
+            mtp_row,
+            true,
+            hard_budget,
+            fixed_model + fixed_state,
+        );
+        assert!(max_blocks > 16_384);
+        let expanded_budget = state_budget_for(&cfg, true, ctx, lanes, Some(max_blocks));
+        assert!(
+            expanded_budget > (15 * gib) / 10,
+            "expanded state_budget ({expanded_budget} B) must comfortably exceed 1.5 GiB for 4x100K"
+        );
+        let total_with_cushion = fixed_model
+            + (max_blocks as u64) * page_bytes
+            + expanded_budget
+            + POOL_HEADROOM_CUSHION_BYTES;
+        assert!(
+            total_with_cushion <= hard_budget,
+            "total_with_cushion ({total_with_cushion}) must stay <= hard_budget ({hard_budget})"
+        );
+    }
+
+    #[test]
+    fn state_ram_budget_base_reserves_cursor_segments_across_states_eviction() {
+        use super::super::indexer::{IndexerGeometry, PagedIndexerState};
+        use super::super::prefix_state::{DraftState, PrefixState};
+
+        let make_seg = |rows: i64| -> Arc<Segment> {
+            Arc::new(Segment {
+                kv: MxArray::zeros(&[rows, 64], Some(DType::Float16)).unwrap(),
+                pooled: MxArray::zeros(&[rows / 4, 32], Some(DType::Float16)).unwrap(),
+            })
+        };
+        let ix_geom = IndexerGeometry {
+            n_heads: 2,
+            head_dim: 32,
+            rope_dim: 16,
+            kpool: 4,
+            n_top: 8,
+            select_tail: true,
+            eps: 1e-6,
+            weight_scale: 1.0,
+            rope_theta: 1e4,
+        };
+        let make_state = |row: usize, seg: Arc<Segment>| -> PrefixState {
+            PrefixState {
+                row,
+                layers: Vec::new(),
+                draft: Some(DraftState {
+                    segments: vec![seg],
+                    open: None,
+                    tail: PagedIndexerState::new(0, &ix_geom).tail().clone(),
+                    seed: MxArray::zeros(&[1, 32], Some(DType::Float32)).unwrap(),
+                }),
+                rope_delta: 0,
+                media_digests: Vec::new(),
+                media_prompt_len: 0,
+            }
+        };
+
+        let seg_a = make_seg(32); // 32*64*2 + 8*32*2 = 4096 + 512 = 4608 B
+        let seg_b = make_seg(64); // 64*64*2 + 16*32*2 = 8192 + 1024 = 9216 B
+        let seg_a_bytes = seg_a.nbytes() as u64;
+        let state_a = make_state(BLOCK_ROWS, Arc::clone(&seg_a));
+        let state_b = make_state(BLOCK_ROWS, Arc::clone(&seg_b));
+        let state_b_bytes = {
+            use super::super::prefix_state::Stored;
+            state_b.bytes()
+        };
+
+        let mut states = States::with_cap(4);
+        let tokens_a = vec![1u32; BLOCK_ROWS];
+        let keys_a = vec![vec![11u64]];
+        let key_a = Key {
+            tokens: &tokens_a,
+            keys: &keys_a,
+            salt: 1,
+        };
+        assert!(
+            states
+                .publish_within(key_a, state_a, Kind::Turn, None)
+                .unwrap()
+                .is_some()
+        );
+
+        // Deferred disk writeback cursor still retains `seg_a`.
+        let cursor_segs = vec![Arc::clone(&seg_a)];
+        let turns: HashMap<SeqId, TurnPlan> = HashMap::new();
+
+        // Case 1: Tight budget fits `state_b` ALONE, but NOT `seg_a` (cursor) + `state_b`.
+        // Previously, `state_ram_budget_base` seeded `seen` from `states`, counted
+        // `cursor_extra = 0`, let `publish_within` evict `state_a` and admit `state_b`,
+        // causing `state_bytes()` = `state_b + seg_a` to EXCEED `tight_budget`!
+        let tight_budget = state_b_bytes + seg_a_bytes / 2;
+        let cap_tight = state_ram_budget_base_with(tight_budget, 0, &turns, &cursor_segs);
+        assert_eq!(cap_tight, tight_budget.saturating_sub(seg_a_bytes));
+
+        let tokens_b = vec![2u32; BLOCK_ROWS];
+        let keys_b = vec![vec![22u64]];
+        let key_b = Key {
+            tokens: &tokens_b,
+            keys: &keys_b,
+            salt: 2,
+        };
+        let admitted = states
+            .publish_within(key_b, state_b, Kind::Turn, Some(cap_tight))
+            .unwrap();
+        assert!(
+            admitted.is_none(),
+            "publish_within must reject state_b when evicting state_a cannot free cursor-retained seg_a"
+        );
+        let live_after_reject = state_bytes_with(0, &states, &turns, &cursor_segs, 0);
+        assert!(
+            live_after_reject <= tight_budget,
+            "live state_bytes ({live_after_reject}) must stay <= tight_budget ({tight_budget})"
+        );
+
+        // Case 2: Budget fits cursor-retained `seg_a` + `state_b` once `state_a` is evicted.
+        let state_b2 = make_state(BLOCK_ROWS, Arc::clone(&seg_b));
+        let fit_budget = seg_a_bytes + state_b_bytes;
+        let cap_fit = state_ram_budget_base_with(fit_budget, 0, &turns, &cursor_segs);
+        assert_eq!(cap_fit, state_b_bytes);
+        let admitted2 = states
+            .publish_within(key_b, state_b2, Kind::Turn, Some(cap_fit))
+            .unwrap();
+        assert!(
+            admitted2.is_some(),
+            "publish_within should evict state_a and admit state_b when cursor + state_b fits"
+        );
+        let live_after_admit = state_bytes_with(0, &states, &turns, &cursor_segs, 0);
+        assert!(
+            live_after_admit <= fit_budget,
+            "live state_bytes ({live_after_admit}) must stay <= fit_budget ({fit_budget})"
+        );
+        assert_eq!(live_after_admit, seg_a_bytes + state_b_bytes);
+    }
 }

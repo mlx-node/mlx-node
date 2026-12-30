@@ -23,7 +23,9 @@ use super::paged::{BLOCK, PAGE_DTYPE, PageGeometry};
 use super::prefill::BLOCK_ROWS;
 use super::prefix_state::{DraftState, OpenRows, PrefixState, Segment, StateLayer};
 use crate::array::{DType, MxArray};
-use crate::disk_tier::binary_codec::{DTYPE_F16, DTYPE_F32, RawArray, Reader, Sink, Span, Writer};
+use crate::disk_tier::binary_codec::{
+    DTYPE_F16, DTYPE_F32, RawArray, Reader, Sink, Span, Writer, copy_arrays_d2h_batch_cuda,
+};
 
 const STATE_MAGIC: &[u8; 4] = b"HY4S";
 const SEGMENT_MAGIC: &[u8; 4] = b"HY4G";
@@ -690,6 +692,102 @@ pub fn encode_segment(s: &Segment) -> Result<Option<Vec<u8>>> {
     Ok(ok.then(|| out.into_inner()))
 }
 
+/// Batch-encodes `segments` into `HY4G` byte buffers byte-for-byte identical to
+/// calling [`encode_segment`] on each segment.
+///
+/// On CUDA, collects all `2 * K` segment tensors (`kv` and `pooled` across the
+/// batch) and transfers them in ONE [`copy_arrays_d2h_batch_cuda`] call instead
+/// of `2 * K` individual D2H synchronizations.
+pub fn encode_segments_batch(segments: &[&Segment]) -> Result<Option<Vec<Vec<u8>>>> {
+    if segments.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    if segments.len() == 1
+        || !cfg!(target_endian = "little")
+        || !crate::accelerator::cuda_ops_available()
+    {
+        let mut out = Vec::with_capacity(segments.len());
+        for &seg in segments {
+            let Some(bytes) = encode_segment(seg)? else {
+                return Ok(None);
+            };
+            out.push(bytes);
+        }
+        return Ok(Some(out));
+    }
+
+    let mut buffers: Vec<Vec<u8>> = Vec::with_capacity(segments.len());
+    let mut payload_ranges: Vec<(usize, usize)> = Vec::with_capacity(segments.len());
+    let mut all_specs: Vec<(usize, &MxArray, usize, usize)> =
+        Vec::with_capacity(segments.len() * 2);
+    let mut batch_eligible = true;
+
+    for (seg_idx, &seg) in segments.iter().enumerate() {
+        let mut out = Writer(Vec::new());
+        out.put(SEGMENT_MAGIC);
+        out.u32(FORMAT);
+        out.u64(BLOCK_ROWS as u64);
+        let Some((_codes, _data, exact_batch)) =
+            out.write_array_headers(&[Some(&seg.kv), Some(&seg.pooled)], false)?
+        else {
+            return Ok(None);
+        };
+        let Some((total_bytes, specs)) = exact_batch else {
+            batch_eligible = false;
+            break;
+        };
+        let mut buf = out.into_inner();
+        let header_len = buf.len();
+        if buf.try_reserve_exact(total_bytes).is_err() {
+            batch_eligible = false;
+            break;
+        }
+        for spec in specs {
+            all_specs.push((seg_idx, spec.array, header_len + spec.offset, spec.nbytes));
+        }
+        payload_ranges.push((header_len, total_bytes));
+        buffers.push(buf);
+    }
+
+    if batch_eligible {
+        // Derive one base pointer per buffer up front so multiple specs targeting
+        // the same segment buffer never re-borrow `buffers[seg_idx]`.
+        let base_ptrs: Vec<*mut u8> = buffers.iter_mut().map(Vec::as_mut_ptr).collect();
+        let batch: Vec<(&MxArray, *mut std::ffi::c_void, usize)> = all_specs
+            .iter()
+            .map(|&(seg_idx, arr, dst_off, len)| {
+                // SAFETY: `base_ptrs[seg_idx]` points to `buffers[seg_idx]` whose
+                // capacity is >= `header_len + total_bytes`; every
+                // `(seg_idx, dst_off..dst_off + len)` is disjoint and within spare capacity.
+                let ptr = unsafe { base_ptrs[seg_idx].add(dst_off) }.cast::<std::ffi::c_void>();
+                (arr, ptr, len)
+            })
+            .collect();
+        // SAFETY: `buffers` are not moved, reallocated, or touched until
+        // `copy_arrays_d2h_batch_cuda` completes, and every `arr` stays live.
+        let ok = unsafe { copy_arrays_d2h_batch_cuda(&batch)? };
+        if ok {
+            for (buf, &(header_len, total_bytes)) in buffers.iter_mut().zip(&payload_ranges) {
+                // SAFETY: `copy_arrays_d2h_batch_cuda` returned `Ok(true)`, guaranteeing
+                // every byte in `[header_len..header_len + total_bytes)` was initialized.
+                unsafe {
+                    buf.set_len(header_len + total_bytes);
+                }
+            }
+            return Ok(Some(buffers));
+        }
+    }
+
+    let mut out = Vec::with_capacity(segments.len());
+    for &seg in segments {
+        let Some(bytes) = encode_segment(seg)? else {
+            return Ok(None);
+        };
+        out.push(bytes);
+    }
+    Ok(Some(out))
+}
+
 /// The inverse of [`encode_segment`] for the draft of `shape`: `Ok(None)` for
 /// confirmed invalid/corrupt bytes, `Err` for transient MLX materialization or
 /// evaluation failure.
@@ -801,5 +899,101 @@ mod test_hooks {
         fn drop(&mut self) {
             EVAL_FAULT.with(|slot| *slot.borrow_mut() = self.prev.take());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_segments_batch_matches_encode_segment_byte_for_byte() {
+        let width = 8usize;
+        let per = 4usize;
+        let head_dim = 6usize;
+
+        let make_seg = |seed: u16, transpose_pooled: bool| -> Segment {
+            let kv_bits: Vec<u16> = (0..(BLOCK_ROWS * width))
+                .map(|i| {
+                    0x3C00u16
+                        .wrapping_add(seed.wrapping_mul(31))
+                        .wrapping_add(i as u16)
+                })
+                .collect();
+            let kv = MxArray::from_float16(&kv_bits, &[BLOCK_ROWS as i64, width as i64])
+                .unwrap()
+                .copy()
+                .unwrap();
+
+            let pooled_bits: Vec<u16> = (0..(per * head_dim))
+                .map(|i| {
+                    0x4000u16
+                        .wrapping_add(seed.wrapping_mul(17))
+                        .wrapping_add(i as u16)
+                })
+                .collect();
+            let pooled = if transpose_pooled {
+                // Build a non-row-contiguous transposed view of the target shape `[per, head_dim]`.
+                MxArray::from_float16(&pooled_bits, &[head_dim as i64, per as i64])
+                    .unwrap()
+                    .copy()
+                    .unwrap()
+                    .transpose(None)
+                    .unwrap()
+            } else {
+                MxArray::from_float16(&pooled_bits, &[per as i64, head_dim as i64])
+                    .unwrap()
+                    .copy()
+                    .unwrap()
+            };
+            Segment { kv, pooled }
+        };
+
+        let s0 = make_seg(1, false);
+        let s1 = make_seg(2, false);
+        let s2 = make_seg(3, true);
+        let s3 = make_seg(4, false);
+
+        // Empty batch.
+        assert_eq!(
+            encode_segments_batch(&[]).unwrap().unwrap(),
+            Vec::<Vec<u8>>::new()
+        );
+
+        // Singleton batch.
+        let one_batch = encode_segments_batch(&[&s0]).unwrap().unwrap();
+        let one_single = encode_segment(&s0).unwrap().unwrap();
+        assert_eq!(one_batch, vec![one_single]);
+
+        // Contiguous multi-segment batch.
+        let batch_contig = encode_segments_batch(&[&s0, &s1, &s3]).unwrap().unwrap();
+        let expected_contig: Vec<Vec<u8>> = [&s0, &s1, &s3]
+            .into_iter()
+            .map(|s| encode_segment(s).unwrap().unwrap())
+            .collect();
+        assert_eq!(batch_contig, expected_contig);
+
+        // Mixed contiguous + non-row-contiguous transposed view batch.
+        let batch_mixed = encode_segments_batch(&[&s0, &s2, &s3]).unwrap().unwrap();
+        let expected_mixed: Vec<Vec<u8>> = [&s0, &s2, &s3]
+            .into_iter()
+            .map(|s| encode_segment(s).unwrap().unwrap())
+            .collect();
+        assert_eq!(batch_mixed, expected_mixed);
+
+        // Unsupported dtype (BFloat16 since allow_bf16 = false) returns Ok(None).
+        let bad = Segment {
+            kv: MxArray::from_bfloat16(
+                &vec![0x3F80u16; BLOCK_ROWS * width],
+                &[BLOCK_ROWS as i64, width as i64],
+            )
+            .unwrap(),
+            pooled: MxArray::from_float16(
+                &vec![0x3C00u16; per * head_dim],
+                &[per as i64, head_dim as i64],
+            )
+            .unwrap(),
+        };
+        assert!(encode_segments_batch(&[&s0, &bad]).unwrap().is_none());
     }
 }

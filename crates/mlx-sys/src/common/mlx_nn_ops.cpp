@@ -1,5 +1,6 @@
 #include "mlx_common.h"
 #include "mlx/fft.h"
+#include "mlx/primitives.h"
 #include "mlx_nocache_reader.h"
 #include "mlx_portable_sdpa.h"
 #include "mlx_sampling.h"
@@ -50,6 +51,15 @@ mlx::core::array sample_probabilities_with_uniforms(
   auto logits = where(valid, log(p), array(-std::numeric_limits<float>::infinity()));
   auto token = astype(mlx_categorical_with_uniforms(logits, uniforms, -1), int32);
   return where(any(valid), token, array(-1, int32));
+}
+
+mlx::core::array sample_probabilities_batch_with_uniforms(
+    const mlx::core::array& p, const mlx::core::array& uniforms) {
+  using namespace mlx::core;
+  auto valid = logical_and(isfinite(p), greater(p, array(0.0f)));
+  auto logits = where(valid, log(p), array(-std::numeric_limits<float>::infinity()));
+  auto token = astype(mlx_categorical_with_uniforms(logits, uniforms, -1), int32);
+  return where(any(valid, -1, false), token, array(-1, int32));
 }
 
 mlx::core::array explicit_key(uint64_t seed) {
@@ -263,6 +273,48 @@ mlx_array* mlx_array_sample_probabilities(mlx_array* handle, uint64_t seed) {
     return reinterpret_cast<mlx_array*>(new array(std::move(result[0])));
   } catch (const std::exception& e) {
     mlx_trace_native_error("sample_probabilities", e.what());
+    return nullptr;
+  } catch (...) { return nullptr; }
+}
+
+// Batched explicit-key categorical draw over `[M, V]` float32 probability rows
+// using `[M, 2]` uint32 MLX keys. Bit-for-bit identical per row to
+// `mlx_array_sample_probabilities` with `keys[i]`; returns int32 `[M]` where
+// `-1` reports no finite positive probability mass in that row.
+// Compiled without `shapeless=true` because `RandomBits` bakes `{M, V}`.
+mlx_array* mlx_array_sample_probabilities_batch(mlx_array* probs_handle,
+                                                mlx_array* keys_handle) {
+  using namespace mlx::core;
+  if (!probs_handle || !keys_handle) return nullptr;
+  try {
+    const auto& probabilities = *reinterpret_cast<array*>(probs_handle);
+    const auto& keys = *reinterpret_cast<array*>(keys_handle);
+    if (probabilities.ndim() != 2 || probabilities.dtype() != float32 ||
+        probabilities.shape(0) <= 0 || probabilities.shape(1) <= 0 ||
+        probabilities.shape(1) > INT32_MAX) {
+      return nullptr;
+    }
+    if (keys.ndim() != 2 || keys.dtype() != uint32 ||
+        keys.shape(0) != probabilities.shape(0) || keys.shape(1) != 2) {
+      return nullptr;
+    }
+    static auto draw_batch = mlx::core::compile([](const std::vector<array>& inputs) {
+      const auto& p = inputs[0];
+      const auto& k = inputs[1];
+      auto bits = array(
+          p.shape(),
+          uint32,
+          std::make_shared<RandomBits>(to_stream({}), p.shape(), 4),
+          {k});
+      auto upper = array(std::nextafter(1.0f, 0.0f), float32);
+      auto maxval = array(std::numeric_limits<uint32_t>::max(), float32);
+      auto uniforms = minimum(divide(bits, maxval), upper);
+      return std::vector<array>{sample_probabilities_batch_with_uniforms(p, uniforms)};
+    });
+    auto result = draw_batch({probabilities, keys});
+    return reinterpret_cast<mlx_array*>(new array(std::move(result[0])));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("sample_probabilities_batch", e.what());
     return nullptr;
   } catch (...) { return nullptr; }
 }
@@ -1050,9 +1102,6 @@ bool mlx_array_to_uint16(mlx_array* handle, uint16_t* out, size_t len) {
     return false;
   }
   try {
-    CudaGraphsEvalReadLock graphs_eval_lock;
-    arr->eval();
-
     auto dtype = arr->dtype();
     if (dtype != mlx::core::bfloat16 && dtype != mlx::core::float16) {
       std::cerr << "[MLX] mlx_array_to_uint16: unsupported dtype " << dtype << std::endl;
@@ -1063,6 +1112,29 @@ bool mlx_array_to_uint16(mlx_array* handle, uint16_t* out, size_t len) {
       std::cerr << "[MLX] mlx_array_to_uint16: size mismatch " << arr->size() << " vs " << len << std::endl;
       return false;
     }
+
+    if (len == 0) {
+      return true;
+    }
+
+    CudaGraphsEvalReadLock graphs_eval_lock;
+    if (!arr->is_available()) {
+      arr->eval();
+    }
+
+#ifdef MLX_NODE_CUDA_ENABLED
+    {
+      array host = *arr;
+      if (!host.flags().row_contiguous) {
+        host = mlx::core::contiguous(host);
+        host.eval();
+      }
+      if (mlx_node::mlx_cuda_copy_device_array_to_host(
+              host, out, len * sizeof(uint16_t))) {
+        return true;
+      }
+    }
+#endif
 
     // Flatten on the CPU device. flatten() otherwise inherits the ambient
     // default device; if that is the GPU, a single tensor larger than the GPU

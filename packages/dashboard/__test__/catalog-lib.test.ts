@@ -34,7 +34,7 @@ describe('modelBlurb', () => {
   it('gives the catalog entries without a special case their own description', () => {
     const qwen4 = MODEL_CATALOG.find((item) => item.label === 'Qwen4-35B-A3B')!;
     expect(modelBlurb(qwen4)).toBe('Our recommended starting point for working with tools.');
-    for (const label of ['Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen3.8-Flash-Next', 'Hy4-flash']) {
+    for (const label of ['Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen3.8-Flash-Next', 'Hy4.1-flash']) {
       const entry = MODEL_CATALOG.find((item) => item.label === label)!;
       expect(modelBlurb(entry), label).toBe(entry.description);
     }
@@ -139,14 +139,14 @@ describe('offeredOnHost', () => {
     expect(offeredOnHost({ platforms: ['darwin'] }, host(128))).toBe(true);
   });
 
-  it('offers Qwen4-35B-A3B across darwin/win32/linux from 32 GiB, Qwen3.8-Flash-Next and Hy4-flash on darwin from 96 GiB, and requires >=96 GiB CUDA GPU for Hy4-flash on win32/linux', () => {
+  it('offers Qwen4-35B-A3B across darwin/win32/linux from 32 GiB, Qwen3.8-Flash-Next and Hy4.1-flash on darwin from 96 GiB, and requires >=96 GiB CUDA GPU for Hy4.1-flash on win32/linux', () => {
     const qwen4 = MODEL_CATALOG.find((item) => item.label === 'Qwen4-35B-A3B')!;
     expect(offeredOnHost(qwen4, undefined)).toBe(false);
     expect(offeredOnHost(qwen4, host(24, 'darwin'))).toBe(false);
     expect(offeredOnHost(qwen4, { totalMemBytes: 32 * GIB - 1, diskFreeBytes: null, platform: 'darwin' })).toBe(false);
     expect(offeredOnHost(qwen4, host(32, 'darwin'))).toBe(true);
     expect(offeredOnHost(qwen4, host(64, 'darwin'))).toBe(true);
-    for (const label of ['Qwen3.8-Flash-Next', 'Hy4-flash']) {
+    for (const label of ['Qwen3.8-Flash-Next', 'Hy4.1-flash']) {
       const entry = MODEL_CATALOG.find((item) => item.label === label)!;
       expect(offeredOnHost(entry, host(64, 'darwin')), label).toBe(false);
       expect(
@@ -156,7 +156,7 @@ describe('offeredOnHost', () => {
       expect(offeredOnHost(entry, host(96, 'darwin')), label).toBe(true);
       expect(offeredOnHost(entry, host(128, 'darwin')), label).toBe(true);
     }
-    const hy4 = MODEL_CATALOG.find((item) => item.label === 'Hy4-flash')!;
+    const hy4 = MODEL_CATALOG.find((item) => item.label === 'Hy4.1-flash')!;
     const flashNext = MODEL_CATALOG.find((item) => item.label === 'Qwen3.8-Flash-Next')!;
     const winSpark: HostGpuInfo = { backend: 'cuda', totalMemoryBytes: 102 * GIB };
     const linuxSpark: HostGpuInfo = { backend: 'cuda', totalMemoryBytes: 128 * GIB };
@@ -505,7 +505,7 @@ describe('catalogActionState: the card each entry in the way gets', () => {
 });
 
 describe('catalogWithState filters platform-specific builds to match catalogTargets', () => {
-  it('exposes only downloadable Hy4-flash builds per platform, propagates minGpuMemoryGb, and gates non-darwin UI offers on CUDA VRAM', () => {
+  it('exposes only downloadable Hy4.1-flash builds per platform, propagates minGpuMemoryGb, and gates non-darwin UI offers on CUDA VRAM', () => {
     const modelsDir = mkdtempSync(join(tmpdir(), 'mlx-dashboard-catalog-plat-'));
     try {
       const GIB = 2 ** 30;
@@ -513,18 +513,18 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
         ['darwin', ['Q4_K_M'], undefined],
         [
           'win32',
-          ['SPARK-4Bit', 'SPARK-4Bit-Fast'],
+          ['SPARK-4Bit-Fast', 'SPARK-4Bit'],
           { backend: 'cuda', totalMemoryBytes: 102 * GIB, isUnifiedMemory: true },
         ],
         [
           'linux',
-          ['SPARK-4Bit', 'SPARK-4Bit-Fast'],
+          ['SPARK-4Bit-Fast', 'SPARK-4Bit'],
           { backend: 'cuda', totalMemoryBytes: 128 * GIB, isUnifiedMemory: true },
         ],
       ];
       for (const [platform, expectedIds, gpu] of cases) {
         const items = catalogWithState(modelsDir, platform);
-        const hy4 = items.find((item) => item.label === 'Hy4-flash')!;
+        const hy4 = items.find((item) => item.label === 'Hy4.1-flash')!;
         expect(
           hy4.builds.map((b) => b.id),
           platform,
@@ -813,30 +813,30 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
   it('does not mark darwin Q4_K_M present when only a Windows/Linux SPARK-4Bit install exists in the shared Models dir', () => {
     const modelsDir = mkdtempSync(join(tmpdir(), 'mlx-dashboard-spark-darwin-'));
     try {
-      const hy4Entry = MODEL_CATALOG.find((e) => e.label === 'Hy4-flash')!;
+      const hy4Entry = MODEL_CATALOG.find((e) => e.label === 'Hy4.1-flash')!;
       const sparkBuild = hy4Entry.builds.find((b) => b.id === 'SPARK-4Bit')!;
       const sparkDir = join(modelsDir, catalogBuildSlug(sparkBuild, 'win32'));
       mkdirSync(sparkDir, { recursive: true });
       writeFileSync(join(sparkDir, 'config.json'), JSON.stringify({ model_type: 'hy_v4_flash' }));
-      writeFileSync(join(sparkDir, 'Hy4-flash-SPARK-4Bit.gguf'), 'GGUF');
+      writeFileSync(join(sparkDir, 'Hy4.1-flash-SPARK-4Bit.gguf'), 'GGUF');
       writeFileSync(
         join(sparkDir, DOWNLOAD_COMPLETE_MARKER),
         JSON.stringify({
-          repo: 'AngelSlim/Hy4-flash-GGUF',
+          repo: 'AngelSlim/Hy4.1-flash-GGUF',
           revision: 'deadbeef',
           completedAt: '2026-11-26T00:00:00.000Z',
-          files: ['Hy4-flash-SPARK-4Bit.gguf', 'config.json'],
+          files: ['Hy4.1-flash-SPARK-4Bit.gguf', 'config.json'],
         }),
       );
 
-      const darwinHy4 = catalogWithState(modelsDir, 'darwin').find((item) => item.label === 'Hy4-flash')!;
+      const darwinHy4 = catalogWithState(modelsDir, 'darwin').find((item) => item.label === 'Hy4.1-flash')!;
       expect(darwinHy4.builds).toHaveLength(1);
       expect(darwinHy4.builds[0].id).toBe('Q4_K_M');
       expect(darwinHy4.builds[0].present).toBe(false);
       expect(darwinHy4.builds[0].installed).toBe(false);
       expect(catalogActionState(darwinHy4.builds[0], { job: undefined, updateAvailable: false })).toBe('install');
 
-      const winHy4 = catalogWithState(modelsDir, 'win32').find((item) => item.label === 'Hy4-flash')!;
+      const winHy4 = catalogWithState(modelsDir, 'win32').find((item) => item.label === 'Hy4.1-flash')!;
       const winSpark = winHy4.builds.find((b) => b.id === 'SPARK-4Bit')!;
       const winFast = winHy4.builds.find((b) => b.id === 'SPARK-4Bit-Fast')!;
       expect(winSpark.present).toBe(true);
@@ -844,7 +844,7 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
       expect(winFast.present).toBe(false);
       expect(winFast.installed).toBe(false);
 
-      // If a SPARK checkpoint occupies the unsuffixed `hy4-flash-gguf` folder
+      // If a SPARK checkpoint occupies the unsuffixed `hy4.1-flash-gguf` folder
       // (macOS Q4_K_M's target slug), macOS must report `heldBy: 'SPARK-4Bit'`
       // and refuse install/replacement via both the catalog and `heldByOtherBuild`.
       const q4Build = hy4Entry.builds.find((b) => b.id === 'Q4_K_M')!;
@@ -852,17 +852,17 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
       const unsuffixedDir = join(modelsDir, q4Slug);
       mkdirSync(unsuffixedDir, { recursive: true });
       writeFileSync(join(unsuffixedDir, 'config.json'), JSON.stringify({ model_type: 'hy_v4_flash' }));
-      writeFileSync(join(unsuffixedDir, 'Hy4-flash-SPARK-4Bit.gguf'), 'GGUF');
+      writeFileSync(join(unsuffixedDir, 'Hy4.1-flash-SPARK-4Bit.gguf'), 'GGUF');
       writeFileSync(
         join(unsuffixedDir, DOWNLOAD_COMPLETE_MARKER),
         JSON.stringify({
-          repo: 'AngelSlim/Hy4-flash-GGUF',
+          repo: 'AngelSlim/Hy4.1-flash-GGUF',
           revision: 'deadbeef',
           completedAt: '2026-11-26T00:00:00.000Z',
-          files: ['Hy4-flash-SPARK-4Bit.gguf', 'config.json'],
+          files: ['Hy4.1-flash-SPARK-4Bit.gguf', 'config.json'],
         }),
       );
-      const darwinHeld = catalogWithState(modelsDir, 'darwin').find((item) => item.label === 'Hy4-flash')!.builds[0];
+      const darwinHeld = catalogWithState(modelsDir, 'darwin').find((item) => item.label === 'Hy4.1-flash')!.builds[0];
       expect(darwinHeld.present).toBe(false);
       expect(darwinHeld.installed).toBe(false);
       expect(darwinHeld.heldBy).toBe('SPARK-4Bit');

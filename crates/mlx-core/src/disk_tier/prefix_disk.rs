@@ -60,6 +60,18 @@ pub const QUEUE_BYTES: u64 = 128 << 20;
 /// Maximum `PhysicalBlock`s pinned in the parker queue at once for
 /// off-model-thread `StorageModeShared` reads, bounding KV-pool pressure.
 pub const MAX_PINNED_BLOCKS: usize = 64;
+/// Base synthetic [`SeqId`] reserved for parked closed writeback cursors and
+/// overflow repair cursors.
+const SYNTH_SEQ_BASE: SeqId = 0x8000_0000;
+/// Maximum number of parked closed writeback cursors retained while waiting
+/// for SSD writeback to drain.
+pub const MAX_PARKED_CLOSED_CURSORS: usize = 8;
+/// Maximum uncopied draft segment bytes retained across all parked closed
+/// writeback cursors before evicting the oldest parked cursors.
+pub const MAX_PARKED_CURSOR_SEGMENT_BYTES: u64 = 32 << 20;
+/// Conservative fallback per-segment byte estimate when a codec does not
+/// report [`PrefixCodec::segment_bytes_hint`].
+const DEFAULT_SEGMENT_BYTES_ESTIMATE: u64 = 64 << 10;
 
 /// Extract up to two token-deterministic, block-aligned structural prefix
 /// anchors (`BP1`, `BP2`) from `tokens`:
@@ -1061,6 +1073,31 @@ pub trait Blocks {
     /// Block `i` (hot hash `hot`) of the lineage of the last `begin`: every
     /// pool layer's blobs; `None` when the source no longer holds it.
     fn block(&mut self, i: usize, hot: u64) -> Option<Vec<ColdLayerBlock>>;
+    /// Batch-read multiple `(i, hot)` blocks of the lineage of the last `begin`.
+    /// Default implementation loops [`Self::block`]; sources backed by a CUDA
+    /// paged KV pool override this to issue one batched D2H transfer with a
+    /// single stream synchronization.
+    ///
+    /// Returns the contiguous readable prefix starting from index `0` up to
+    /// (but excluding) the first block that is no longer held by the source or
+    /// fails to read. A return length shorter than `items.len()` signals a
+    /// miss or read failure at `items[out.len()]`.
+    fn blocks_batch(&mut self, items: &[(usize, u64)]) -> Vec<Vec<ColdLayerBlock>> {
+        let mut out = Vec::with_capacity(items.len());
+        for &(i, hot) in items {
+            let Some(layers) = self.block(i, hot) else {
+                break;
+            };
+            out.push(layers);
+        }
+        out
+    }
+    /// Estimated byte size of one materialized block when known cheaply up
+    /// front (used by `PrefixDisk::top_up_inner` to bound multi-block batch
+    /// fetches against `queue_bytes`).
+    fn block_bytes_hint(&self) -> Option<u64> {
+        None
+    }
     /// Optional block layout derived directly from the source (e.g. pool
     /// metadata) when the codec does not fix one up front.
     fn layout(&self, _layers: &[ColdLayerBlock]) -> Option<ColdCacheLayout> {
@@ -1195,6 +1232,103 @@ impl Blocks for PoolBlocks<'_> {
                 .map(|(keys, values)| ColdLayerBlock { keys, values })
                 .collect(),
         )
+    }
+
+    fn blocks_batch(&mut self, items: &[(usize, u64)]) -> Vec<Vec<ColdLayerBlock>> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        if items.len() == 1 {
+            let (i, hot) = items[0];
+            return self.block(i, hot).into_iter().collect();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut out = Vec::with_capacity(items.len());
+            for &(i, hot) in items {
+                let Some(layers) = self.block(i, hot) else {
+                    break;
+                };
+                out.push(layers);
+            }
+            out
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let block_ids: Vec<u32> = items
+                .iter()
+                .map_while(|&(_, hot)| self.0.cached_block(hot).map(|b| b.block_id))
+                .collect();
+            if block_ids.is_empty() {
+                return Vec::new();
+            }
+            if block_ids.len() == 1 {
+                let (i, hot) = items[0];
+                return self.block(i, hot).into_iter().collect();
+            }
+            let read_prefix = || -> Option<Vec<Vec<ColdLayerBlock>>> {
+                let pool = self.0.layer_kv_pool();
+                let (key_blob, value_blob) = pool.block_blob_bytes().ok()?;
+                let num_layers = pool.num_layers();
+                if num_layers == 0 {
+                    return None;
+                }
+                let key_bytes = usize::try_from(key_blob).ok()?;
+                let value_bytes = usize::try_from(value_blob).ok()?;
+                let layer_stride = key_bytes.checked_add(value_bytes)?;
+                let block_stride = layer_stride.checked_mul(num_layers)?;
+                let total_bytes = block_stride.checked_mul(block_ids.len())?;
+
+                let mut flat = Vec::<u8>::new();
+                flat.try_reserve_exact(total_bytes).ok()?;
+                pool.read_blocks_all_layers_into_uninit(
+                    &block_ids,
+                    &mut flat.spare_capacity_mut()[..total_bytes],
+                )
+                .ok()?;
+                // SAFETY: `read_blocks_all_layers_into_uninit` returned `Ok(())`,
+                // which guarantees every byte in `[0..total_bytes)` was initialized.
+                unsafe {
+                    flat.set_len(total_bytes);
+                }
+
+                let mut out = Vec::with_capacity(block_ids.len());
+                for slot_idx in 0..block_ids.len() {
+                    let block_base = slot_idx * block_stride;
+                    let mut layers = Vec::with_capacity(num_layers);
+                    for layer_idx in 0..num_layers {
+                        let layer_base = block_base + layer_idx * layer_stride;
+                        let k_start = layer_base;
+                        let v_start = layer_base + key_bytes;
+                        let v_end = v_start + value_bytes;
+                        layers.push(ColdLayerBlock {
+                            keys: flat[k_start..v_start].to_vec(),
+                            values: flat[v_start..v_end].to_vec(),
+                        });
+                    }
+                    out.push(layers);
+                }
+                Some(out)
+            };
+            if let Some(out) = read_prefix() {
+                return out;
+            }
+            let mut out = Vec::new();
+            for &(i, hot) in &items[..block_ids.len()] {
+                let Some(block) = self.block(i, hot) else {
+                    break;
+                };
+                out.push(block);
+            }
+            out
+        }
+    }
+
+    fn block_bytes_hint(&self) -> Option<u64> {
+        let pool = self.0.layer_kv_pool();
+        let (key_bytes, value_bytes) = pool.block_blob_bytes().ok()?;
+        let num_layers = u64::try_from(pool.num_layers()).ok()?;
+        key_bytes.checked_add(value_bytes)?.checked_mul(num_layers)
     }
 
     fn layout(&self, layers: &[ColdLayerBlock]) -> Option<ColdCacheLayout> {
@@ -1344,6 +1478,38 @@ pub trait PrefixCodec {
     }
 
     fn encode_segment(&self, stride: usize, segment: &Self::Segment) -> Result<Option<Vec<u8>>>;
+
+    /// Batch-encode `segments` (each of `stride` rows).
+    ///
+    /// Default implementation loops [`Self::encode_segment`]. Codecs backed by
+    /// GPU arrays override this to transfer all segments' tensors in ONE
+    /// batched CUDA D2H call.
+    ///
+    /// Returns `Ok(Some(payloads))` with `payloads.len() == segments.len()` on
+    /// success, `Ok(None)` if any segment cannot be encoded, or `Err(e)` on an
+    /// MLX runtime failure.
+    fn encode_segments_batch(
+        &self,
+        stride: usize,
+        segments: &[Self::Segment],
+    ) -> Result<Option<Vec<Vec<u8>>>> {
+        let mut out = Vec::with_capacity(segments.len());
+        for segment in segments {
+            let Some(payload) = self.encode_segment(stride, segment)? else {
+                return Ok(None);
+            };
+            out.push(payload);
+        }
+        Ok(Some(out))
+    }
+
+    /// Estimated encoded byte length of one draft segment when known cheaply up
+    /// front (used by [`PrefixDisk::top_up_inner`] to bound multi-segment
+    /// [`Self::encode_segments_batch`] chunks against `queue_bytes`).
+    fn segment_bytes_hint(&self) -> Option<u64> {
+        None
+    }
+
     fn decode_segment(&self, bytes: &[u8]) -> Option<Self::Segment>;
 
     /// Like [`Self::decode_segment`], distinguishing confirmed payload corruption
@@ -1369,7 +1535,10 @@ struct Cursor<Seg> {
     cold: Vec<ColdCacheKey>,
     draft_chain: Vec<ColdCacheKey>,
     registered: usize,
+    /// Uncopied draft segments starting at segment index `pending_base`.
+    /// Segment `k` (`k >= pending_base`) lives at `pending[k - pending_base]`.
     pending: Vec<Seg>,
+    pending_base: usize,
     segment_stride: usize,
     blocks: usize,
     segments: usize,
@@ -1381,6 +1550,46 @@ struct Cursor<Seg> {
     /// memory so subsequent `poll_landings` calls can pin remaining batches
     /// off-thread with `skip_begin = true` (zero GPU sync).
     synced_after_close: bool,
+}
+
+impl<Seg> Cursor<Seg> {
+    fn total_segments(&self) -> usize {
+        self.pending_base.saturating_add(self.pending.len())
+    }
+
+    fn remaining_segments(&self) -> usize {
+        self.total_segments().saturating_sub(self.segments)
+    }
+
+    /// Drop any already-copied prefix of `self.pending` so GPU segment
+    /// snapshots are never retained past their D2H copy. On a closed cursor
+    /// with no remaining segments, also resets `segments` and `pending_base`
+    /// to `0` while keeping any remaining KV blocks draining unaffected.
+    fn release_copied_segments(&mut self) {
+        let copied = self.segments.saturating_sub(self.pending_base);
+        if copied > 0 {
+            if copied >= self.pending.len() {
+                self.pending_base = self.pending_base.saturating_add(self.pending.len());
+                self.pending.clear();
+                self.pending.shrink_to_fit();
+            } else {
+                self.pending.drain(..copied);
+                self.pending_base = self.pending_base.saturating_add(copied);
+            }
+        }
+        if self.closed && self.pending.is_empty() {
+            self.segments = 0;
+            self.pending_base = 0;
+        }
+    }
+
+    /// Drop all remaining uncopied segments and reset segment counters.
+    fn clear_pending_segments(&mut self) {
+        self.pending.clear();
+        self.pending.shrink_to_fit();
+        self.pending_base = 0;
+        self.segments = 0;
+    }
 }
 
 /// Maximum entries kept in [`PrefixDisk::negative_intact_cache`] so long
@@ -1486,9 +1695,16 @@ pub struct PrefixDisk<C: PrefixCodec> {
     read_waiters: Arc<AtomicU32>,
     thread: Option<std::thread::JoinHandle<()>>,
     cursors: HashMap<SeqId, Cursor<C::Segment>>,
+    /// FIFO insertion order of parked closed synthetic cursors. Dead entries
+    /// (already drained and removed from `self.cursors`) are pruned on removal
+    /// and before eviction.
+    parked_order: VecDeque<SeqId>,
+    /// Next candidate synthetic [`SeqId`] in `[SYNTH_SEQ_BASE, u32::MAX]`.
+    next_synth_seq: SeqId,
     pub(crate) telemetry: Arc<DiskTelemetry>,
     skip_once: bool,
     step_after: Instant,
+    closed_step_after: Instant,
     lane: Lane,
     points: VecDeque<Point>,
     owed: Vec<Owed>,
@@ -1603,9 +1819,12 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             read_waiters,
             thread: Some(thread),
             cursors: HashMap::new(),
+            parked_order: VecDeque::new(),
+            next_synth_seq: SYNTH_SEQ_BASE,
             telemetry,
             skip_once: false,
             step_after: Instant::now(),
+            closed_step_after: Instant::now(),
             lane,
             points: VecDeque::new(),
             owed: Vec::new(),
@@ -1894,6 +2113,8 @@ impl<C: PrefixCodec> PrefixDisk<C> {
 
     pub(crate) fn reset(&mut self) {
         self.cursors.clear();
+        self.parked_order.clear();
+        self.next_synth_seq = SYNTH_SEQ_BASE;
         self.last_judged_writer_seq = 0;
         self.intact_cache.get_mut().1.clear();
         self.negative_intact_cache.get_mut().clear();
@@ -2285,11 +2506,9 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                         .extend_from_slice(&lineage[i * C::BLOCK_ROWS..(i + 1) * C::BLOCK_ROWS]);
                 }
             }
-            if !repair_cold.is_empty() {
-                let mut synth_seq: SeqId = 0x8000_0000;
-                while self.cursors.contains_key(&synth_seq) {
-                    synth_seq = synth_seq.wrapping_add(1);
-                }
+            if !repair_cold.is_empty()
+                && let Some(synth_seq) = self.alloc_synth_seq()
+            {
                 let repair_rows = repair_cold.len() * C::BLOCK_ROWS;
                 self.cursors.insert(
                     synth_seq,
@@ -2300,6 +2519,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                         draft_chain: Vec::new(),
                         registered: repair_rows,
                         pending: Vec::new(),
+                        pending_base: 0,
                         segment_stride: 0,
                         blocks: 0,
                         segments: 0,
@@ -2810,6 +3030,147 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         self.start_inner(seq, lineage, keys, hot, salt, segment_stride);
     }
 
+    fn cursor_owes(cursor: &Cursor<C::Segment>) -> bool {
+        !cursor.broken
+            && (cursor.blocks < (cursor.registered / C::BLOCK_ROWS).min(cursor.cold.len())
+                || cursor.remaining_segments() > 0)
+    }
+
+    fn alloc_synth_seq(&mut self) -> Option<SeqId> {
+        let start = if self.next_synth_seq < SYNTH_SEQ_BASE {
+            SYNTH_SEQ_BASE
+        } else {
+            self.next_synth_seq
+        };
+        let mut seq = start;
+        loop {
+            let next = if seq == u32::MAX {
+                SYNTH_SEQ_BASE
+            } else {
+                seq + 1
+            };
+            if !self.cursors.contains_key(&seq) {
+                self.next_synth_seq = next;
+                return Some(seq);
+            }
+            seq = next;
+            if seq == start {
+                return None;
+            }
+        }
+    }
+
+    fn prune_parked_order(&mut self) {
+        self.parked_order
+            .retain(|seq| self.cursors.contains_key(seq));
+    }
+
+    fn remove_cursor(&mut self, seq: SeqId) {
+        self.cursors.remove(&seq);
+        if seq >= SYNTH_SEQ_BASE {
+            self.parked_order.retain(|&id| id != seq);
+        }
+    }
+
+    fn segment_unit_bytes(&self) -> u64 {
+        self.codec
+            .segment_bytes_hint()
+            .filter(|&b| b > 0)
+            .unwrap_or(DEFAULT_SEGMENT_BYTES_ESTIMATE)
+    }
+
+    fn cursor_segment_bytes(&self, cursor: &Cursor<C::Segment>) -> u64 {
+        if cursor.broken {
+            return 0;
+        }
+        (cursor.remaining_segments() as u64).saturating_mul(self.segment_unit_bytes())
+    }
+
+    /// Estimated uncopied draft segment bytes retained across all currently
+    /// parked closed synthetic cursors.
+    #[cfg(not(feature = "test-hooks"))]
+    #[allow(dead_code)]
+    pub(crate) fn parked_cursor_segment_bytes(&self) -> u64 {
+        self.parked_cursor_segment_bytes_inner()
+    }
+
+    /// Estimated uncopied draft segment bytes retained across all currently
+    /// parked closed synthetic cursors.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn parked_cursor_segment_bytes(&self) -> u64 {
+        self.parked_cursor_segment_bytes_inner()
+    }
+
+    fn parked_cursor_segment_bytes_inner(&self) -> u64 {
+        self.parked_order
+            .iter()
+            .filter_map(|seq| self.cursors.get(seq))
+            .fold(0u64, |acc, cursor| {
+                acc.saturating_add(self.cursor_segment_bytes(cursor))
+            })
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn parked_cursor_count(&self) -> usize {
+        self.parked_order
+            .iter()
+            .filter(|seq| self.cursors.contains_key(seq))
+            .count()
+    }
+
+    /// Iterate over all uncopied draft segments currently retained by unbroken
+    /// cursors (open, closed, and parked synthetic cursors) so model-specific
+    /// memory accounting can charge cursor-held snapshots without
+    /// double-counting segments shared with RAM prefix states.
+    pub(crate) fn retained_cursor_segments(&self) -> impl Iterator<Item = &C::Segment> {
+        self.cursors
+            .values()
+            .filter(|cursor| !cursor.broken)
+            .flat_map(|cursor| {
+                let start = cursor.segments.saturating_sub(cursor.pending_base);
+                cursor.pending.get(start..).unwrap_or(&[])
+            })
+    }
+
+    fn park_closed_cursor(&mut self, mut cursor: Cursor<C::Segment>) {
+        if cursor.broken || !cursor.closed {
+            return;
+        }
+        cursor.release_copied_segments();
+        if !Self::cursor_owes(&cursor) {
+            return;
+        }
+        let mut new_seg_bytes = self.cursor_segment_bytes(&cursor);
+        if new_seg_bytes > MAX_PARKED_CURSOR_SEGMENT_BYTES {
+            cursor.clear_pending_segments();
+            new_seg_bytes = 0;
+            if !Self::cursor_owes(&cursor) {
+                return;
+            }
+        }
+        self.prune_parked_order();
+        let mut parked_seg_bytes = self.parked_cursor_segment_bytes_inner();
+        while self.parked_order.len() >= MAX_PARKED_CLOSED_CURSORS
+            || (new_seg_bytes > 0
+                && parked_seg_bytes.saturating_add(new_seg_bytes) > MAX_PARKED_CURSOR_SEGMENT_BYTES)
+        {
+            let Some(oldest) = self.parked_order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.cursors.remove(&oldest) {
+                parked_seg_bytes =
+                    parked_seg_bytes.saturating_sub(self.cursor_segment_bytes(&evicted));
+            }
+        }
+        let Some(synth_seq) = self.alloc_synth_seq() else {
+            return;
+        };
+        self.cursors.insert(synth_seq, cursor);
+        self.parked_order.push_back(synth_seq);
+    }
+
     fn start_inner(
         &mut self,
         seq: SeqId,
@@ -2819,8 +3180,11 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         salt: u64,
         segment_stride: usize,
     ) {
+        let prev = self.cursors.remove(&seq);
         if lineage.len() < self.minimum {
-            self.cursors.remove(&seq);
+            if let Some(prev) = prev {
+                self.park_closed_cursor(prev);
+            }
             return;
         }
         let blocks = hot.len().min(keys.len()).min(lineage.len() / C::BLOCK_ROWS);
@@ -2838,18 +3202,37 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             Vec::new()
         };
         let kept = if C::EXTEND_CURSOR {
-            self.cursors.remove(&seq).filter(|c| {
-                !c.broken
-                    && c.segment_stride == segment_stride
-                    && c.cold.len() <= cold.len()
-                    && cold[..c.cold.len()] == c.cold[..]
-            })
+            match prev {
+                Some(c)
+                    if !c.broken
+                        && c.segment_stride == segment_stride
+                        && c.cold.len() <= cold.len()
+                        && cold[..c.cold.len()] == c.cold[..] =>
+                {
+                    Some(c)
+                }
+                Some(c) => {
+                    self.park_closed_cursor(c);
+                    None
+                }
+                None => None,
+            }
         } else {
+            if let Some(c) = prev {
+                self.park_closed_cursor(c);
+            }
             None
         };
-        let (registered, pending, done, segments) = kept.map_or((0, Vec::new(), 0, 0), |c| {
-            (c.registered, c.pending, c.blocks, c.segments)
-        });
+        let (registered, pending, pending_base, done, segments) =
+            kept.map_or((0, Vec::new(), 0, 0, 0), |c| {
+                (
+                    c.registered,
+                    c.pending,
+                    c.pending_base,
+                    c.blocks,
+                    c.segments,
+                )
+            });
         self.cursors.insert(
             seq,
             Cursor {
@@ -2859,6 +3242,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                 draft_chain,
                 registered,
                 pending,
+                pending_base,
                 segment_stride,
                 blocks: done,
                 segments,
@@ -2924,9 +3308,11 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                 cursor.synced_after_close = false;
             }
             if let Some(segments) = segments
-                && segments.len() > cursor.pending.len()
+                && segments.len() > cursor.total_segments()
             {
-                cursor.pending = segments.to_vec();
+                let start = cursor.segments.min(segments.len());
+                cursor.pending = segments[start..].to_vec();
+                cursor.pending_base = start;
                 cursor.synced_after_close = false;
             }
         }
@@ -2973,19 +3359,37 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             && cursor.blocks < (cursor.registered / C::BLOCK_ROWS).min(cursor.cold.len())
         {
             cursor.broken = true;
+            cursor.clear_pending_segments();
         }
     }
 
     fn owes(&self, seq: SeqId) -> bool {
-        self.cursors.get(&seq).is_some_and(|cursor| {
-            !cursor.broken
-                && (cursor.blocks < (cursor.registered / C::BLOCK_ROWS).min(cursor.cold.len())
-                    || cursor.segments < cursor.pending.len())
-        })
+        self.cursors.get(&seq).is_some_and(Self::cursor_owes)
+    }
+
+    /// Captures all remaining owed KV blocks and draft segments of `seq` into
+    /// the bounded host parker queue (`QUEUE_BYTES`) even while peer SSD reads
+    /// hold `read_waiters > 0` (GPU -> host RAM copy does not contend with SSD
+    /// I/O, and the parker thread pauses SSD offers while `read_waiters > 0`).
+    /// Intended for pre-eviction drain right before releasing `seq`'s block
+    /// table so its finished cursor is not marked broken.
+    pub(crate) fn drain_seq_now(&mut self, seq: SeqId, source: &mut dyn Blocks) -> usize {
+        let copied = self.top_up_with_opts(seq, source, false, true, false, None);
+        if self
+            .cursors
+            .get(&seq)
+            .is_some_and(|c| c.closed && !Self::cursor_owes(c))
+        {
+            self.remove_cursor(seq);
+        }
+        if copied > 0 {
+            self.store_plan();
+        }
+        copied
     }
 
     pub(crate) fn top_up(&mut self, seq: SeqId, source: &mut dyn Blocks) {
-        self.top_up_inner(seq, source, false, false);
+        self.top_up_inner(seq, source, false, false, None);
     }
 
     /// Zero-blocking `StorageModeShared` top-up helper for callers on the
@@ -3031,16 +3435,35 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             && adapter.layer_kv_pool().is_all_shared()
             && adapter.pending_pool_write_arrays_for_eval().is_empty();
         let mut source = PoolBlocks(adapter);
-        self.top_up_inner(seq, &mut source, false, skip_begin);
+        self.top_up_inner(seq, &mut source, false, skip_begin, None);
     }
 
-    fn top_up_inner(&mut self, seq: SeqId, source: &mut dyn Blocks, force: bool, skip_begin: bool) {
-        if (!force && self.has_read_waiters())
+    fn top_up_inner(
+        &mut self,
+        seq: SeqId,
+        source: &mut dyn Blocks,
+        force: bool,
+        skip_begin: bool,
+        max_blocks: Option<usize>,
+    ) -> usize {
+        self.top_up_with_opts(seq, source, force, force, skip_begin, max_blocks)
+    }
+
+    fn top_up_with_opts(
+        &mut self,
+        seq: SeqId,
+        source: &mut dyn Blocks,
+        force: bool,
+        ignore_read_waiters: bool,
+        skip_begin: bool,
+        max_blocks: Option<usize>,
+    ) -> usize {
+        if (!ignore_read_waiters && self.has_read_waiters())
             || !self.closer.tier.is_open()
             || !self.copying()
             || !self.owes(seq)
         {
-            return;
+            return 0;
         }
         let queue_bytes = self.queue_bytes();
         let (mut bytes, mut pinned) = {
@@ -3048,21 +3471,34 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             (slot.item_bytes, slot.pinned_blocks)
         };
         if bytes >= queue_bytes {
-            return;
+            return 0;
         }
         let fp = self.fingerprint;
         let fixed_layout = self.codec.block_layout();
+        let est_block_bytes = fixed_layout
+            .as_ref()
+            .and_then(|l| {
+                (l.key_bytes_per_layer as u64)
+                    .checked_add(l.value_bytes_per_layer as u64)?
+                    .checked_mul(u64::from(l.num_layers))
+            })
+            .or_else(|| source.block_bytes_hint())
+            .filter(|&b| b > 0);
         let use_shared_pin = source.supports_shared_pin();
         let max_pinned = source.max_pinned_blocks();
         let Some(cursor) = self.cursors.get_mut(&seq) else {
-            return;
+            return 0;
         };
         let target = (cursor.registered / C::BLOCK_ROWS).min(cursor.cold.len());
         let mut items: Vec<ParkerItem> = Vec::new();
         let mut begun = skip_begin;
         let mut index_poisoned = false;
         let mut expanded_while_capped = false;
-        'blocks: while cursor.blocks < target && bytes < queue_bytes {
+        let mut copied_units = 0usize;
+        'blocks: while cursor.blocks < target
+            && bytes < queue_bytes
+            && max_blocks.is_none_or(|limit| copied_units < limit)
+        {
             let can_queue = !use_shared_pin || pinned < max_pinned || force;
             let remaining = target - cursor.blocks;
             let batch_len = if !can_queue && !expanded_while_capped {
@@ -3086,13 +3522,16 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                     .set(self.top_up_probe_batches.get() + 1);
             }
             let batch_end = present.len();
-            for (offset, &is_present) in present.iter().enumerate() {
-                if bytes >= queue_bytes {
+            let mut offset = 0usize;
+            while offset < batch_end {
+                if bytes >= queue_bytes || max_blocks.is_some_and(|limit| copied_units >= limit) {
                     break 'blocks;
                 }
+                let is_present = present[offset];
                 let i = cursor.blocks;
                 if is_present {
                     cursor.blocks += 1;
+                    offset += 1;
                     if !can_queue {
                         expanded_while_capped = true;
                     }
@@ -3107,7 +3546,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                 if !begun {
                     if !source.begin(&cursor.lineage) {
                         debug_assert!(items.is_empty());
-                        return;
+                        return 0;
                     }
                     begun = true;
                     if cursor.closed {
@@ -3132,9 +3571,14 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                     });
                     bytes += item_bytes;
                     pinned += 1;
+                    copied_units += 1;
                     items.push(item);
                     cursor.blocks += 1;
-                    if offset + 1 < batch_end && bytes < queue_bytes {
+                    offset += 1;
+                    if offset < batch_end
+                        && bytes < queue_bytes
+                        && max_blocks.is_none_or(|limit| copied_units < limit)
+                    {
                         match self.manager.removal_epoch() {
                             Some(epoch) if epoch == batch_epoch => {}
                             Some(_) => break,
@@ -3146,25 +3590,64 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                     }
                     continue;
                 }
-                let Some(layers) = source.block(i, cursor.hot[i]) else {
+                let remaining_budget = max_blocks.map(|limit| limit.saturating_sub(copied_units));
+                let mut batch_req: Vec<(usize, u64)> = Vec::new();
+                if let Some(est_bb) = est_block_bytes {
+                    let mut planned_bytes = bytes;
+                    let mut scan = offset;
+                    while scan < batch_end
+                        && !present[scan]
+                        && planned_bytes < queue_bytes
+                        && remaining_budget.is_none_or(|rem| batch_req.len() < rem)
+                    {
+                        let block_idx = cursor.blocks + (scan - offset);
+                        batch_req.push((block_idx, cursor.hot[block_idx]));
+                        planned_bytes = planned_bytes.saturating_add(est_bb);
+                        scan += 1;
+                    }
+                } else {
+                    batch_req.push((i, cursor.hot[i]));
+                }
+                let req_len = batch_req.len();
+                let batch_layers = if req_len == 1 {
+                    let (bi, hot) = batch_req[0];
+                    let Some(layers) = source.block(bi, hot) else {
+                        cursor.broken = true;
+                        break 'blocks;
+                    };
+                    vec![layers]
+                } else {
+                    source.blocks_batch(&batch_req)
+                };
+                let got_len = batch_layers.len();
+                for ((bi, _), layers) in batch_req.into_iter().zip(batch_layers) {
+                    let Some(layout) = fixed_layout.clone().or_else(|| source.layout(&layers))
+                    else {
+                        cursor.broken = true;
+                        break 'blocks;
+                    };
+                    let item = ParkerItem::Ready(ColdObject::Block(ColdCacheBlock {
+                        key: cursor.cold[bi],
+                        fingerprint: fp,
+                        tokens: cursor.lineage[bi * C::BLOCK_ROWS..(bi + 1) * C::BLOCK_ROWS]
+                            .to_vec(),
+                        layout,
+                        layers,
+                    }));
+                    bytes += parker_item_bytes(&item);
+                    copied_units += 1;
+                    items.push(item);
+                    cursor.blocks += 1;
+                    offset += 1;
+                }
+                if got_len < req_len {
                     cursor.broken = true;
                     break 'blocks;
-                };
-                let Some(layout) = fixed_layout.clone().or_else(|| source.layout(&layers)) else {
-                    cursor.broken = true;
-                    break 'blocks;
-                };
-                let item = ParkerItem::Ready(ColdObject::Block(ColdCacheBlock {
-                    key: cursor.cold[i],
-                    fingerprint: fp,
-                    tokens: cursor.lineage[i * C::BLOCK_ROWS..(i + 1) * C::BLOCK_ROWS].to_vec(),
-                    layout,
-                    layers,
-                }));
-                bytes += parker_item_bytes(&item);
-                items.push(item);
-                cursor.blocks += 1;
-                if offset + 1 < batch_end && bytes < queue_bytes {
+                }
+                if offset < batch_end
+                    && bytes < queue_bytes
+                    && max_blocks.is_none_or(|limit| copied_units < limit)
+                {
                     match self.manager.removal_epoch() {
                         Some(epoch) if epoch == batch_epoch => {}
                         Some(_) => break,
@@ -3178,56 +3661,173 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         }
         let stride = cursor.segment_stride;
         let seg_format = self.codec.segment_format();
-        while !index_poisoned
+        let est_seg_bytes = self.codec.segment_bytes_hint().filter(|&b| b > 0);
+        'segments: while !index_poisoned
             && !cursor.broken
-            && cursor.segments < cursor.pending.len()
+            && cursor.remaining_segments() > 0
             && bytes < queue_bytes
+            && max_blocks.is_none_or(|limit| copied_units < limit)
         {
-            let k = cursor.segments;
-            let Some(key) = draft_segment_key(
-                fp,
-                &cursor.draft_chain,
-                &cursor.lineage,
-                C::BLOCK_ROWS,
-                stride,
-                k,
-            ) else {
-                cursor.broken = true;
-                break;
-            };
-            if !self.manager.contains_in(&key, ColdGroup::HybridDraft) {
-                let object = self
-                    .codec
-                    .encode_segment(stride, &cursor.pending[k])
-                    .ok()
-                    .flatten()
-                    .and_then(|payload| {
-                        Some(ColdSidecar {
-                            key,
-                            fingerprint: fp,
-                            layout: segment_sidecar_layout(
-                                ColdGroup::HybridDraft,
-                                (k + 1) * stride,
-                                seg_format,
-                                k + 1,
-                                stride,
-                                payload.len(),
-                            )?,
-                            tensors: vec![payload],
-                        })
-                    });
-                let Some(object) = object else {
-                    cursor.broken = true;
+            let remaining = cursor.remaining_segments();
+            let batch_len = TOP_UP_PROBE_BATCH.min(remaining);
+            let start = cursor.segments;
+            let mut batch_keys = Vec::with_capacity(batch_len);
+            let mut invalid_at: Option<usize> = None;
+            for offset in 0..batch_len {
+                let k = start + offset;
+                if let Some(key) = draft_segment_key(
+                    fp,
+                    &cursor.draft_chain,
+                    &cursor.lineage,
+                    C::BLOCK_ROWS,
+                    stride,
+                    k,
+                ) {
+                    batch_keys.push(key);
+                } else {
+                    invalid_at = Some(offset);
                     break;
-                };
-                let item = ParkerItem::Ready(ColdObject::Sidecar(object));
-                bytes += parker_item_bytes(&item);
-                items.push(item);
+                }
             }
-            cursor.segments += 1;
+            if batch_keys.is_empty() {
+                cursor.broken = true;
+                break 'segments;
+            }
+            let Some((present, batch_epoch)) = self
+                .manager
+                .contains_many_in(ColdGroup::HybridDraft, &batch_keys)
+            else {
+                break 'segments;
+            };
+            #[cfg(test)]
+            {
+                self.top_up_probe_keys
+                    .set(self.top_up_probe_keys.get() + batch_keys.len());
+                self.top_up_probe_batches
+                    .set(self.top_up_probe_batches.get() + 1);
+            }
+            let batch_end = present.len();
+            let mut offset = 0usize;
+            while offset < batch_end {
+                if bytes >= queue_bytes || max_blocks.is_some_and(|limit| copied_units >= limit) {
+                    break 'segments;
+                }
+                if present[offset] {
+                    cursor.segments += 1;
+                    offset += 1;
+                    continue;
+                }
+                let remaining_budget = max_blocks.map(|limit| limit.saturating_sub(copied_units));
+                let run_start = offset;
+                let mut run_len = 0usize;
+                if let Some(est_sb) = est_seg_bytes {
+                    let mut planned_bytes = bytes;
+                    let mut scan = offset;
+                    while scan < batch_end
+                        && !present[scan]
+                        && planned_bytes < queue_bytes
+                        && remaining_budget.is_none_or(|rem| run_len < rem)
+                    {
+                        planned_bytes = planned_bytes.saturating_add(est_sb);
+                        scan += 1;
+                        run_len += 1;
+                    }
+                } else {
+                    run_len = 1;
+                }
+                let seg_start = cursor.segments;
+                let Some(rel_start) = seg_start.checked_sub(cursor.pending_base) else {
+                    cursor.broken = true;
+                    break 'segments;
+                };
+                let Some(seg_slice) = cursor
+                    .pending
+                    .get(rel_start..rel_start.saturating_add(run_len))
+                else {
+                    cursor.broken = true;
+                    break 'segments;
+                };
+                let payloads = if run_len == 1 {
+                    let Some(seg) = seg_slice.first() else {
+                        cursor.broken = true;
+                        break 'segments;
+                    };
+                    let Some(payload) = self.codec.encode_segment(stride, seg).ok().flatten()
+                    else {
+                        cursor.broken = true;
+                        break 'segments;
+                    };
+                    vec![payload]
+                } else {
+                    let Some(payloads) = self
+                        .codec
+                        .encode_segments_batch(stride, seg_slice)
+                        .ok()
+                        .flatten()
+                    else {
+                        cursor.broken = true;
+                        break 'segments;
+                    };
+                    if payloads.len() != run_len {
+                        cursor.broken = true;
+                        break 'segments;
+                    }
+                    payloads
+                };
+                for (j, payload) in payloads.into_iter().enumerate() {
+                    let k = seg_start + j;
+                    let key = batch_keys[run_start + j];
+                    let Some(layout) = segment_sidecar_layout(
+                        ColdGroup::HybridDraft,
+                        (k + 1) * stride,
+                        seg_format,
+                        k + 1,
+                        stride,
+                        payload.len(),
+                    ) else {
+                        cursor.broken = true;
+                        break 'segments;
+                    };
+                    let object = ColdSidecar {
+                        key,
+                        fingerprint: fp,
+                        layout,
+                        tensors: vec![payload],
+                    };
+                    let item = ParkerItem::Ready(ColdObject::Sidecar(object));
+                    bytes += parker_item_bytes(&item);
+                    copied_units += 1;
+                    items.push(item);
+                    cursor.segments += 1;
+                    offset += 1;
+                }
+                if offset < batch_end
+                    && bytes < queue_bytes
+                    && max_blocks.is_none_or(|limit| copied_units < limit)
+                {
+                    match self.manager.removal_epoch() {
+                        Some(epoch) if epoch == batch_epoch => {}
+                        Some(_) => break,
+                        None => break 'segments,
+                    }
+                }
+            }
+            if invalid_at.is_some()
+                && offset == batch_end
+                && bytes < queue_bytes
+                && max_blocks.is_none_or(|limit| copied_units < limit)
+            {
+                cursor.broken = true;
+                break 'segments;
+            }
+        }
+        if cursor.broken {
+            cursor.clear_pending_segments();
+        } else {
+            cursor.release_copied_segments();
         }
         if items.is_empty() {
-            return;
+            return copied_units;
         }
         self.work_queued_since_plan = true;
         let mut slot = self.parker.lock();
@@ -3240,6 +3840,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             self.telemetry.owed.fetch_add(1, Ordering::Relaxed);
         }
         self.parker.wake.notify_all();
+        copied_units
     }
 
     /// Move a finished turn's final state point to the front of the write
@@ -3265,6 +3866,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         {
             cursor.closed = true;
             cursor.synced_after_close = false;
+            cursor.release_copied_segments();
         }
     }
 
@@ -3302,7 +3904,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                     .cursors
                     .get(&seq)
                     .is_some_and(|c| c.closed && c.synced_after_close);
-            self.top_up_inner(seq, source, force, skip_begin);
+            self.top_up_inner(seq, source, force, skip_begin, None);
             // If a closed cursor on a shared-pin pool hit `max_pinned` or
             // `queue_bytes` backpressure before `top_up_inner` called
             // `source.begin`, synchronize once here (on turn close / idle pass)
@@ -3329,7 +3931,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             .filter(|&seq| !open || !self.owes(seq))
             .collect();
         for seq in done {
-            self.cursors.remove(&seq);
+            self.remove_cursor(seq);
         }
     }
 
@@ -3408,12 +4010,12 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                             let before = self
                                 .cursors
                                 .get(&seq)
-                                .map(|c| (c.blocks, c.segments, c.broken));
-                            self.top_up_inner(seq, source, false, true);
+                                .map(|c| (c.blocks, c.segments, c.remaining_segments(), c.broken));
+                            self.top_up_inner(seq, source, false, true, None);
                             let after = self
                                 .cursors
                                 .get(&seq)
-                                .map(|c| (c.blocks, c.segments, c.broken));
+                                .map(|c| (c.blocks, c.segments, c.remaining_segments(), c.broken));
                             if after != before {
                                 cursor_progressed = true;
                             }
@@ -3429,7 +4031,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                 .filter(|&seq| !open || !self.owes(seq))
                 .collect();
             for seq in done {
-                self.cursors.remove(&seq);
+                self.remove_cursor(seq);
                 cursor_progressed = true;
             }
         }
@@ -3449,6 +4051,106 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             }
             self.store_plan();
         }
+        landed
+    }
+
+    /// Whether any closed cursor still owes blocks or segments and the
+    /// periodic [`STEP_TOP_UP`] closed-drain cadence has elapsed.
+    ///
+    /// Runs even when [`Self::has_read_waiters`] is true: capturing closed
+    /// cursors' GPU blocks/segments into the bounded host RAM parker queue
+    /// (`QUEUE_BYTES`) does not touch SSD I/O (the parker thread pauses SSD
+    /// offers while `read_waiters > 0`, and `due_points` stays gated on
+    /// `has_read_waiters()`).
+    pub(crate) fn closed_step_due(&self) -> bool {
+        self.closer.tier.is_open()
+            && self.copying()
+            && Instant::now() >= self.closed_step_after
+            && self
+                .cursors
+                .iter()
+                .any(|(&seq, cursor)| cursor.closed && self.owes(seq))
+    }
+
+    /// Bounded writeback pass for **closed** cursors while peer turns remain
+    /// active on discrete-VRAM backends (`!source.supports_shared_pin()`):
+    /// drains completed landings, honors shutdown flushes, runs evictions /
+    /// `judge_owed` / `due_points`, and copies at most `max_blocks` combined
+    /// KV blocks + draft segments total across closed owing cursors into the
+    /// bounded host parker queue (using batched `blocks_batch` /
+    /// `encode_segments_batch` D2H, even while peer SSD reads hold
+    /// `read_waiters > 0`), leaving open active peer cursors completely
+    /// untouched.
+    pub(crate) fn step_closed_bounded(
+        &mut self,
+        store: &mut HybridStateStore<C::StoreState>,
+        source: &mut dyn Blocks,
+        max_blocks: usize,
+    ) -> bool {
+        let landed = self.take_landings(store);
+        if let Some(deadline) = self.take_close() {
+            self.flush_points(store, source, deadline);
+            return landed;
+        }
+        let now = Instant::now();
+        self.step_after = now + STEP_TOP_UP;
+        self.closed_step_after = now + STEP_TOP_UP;
+        self.take_evictions(store);
+        self.judge_owed(store, now);
+        self.due_points(store, now);
+        let use_shared_pin = source.supports_shared_pin();
+        let open = self.closer.tier.is_open() && self.copying();
+        if open {
+            let mut remaining_blocks = max_blocks;
+            let mut closed_owing: Vec<SeqId> = self
+                .cursors
+                .iter()
+                .filter(|&(&seq, cursor)| cursor.closed && self.owes(seq))
+                .map(|(&seq, _)| seq)
+                .collect();
+            closed_owing.sort_unstable();
+            for seq in closed_owing {
+                let skip_begin = use_shared_pin
+                    && self
+                        .cursors
+                        .get(&seq)
+                        .is_some_and(|c| c.closed && c.synced_after_close);
+                let copied = self.top_up_with_opts(
+                    seq,
+                    source,
+                    false,
+                    true,
+                    skip_begin,
+                    Some(remaining_blocks),
+                );
+                remaining_blocks = remaining_blocks.saturating_sub(copied);
+                if use_shared_pin
+                    && self.closer.tier.is_open()
+                    && self.copying()
+                    && self.owes(seq)
+                    && let Some(cursor) = self.cursors.get_mut(&seq)
+                    && cursor.closed
+                    && !cursor.synced_after_close
+                    && source.begin(&cursor.lineage)
+                {
+                    cursor.synced_after_close = true;
+                }
+                if remaining_blocks == 0 {
+                    break;
+                }
+            }
+        }
+        let done: Vec<SeqId> = self
+            .cursors
+            .iter()
+            .filter(|(_, cursor)| cursor.closed)
+            .map(|(&seq, _)| seq)
+            .filter(|&seq| !open || !self.owes(seq))
+            .collect();
+        for seq in done {
+            self.remove_cursor(seq);
+        }
+        self.store_plan();
         landed
     }
 
@@ -3498,6 +4200,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         now: Instant,
     ) {
         self.step_after = now + STEP_TOP_UP;
+        self.closed_step_after = now + STEP_TOP_UP;
         #[cfg(any(test, feature = "test-hooks"))]
         {
             self.step_runs += 1;
@@ -3549,7 +4252,16 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             }
         }
         let new_work_queued = std::mem::take(&mut self.work_queued_since_plan);
-        let next_step = Some(self.step_after);
+        let has_closed_owing = self.copying()
+            && self
+                .cursors
+                .iter()
+                .any(|(&seq, cursor)| cursor.closed && self.owes(seq));
+        let next_step = Some(if has_closed_owing {
+            self.step_after.min(self.closed_step_after)
+        } else {
+            self.step_after
+        });
         let mut slot = self.parker.lock();
         let prev = slot.plan;
         let prev_states_owed = slot.states_owed;
@@ -3993,8 +4705,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             .filter(|cursor| !cursor.broken)
             .map(|cursor| {
                 let target = (cursor.registered / C::BLOCK_ROWS).min(cursor.cold.len());
-                target.saturating_sub(cursor.blocks)
-                    + cursor.pending.len().saturating_sub(cursor.segments)
+                target.saturating_sub(cursor.blocks) + cursor.remaining_segments()
             })
             .sum()
     }
@@ -4654,8 +5365,9 @@ mod tests {
     use napi::Result;
 
     use super::{
-        Blocks, DiskRead, DiskTelemetry, FlushPolicy, Landed, PrefixCodec, PrefixDisk,
-        PrefixReclaimOutcome, TOP_UP_PROBE_BATCH, try_alloc_zeroed,
+        Blocks, DiskRead, DiskTelemetry, FlushPolicy, Landed, PagedKVCacheAdapter, PoolBlocks,
+        PrefixCodec, PrefixDisk, PrefixReclaimOutcome, QUEUE_BYTES, TOP_UP_PROBE_BATCH,
+        try_alloc_zeroed,
     };
     use crate::disk_tier::store::{HybridStateStore, Lineage, StateBytes, StateClass};
     use crate::disk_tier::{CacheDisk, DiskTierOptions, PersistentIdentity, open_disk_tier};
@@ -5094,7 +5806,7 @@ mod tests {
             begin_calls: 0,
         };
         for retry in 1..=10 {
-            disk.top_up_inner(1, &mut pin_source, false, false);
+            disk.top_up_inner(1, &mut pin_source, false, false, None);
             assert_eq!(
                 disk.cursors.get(&1).unwrap().blocks,
                 0,
@@ -5150,7 +5862,7 @@ mod tests {
 
         disk.top_up_probe_keys.set(0);
         disk.top_up_probe_batches.set(0);
-        disk.top_up_inner(1, &mut pin_source, false, false);
+        disk.top_up_inner(1, &mut pin_source, false, false, None);
         assert_eq!(
             disk.cursors.get(&1).unwrap().blocks,
             landed_count,
@@ -5167,7 +5879,7 @@ mod tests {
         // Subsequent retries while still pin-capped drop right back to 1 key/call.
         disk.top_up_probe_keys.set(0);
         for retry in 1..=5 {
-            disk.top_up_inner(1, &mut pin_source, false, false);
+            disk.top_up_inner(1, &mut pin_source, false, false, None);
             assert_eq!(disk.cursors.get(&1).unwrap().blocks, landed_count);
             assert_eq!(disk.top_up_probe_keys.get(), retry);
         }
@@ -5180,7 +5892,7 @@ mod tests {
         };
         disk.top_up_probe_keys.set(0);
         disk.top_up_probe_batches.set(0);
-        disk.top_up_inner(1, &mut fixed, false, false);
+        disk.top_up_inner(1, &mut fixed, false, false, None);
         assert_eq!(
             disk.cursors.get(&1).unwrap().blocks,
             landed_count + 2,
@@ -5196,7 +5908,7 @@ mod tests {
         // Retrying while `item_bytes >= queue_bytes` must exit with 0 probes.
         disk.top_up_probe_keys.set(0);
         for _ in 0..5 {
-            disk.top_up_inner(1, &mut fixed, false, false);
+            disk.top_up_inner(1, &mut fixed, false, false, None);
             assert_eq!(disk.cursors.get(&1).unwrap().blocks, landed_count + 2);
             assert_eq!(disk.top_up_probe_keys.get(), 0);
         }
@@ -5307,7 +6019,7 @@ mod tests {
         };
         disk.top_up_probe_keys.set(0);
         disk.top_up_probe_batches.set(0);
-        disk.top_up_inner(1, &mut source, false, false);
+        disk.top_up_inner(1, &mut source, false, false, None);
 
         assert_eq!(
             source.copied,
@@ -6764,7 +7476,7 @@ mod tests {
 
     #[test]
     fn poll_landings_drains_closed_synced_shared_cursor_with_zero_begin_calls() {
-        use super::{PagedKVCacheAdapter, PinnedBlockSource, PoolBlocks};
+        use super::PinnedBlockSource;
         use mlx_paged_attn::{
             BlockAllocator, LayerKVPool, PagedAttentionConfig, metal::MetalDtype,
         };
@@ -6933,5 +7645,1700 @@ mod tests {
 
         drop(disk);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn top_up_inner_batches_consecutive_absent_blocks_and_honors_budget_and_errors() {
+        struct BatchRecordingBlocks {
+            bytes_per_block: usize,
+            fail_on: Option<usize>,
+            single_calls: Vec<usize>,
+            batch_calls: Vec<Vec<usize>>,
+        }
+
+        impl BatchRecordingBlocks {
+            fn make_block(&self, i: usize) -> Vec<ColdLayerBlock> {
+                vec![ColdLayerBlock {
+                    keys: vec![(i as u8).wrapping_add(1); self.bytes_per_block],
+                    values: Vec::new(),
+                }]
+            }
+        }
+
+        impl Blocks for BatchRecordingBlocks {
+            fn begin(&mut self, _: &[u32]) -> bool {
+                true
+            }
+
+            fn block(&mut self, i: usize, _: u64) -> Option<Vec<ColdLayerBlock>> {
+                self.single_calls.push(i);
+                if self.fail_on == Some(i) {
+                    return None;
+                }
+                Some(self.make_block(i))
+            }
+
+            fn blocks_batch(&mut self, items: &[(usize, u64)]) -> Vec<Vec<ColdLayerBlock>> {
+                self.batch_calls
+                    .push(items.iter().map(|&(i, _)| i).collect());
+                let mut out = Vec::with_capacity(items.len());
+                for &(i, _) in items {
+                    if self.fail_on == Some(i) {
+                        break;
+                    }
+                    out.push(self.make_block(i));
+                }
+                out
+            }
+
+            fn block_bytes_hint(&self) -> Option<u64> {
+                Some(self.bytes_per_block as u64)
+            }
+
+            fn layout(&self, layers: &[ColdLayerBlock]) -> Option<ColdCacheLayout> {
+                let first = layers.first()?;
+                Some(ColdCacheLayout {
+                    block_size: DummyCodec::BLOCK_ROWS as u32,
+                    num_layers: layers.len() as u32,
+                    num_kv_heads: 1,
+                    head_size: 4,
+                    cache_dtype: "Float16".to_string(),
+                    key_bytes_per_layer: first.keys.len(),
+                    value_bytes_per_layer: first.values.len(),
+                })
+            }
+        }
+
+        let dir = temp_dir("top-up-blocks-batch");
+        let mut disk = open_unit_disk(&dir, "abcdef0123456789abcdef0123456789");
+        disk.parker.lock().hold = true;
+
+        let total_blocks = 6;
+        let tokens: Vec<u32> = (0..(total_blocks * DummyCodec::BLOCK_ROWS) as u32).collect();
+        let extra_keys: Vec<Vec<u64>> = vec![Vec::new(); total_blocks];
+        let hot: Vec<u64> = (101..=100 + total_blocks as u64).collect();
+        let store = HybridStateStore::new(DummyCodec::BLOCK_ROWS as u32);
+
+        // Pre-land block 2 only -> absent runs are [0, 1] and [3, 4, 5].
+        disk.start_inner(1, &tokens, &extra_keys, &hot, 0, DummyCodec::BLOCK_ROWS);
+        disk.published_with_head_inner(&store, 1, tokens.len(), None, None, false);
+        let keys = disk.cursors.get(&1).unwrap().cold.clone();
+        let layout = ColdCacheLayout {
+            block_size: DummyCodec::BLOCK_ROWS as u32,
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_size: 4,
+            cache_dtype: "Float16".to_string(),
+            key_bytes_per_layer: 32,
+            value_bytes_per_layer: 0,
+        };
+        let landed_2 = ColdObject::Block(ColdCacheBlock {
+            key: keys[2],
+            fingerprint: disk.fingerprint,
+            tokens: tokens[2 * DummyCodec::BLOCK_ROWS..3 * DummyCodec::BLOCK_ROWS].to_vec(),
+            layout: layout.clone(),
+            layers: vec![ColdLayerBlock {
+                keys: vec![3u8; 32],
+                values: Vec::new(),
+            }],
+        });
+        assert!(
+            disk.manager
+                .offer(landed_2, Instant::now() + Duration::from_secs(5))
+                .unwrap()
+                .is_none()
+        );
+        assert!(disk.manager.drain(Duration::from_secs(5)));
+
+        let mut source = BatchRecordingBlocks {
+            bytes_per_block: 32,
+            fail_on: None,
+            single_calls: Vec::new(),
+            batch_calls: Vec::new(),
+        };
+        disk.top_up_inner(1, &mut source, false, false, None);
+        assert_eq!(source.batch_calls, vec![vec![0, 1], vec![3, 4, 5]]);
+        assert!(
+            source.single_calls.is_empty(),
+            "consecutive multi-block runs must use blocks_batch"
+        );
+        assert_eq!(disk.cursors.get(&1).unwrap().blocks, total_blocks);
+        assert_eq!(disk.parker.lock().item_bytes, 5 * 32);
+
+        // Reset parker queue and test tight `queue_bytes = 64` (2 blocks) on a
+        // fresh cursor with all 6 blocks absent -> exactly one 2-block batch.
+        {
+            let mut slot = disk.parker.lock();
+            slot.items.clear();
+            slot.item_bytes = 0;
+        }
+        let tokens2: Vec<u32> =
+            (1000..1000 + (total_blocks * DummyCodec::BLOCK_ROWS) as u32).collect();
+        disk.start_inner(2, &tokens2, &extra_keys, &hot, 0, DummyCodec::BLOCK_ROWS);
+        disk.published_with_head_inner(&store, 2, tokens2.len(), None, None, false);
+        disk.queue_bytes = 64;
+        let mut tight = BatchRecordingBlocks {
+            bytes_per_block: 32,
+            fail_on: None,
+            single_calls: Vec::new(),
+            batch_calls: Vec::new(),
+        };
+        disk.top_up_inner(2, &mut tight, false, false, None);
+        assert_eq!(tight.batch_calls, vec![vec![0, 1]]);
+        assert!(tight.single_calls.is_empty());
+        assert_eq!(disk.cursors.get(&2).unwrap().blocks, 2);
+        assert_eq!(disk.parker.lock().item_bytes, 64);
+
+        // Test singleton absent block -> falls back to `block()`, not `blocks_batch()`.
+        {
+            let mut slot = disk.parker.lock();
+            slot.items.clear();
+            slot.item_bytes = 0;
+        }
+        disk.queue_bytes = 32; // fits exactly 1 block -> singleton fallback
+        let mut singleton = BatchRecordingBlocks {
+            bytes_per_block: 32,
+            fail_on: None,
+            single_calls: Vec::new(),
+            batch_calls: Vec::new(),
+        };
+        disk.top_up_inner(2, &mut singleton, false, false, None);
+        assert_eq!(singleton.single_calls, vec![2]);
+        assert!(singleton.batch_calls.is_empty());
+        assert_eq!(disk.cursors.get(&2).unwrap().blocks, 3);
+
+        // Test `blocks_batch` partial miss at block 4 in `[3, 4, 5]` -> queues
+        // the readable prefix (block 3, advancing `cursor.blocks` to 4) and then
+        // marks `cursor.broken = true`.
+        {
+            let mut slot = disk.parker.lock();
+            slot.items.clear();
+            slot.item_bytes = 0;
+        }
+        disk.queue_bytes = QUEUE_BYTES;
+        let mut failing = BatchRecordingBlocks {
+            bytes_per_block: 32,
+            fail_on: Some(4),
+            single_calls: Vec::new(),
+            batch_calls: Vec::new(),
+        };
+        disk.top_up_inner(2, &mut failing, false, false, None);
+        assert_eq!(failing.batch_calls, vec![vec![3, 4, 5]]);
+        let cur2 = disk.cursors.get(&2).unwrap();
+        assert!(cur2.broken);
+        assert_eq!(cur2.blocks, 4);
+        assert_eq!(disk.parker.lock().item_bytes, 32);
+
+        disk.parker.lock().hold = false;
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pool_blocks_batch_matches_single_block_reads() {
+        use mlx_paged_attn::{
+            BlockAllocator, LayerKVPool, PagedAttentionConfig, metal::MetalDtype,
+        };
+
+        let pool_cfg = PagedAttentionConfig {
+            block_size: DummyCodec::BLOCK_ROWS as u32,
+            num_kv_heads: 2,
+            head_size: 8,
+            num_layers: 2,
+            gpu_memory_mb: 16,
+            max_seq_len: Some(64),
+            max_batch_size: Some(2),
+        };
+        let Ok(pool) = LayerKVPool::new(pool_cfg, 8, 8, MetalDtype::BFloat16) else {
+            return;
+        };
+        let (key_blob, val_blob) = pool.block_blob_bytes().unwrap();
+        let key_len = usize::try_from(key_blob).unwrap();
+        let val_len = usize::try_from(val_blob).unwrap();
+        let num_layers = pool.num_layers();
+        let allocator = Arc::new(std::sync::Mutex::new(BlockAllocator::new(
+            8,
+            8,
+            DummyCodec::BLOCK_ROWS as u32,
+        )));
+        let mut adapter =
+            PagedKVCacheAdapter::new(allocator, Arc::new(pool), DummyCodec::BLOCK_ROWS as u32)
+                .unwrap();
+
+        let total_blocks = 4usize;
+        let tokens: Vec<u32> = (0..(total_blocks * DummyCodec::BLOCK_ROWS) as u32)
+            .map(|i| 50 + i)
+            .collect();
+        let extra_keys: Vec<Vec<u64>> = vec![Vec::new(); total_blocks];
+        adapter.begin_request(1).unwrap();
+        adapter.reserve_rows(tokens.len() as u32).unwrap();
+        adapter.record_tokens(&tokens).unwrap();
+
+        let store: HybridStateStore<DummyState> =
+            HybridStateStore::new(DummyCodec::BLOCK_ROWS as u32);
+        let hot = store.compute_chain(Lineage {
+            tokens: &tokens,
+            extra_keys: &extra_keys,
+            salt: 0,
+        });
+        assert_eq!(hot.len(), total_blocks);
+        let reg = adapter
+            .register_committed_blocks_with_chain(tokens.len(), &extra_keys, 0, &hot)
+            .unwrap();
+        assert!(reg.is_registered());
+
+        // Populate each physical block with distinct deterministic byte patterns.
+        for (slot, &h) in hot.iter().enumerate() {
+            let blk = adapter.cached_block(h).unwrap();
+            let layer_bufs: Vec<(Vec<u8>, Vec<u8>)> = (0..num_layers)
+                .map(|l| {
+                    let k: Vec<u8> = (0..key_len)
+                        .map(|j| ((slot * 37 + l * 13 + j) & 0xFF) as u8)
+                        .collect();
+                    let v: Vec<u8> = (0..val_len)
+                        .map(|j| ((slot * 53 + l * 19 + j + 7) & 0xFF) as u8)
+                        .collect();
+                    (k, v)
+                })
+                .collect();
+            let layer_refs: Vec<(&[u8], &[u8])> = layer_bufs
+                .iter()
+                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .collect();
+            adapter
+                .layer_kv_pool()
+                .write_block_all_layers(blk.block_id, &layer_refs)
+                .unwrap();
+        }
+
+        let mut source = PoolBlocks(&mut adapter);
+        assert!(source.begin(&tokens));
+        assert_eq!(
+            source.block_bytes_hint(),
+            Some((key_blob + val_blob) * num_layers as u64)
+        );
+
+        let items: Vec<(usize, u64)> = hot.iter().copied().enumerate().collect();
+        let single: Vec<Vec<ColdLayerBlock>> = items
+            .iter()
+            .map(|&(i, h)| source.block(i, h).unwrap())
+            .collect();
+        let batched = source.blocks_batch(&items);
+        assert_eq!(batched.len(), single.len());
+        for (b_layers, s_layers) in batched.iter().zip(single.iter()) {
+            assert_eq!(b_layers.len(), s_layers.len());
+            for (bl, sl) in b_layers.iter().zip(s_layers.iter()) {
+                assert_eq!(bl.keys, sl.keys);
+                assert_eq!(bl.values, sl.values);
+            }
+        }
+
+        // Empty, singleton, and missing-hot-hash prefix preservation edge cases.
+        assert!(source.blocks_batch(&[]).is_empty());
+        let one = source.blocks_batch(&[items[1]]);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0][0].keys, single[1][0].keys);
+        assert_eq!(one[0][0].values, single[1][0].values);
+
+        // Partial miss at index 1 -> returns 1-block readable prefix matching single[0].
+        let prefix1 = source.blocks_batch(&[items[0], (99, 0xDEAD_BEEF_CAFE_BABE)]);
+        assert_eq!(prefix1.len(), 1);
+        assert_eq!(prefix1[0][0].keys, single[0][0].keys);
+        assert_eq!(prefix1[0][0].values, single[0][0].values);
+
+        // Partial miss at index 2 -> returns 2-block readable prefix via batched D2H.
+        let prefix2 =
+            source.blocks_batch(&[items[0], items[1], (99, 0xDEAD_BEEF_CAFE_BABE), items[2]]);
+        assert_eq!(prefix2.len(), 2);
+        for (b_layers, s_layers) in prefix2.iter().zip(single[..2].iter()) {
+            assert_eq!(b_layers.len(), s_layers.len());
+            for (bl, sl) in b_layers.iter().zip(s_layers.iter()) {
+                assert_eq!(bl.keys, sl.keys);
+                assert_eq!(bl.values, sl.values);
+            }
+        }
+
+        // Miss at index 0 -> empty readable prefix.
+        assert!(
+            source
+                .blocks_batch(&[(99, 0xDEAD_BEEF_CAFE_BABE), items[0]])
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn step_closed_bounded_advances_closed_cursors_within_budget_and_skips_open_peers() {
+        struct BoundedBatchBlocks {
+            bytes_per_block: usize,
+            begin_calls: usize,
+            batch_calls: Vec<Vec<usize>>,
+            single_calls: Vec<usize>,
+        }
+
+        impl BoundedBatchBlocks {
+            fn make_block(&self, i: usize) -> Vec<ColdLayerBlock> {
+                vec![ColdLayerBlock {
+                    keys: vec![(i as u8).wrapping_add(1); self.bytes_per_block],
+                    values: Vec::new(),
+                }]
+            }
+        }
+
+        impl Blocks for BoundedBatchBlocks {
+            fn begin(&mut self, _: &[u32]) -> bool {
+                self.begin_calls += 1;
+                true
+            }
+
+            fn block(&mut self, i: usize, _: u64) -> Option<Vec<ColdLayerBlock>> {
+                self.single_calls.push(i);
+                Some(self.make_block(i))
+            }
+
+            fn blocks_batch(&mut self, items: &[(usize, u64)]) -> Vec<Vec<ColdLayerBlock>> {
+                self.batch_calls
+                    .push(items.iter().map(|&(i, _)| i).collect());
+                items.iter().map(|&(i, _)| self.make_block(i)).collect()
+            }
+
+            fn block_bytes_hint(&self) -> Option<u64> {
+                Some(self.bytes_per_block as u64)
+            }
+
+            fn layout(&self, layers: &[ColdLayerBlock]) -> Option<ColdCacheLayout> {
+                let first = layers.first()?;
+                Some(ColdCacheLayout {
+                    block_size: DummyCodec::BLOCK_ROWS as u32,
+                    num_layers: layers.len() as u32,
+                    num_kv_heads: 1,
+                    head_size: 4,
+                    cache_dtype: "Float16".to_string(),
+                    key_bytes_per_layer: first.keys.len(),
+                    value_bytes_per_layer: first.values.len(),
+                })
+            }
+        }
+
+        let dir = temp_dir("step-closed-bounded");
+        let mut disk = open_unit_disk(&dir, "11223344556677889900aabbccddeeff");
+        disk.parker.lock().hold = true;
+
+        let closed_blocks = 10usize;
+        let open_blocks = 6usize;
+        let closed_tokens: Vec<u32> =
+            (0..(closed_blocks * DummyCodec::BLOCK_ROWS) as u32).collect();
+        let open_tokens: Vec<u32> =
+            (5000..5000 + (open_blocks * DummyCodec::BLOCK_ROWS) as u32).collect();
+        let closed_extra: Vec<Vec<u64>> = vec![Vec::new(); closed_blocks];
+        let open_extra: Vec<Vec<u64>> = vec![Vec::new(); open_blocks];
+        let closed_hot: Vec<u64> = (101..=100 + closed_blocks as u64).collect();
+        let open_hot: Vec<u64> = (201..=200 + open_blocks as u64).collect();
+        let mut store = HybridStateStore::new(DummyCodec::BLOCK_ROWS as u32);
+
+        // Seq 1: closed cursor owing 10 blocks.
+        disk.start_inner(
+            1,
+            &closed_tokens,
+            &closed_extra,
+            &closed_hot,
+            0,
+            DummyCodec::BLOCK_ROWS,
+        );
+        disk.published_with_head_inner(&store, 1, closed_tokens.len(), None, None, false);
+        disk.close(1);
+
+        // Seq 2: open peer cursor owing 6 blocks (must NEVER be touched).
+        disk.start_inner(
+            2,
+            &open_tokens,
+            &open_extra,
+            &open_hot,
+            0,
+            DummyCodec::BLOCK_ROWS,
+        );
+        disk.published_with_head_inner(&store, 2, open_tokens.len(), None, None, false);
+
+        assert!(disk.closed_step_due());
+
+        let mut source = BoundedBatchBlocks {
+            bytes_per_block: 32,
+            begin_calls: 0,
+            batch_calls: Vec::new(),
+            single_calls: Vec::new(),
+        };
+
+        // Call 1 (max_blocks = 4): copies blocks 0..4 in one batch, leaves open cursor 2 untouched.
+        disk.step_closed_bounded(&mut store, &mut source, 4);
+        assert_eq!(source.batch_calls, vec![vec![0, 1, 2, 3]]);
+        assert!(source.single_calls.is_empty());
+        assert_eq!(source.begin_calls, 1);
+        assert_eq!(disk.cursors.get(&1).unwrap().blocks, 4);
+        assert_eq!(disk.cursors.get(&2).unwrap().blocks, 0);
+        // Immediately after a step, closed_step_due waits for STEP_TOP_UP cadence.
+        assert!(!disk.closed_step_due());
+
+        // Call 2 (max_blocks = 4): copies blocks 4..8 in one batch.
+        disk.step_closed_bounded(&mut store, &mut source, 4);
+        assert_eq!(source.batch_calls, vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]]);
+        assert!(source.single_calls.is_empty());
+        assert_eq!(disk.cursors.get(&1).unwrap().blocks, 8);
+        assert_eq!(disk.cursors.get(&2).unwrap().blocks, 0);
+
+        // Call 3 (max_blocks = 4): copies final 2 blocks [8, 9] and removes finished closed cursor 1.
+        disk.step_closed_bounded(&mut store, &mut source, 4);
+        assert_eq!(
+            source.batch_calls,
+            vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7], vec![8, 9]]
+        );
+        assert!(source.single_calls.is_empty());
+        assert!(
+            !disk.cursors.contains_key(&1),
+            "drained closed cursor 1 must be removed"
+        );
+        assert_eq!(
+            disk.cursors.get(&2).unwrap().blocks,
+            0,
+            "open peer cursor 2 must remain untouched by step_closed_bounded"
+        );
+        assert_eq!(disk.parker.lock().item_bytes, (closed_blocks * 32) as u64);
+
+        // Once closed cursors are drained, closed_step_due is false even past cadence.
+        disk.closed_step_after = Instant::now() - super::STEP_TOP_UP;
+        assert!(!disk.closed_step_due());
+
+        disk.parker.lock().hold = false;
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct DraftRecordingCodec {
+        seg_hint: Option<u64>,
+        single_calls: Arc<std::sync::Mutex<Vec<u8>>>,
+        batch_calls: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl DraftRecordingCodec {
+        fn encode_tag(seg: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(seg.len() + 4);
+            out.extend_from_slice(b"SEG:");
+            out.extend_from_slice(seg);
+            out
+        }
+    }
+
+    impl PrefixCodec for DraftRecordingCodec {
+        type StoreState = DummyState;
+        type DecodedState = Vec<u8>;
+        type Segment = Vec<u8>;
+
+        const BLOCK_ROWS: usize = 4;
+        const THREAD_NAME: &'static str = "unit-draft-parker";
+        const LOG_PREFIX: &'static str = "unit_draft_disk";
+        const EXTEND_CURSOR: bool = true;
+        const FLUSH_POLICY: FlushPolicy = FlushPolicy::DrainCursorsStrict;
+        const COUNT_ON_TIER_BYTES: bool = false;
+
+        fn spans(&self) -> Vec<u64> {
+            vec![16]
+        }
+
+        fn geometry(&self) -> String {
+            "unit-draft-16".to_string()
+        }
+
+        fn has_draft(&self) -> bool {
+            true
+        }
+
+        fn segment_stride(&self) -> usize {
+            Self::BLOCK_ROWS
+        }
+
+        fn segment_format(&self) -> u32 {
+            3
+        }
+
+        fn segment_bytes_hint(&self) -> Option<u64> {
+            self.seg_hint
+        }
+
+        fn state_matches_lane(&self, _: &DummyState, _: usize) -> bool {
+            true
+        }
+
+        fn state_segment_count(&self, _: &DummyState) -> usize {
+            0
+        }
+
+        fn expected_segment_count(&self, row: usize, stride: usize) -> usize {
+            row.saturating_sub(1) / stride.max(1)
+        }
+
+        fn encode_state_into(&self, _: &DummyState, into: &mut [u8]) -> Result<bool> {
+            into.fill(0x5A);
+            Ok(true)
+        }
+
+        fn decode_state(&self, bytes: &[u8], _: usize, _: Vec<Vec<u8>>) -> Option<Vec<u8>> {
+            (bytes.len() == 16 && bytes.iter().all(|&b| b == 0x5A)).then(|| bytes.to_vec())
+        }
+
+        fn encode_segment(&self, _: usize, segment: &Vec<u8>) -> Result<Option<Vec<u8>>> {
+            self.single_calls.lock().unwrap().push(segment[0]);
+            Ok(Some(Self::encode_tag(segment)))
+        }
+
+        fn encode_segments_batch(
+            &self,
+            _: usize,
+            segments: &[Vec<u8>],
+        ) -> Result<Option<Vec<Vec<u8>>>> {
+            self.batch_calls
+                .lock()
+                .unwrap()
+                .push(segments.iter().map(|s| s[0]).collect());
+            Ok(Some(segments.iter().map(|s| Self::encode_tag(s)).collect()))
+        }
+
+        fn decode_segment(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+            bytes.strip_prefix(b"SEG:").map(|rest| rest.to_vec())
+        }
+    }
+
+    fn open_draft_unit_disk(
+        dir: &std::path::Path,
+        ns: &str,
+        seg_hint: Option<u64>,
+    ) -> (
+        PrefixDisk<DraftRecordingCodec>,
+        Arc<std::sync::Mutex<Vec<u8>>>,
+        Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    ) {
+        let temp_root = dir.join("tmp");
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let opts = DiskTierOptions {
+            cache_disk: CacheDisk::Bytes(64 << 20),
+            persistent: true,
+            cache_dir: Some(dir.join("cache")),
+            temp_root: Some(temp_root),
+        };
+        let fp = ColdCacheFingerprint::from_components([ns.as_bytes()]);
+        let tier = open_disk_tier(
+            &opts,
+            || {
+                Some(PersistentIdentity {
+                    namespace: ns.to_string(),
+                    state: fp,
+                    kv: fp,
+                })
+            },
+            16,
+        )
+        .unwrap();
+        let telemetry = Arc::new(DiskTelemetry::default());
+        let single_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let batch_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let codec = DraftRecordingCodec {
+            seg_hint,
+            single_calls: Arc::clone(&single_calls),
+            batch_calls: Arc::clone(&batch_calls),
+        };
+        let mut disk = PrefixDisk::open_inner(tier, telemetry, codec).unwrap();
+        disk.minimum = DraftRecordingCodec::BLOCK_ROWS;
+        disk.delay = Duration::ZERO;
+        (disk, single_calls, batch_calls)
+    }
+
+    #[test]
+    fn top_up_inner_bounds_and_batches_segments_with_contains_many_in() {
+        let dir = temp_dir("top-up-segments-bounded");
+        let (mut disk, single_calls, batch_calls) =
+            open_draft_unit_disk(&dir, "22334455667788990011aabbccddeeff", Some(20));
+        disk.parker.lock().hold = true;
+
+        // 11 blocks -> 10 valid whole draft segments (draft_segment_key needs tokens[(k+1)*4]).
+        let total_blocks = 11usize;
+        let total_segments = 10usize;
+        let tokens: Vec<u32> =
+            (0..(total_blocks * DraftRecordingCodec::BLOCK_ROWS) as u32).collect();
+        let extra_keys: Vec<Vec<u64>> = vec![Vec::new(); total_blocks];
+        let hot: Vec<u64> = (1..=total_blocks as u64).collect();
+        let segments: Vec<Vec<u8>> = (0..total_segments).map(|k| vec![k as u8; 16]).collect();
+        let store: HybridStateStore<DummyState> =
+            HybridStateStore::new(DraftRecordingCodec::BLOCK_ROWS as u32);
+
+        disk.start_inner(
+            1,
+            &tokens,
+            &extra_keys,
+            &hot,
+            0,
+            DraftRecordingCodec::BLOCK_ROWS,
+        );
+        disk.published_with_head_inner(&store, 1, tokens.len(), Some(&segments), None, false);
+        // Simulate blocks already copied so only segments remain on cursor 1.
+        disk.cursors.get_mut(&1).unwrap().blocks = total_blocks;
+
+        let mut source = FixedBlocks {
+            bytes_per_block: 32,
+        };
+
+        // Call 1 (budget = 4): probes all 10 segment keys in 1 batch, encodes 0..4 in 1 batch.
+        disk.top_up_probe_keys.set(0);
+        disk.top_up_probe_batches.set(0);
+        let c1 = disk.top_up_inner(1, &mut source, false, false, Some(4));
+        assert_eq!(c1, 4);
+        assert_eq!(disk.top_up_probe_batches.get(), 1);
+        assert_eq!(disk.top_up_probe_keys.get(), total_segments);
+        assert_eq!(disk.cursors.get(&1).unwrap().segments, 4);
+        assert_eq!(*batch_calls.lock().unwrap(), vec![vec![0u8, 1, 2, 3]]);
+        assert!(single_calls.lock().unwrap().is_empty());
+
+        // Call 2 (budget = 4): resumes cleanly at segment 4, encodes 4..8 in 1 batch.
+        let c2 = disk.top_up_inner(1, &mut source, false, false, Some(4));
+        assert_eq!(c2, 4);
+        assert_eq!(disk.cursors.get(&1).unwrap().segments, 8);
+        assert_eq!(
+            *batch_calls.lock().unwrap(),
+            vec![vec![0u8, 1, 2, 3], vec![4, 5, 6, 7]]
+        );
+
+        // Call 3 (budget = 4): finishes final 2 segments [8, 9] and clears owes(1).
+        let c3 = disk.top_up_inner(1, &mut source, false, false, Some(4));
+        assert_eq!(c3, 2);
+        assert_eq!(disk.cursors.get(&1).unwrap().segments, total_segments);
+        assert!(!disk.owes(1));
+        assert_eq!(
+            *batch_calls.lock().unwrap(),
+            vec![vec![0u8, 1, 2, 3], vec![4, 5, 6, 7], vec![8, 9]]
+        );
+        assert!(single_calls.lock().unwrap().is_empty());
+
+        // Shared budget across blocks + segments on cursor 2:
+        // 2 remaining blocks + 5 remaining segments with budget = 4 -> 2 blocks + 2 segments.
+        let tokens2: Vec<u32> =
+            (2000..2000 + (6 * DraftRecordingCodec::BLOCK_ROWS) as u32).collect();
+        let extra2: Vec<Vec<u64>> = vec![Vec::new(); 6];
+        let hot2: Vec<u64> = (100..106).collect();
+        let segs2: Vec<Vec<u8>> = (10..15).map(|k| vec![k as u8; 16]).collect();
+        disk.start_inner(
+            2,
+            &tokens2,
+            &extra2,
+            &hot2,
+            0,
+            DraftRecordingCodec::BLOCK_ROWS,
+        );
+        disk.published_with_head_inner(&store, 2, tokens2.len(), Some(&segs2), None, false);
+        disk.cursors.get_mut(&2).unwrap().blocks = 4; // 2 blocks remaining (4, 5)
+        batch_calls.lock().unwrap().clear();
+
+        let shared1 = disk.top_up_inner(2, &mut source, false, false, Some(4));
+        assert_eq!(shared1, 4);
+        assert_eq!(disk.cursors.get(&2).unwrap().blocks, 6);
+        assert_eq!(disk.cursors.get(&2).unwrap().segments, 2);
+        assert_eq!(*batch_calls.lock().unwrap(), vec![vec![10u8, 11]]);
+
+        let shared2 = disk.top_up_inner(2, &mut source, false, false, Some(4));
+        assert_eq!(shared2, 3);
+        assert_eq!(disk.cursors.get(&2).unwrap().segments, 5);
+        assert!(!disk.owes(2));
+        assert_eq!(
+            *batch_calls.lock().unwrap(),
+            vec![vec![10u8, 11], vec![12, 13, 14]]
+        );
+
+        disk.parker.lock().hold = false;
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn step_closed_bounded_drains_segment_only_closed_cursor_without_starving() {
+        let dir = temp_dir("step-closed-bounded-segments");
+        let (mut disk, single_calls, batch_calls) =
+            open_draft_unit_disk(&dir, "33445566778899001122aabbccddeeff", Some(20));
+        disk.parker.lock().hold = true;
+
+        let closed_blocks = 11usize;
+        let closed_segs_count = 10usize;
+        let open_blocks = 5usize;
+        let open_segs_count = 4usize;
+
+        let closed_tokens: Vec<u32> =
+            (0..(closed_blocks * DraftRecordingCodec::BLOCK_ROWS) as u32).collect();
+        let open_tokens: Vec<u32> =
+            (8000..8000 + (open_blocks * DraftRecordingCodec::BLOCK_ROWS) as u32).collect();
+        let closed_extra: Vec<Vec<u64>> = vec![Vec::new(); closed_blocks];
+        let open_extra: Vec<Vec<u64>> = vec![Vec::new(); open_blocks];
+        let closed_hot: Vec<u64> = (101..=100 + closed_blocks as u64).collect();
+        let open_hot: Vec<u64> = (201..=200 + open_blocks as u64).collect();
+        let closed_segs: Vec<Vec<u8>> = (0..closed_segs_count).map(|k| vec![k as u8; 16]).collect();
+        let open_segs: Vec<Vec<u8>> = (50..50 + open_segs_count)
+            .map(|k| vec![k as u8; 16])
+            .collect();
+        let mut store = HybridStateStore::new(DraftRecordingCodec::BLOCK_ROWS as u32);
+
+        // Seq 1: closed cursor with 0 remaining blocks and 10 remaining segments.
+        disk.start_inner(
+            1,
+            &closed_tokens,
+            &closed_extra,
+            &closed_hot,
+            0,
+            DraftRecordingCodec::BLOCK_ROWS,
+        );
+        disk.published_with_head_inner(
+            &store,
+            1,
+            closed_tokens.len(),
+            Some(&closed_segs),
+            None,
+            false,
+        );
+        disk.cursors.get_mut(&1).unwrap().blocks = closed_blocks;
+        disk.close(1);
+
+        // Seq 2: open peer cursor with 0 remaining blocks and 4 remaining segments (must stay untouched).
+        disk.start_inner(
+            2,
+            &open_tokens,
+            &open_extra,
+            &open_hot,
+            0,
+            DraftRecordingCodec::BLOCK_ROWS,
+        );
+        disk.published_with_head_inner(&store, 2, open_tokens.len(), Some(&open_segs), None, false);
+        disk.cursors.get_mut(&2).unwrap().blocks = open_blocks;
+
+        assert!(
+            disk.closed_step_due(),
+            "closed cursor with 0 remaining blocks and >0 remaining segments must be due"
+        );
+
+        let mut source = FixedBlocks {
+            bytes_per_block: 32,
+        };
+
+        // Call 1 (budget = 4): drains segments 0..4.
+        disk.step_closed_bounded(&mut store, &mut source, 4);
+        assert_eq!(disk.cursors.get(&1).unwrap().segments, 4);
+        assert_eq!(disk.cursors.get(&2).unwrap().segments, 0);
+        assert_eq!(*batch_calls.lock().unwrap(), vec![vec![0u8, 1, 2, 3]]);
+
+        // Call 2 (budget = 4): drains segments 4..8.
+        disk.step_closed_bounded(&mut store, &mut source, 4);
+        assert_eq!(disk.cursors.get(&1).unwrap().segments, 8);
+        assert_eq!(disk.cursors.get(&2).unwrap().segments, 0);
+        assert_eq!(
+            *batch_calls.lock().unwrap(),
+            vec![vec![0u8, 1, 2, 3], vec![4, 5, 6, 7]]
+        );
+
+        // Call 3 (budget = 4): drains final segments 8..10 and removes finished closed cursor 1.
+        disk.step_closed_bounded(&mut store, &mut source, 4);
+        assert!(
+            !disk.cursors.contains_key(&1),
+            "drained segment-only closed cursor 1 must be removed"
+        );
+        assert_eq!(
+            disk.cursors.get(&2).unwrap().segments,
+            0,
+            "open peer cursor 2 must remain untouched by step_closed_bounded"
+        );
+        assert_eq!(
+            *batch_calls.lock().unwrap(),
+            vec![vec![0u8, 1, 2, 3], vec![4, 5, 6, 7], vec![8, 9]]
+        );
+        assert!(single_calls.lock().unwrap().is_empty());
+
+        disk.closed_step_after = Instant::now() - super::STEP_TOP_UP;
+        assert!(!disk.closed_step_due());
+
+        disk.parker.lock().hold = false;
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn top_up_inner_batch_segment_encoding_matches_single_segment_keys_and_payloads() {
+        let dir_batch = temp_dir("seg-equiv-batch");
+        let dir_single = temp_dir("seg-equiv-single");
+        let ns = "44556677889900112233aabbccddeeff";
+        let (mut disk_batch, single_b, batch_b) = open_draft_unit_disk(&dir_batch, ns, Some(20));
+        let (mut disk_single, single_s, batch_s) = open_draft_unit_disk(&dir_single, ns, None);
+        disk_batch.parker.lock().hold = true;
+        disk_single.parker.lock().hold = true;
+
+        let total_blocks = 7usize;
+        let total_segments = 6usize;
+        let tokens: Vec<u32> =
+            (0..(total_blocks * DraftRecordingCodec::BLOCK_ROWS) as u32).collect();
+        let extra: Vec<Vec<u64>> = vec![Vec::new(); total_blocks];
+        let hot: Vec<u64> = (1..=total_blocks as u64).collect();
+        let segments: Vec<Vec<u8>> = (0..total_segments)
+            .map(|k| vec![(k as u8).wrapping_add(11); 16])
+            .collect();
+        let store: HybridStateStore<DummyState> =
+            HybridStateStore::new(DraftRecordingCodec::BLOCK_ROWS as u32);
+
+        for disk in [&mut disk_batch, &mut disk_single] {
+            disk.start_inner(1, &tokens, &extra, &hot, 0, DraftRecordingCodec::BLOCK_ROWS);
+            disk.published_with_head_inner(&store, 1, tokens.len(), Some(&segments), None, false);
+            disk.cursors.get_mut(&1).unwrap().blocks = total_blocks;
+        }
+
+        // Pre-land segment 2 on both tiers so absent runs split into [0, 1] and [3, 4, 5].
+        let pre_k = 2usize;
+        let pre_key = super::draft_segment_key(
+            disk_batch.fingerprint,
+            &disk_batch.cursors.get(&1).unwrap().draft_chain,
+            &tokens,
+            DraftRecordingCodec::BLOCK_ROWS,
+            DraftRecordingCodec::BLOCK_ROWS,
+            pre_k,
+        )
+        .unwrap();
+        let pre_payload = DraftRecordingCodec::encode_tag(&segments[pre_k]);
+        let pre_layout = super::segment_sidecar_layout(
+            ColdGroup::HybridDraft,
+            (pre_k + 1) * DraftRecordingCodec::BLOCK_ROWS,
+            3,
+            pre_k + 1,
+            DraftRecordingCodec::BLOCK_ROWS,
+            pre_payload.len(),
+        )
+        .unwrap();
+        for disk in [&disk_batch, &disk_single] {
+            let obj = ColdObject::Sidecar(super::ColdSidecar {
+                key: pre_key,
+                fingerprint: disk.fingerprint,
+                layout: pre_layout.clone(),
+                tensors: vec![pre_payload.clone()],
+            });
+            assert!(
+                disk.manager
+                    .offer(obj, Instant::now() + Duration::from_secs(5))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(disk.manager.drain(Duration::from_secs(5)));
+        }
+
+        let mut source = FixedBlocks {
+            bytes_per_block: 32,
+        };
+        assert_eq!(
+            disk_batch.top_up_inner(1, &mut source, false, false, None),
+            5
+        );
+        assert_eq!(
+            disk_single.top_up_inner(1, &mut source, false, false, None),
+            5
+        );
+
+        // Batched disk must have invoked encode_segments_batch for [0, 1] and [3, 4, 5].
+        assert_eq!(
+            *batch_b.lock().unwrap(),
+            vec![vec![11u8, 12], vec![14, 15, 16]]
+        );
+        assert!(single_b.lock().unwrap().is_empty());
+        // Single-hintless disk must have invoked encode_segment one by one.
+        assert!(batch_s.lock().unwrap().is_empty());
+        assert_eq!(*single_s.lock().unwrap(), vec![11u8, 12, 14, 15, 16]);
+
+        // Extract enqueued sidecars from both parker queues and verify exact identity.
+        let extract = |disk: &PrefixDisk<DraftRecordingCodec>| {
+            let slot = disk.parker.lock();
+            slot.items
+                .iter()
+                .map(|item| match item {
+                    super::ParkerItem::Ready(ColdObject::Sidecar(sc)) => (
+                        sc.key,
+                        sc.fingerprint,
+                        sc.layout.clone(),
+                        sc.tensors.clone(),
+                    ),
+                    _ => panic!("expected Ready(Sidecar)"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(extract(&disk_batch), extract(&disk_single));
+
+        disk_batch.parker.lock().hold = false;
+        disk_single.parker.lock().hold = false;
+        drop(disk_batch);
+        drop(disk_single);
+        let _ = std::fs::remove_dir_all(&dir_batch);
+        let _ = std::fs::remove_dir_all(&dir_single);
+    }
+
+    #[test]
+    fn start_inner_parks_partially_drained_closed_cursor_across_prompt_change_and_short_prompt() {
+        let dir = temp_dir("park-closed-cursor-on-prompt-change");
+        let (mut disk, _single_calls, _batch_calls) =
+            open_draft_unit_disk(&dir, "55667788990011223344aabbccddeeff", Some(20));
+        // Require at least 2 blocks (8 tokens) so a 1-block prompt exercises `< minimum`.
+        disk.minimum = DraftRecordingCodec::BLOCK_ROWS * 2;
+        let stride = DraftRecordingCodec::BLOCK_ROWS;
+        let mut store: HybridStateStore<DummyState> = HybridStateStore::new(stride as u32);
+        let mut source = FixedBlocks {
+            bytes_per_block: 32,
+        };
+
+        // Peer seq 2: open and active throughout — must stay completely untouched.
+        let peer_blocks = 4usize;
+        let peer_segs_count = 3usize;
+        let peer_tokens: Vec<u32> = (90_000..90_000 + (peer_blocks * stride) as u32).collect();
+        let peer_extra: Vec<Vec<u64>> = vec![Vec::new(); peer_blocks];
+        let peer_hot: Vec<u64> = (9_001..=9_000 + peer_blocks as u64).collect();
+        let peer_segs: Vec<Vec<u8>> = (90..90 + peer_segs_count)
+            .map(|k| vec![k as u8; 16])
+            .collect();
+        disk.start_inner(2, &peer_tokens, &peer_extra, &peer_hot, 0, stride);
+        disk.published_with_head_inner(&store, 2, peer_tokens.len(), Some(&peer_segs), None, false);
+
+        // --- Case A: owner replaces partially drained closed cursor with a different prompt >= minimum ---
+        let p1_blocks = 6usize;
+        let p1_segs_count = 5usize;
+        let p1_tokens: Vec<u32> = (1_000..1_000 + (p1_blocks * stride) as u32).collect();
+        let p1_extra: Vec<Vec<u64>> = vec![Vec::new(); p1_blocks];
+        let p1_hot: Vec<u64> = (101..=100 + p1_blocks as u64).collect();
+        let p1_segs: Vec<Vec<u8>> = (1..=p1_segs_count).map(|k| vec![k as u8; 16]).collect();
+        disk.start_inner(1, &p1_tokens, &p1_extra, &p1_hot, 0, stride);
+        disk.published_with_head_inner(&store, 1, p1_tokens.len(), Some(&p1_segs), None, false);
+        let p1_cold = disk.cursors.get(&1).unwrap().cold.clone();
+        let p1_seg_keys: Vec<ColdCacheKey> = (0..p1_segs_count)
+            .map(|k| {
+                super::draft_segment_key(
+                    disk.fingerprint,
+                    &disk.cursors.get(&1).unwrap().draft_chain,
+                    &p1_tokens,
+                    stride,
+                    stride,
+                    k,
+                )
+                .unwrap()
+            })
+            .collect();
+        disk.close(1);
+
+        // Close pass with small budget = 4 copies 4/6 KV blocks, leaving 2 KV blocks + 5 segments.
+        disk.step_closed_bounded(&mut store, &mut source, 4);
+        assert_eq!(disk.cursors.get(&1).unwrap().blocks, 4);
+        assert_eq!(disk.cursors.get(&1).unwrap().segments, 0);
+        assert_eq!(disk.cursors.get(&2).unwrap().blocks, 0);
+        assert_eq!(disk.cursors.get(&2).unwrap().segments, 0);
+
+        // Immediately start a completely different prompt (>= minimum) on the same owner seq 1.
+        let p2_blocks = 5usize;
+        let p2_segs_count = 4usize;
+        let p2_tokens: Vec<u32> = (20_000..20_000 + (p2_blocks * stride) as u32).collect();
+        let p2_extra: Vec<Vec<u64>> = vec![Vec::new(); p2_blocks];
+        let p2_hot: Vec<u64> = (201..=200 + p2_blocks as u64).collect();
+        let p2_segs: Vec<Vec<u8>> = (21..21 + p2_segs_count)
+            .map(|k| vec![k as u8; 16])
+            .collect();
+        disk.start_inner(1, &p2_tokens, &p2_extra, &p2_hot, 0, stride);
+        disk.published_with_head_inner(&store, 1, p2_tokens.len(), Some(&p2_segs), None, false);
+
+        // Seq 1 now holds the open p2 cursor; p1's closed cursor must be parked at a synthetic seq.
+        assert!(disk.has_open_cursor(1));
+        assert_eq!(disk.cursors.get(&1).unwrap().blocks, 0);
+        assert_eq!(disk.cursors.get(&1).unwrap().segments, 0);
+        let parked_a: Vec<super::SeqId> = disk
+            .cursors
+            .keys()
+            .copied()
+            .filter(|&seq| seq >= 0x8000_0000)
+            .collect();
+        assert_eq!(
+            parked_a.len(),
+            1,
+            "partially drained p1 cursor must be parked"
+        );
+        let parked_a_seq = parked_a[0];
+        assert!(disk.cursors.get(&parked_a_seq).unwrap().closed);
+        assert!(disk.owes(parked_a_seq));
+
+        // Hot hashes of the parked p1 cursor must stay protected while draining.
+        let mut protected = std::collections::HashSet::new();
+        disk.extend_active_cursor_hot_hashes(&mut protected);
+        for &h in &p1_hot {
+            assert!(
+                protected.contains(&h),
+                "parked p1 hot hash {h} must be protected"
+            );
+        }
+
+        // Subsequent bounded closed steps drain p1's remaining 2 KV blocks + 5 segments
+        // while p2 (open on seq 1) and peer (open on seq 2) remain completely untouched.
+        disk.step_closed_bounded(&mut store, &mut source, 3); // 2 blocks + 1 segment
+        assert_eq!(disk.cursors.get(&parked_a_seq).unwrap().blocks, p1_blocks);
+        assert_eq!(disk.cursors.get(&parked_a_seq).unwrap().segments, 1);
+        assert_eq!(disk.cursors.get(&1).unwrap().blocks, 0);
+        assert_eq!(disk.cursors.get(&1).unwrap().segments, 0);
+        assert_eq!(disk.cursors.get(&2).unwrap().blocks, 0);
+        assert_eq!(disk.cursors.get(&2).unwrap().segments, 0);
+
+        disk.step_closed_bounded(&mut store, &mut source, 3); // 3 segments (1..4)
+        assert_eq!(disk.cursors.get(&parked_a_seq).unwrap().segments, 4);
+
+        disk.step_closed_bounded(&mut store, &mut source, 3); // final segment (4..5) + remove
+        assert!(
+            !disk.cursors.contains_key(&parked_a_seq),
+            "drained parked p1 cursor must be removed"
+        );
+        assert_eq!(disk.cursors.get(&1).unwrap().blocks, 0);
+        assert_eq!(disk.cursors.get(&1).unwrap().segments, 0);
+        assert_eq!(disk.cursors.get(&2).unwrap().blocks, 0);
+        assert_eq!(disk.cursors.get(&2).unwrap().segments, 0);
+
+        // --- Case B: owner replaces partially drained closed cursor with a short prompt < minimum ---
+        let p2_cold = disk.cursors.get(&1).unwrap().cold.clone();
+        let p2_seg_keys: Vec<ColdCacheKey> = (0..p2_segs_count)
+            .map(|k| {
+                super::draft_segment_key(
+                    disk.fingerprint,
+                    &disk.cursors.get(&1).unwrap().draft_chain,
+                    &p2_tokens,
+                    stride,
+                    stride,
+                    k,
+                )
+                .unwrap()
+            })
+            .collect();
+        disk.close(1);
+
+        // Close pass with small budget = 3 copies 3/5 KV blocks, leaving 2 KV blocks + 4 segments.
+        disk.step_closed_bounded(&mut store, &mut source, 3);
+        assert_eq!(disk.cursors.get(&1).unwrap().blocks, 3);
+        assert_eq!(disk.cursors.get(&1).unwrap().segments, 0);
+
+        // Immediately submit a short prompt (< minimum = 8 tokens) on seq 1.
+        let short_tokens: Vec<u32> = vec![77, 78, 79, 80];
+        let short_extra: Vec<Vec<u64>> = vec![Vec::new()];
+        let short_hot: Vec<u64> = vec![777];
+        disk.start_inner(1, &short_tokens, &short_extra, &short_hot, 0, stride);
+
+        // Seq 1 has no cursor (< minimum), while p2's closed cursor is parked at a synthetic seq.
+        assert!(!disk.cursors.contains_key(&1));
+        let parked_b: Vec<super::SeqId> = disk
+            .cursors
+            .keys()
+            .copied()
+            .filter(|&seq| seq >= 0x8000_0000)
+            .collect();
+        assert_eq!(
+            parked_b.len(),
+            1,
+            "partially drained p2 cursor must be parked"
+        );
+        let parked_b_seq = parked_b[0];
+        assert!(disk.cursors.get(&parked_b_seq).unwrap().closed);
+        assert!(disk.owes(parked_b_seq));
+
+        // Hot hashes of parked p2 must stay protected; cut/close on owner seq 1 must not disrupt it.
+        protected.clear();
+        disk.extend_active_cursor_hot_hashes(&mut protected);
+        for &h in &p2_hot {
+            assert!(
+                protected.contains(&h),
+                "parked p2 hot hash {h} must be protected"
+            );
+        }
+        disk.cut(1, 0);
+        disk.close(1);
+        assert!(
+            !disk.cursors.get(&parked_b_seq).unwrap().broken,
+            "cut/close on owner seq 1 must not break parked cursor"
+        );
+
+        // Drain p2's remaining 2 KV blocks + 4 segments via bounded steps.
+        disk.step_closed_bounded(&mut store, &mut source, 3); // 2 blocks + 1 segment
+        assert_eq!(disk.cursors.get(&parked_b_seq).unwrap().blocks, p2_blocks);
+        assert_eq!(disk.cursors.get(&parked_b_seq).unwrap().segments, 1);
+
+        disk.step_closed_bounded(&mut store, &mut source, 3); // final 3 segments + remove
+        assert!(
+            !disk.cursors.contains_key(&parked_b_seq),
+            "drained parked p2 cursor must be removed"
+        );
+        assert_eq!(
+            disk.cursors.get(&2).unwrap().blocks,
+            0,
+            "open peer seq 2 must remain untouched"
+        );
+        assert_eq!(
+            disk.cursors.get(&2).unwrap().segments,
+            0,
+            "open peer seq 2 segments must remain untouched"
+        );
+
+        // Drained parked cursors must no longer hold hot-hash protection.
+        protected.clear();
+        disk.extend_active_cursor_hot_hashes(&mut protected);
+        for &h in p1_hot.iter().chain(&p2_hot) {
+            assert!(
+                !protected.contains(&h),
+                "drained cursor hot hash {h} must be released"
+            );
+        }
+        for &h in &peer_hot {
+            assert!(protected.contains(&h));
+        }
+
+        // Flush parker -> manager -> SSD and verify EVERY KV block and draft segment landed.
+        assert!(disk.parker.flush(Instant::now() + Duration::from_secs(5)));
+        assert!(disk.manager.drain(Duration::from_secs(5)));
+        for (idx, key) in p1_cold.iter().enumerate() {
+            assert!(
+                disk.manager.contains_in(key, ColdGroup::Kv),
+                "p1 KV block {idx} must land on SSD"
+            );
+        }
+        for (idx, key) in p1_seg_keys.iter().enumerate() {
+            assert!(
+                disk.manager.contains_in(key, ColdGroup::HybridDraft),
+                "p1 draft segment {idx} must land on SSD"
+            );
+        }
+        for (idx, key) in p2_cold.iter().enumerate() {
+            assert!(
+                disk.manager.contains_in(key, ColdGroup::Kv),
+                "p2 KV block {idx} must land on SSD"
+            );
+        }
+        for (idx, key) in p2_seg_keys.iter().enumerate() {
+            assert!(
+                disk.manager.contains_in(key, ColdGroup::HybridDraft),
+                "p2 draft segment {idx} must land on SSD"
+            );
+        }
+
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn step_closed_bounded_and_drain_seq_now_capture_while_read_waiters_active() {
+        struct ReadWaiterBlocks {
+            bytes_per_block: usize,
+            batch_calls: Vec<Vec<usize>>,
+        }
+
+        impl ReadWaiterBlocks {
+            fn make_block(&self, i: usize) -> Vec<ColdLayerBlock> {
+                vec![ColdLayerBlock {
+                    keys: vec![(i as u8).wrapping_add(11); self.bytes_per_block],
+                    values: Vec::new(),
+                }]
+            }
+        }
+
+        impl Blocks for ReadWaiterBlocks {
+            fn begin(&mut self, _: &[u32]) -> bool {
+                true
+            }
+
+            fn block(&mut self, i: usize, _: u64) -> Option<Vec<ColdLayerBlock>> {
+                Some(self.make_block(i))
+            }
+
+            fn blocks_batch(&mut self, items: &[(usize, u64)]) -> Vec<Vec<ColdLayerBlock>> {
+                self.batch_calls
+                    .push(items.iter().map(|&(i, _)| i).collect());
+                items.iter().map(|&(i, _)| self.make_block(i)).collect()
+            }
+
+            fn block_bytes_hint(&self) -> Option<u64> {
+                Some(self.bytes_per_block as u64)
+            }
+
+            fn layout(&self, layers: &[ColdLayerBlock]) -> Option<ColdCacheLayout> {
+                let first = layers.first()?;
+                Some(ColdCacheLayout {
+                    block_size: DummyCodec::BLOCK_ROWS as u32,
+                    num_layers: layers.len() as u32,
+                    num_kv_heads: 1,
+                    head_size: 4,
+                    cache_dtype: "Float16".to_string(),
+                    key_bytes_per_layer: first.keys.len(),
+                    value_bytes_per_layer: first.values.len(),
+                })
+            }
+        }
+
+        let dir = temp_dir("step-closed-read-waiters");
+        let mut disk = open_unit_disk(&dir, "abcdef0123456789abcdef0123456789");
+        let mut store = HybridStateStore::new(DummyCodec::BLOCK_ROWS as u32);
+
+        let blocks_a = 6usize;
+        let blocks_b = 4usize;
+        let blocks_open = 4usize;
+        let toks_a: Vec<u32> = (0..(blocks_a * DummyCodec::BLOCK_ROWS) as u32).collect();
+        let toks_b: Vec<u32> = (1000..1000 + (blocks_b * DummyCodec::BLOCK_ROWS) as u32).collect();
+        let toks_open: Vec<u32> =
+            (2000..2000 + (blocks_open * DummyCodec::BLOCK_ROWS) as u32).collect();
+        let extra_a: Vec<Vec<u64>> = vec![Vec::new(); blocks_a];
+        let extra_b: Vec<Vec<u64>> = vec![Vec::new(); blocks_b];
+        let extra_open: Vec<Vec<u64>> = vec![Vec::new(); blocks_open];
+        let hot_a: Vec<u64> = (1..=blocks_a as u64).collect();
+        let hot_b: Vec<u64> = (101..=100 + blocks_b as u64).collect();
+        let hot_open: Vec<u64> = (201..=200 + blocks_open as u64).collect();
+
+        // Seq 1: closed cursor drained via step_closed_bounded.
+        disk.start_inner(1, &toks_a, &extra_a, &hot_a, 0, DummyCodec::BLOCK_ROWS);
+        disk.published_with_head_inner(&store, 1, toks_a.len(), None, None, false);
+        disk.close(1);
+        let cold_a = disk.cursors.get(&1).unwrap().cold.clone();
+
+        // Seq 2: closed cursor drained via drain_seq_now (simulating pre-eviction drain).
+        disk.start_inner(2, &toks_b, &extra_b, &hot_b, 0, DummyCodec::BLOCK_ROWS);
+        disk.published_with_head_inner(&store, 2, toks_b.len(), None, None, false);
+        disk.close(2);
+        let cold_b = disk.cursors.get(&2).unwrap().cold.clone();
+
+        // Seq 3: open peer cursor (must remain untouched by step_closed_bounded).
+        disk.start_inner(
+            3,
+            &toks_open,
+            &extra_open,
+            &hot_open,
+            0,
+            DummyCodec::BLOCK_ROWS,
+        );
+        disk.published_with_head_inner(&store, 3, toks_open.len(), None, None, false);
+
+        // Hold an active SSD read guard (`has_read_waiters() == true`) without
+        // setting `parker.hold`: the parker thread itself must stay paused on
+        // `read_waiters > 0` while GPU -> host capture proceeds into host RAM.
+        let read_guard = disk.acquire_read_wait();
+        assert!(disk.has_read_waiters());
+        assert!(
+            disk.closed_step_due(),
+            "closed_step_due must remain true while peer SSD reads are in flight"
+        );
+
+        let mut source = ReadWaiterBlocks {
+            bytes_per_block: 32,
+            batch_calls: Vec::new(),
+        };
+
+        // Bounded step captures seq 1's 6 blocks into host parker queue while read_waiters > 0.
+        disk.step_closed_bounded(&mut store, &mut source, 6);
+        assert!(
+            !disk.cursors.contains_key(&1),
+            "closed cursor 1 must drain to host RAM even while has_read_waiters() is true"
+        );
+        assert_eq!(
+            disk.cursors.get(&3).unwrap().blocks,
+            0,
+            "open peer cursor 3 must remain untouched"
+        );
+
+        // Pre-eviction drain_seq_now captures seq 2's 4 blocks while read_waiters > 0.
+        assert!(disk.owes_seq(2));
+        let drained = disk.drain_seq_now(2, &mut source);
+        assert_eq!(drained, blocks_b);
+        assert!(!disk.owes_seq(2));
+        assert!(!disk.cursors.contains_key(&2));
+
+        // All 10 captured blocks sit in the host parker queue; none written to SSD while read_guard is held.
+        assert_eq!(
+            disk.parker.lock().item_bytes,
+            ((blocks_a + blocks_b) * 32) as u64
+        );
+        for key in cold_a.iter().chain(&cold_b) {
+            assert!(
+                !disk.manager.contains_in(key, ColdGroup::Kv),
+                "parker must not write to SSD while read_waiters > 0"
+            );
+        }
+
+        // Release the read guard: parker wakes and flushes every captured block to SSD.
+        drop(read_guard);
+        assert!(!disk.has_read_waiters());
+        assert!(disk.parker.flush(Instant::now() + Duration::from_secs(5)));
+        assert!(disk.manager.drain(Duration::from_secs(5)));
+        for (idx, key) in cold_a.iter().enumerate() {
+            assert!(
+                disk.manager.contains_in(key, ColdGroup::Kv),
+                "seq 1 block {idx} must land on SSD once read_waiters drops to 0"
+            );
+        }
+        for (idx, key) in cold_b.iter().enumerate() {
+            assert!(
+                disk.manager.contains_in(key, ColdGroup::Kv),
+                "seq 2 block {idx} must land on SSD once read_waiters drops to 0"
+            );
+        }
+
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn park_closed_cursor_enforces_count_and_segment_byte_bounds_fifo_and_releases_segments() {
+        // Shared-pin source with 0 available pin slots so `'blocks` leaves all KV
+        // blocks owed while `'segments` copies all draft segments.
+        struct PinSaturatedBlocks;
+
+        impl Blocks for PinSaturatedBlocks {
+            fn begin(&mut self, _: &[u32]) -> bool {
+                true
+            }
+
+            fn block(&mut self, _: usize, _: u64) -> Option<Vec<ColdLayerBlock>> {
+                None
+            }
+
+            fn supports_shared_pin(&self) -> bool {
+                true
+            }
+
+            fn max_pinned_blocks(&self) -> usize {
+                0
+            }
+        }
+
+        let stride = DraftRecordingCodec::BLOCK_ROWS;
+        let make_prompt = |id: usize, blocks: usize| {
+            let base = (id as u32 + 1) * 10_000;
+            let tokens: Vec<u32> = (base..base + (blocks * stride) as u32).collect();
+            let extra: Vec<Vec<u64>> = vec![Vec::new(); blocks];
+            let hot: Vec<u64> =
+                ((id as u64 + 1) * 1_000..((id as u64 + 1) * 1_000) + blocks as u64).collect();
+            let segs: Vec<Vec<u8>> = (0..blocks.saturating_sub(1))
+                .map(|k| vec![((id * 17 + k) & 0xFF) as u8; 16])
+                .collect();
+            (tokens, extra, hot, segs)
+        };
+
+        // --- Part A: count cap (MAX_PARKED_CLOSED_CURSORS) + FIFO eviction under backpressure ---
+        {
+            let dir = temp_dir("park-closed-count-cap");
+            let seg_hint = 1u64 << 20; // 1 MiB/segment -> 3 MiB/prompt; 8 prompts = 24 MiB <= 32 MiB.
+            let (mut disk, _single_calls, _batch_calls) =
+                open_draft_unit_disk(&dir, "66778899001122334455aabbccddeeff", Some(seg_hint));
+            disk.minimum = stride * 2;
+            disk.hold(true);
+
+            let mut store: HybridStateStore<DummyState> = HybridStateStore::new(stride as u32);
+            let total_prompts = super::MAX_PARKED_CLOSED_CURSORS + 4;
+            let blocks_per = 4usize; // 4 blocks -> 3 segments
+            let segs_per = blocks_per - 1;
+            let mut prompt_keys: Vec<(Vec<ColdCacheKey>, Vec<ColdCacheKey>)> = Vec::new();
+
+            for id in 0..total_prompts {
+                let (tokens, extra, hot, segs) = make_prompt(id, blocks_per);
+                disk.start_inner(1, &tokens, &extra, &hot, 0, stride);
+                disk.published_with_head_inner(&store, 1, tokens.len(), Some(&segs), None, false);
+                let cold = disk.cursors.get(&1).unwrap().cold.clone();
+                let seg_keys: Vec<ColdCacheKey> = (0..segs_per)
+                    .map(|k| {
+                        super::draft_segment_key(
+                            disk.fingerprint,
+                            &disk.cursors.get(&1).unwrap().draft_chain,
+                            &tokens,
+                            stride,
+                            stride,
+                            k,
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+                prompt_keys.push((cold, seg_keys));
+                disk.close(1);
+
+                assert!(
+                    disk.parked_cursor_count() <= super::MAX_PARKED_CLOSED_CURSORS,
+                    "parked count exceeded cap after prompt {id}"
+                );
+                assert!(
+                    disk.parked_cursor_segment_bytes() <= super::MAX_PARKED_CURSOR_SEGMENT_BYTES,
+                    "parked segment bytes exceeded cap after prompt {id}"
+                );
+            }
+
+            // Submit a short prompt (< minimum) on seq 1 to park the final closed cursor too.
+            let short_toks = vec![999_001u32; stride];
+            disk.start_inner(1, &short_toks, &[Vec::new()], &[999_001], 0, stride);
+            assert!(!disk.cursors.contains_key(&1));
+            assert_eq!(disk.parked_cursor_count(), super::MAX_PARKED_CLOSED_CURSORS);
+            assert_eq!(
+                disk.parked_cursor_segment_bytes(),
+                (super::MAX_PARKED_CLOSED_CURSORS as u64) * (segs_per as u64) * seg_hint
+            );
+
+            // Verify exact FIFO order: newest MAX_PARKED_CLOSED_CURSORS survived, oldest 4 evicted.
+            let expected_start = total_prompts - super::MAX_PARKED_CLOSED_CURSORS;
+            let parked_first_keys: Vec<ColdCacheKey> = disk
+                .parked_order
+                .iter()
+                .map(|seq| disk.cursors.get(seq).unwrap().cold[0])
+                .collect();
+            let expected_first_keys: Vec<ColdCacheKey> = prompt_keys[expected_start..]
+                .iter()
+                .map(|(cold, _)| cold[0])
+                .collect();
+            assert_eq!(
+                parked_first_keys, expected_first_keys,
+                "oldest parked cursors must be evicted FIFO while newest remain intact"
+            );
+
+            // Release backpressure and drain all remaining parked cursors cleanly to SSD.
+            disk.hold(false);
+            let mut source = FixedBlocks {
+                bytes_per_block: 32,
+            };
+            disk.step_now(&mut store, &mut source);
+            assert_eq!(disk.parked_cursor_count(), 0);
+            assert_eq!(disk.parked_cursor_segment_bytes(), 0);
+            assert!(disk.parker.flush(Instant::now() + Duration::from_secs(5)));
+            assert!(disk.manager.drain(Duration::from_secs(5)));
+
+            for (id, (cold, seg_keys)) in prompt_keys.iter().enumerate() {
+                let should_land = id >= expected_start;
+                for (b, key) in cold.iter().enumerate() {
+                    assert_eq!(
+                        disk.manager.contains_in(key, ColdGroup::Kv),
+                        should_land,
+                        "prompt {id} KV block {b} landed={should_land} mismatch"
+                    );
+                }
+                for (s, key) in seg_keys.iter().enumerate() {
+                    assert_eq!(
+                        disk.manager.contains_in(key, ColdGroup::HybridDraft),
+                        should_land,
+                        "prompt {id} draft segment {s} landed={should_land} mismatch"
+                    );
+                }
+            }
+
+            drop(disk);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // --- Part B: byte cap (MAX_PARKED_CURSOR_SEGMENT_BYTES) + oversized cursor stripping ---
+        {
+            let dir = temp_dir("park-closed-byte-cap");
+            let seg_hint = 4u64 << 20; // 4 MiB/segment -> 3 segments = 12 MiB/prompt; max 2 fit in 32 MiB.
+            let (mut disk, _single_calls, _batch_calls) =
+                open_draft_unit_disk(&dir, "77889900112233445566aabbccddeeff", Some(seg_hint));
+            disk.minimum = stride * 2;
+            disk.hold(true);
+
+            let mut store: HybridStateStore<DummyState> = HybridStateStore::new(stride as u32);
+            let mut prompt_colds: Vec<ColdCacheKey> = Vec::new();
+
+            for id in 0..5usize {
+                let (tokens, extra, hot, segs) = make_prompt(100 + id, 4); // 3 segments = 12 MiB
+                disk.start_inner(1, &tokens, &extra, &hot, 0, stride);
+                disk.published_with_head_inner(&store, 1, tokens.len(), Some(&segs), None, false);
+                prompt_colds.push(disk.cursors.get(&1).unwrap().cold[0]);
+                disk.close(1);
+                assert!(disk.parked_cursor_count() <= 2);
+                assert!(
+                    disk.parked_cursor_segment_bytes() <= super::MAX_PARKED_CURSOR_SEGMENT_BYTES
+                );
+            }
+
+            // Park prompt #4 by starting an oversized prompt (10 blocks -> 9 segments = 36 MiB > 32 MiB).
+            let (big_tokens, big_extra, big_hot, big_segs) = make_prompt(200, 10);
+            disk.start_inner(1, &big_tokens, &big_extra, &big_hot, 0, stride);
+            disk.published_with_head_inner(
+                &store,
+                1,
+                big_tokens.len(),
+                Some(&big_segs),
+                None,
+                false,
+            );
+            let big_cold = disk.cursors.get(&1).unwrap().cold.clone();
+            assert_eq!(disk.parked_cursor_count(), 2);
+            assert_eq!(disk.parked_cursor_segment_bytes(), 24 << 20);
+            let survived_colds: Vec<ColdCacheKey> = disk
+                .parked_order
+                .iter()
+                .map(|seq| disk.cursors.get(seq).unwrap().cold[0])
+                .collect();
+            assert_eq!(survived_colds, vec![prompt_colds[3], prompt_colds[4]]);
+
+            // Closing and parking the 36 MiB cursor strips its pending segments while keeping its KV blocks.
+            disk.close(1);
+            let (big_seg_only_tokens, big_seg_only_extra, big_seg_only_hot, big_seg_only_segs) =
+                make_prompt(201, 10);
+            disk.start_inner(
+                1,
+                &big_seg_only_tokens,
+                &big_seg_only_extra,
+                &big_seg_only_hot,
+                0,
+                stride,
+            );
+            disk.published_with_head_inner(
+                &store,
+                1,
+                big_seg_only_tokens.len(),
+                Some(&big_seg_only_segs),
+                None,
+                false,
+            );
+            assert_eq!(disk.parked_cursor_count(), 3);
+            assert_eq!(
+                disk.parked_cursor_segment_bytes(),
+                24 << 20,
+                "oversized cursor must have its pending segments stripped before parking"
+            );
+            let big_parked_seq = *disk.parked_order.back().unwrap();
+            let big_parked = disk.cursors.get(&big_parked_seq).unwrap();
+            assert!(big_parked.pending.is_empty());
+            assert_eq!(big_parked.cold, big_cold);
+
+            // An oversized cursor that ONLY owes segments (0 remaining KV blocks) is dropped cleanly.
+            disk.cursors.get_mut(&1).unwrap().blocks = 10;
+            disk.close(1);
+            let short_toks = vec![888_001u32; stride];
+            disk.start_inner(1, &short_toks, &[Vec::new()], &[888_001], 0, stride);
+            assert_eq!(
+                disk.parked_cursor_count(),
+                3,
+                "oversized segment-only cursor must be dropped rather than parked"
+            );
+            assert_eq!(disk.parked_cursor_segment_bytes(), 24 << 20);
+
+            // Release backpressure and verify remaining parked cursors drain cleanly.
+            disk.hold(false);
+            let mut source = FixedBlocks {
+                bytes_per_block: 32,
+            };
+            disk.step_now(&mut store, &mut source);
+            assert_eq!(disk.parked_cursor_count(), 0);
+            assert_eq!(disk.parked_cursor_segment_bytes(), 0);
+            assert!(disk.parker.flush(Instant::now() + Duration::from_secs(5)));
+            assert!(disk.manager.drain(Duration::from_secs(5)));
+            for key in &big_cold {
+                assert!(
+                    disk.manager.contains_in(key, ColdGroup::Kv),
+                    "stripped oversized cursor must still drain its KV block chain"
+                );
+            }
+
+            drop(disk);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // --- Part C: completed segments on a closed cursor immediately drop `pending` while KV blocks remain ---
+        {
+            let dir = temp_dir("park-closed-release-segments");
+            let seg_hint = 4u64 << 20;
+            let (mut disk, _single_calls, _batch_calls) =
+                open_draft_unit_disk(&dir, "88990011223344556677aabbccddeeff", Some(seg_hint));
+            disk.minimum = stride * 2;
+            disk.hold(true);
+
+            let mut store: HybridStateStore<DummyState> = HybridStateStore::new(stride as u32);
+            let (tokens, extra, hot, segs) = make_prompt(300, 4); // 4 KV blocks + 3 draft segments
+            disk.start_inner(1, &tokens, &extra, &hot, 0, stride);
+            disk.published_with_head_inner(&store, 1, tokens.len(), Some(&segs), None, false);
+            let cold = disk.cursors.get(&1).unwrap().cold.clone();
+            let seg_keys: Vec<ColdCacheKey> = (0..3)
+                .map(|k| {
+                    super::draft_segment_key(
+                        disk.fingerprint,
+                        &disk.cursors.get(&1).unwrap().draft_chain,
+                        &tokens,
+                        stride,
+                        stride,
+                        k,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            disk.close(1);
+            // Park via short prompt on seq 1.
+            disk.start_inner(
+                1,
+                &vec![777_001u32; stride],
+                &[Vec::new()],
+                &[777_001],
+                0,
+                stride,
+            );
+            assert_eq!(disk.parked_cursor_count(), 1);
+            assert_eq!(disk.parked_cursor_segment_bytes(), 3 * seg_hint);
+            assert_eq!(disk.retained_cursor_segments().count(), 3);
+            let parked_seq = *disk.parked_order.front().unwrap();
+
+            // Copy all 3 segments while KV blocks cannot be pinned (0 KV blocks copied).
+            let mut saturated = PinSaturatedBlocks;
+            let copied = disk.top_up_inner(parked_seq, &mut saturated, false, true, None);
+            assert_eq!(copied, 3);
+
+            // Cursor stays parked for its 4 KV blocks, but `pending` is dropped and bytes == 0.
+            assert_eq!(disk.parked_cursor_count(), 1);
+            let parked = disk.cursors.get(&parked_seq).unwrap();
+            assert_eq!(parked.blocks, 0);
+            assert!(
+                parked.pending.is_empty(),
+                "completed segments on closed cursor must drop pending vec immediately"
+            );
+            assert_eq!(parked.segments, 0);
+            assert_eq!(disk.parked_cursor_segment_bytes(), 0);
+            assert_eq!(disk.retained_cursor_segments().count(), 0);
+
+            // Now drain the remaining 4 KV blocks cleanly once backpressure lifts.
+            disk.hold(false);
+            let mut source = FixedBlocks {
+                bytes_per_block: 32,
+            };
+            disk.step_now(&mut store, &mut source);
+            assert_eq!(disk.parked_cursor_count(), 0);
+            assert!(disk.parker.flush(Instant::now() + Duration::from_secs(5)));
+            assert!(disk.manager.drain(Duration::from_secs(5)));
+            for key in &cold {
+                assert!(disk.manager.contains_in(key, ColdGroup::Kv));
+            }
+            for key in &seg_keys {
+                assert!(disk.manager.contains_in(key, ColdGroup::HybridDraft));
+            }
+
+            drop(disk);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // --- Part D: fallback estimate when codec omits segment_bytes_hint ---
+        {
+            let dir = temp_dir("park-closed-fallback-estimate");
+            let (mut disk, _single_calls, _batch_calls) =
+                open_draft_unit_disk(&dir, "99001122334455667788aabbccddeeff", None);
+            disk.minimum = stride * 2;
+            disk.hold(true);
+
+            let store: HybridStateStore<DummyState> = HybridStateStore::new(stride as u32);
+            let (tokens, extra, hot, segs) = make_prompt(400, 4); // 3 segments
+            disk.start_inner(1, &tokens, &extra, &hot, 0, stride);
+            disk.published_with_head_inner(&store, 1, tokens.len(), Some(&segs), None, false);
+            disk.close(1);
+            disk.start_inner(
+                1,
+                &vec![666_001u32; stride],
+                &[Vec::new()],
+                &[666_001],
+                0,
+                stride,
+            );
+            assert_eq!(disk.parked_cursor_count(), 1);
+            assert_eq!(
+                disk.parked_cursor_segment_bytes(),
+                3 * super::DEFAULT_SEGMENT_BYTES_ESTIMATE
+            );
+
+            disk.hold(false);
+            drop(disk);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

@@ -657,6 +657,47 @@ function matchMuseGlimmer15Variant(name: string): 'base' | 'int4' | 'nvfp4' | un
   return 'base';
 }
 
+const HY40_FLASH_TARGET_PATTERN = /(?:^|[-_.])hy(?:_?v)?4(?:[._]0+)?[-_.]?flash(?:[-_.]|$)/i;
+const HY4_NON40_FLASH_TARGET_PATTERN = /(?:^|[-_.])hy(?:_?v)?4[._]0*[1-9]\d*[-_.]?flash(?:[-_.]|$)/i;
+
+function classifyHy4FlashTargetName(name: string): boolean | undefined {
+  if (HY4_NON40_FLASH_TARGET_PATTERN.test(name)) return false;
+  if (HY40_FLASH_TARGET_PATTERN.test(name)) return true;
+  return undefined;
+}
+
+function isHy40FlashTarget(modelPath: string): boolean {
+  const isGguf = modelPath.toLowerCase().endsWith('.gguf');
+  let resolved: string | undefined;
+  try {
+    const real = realpathSync(modelPath);
+    if (real !== modelPath) resolved = real;
+  } catch {
+    // Lexical-only path when target does not exist on disk.
+  }
+  const resolveVerdict = (names: string[]): boolean | undefined => {
+    let sawTrue = false;
+    for (const name of names) {
+      const verdict = classifyHy4FlashTargetName(name);
+      if (verdict === false) return false;
+      if (verdict === true) sawTrue = true;
+    }
+    return sawTrue ? true : undefined;
+  };
+  if (isGguf) {
+    const fileNames = [basename(modelPath)];
+    if (resolved !== undefined) fileNames.push(basename(resolved));
+    const fileVerdict = resolveVerdict(fileNames);
+    if (fileVerdict !== undefined) return fileVerdict;
+    const dirNames = [basename(dirname(modelPath))];
+    if (resolved !== undefined) dirNames.push(basename(dirname(resolved)));
+    return resolveVerdict(dirNames) === true;
+  }
+  const dirNames = [basename(modelPath)];
+  if (resolved !== undefined) dirNames.push(basename(resolved));
+  return resolveVerdict(dirNames) === true;
+}
+
 /**
  * Shared DFlash2 companion metadata for a released target model, or `undefined`
  * when `modelPath`/`modelType` does not name a released target with a shared
@@ -699,7 +740,7 @@ export function draftCompanionForModel(modelPath: string, modelType: string): Dr
     return undefined;
   }
   if (modelType === 'hy_v4_flash') {
-    return matchesTarget(/(?:^|[-_.])hy(?:_?v)?4[-_.]?flash(?:[-_.]|$)/i) ? HY4_FLASH_DFLY2_B6 : undefined;
+    return isHy40FlashTarget(modelPath) ? HY4_FLASH_DFLY2_B6 : undefined;
   }
   return undefined;
 }

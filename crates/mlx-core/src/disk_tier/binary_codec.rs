@@ -38,6 +38,34 @@ fn element_bytes(code: u8, allow_bf16: bool) -> Option<usize> {
 pub trait Sink {
     fn put(&mut self, bytes: &[u8]);
     fn reserve(&mut self, _bytes: usize) {}
+
+    /// Attempts to write `len` bytes directly into contiguous destination
+    /// memory via `fill`.
+    ///
+    /// - `Ok(true)`: all `len` bytes were committed to the sink (or a fixed
+    ///   [`Span`] recorded overflow without needing a copy).
+    /// - `Ok(false)`: this sink cannot provide a contiguous buffer (or `fill`
+    ///   returned `Ok(false)`), leaving the sink unchanged so the caller may
+    ///   fall back to [`Self::put`].
+    /// - `Err(e)`: `fill` failed; the sink remains unchanged.
+    ///
+    /// # Safety
+    ///
+    /// Implementations guarantee that `dst` passed to `fill` is valid for
+    /// exclusive writes of `len` contiguous bytes (possibly uninitialized for
+    /// [`Vec<u8>`], initialized for [`Span`]).
+    ///
+    /// The caller MUST guarantee that:
+    /// - Whenever `fill` returns `Ok(true)`, it writes initialized bytes to
+    ///   every byte in `dst..dst.add(len)`.
+    /// - `fill` NEVER writes uninitialized bytes into `dst` (even when
+    ///   returning `Ok(false)` or `Err(_)`).
+    unsafe fn try_put_direct<F>(&mut self, _len: usize, _fill: F) -> Result<bool>
+    where
+        F: FnOnce(*mut u8, usize) -> Result<bool>,
+    {
+        Ok(false)
+    }
 }
 
 impl Sink for Vec<u8> {
@@ -47,6 +75,34 @@ impl Sink for Vec<u8> {
 
     fn reserve(&mut self, bytes: usize) {
         self.reserve_exact(bytes);
+    }
+
+    unsafe fn try_put_direct<F>(&mut self, len: usize, fill: F) -> Result<bool>
+    where
+        F: FnOnce(*mut u8, usize) -> Result<bool>,
+    {
+        let start = self.len();
+        let Some(end) = start.checked_add(len) else {
+            return Ok(false);
+        };
+        if self.try_reserve_exact(len).is_err() {
+            return Ok(false);
+        }
+        let dst = self.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+        match fill(dst, len) {
+            Ok(true) => {
+                // SAFETY: By `Sink::try_put_direct`'s safety contract, returning
+                // `Ok(true)` guarantees `fill` wrote initialized bytes to every
+                // byte in `dst..dst.add(len)`, and `try_reserve_exact(len)`
+                // guaranteed `self.capacity() >= end`.
+                unsafe {
+                    self.set_len(end);
+                }
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -87,6 +143,119 @@ impl Sink for Span<'_> {
             _ => self.over = true,
         }
     }
+
+    unsafe fn try_put_direct<F>(&mut self, len: usize, fill: F) -> Result<bool>
+    where
+        F: FnOnce(*mut u8, usize) -> Result<bool>,
+    {
+        if self.over {
+            return Ok(true);
+        }
+        let Some(end) = self.at.checked_add(len) else {
+            self.over = true;
+            return Ok(true);
+        };
+        if end > self.into.len() {
+            self.over = true;
+            return Ok(true);
+        }
+        let dst = self.into[self.at..end].as_mut_ptr();
+        match fill(dst, len) {
+            Ok(true) => {
+                self.at = end;
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Non-empty array payload slice planned for a batched CUDA D2H transfer.
+pub(crate) struct ArrayBatchSpec<'a> {
+    pub(crate) array: &'a MxArray,
+    pub(crate) offset: usize,
+    pub(crate) nbytes: usize,
+}
+
+/// Batched CUDA D2H copy of `items` = `(src_array, host_dst, nbytes)` into
+/// caller-provided disjoint host buffers in ONE `mlx_cuda_kv_copy_d2h_batch`
+/// call (retrying once after materializing contiguous copies if any input is a
+/// non-row-contiguous view).
+///
+/// # Safety
+/// Every entry MUST satisfy `nbytes > 0`, `src_array.nbytes() == nbytes`, and
+/// `host_dst` pointing to a disjoint writable buffer of at least `nbytes` bytes
+/// valid for the duration of this call.
+pub(crate) unsafe fn copy_arrays_d2h_batch_cuda(
+    items: &[(&MxArray, *mut std::ffi::c_void, usize)],
+) -> Result<bool> {
+    if !cfg!(target_endian = "little") || !crate::accelerator::cuda_ops_available() {
+        return Ok(false);
+    }
+    if items.is_empty() {
+        return Ok(true);
+    }
+
+    let pending: Vec<&MxArray> = items
+        .iter()
+        .map(|&(arr, _, _)| arr)
+        .filter(|arr| !arr.is_available())
+        .collect();
+    if !pending.is_empty() {
+        MxArray::eval_arrays(&pending)?;
+    }
+
+    let count = items.len();
+    let mut srcs: Vec<*const mlx_sys::mlx_array> = Vec::with_capacity(count);
+    let mut host_dsts: Vec<*mut std::ffi::c_void> = Vec::with_capacity(count);
+    let mut nbytes: Vec<usize> = Vec::with_capacity(count);
+    for &(arr, dst, len) in items {
+        srcs.push(arr.as_raw_ptr() as *const mlx_sys::mlx_array);
+        host_dsts.push(dst);
+        nbytes.push(len);
+    }
+    let src_offsets = vec![0usize; count];
+
+    // SAFETY: Every `srcs[i]` is a live available `MxArray`, and the caller guarantees
+    // every `host_dsts[i]` is a disjoint writable region of `nbytes[i]` bytes.
+    let ok = unsafe {
+        mlx_sys::mlx_cuda_kv_copy_d2h_batch(
+            srcs.as_ptr(),
+            src_offsets.as_ptr(),
+            host_dsts.as_ptr(),
+            nbytes.as_ptr(),
+            count,
+        )
+    };
+    if ok {
+        return Ok(true);
+    }
+
+    // Retry once after materializing contiguous copies (handles transposed /
+    // strided / broadcast views without falling back to N per-array D2H syncs).
+    let mut owned_copies: Vec<MxArray> = Vec::with_capacity(count);
+    for &(arr, _, _) in items {
+        owned_copies.push(arr.copy()?);
+    }
+    let copy_refs: Vec<&MxArray> = owned_copies.iter().collect();
+    MxArray::eval_arrays(&copy_refs)?;
+    for (src_slot, copied) in srcs.iter_mut().zip(&owned_copies) {
+        *src_slot = copied.as_raw_ptr() as *const mlx_sys::mlx_array;
+    }
+
+    // SAFETY: `owned_copies` keeps every newly evaluated contiguous array live
+    // through completion of this synchronized D2H batch copy.
+    let ok_retry = unsafe {
+        mlx_sys::mlx_cuda_kv_copy_d2h_batch(
+            srcs.as_ptr(),
+            src_offsets.as_ptr(),
+            host_dsts.as_ptr(),
+            nbytes.as_ptr(),
+            count,
+        )
+    };
+    Ok(ok_retry)
 }
 
 pub struct Writer<S>(pub S);
@@ -123,37 +292,71 @@ impl<S: Sink> Writer<S> {
         }
     }
 
-    /// Every array's descriptor (absent ones kept as absent), then their
-    /// bytes in order. False when a dtype has no code.
-    pub fn arrays(&mut self, arrays: &[Option<&MxArray>], allow_bf16: bool) -> Result<bool> {
+    /// Writes the array count and per-array descriptors identically to
+    /// [`Self::arrays`]. Returns `Ok(None)` if any array has an unsupported
+    /// dtype code; otherwise returns `(codes, saturating_data_bytes, exact_batch)`
+    /// where `exact_batch` carries the exact total payload byte length and
+    /// non-empty payload descriptors for batched CUDA D2H extraction.
+    pub(crate) fn write_array_headers<'a>(
+        &mut self,
+        arrays: &[Option<&'a MxArray>],
+        allow_bf16: bool,
+    ) -> Result<Option<(Vec<u8>, usize, Option<(usize, Vec<ArrayBatchSpec<'a>>)>)>> {
         self.u32(arrays.len() as u32);
         let mut data = 0usize;
+        let mut exact_total = Some(0usize);
         let mut codes = Vec::with_capacity(arrays.len());
-        for array in arrays {
+        let mut specs: Vec<ArrayBatchSpec<'a>> = Vec::with_capacity(arrays.len());
+        for &array in arrays {
             let Some(array) = array else {
                 self.u8(0);
                 codes.push(0);
                 continue;
             };
             let Some(code) = dtype_code(array.dtype()?, allow_bf16) else {
-                return Ok(false);
+                return Ok(None);
             };
             self.u8(1);
             self.u8(code);
             let ndim = array.ndim()?;
             self.u8(ndim as u8);
             let mut count = 1usize;
+            let mut exact_count = Some(1usize);
             for axis in 0..ndim {
                 let dim = array.shape_at(axis)?;
                 self.u64(dim as u64);
-                count = count.saturating_mul(usize::try_from(dim).unwrap_or(0));
+                let dim_u = usize::try_from(dim).ok();
+                count = count.saturating_mul(dim_u.unwrap_or(0));
+                exact_count = exact_count
+                    .zip(dim_u)
+                    .and_then(|(acc, d)| acc.checked_mul(d));
             }
-            data = data
-                .saturating_add(count.saturating_mul(element_bytes(code, allow_bf16).unwrap_or(0)));
+            let elem_bytes = element_bytes(code, allow_bf16).unwrap_or(0);
+            data = data.saturating_add(count.saturating_mul(elem_bytes));
+            if let (Some(total), Some(exact_c)) = (exact_total, exact_count)
+                && let Some(exact_bytes) = exact_c.checked_mul(elem_bytes)
+                && array.nbytes() == exact_bytes
+                && let Some(next_total) = total.checked_add(exact_bytes)
+            {
+                if exact_bytes > 0 {
+                    specs.push(ArrayBatchSpec {
+                        array,
+                        offset: total,
+                        nbytes: exact_bytes,
+                    });
+                }
+                exact_total = Some(next_total);
+            } else {
+                exact_total = None;
+            }
             codes.push(code);
         }
-        self.0.reserve(data);
-        for (array, code) in arrays.iter().zip(codes) {
+        let exact_batch = exact_total.map(|total| (total, specs));
+        Ok(Some((codes, data, exact_batch)))
+    }
+
+    fn write_arrays_scalar(&mut self, arrays: &[Option<&MxArray>], codes: &[u8]) -> Result<()> {
+        for (array, &code) in arrays.iter().zip(codes) {
             let Some(array) = array else {
                 continue;
             };
@@ -163,6 +366,50 @@ impl<S: Sink> Writer<S> {
                 _ => self.values(&array.to_uint16_native()?, u16::to_le_bytes),
             }
         }
+        Ok(())
+    }
+
+    /// Every array's descriptor (absent ones kept as absent), then their
+    /// bytes in order. False when a dtype has no code.
+    pub fn arrays(&mut self, arrays: &[Option<&MxArray>], allow_bf16: bool) -> Result<bool> {
+        let Some((codes, data, exact_batch)) = self.write_array_headers(arrays, allow_bf16)? else {
+            return Ok(false);
+        };
+        if cfg!(target_endian = "little")
+            && crate::accelerator::cuda_ops_available()
+            && let Some((total_bytes, specs)) = exact_batch
+            && !specs.is_empty()
+        {
+            // SAFETY: `write_array_headers` builds `specs` by tiling
+            // `0..total_bytes` contiguously with zero gaps and exact
+            // `spec.nbytes == spec.array.nbytes()`. `copy_arrays_d2h_batch_cuda`
+            // only returns `Ok(true)` after synchronously writing initialized
+            // bytes to every planned byte and never writes uninitialized bytes
+            // into `dst_base`.
+            let copied = unsafe {
+                self.0.try_put_direct(total_bytes, |dst_base, dst_len| {
+                    debug_assert_eq!(dst_len, total_bytes);
+                    let batch: Vec<(&MxArray, *mut std::ffi::c_void, usize)> = specs
+                        .iter()
+                        .map(|spec| {
+                            // SAFETY: every `[spec.offset..spec.offset + spec.nbytes)` is disjoint
+                            // and within `[0..total_bytes)`.
+                            let ptr = dst_base.add(spec.offset).cast::<std::ffi::c_void>();
+                            (spec.array, ptr, spec.nbytes)
+                        })
+                        .collect();
+                    // SAFETY: `dst_base` is valid for exclusive writes of `total_bytes` bytes
+                    // and every entry in `batch` points to a disjoint subrange matching
+                    // `array.nbytes()`.
+                    copy_arrays_d2h_batch_cuda(&batch)
+                })
+            }?;
+            if copied {
+                return Ok(true);
+            }
+        }
+        self.0.reserve(data);
+        self.write_arrays_scalar(arrays, &codes)?;
         Ok(true)
     }
 
@@ -399,4 +646,124 @@ pub(crate) fn segment_sidecar_fits(
     )
     .as_ref()
         == Some(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_scalar_vec(arrays: &[Option<&MxArray>], allow_bf16: bool) -> Result<Option<Vec<u8>>> {
+        let mut w = Writer(Vec::new());
+        let Some((codes, data, _)) = w.write_array_headers(arrays, allow_bf16)? else {
+            return Ok(None);
+        };
+        w.0.reserve(data);
+        w.write_arrays_scalar(arrays, &codes)?;
+        Ok(Some(w.into_inner()))
+    }
+
+    #[test]
+    fn writer_arrays_batched_matches_scalar_across_mixed_dtypes_and_views() {
+        // Build mixed-dtype arrays: contiguous device-copied f16, bf16, f32, i8,
+        // plus non-contiguous transposed/sliced views, empty array, and None slots.
+        let f16_bits: Vec<u16> = (0..12).map(|i| 0x3C00u16.wrapping_add(i * 17)).collect();
+        let f16 = MxArray::from_float16(&f16_bits, &[3, 4])
+            .unwrap()
+            .copy()
+            .unwrap();
+
+        let bf16_bits: Vec<u16> = (0..8).map(|i| 0x3F80u16.wrapping_add(i * 23)).collect();
+        let bf16 = MxArray::from_bfloat16(&bf16_bits, &[2, 4])
+            .unwrap()
+            .copy()
+            .unwrap();
+
+        let f32_vals: Vec<f32> = (0..6).map(|i| (i as f32) * 1.25 - 2.5).collect();
+        let f32_arr = MxArray::from_float32(&f32_vals, &[2, 3])
+            .unwrap()
+            .copy()
+            .unwrap();
+
+        let i8_vals: Vec<i8> = vec![-128, -42, -1, 0, 1, 42, 127, 7];
+        let i8_arr = MxArray::from_int8(&i8_vals, &[2, 4])
+            .unwrap()
+            .copy()
+            .unwrap();
+
+        // Non-row-contiguous transposed f16 view (kept lazy before first write).
+        let transposed_f16 = f16.transpose(None).unwrap();
+        // Non-row-contiguous strided column slice of f32.
+        let sliced_f32 = f32_arr.slice(&[0, 1], &[2, 3]).unwrap();
+        // Empty [0, 4] f16 array.
+        let empty_f16 = MxArray::from_float16(&[], &[0, 4]).unwrap();
+
+        let slots: [Option<&MxArray>; 9] = [
+            Some(&f16),
+            None,
+            Some(&bf16),
+            Some(&f32_arr),
+            Some(&i8_arr),
+            Some(&empty_f16),
+            Some(&transposed_f16),
+            None,
+            Some(&sliced_f32),
+        ];
+
+        // 1. Vec<u8> sink: Writer::arrays must match scalar byte-for-byte.
+        let mut vec_writer = Writer(Vec::new());
+        assert!(vec_writer.arrays(&slots, true).unwrap());
+        let batched_bytes = vec_writer.into_inner();
+        let scalar_bytes = encode_scalar_vec(&slots, true).unwrap().unwrap();
+        assert_eq!(batched_bytes, scalar_bytes);
+
+        // 2. Round-trip decode via Reader::arrays matches every element and shape.
+        let mut reader = Reader::new(&batched_bytes);
+        let decoded = reader.arrays(slots.len(), true).unwrap();
+        assert!(reader.at_end());
+        assert!(decoded[1].is_none());
+        assert!(decoded[7].is_none());
+        assert_eq!(
+            decoded[0].as_ref().unwrap().to_uint16_native().unwrap(),
+            f16_bits
+        );
+        assert_eq!(
+            decoded[2].as_ref().unwrap().to_uint16_native().unwrap(),
+            bf16_bits
+        );
+        assert_eq!(
+            decoded[3].as_ref().unwrap().to_float32_vec().unwrap(),
+            f32_vals
+        );
+        assert_eq!(decoded[4].as_ref().unwrap().to_int8().unwrap(), i8_vals);
+        assert_eq!(
+            decoded[5].as_ref().unwrap().shape().unwrap().as_ref(),
+            &[0i64, 4][..]
+        );
+        assert_eq!(
+            decoded[6].as_ref().unwrap().to_uint16_native().unwrap(),
+            transposed_f16.to_uint16_native().unwrap()
+        );
+        assert_eq!(
+            decoded[8].as_ref().unwrap().to_float32_vec().unwrap(),
+            sliced_f32.to_float32_vec().unwrap()
+        );
+
+        // 3. Span<'_> sink: exact byte-for-byte match + trailing zero fill.
+        let mut span_buf = vec![0xAAu8; scalar_bytes.len() + 16];
+        let mut span_writer = Writer(Span::new(&mut span_buf));
+        assert!(span_writer.arrays(&slots, true).unwrap());
+        assert!(span_writer.into_inner().finish_zeroed());
+        assert_eq!(&span_buf[..scalar_bytes.len()], scalar_bytes.as_slice());
+        assert!(span_buf[scalar_bytes.len()..].iter().all(|&b| b == 0));
+
+        // 4. Span<'_> overflow: returns Ok(true) from arrays() and false from finish_zeroed().
+        let mut small_buf = vec![0xBBu8; scalar_bytes.len() - 1];
+        let mut small_writer = Writer(Span::new(&mut small_buf));
+        assert!(small_writer.arrays(&slots, true).unwrap());
+        assert!(!small_writer.into_inner().finish_zeroed());
+
+        // 5. allow_bf16 = false rejects BFloat16 cleanly.
+        let mut reject_writer = Writer(Vec::new());
+        assert!(!reject_writer.arrays(&[Some(&bf16)], false).unwrap());
+    }
 }

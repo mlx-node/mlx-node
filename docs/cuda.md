@@ -51,7 +51,7 @@ The exact file lists are in the package READMEs: [linux-arm64-gnu](../packages/c
 
 ## What works
 
-mlx-node has its own CUDA kernels. They live in `crates/mlx-sys/src/cuda/` and cover K-quant GGUF weights, paged attention, the Qwen3.5 GDN layers, DFlash2 drafts, Hy4-flash, Inkling-2 and Qwen3.8-Flash-Next.
+mlx-node has its own CUDA kernels. They live in `crates/mlx-sys/src/cuda/` and cover K-quant GGUF weights, paged attention, the Qwen3.5 GDN layers, DFlash2 drafts, Hy4.1-flash, Inkling-2 and Qwen3.8-Flash-Next.
 
 | Feature                                                   | Windows ARM64 (RTX Spark)                    | Linux arm64 (DGX Spark)                       |
 | --------------------------------------------------------- | -------------------------------------------- | --------------------------------------------- |
@@ -72,7 +72,7 @@ The recorded device run is from [pull request #434](https://github.com/mlx-node/
 
 - **Training.** It has not been tested on CUDA. Whether it fails or only lacks testing is not verified.
 - **DFlash2 drafts for Qwen3.5 MoE.** Metal only.
-- **The paged KV cache for Qwen3.8-Flash-Next and Hy4-flash on CUDA.** Deferred in pull request #434. These two run on their own CUDA paths.
+- **The paged KV cache for Qwen3.8-Flash-Next and Hy4.1-flash on CUDA.** Deferred in pull request #434. These two run on their own CUDA paths.
 - **Lower-bit IQ grid GGUF formats.** They need the CPU or Metal. The CUDA K-quant kernels refuse them.
 - **A CPU-only build.** It has no paged cache, no fused GDN and no DFlash2.
 
@@ -91,9 +91,9 @@ The first-run model picker (`mlx agent`) offers the same models as on a Mac, wit
 | Qwen3.8-27B        | UD-Q4_K_XL (18.6 GB), UD-Q4_K_M (17.5 GB). The same as on macOS                                | Always                                                   |
 | Inkling-2-Mini     | UD-Q4_K_XL (18.7 GB), UD-Q4_K_M (17.7 GB), Original NVFP4 + MXFP8 (20.2 GB). The same as macOS | Always                                                   |
 | Qwen3.8-Flash-Next | UD-Q4_K_XL (112.2 GB). The same as on macOS                                                    | 96 GiB of RAM or more                                    |
-| Hy4-flash          | SPARK-4Bit (163.6 GB) and SPARK-4Bit-Fast (160.7 GB). These two builds are CUDA only           | 96 GiB of RAM or more and a CUDA GPU with 96 GiB or more |
+| Hy4.1-flash        | SPARK-4Bit-Fast (160.7 GB) and SPARK-4Bit (163.6 GB). These two builds are CUDA only           | 96 GiB of RAM or more and a CUDA GPU with 96 GiB or more |
 
-Only Hy4-flash has builds that are specific to CUDA. On macOS it uses the Q4_K_M build (169.4 GB).
+Only Hy4.1-flash has builds that are specific to CUDA. On macOS it uses the Q4_K_M build (169.4 GB).
 
 A GGUF load reads the file directly and repacks K-quant weights into MLX layout in memory. Only a small folder with the config and tokenizer is cached. No second copy of the weights is written to disk.
 

@@ -1,6 +1,6 @@
 //! Engram table rows (F8_E4M3 `head_dim` B/row or Q8_0 `(head_dim / 32) * 34`
 //! B/row) read by `pread` through the load's one shard set (`F_NOCACHE` +
-//! `F_RDAHEAD 0` on macOS, per-worker `FILE_FLAG_NO_BUFFERING` on Windows;
+//! `F_RDAHEAD 0` on macOS, per-worker `FILE_FLAG_RANDOM_ACCESS` on Windows;
 //! never mapped, never a Metal buffer). Misses are coalesced into 16 KiB-aligned
 //! page spans up to `MAX_COALESCE_BYTES`, served by a persistent worker pool
 //! with one reusable `AlignedBuf` per worker and a bounded raw-row LRU cache.
@@ -35,24 +35,32 @@ pub(crate) use crate::moe_stream::row_io::RowLruCache as F8RowCache;
 #[doc(hidden)]
 pub use crate::moe_stream::row_io::RowLruCache as F8RowCache;
 #[cfg(not(feature = "test-hooks"))]
-pub(super) use crate::moe_stream::row_io::coalesce_spans;
+use crate::moe_stream::row_io::coalesce_spans_aligned;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use crate::moe_stream::row_io::{
-    MAX_COALESCE_BYTES, MAX_COALESCE_GAP, PageSpan, coalesce_spans,
+    MAX_COALESCE_BYTES, MAX_COALESCE_GAP, PageSpan, coalesce_spans, coalesce_spans_aligned,
 };
 use crate::utils::gguf::GgufTensorType;
 
 #[cfg(not(target_os = "macos"))]
 const MMAP_PAGE: u64 = 4 << 10;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(windows)))]
 const MIN_AUTO_MMAP_BYTES: u64 = 4 << 20;
+#[cfg(windows)]
+const ROW_SPAN_ALIGN: u64 = 4 << 10;
+#[cfg(not(windows))]
+const ROW_SPAN_ALIGN: u64 = crate::moe_stream::row_io::ROW_IO_ALIGN;
+#[cfg(windows)]
+pub const DEFAULT_ENGRAM_THREADS: usize = 32;
+#[cfg(not(windows))]
 pub const DEFAULT_ENGRAM_THREADS: usize = 16;
 pub const ENGRAM_CACHE_ENV: &str = "MLX_HY4_ENGRAM_CACHE_MB";
 pub const DEFAULT_ENGRAM_CACHE_MB: usize = 256;
 /// Opt-in / opt-out for OS page-cached mmap of `per_layer_token_embd.weight`
-/// on non-macOS CUDA hosts (`1`/`true` forces on, `0`/`false` forces off,
-/// unset auto-enables on CUDA when table size >= 4 MiB). Ignored on macOS.
+/// on non-macOS hosts (`1`/`true` forces on, `0`/`false` forces off,
+/// unset auto-enables on non-Windows CUDA when table size >= 4 MiB and
+/// defaults off on Windows). Ignored on macOS.
 pub const ENGRAM_MMAP_ENV: &str = "MLX_HY4_ENGRAM_MMAP";
 
 #[cfg(not(target_os = "macos"))]
@@ -457,6 +465,18 @@ pub trait EngramRows {
             .collect()
     }
 
+    /// Low-priority prefetch (e.g. cross-chunk lookahead) that yields to
+    /// high-priority decode waves and current-chunk layers.
+    fn prefetch_low(&self, layer: usize, ids: &[u32]) -> Result<Option<PrefetchHandle>> {
+        self.prefetch(layer, ids)
+    }
+
+    /// Low-priority batched prefetch (e.g. anchor cache warming) that yields
+    /// to high-priority decode waves and current-chunk layers.
+    fn prefetch_all_low(&self, layers: &[(usize, &[u32])]) -> Result<Vec<Option<PrefetchHandle>>> {
+        self.prefetch_all(layers)
+    }
+
     fn take_prefetched(&self, handle: PrefetchHandle) -> Result<Vec<f32>> {
         handle.wait()
     }
@@ -465,6 +485,12 @@ pub trait EngramRows {
     /// subsequent lookups can reuse.
     fn cache_enabled(&self) -> bool {
         false
+    }
+
+    /// Whether [`Self::prefetch`] warms a cache (user LRU or OS page cache)
+    /// that subsequent lookups can reuse.
+    fn warm_supported(&self) -> bool {
+        self.cache_enabled()
     }
 }
 
@@ -765,7 +791,8 @@ enum BatchTask {
 
 #[derive(Default)]
 struct QueueState {
-    batches: VecDeque<Arc<EngramBatch>>,
+    high: VecDeque<Arc<EngramBatch>>,
+    low: VecDeque<Arc<EngramBatch>>,
     shutdown: bool,
 }
 
@@ -783,6 +810,10 @@ struct TableShared {
     cache_enabled: bool,
     cache: Mutex<F8RowCache>,
     queue: Mutex<QueueState>,
+    /// Maintained strictly equal to `queue.high.len()` under `queue` lock so
+    /// workers executing a low-priority batch can lock-freely preempt as soon
+    /// as any high-priority batch arrives.
+    high_pending: AtomicUsize,
     ready: Condvar,
     bytes: AtomicU64,
     ns: AtomicU64,
@@ -790,6 +821,12 @@ struct TableShared {
     misses: AtomicU64,
     #[cfg(feature = "test-hooks")]
     next_done_seq: AtomicU64,
+}
+
+#[cfg(not(target_os = "macos"))]
+struct MmapPrefetchHint {
+    claimed: AtomicBool,
+    ranges: Vec<(usize, usize)>,
 }
 
 struct BatchState {
@@ -801,6 +838,7 @@ struct BatchState {
 }
 
 struct EngramBatch {
+    is_high: bool,
     cancelled: AtomicBool,
     completed: AtomicBool,
     tasks_remaining: AtomicUsize,
@@ -824,6 +862,8 @@ struct EngramBatch {
     uniq: Vec<u32>,
     miss_ids: Vec<u32>,
     ids_are_uniq_order: bool,
+    #[cfg(not(target_os = "macos"))]
+    mmap_hint: Option<Arc<MmapPrefetchHint>>,
 }
 
 impl EngramBatch {
@@ -949,15 +989,27 @@ impl Drop for PrefetchHandle {
 fn next_batch(shared: &TableShared) -> Option<(Arc<EngramBatch>, BatchTask)> {
     let mut q = lock(&shared.queue);
     loop {
-        while let Some(front) = q.batches.front() {
+        while let Some(front) = q.high.front() {
             if let Some(task) = front.claim_task() {
                 let batch = Arc::clone(front);
                 if !front.has_unclaimed_tasks() {
-                    q.batches.pop_front();
+                    q.high.pop_front();
+                    shared.high_pending.store(q.high.len(), Ordering::Release);
                 }
                 return Some((batch, task));
             }
-            q.batches.pop_front();
+            q.high.pop_front();
+            shared.high_pending.store(q.high.len(), Ordering::Release);
+        }
+        while let Some(front) = q.low.front() {
+            if let Some(task) = front.claim_task() {
+                let batch = Arc::clone(front);
+                if !front.has_unclaimed_tasks() {
+                    q.low.pop_front();
+                }
+                return Some((batch, task));
+            }
+            q.low.pop_front();
         }
         if q.shutdown {
             return None;
@@ -972,7 +1024,7 @@ fn run_span(
     span: &SpanDesc,
     targets: &[(usize, usize, u32)],
     buf: &mut AlignedBuf,
-    #[cfg(windows)] unbuf: Option<&std::fs::File>,
+    #[cfg(windows)] rand_handle: Option<&std::fs::File>,
     raw_scratch: &mut Vec<u8>,
     dec_scratch: &mut Vec<f32>,
 ) -> Result<()> {
@@ -1016,8 +1068,8 @@ fn run_span(
         len: span_len,
     };
     #[cfg(windows)]
-    let page_bytes = match unbuf {
-        Some(f) => shared.shards.read_aligned_unbuffered(f, e, buf)?,
+    let page_bytes = match rand_handle {
+        Some(f) => shared.shards.read_aligned_with_handle(f, e, buf)?,
         None => shared.shards.read_aligned(e, buf)?,
     };
     #[cfg(not(windows))]
@@ -1101,7 +1153,7 @@ fn process_task(
     batch: &EngramBatch,
     task: BatchTask,
     buf: &mut AlignedBuf,
-    #[cfg(windows)] unbuf: Option<&std::fs::File>,
+    #[cfg(windows)] rand_handle: Option<&std::fs::File>,
     raw_scratch: &mut Vec<u8>,
     dec_scratch: &mut Vec<f32>,
 ) {
@@ -1119,7 +1171,7 @@ fn process_task(
                         targets,
                         buf,
                         #[cfg(windows)]
-                        unbuf,
+                        rand_handle,
                         raw_scratch,
                         dec_scratch,
                     )
@@ -1172,17 +1224,22 @@ fn process_task(
 fn worker(shared: &TableShared) {
     let mut buf = AlignedBuf::new();
     #[cfg(windows)]
-    let unbuf = if shared.mmap.is_some() {
+    let rand_handle = if shared.mmap.is_some() {
         None
     } else {
-        shared
-            .shards
-            .path(shared.shard)
-            .and_then(|p| crate::moe_stream::io::open_unbuffered(p).ok())
+        shared.shards.open_random_access(shared.shard)
     };
     let mut raw_scratch: Vec<u8> = Vec::new();
     let mut dec_scratch: Vec<f32> = Vec::new();
     while let Some((batch, first_task)) = next_batch(shared) {
+        #[cfg(not(target_os = "macos"))]
+        if let (Some(mmap), Some(hint)) = (shared.mmap.as_ref(), batch.mmap_hint.as_ref())
+            && !batch.cancelled.load(Ordering::Relaxed)
+            && !hint.claimed.load(Ordering::Acquire)
+            && !hint.claimed.swap(true, Ordering::AcqRel)
+        {
+            mmap.prefetch_ranges(&hint.ranges);
+        }
         let mut task = first_task;
         loop {
             process_task(
@@ -1191,10 +1248,17 @@ fn worker(shared: &TableShared) {
                 task,
                 &mut buf,
                 #[cfg(windows)]
-                unbuf.as_ref(),
+                rand_handle.as_ref(),
                 &mut raw_scratch,
                 &mut dec_scratch,
             );
+            // Preempt low-priority lookahead immediately if a high-priority
+            // decode wave or current-chunk layer arrived. `batch` remains in
+            // `q.low` as long as it has unclaimed tasks because `next_batch`
+            // only pops `q.low.front()` once `!front.has_unclaimed_tasks()`.
+            if !batch.is_high && shared.high_pending.load(Ordering::Acquire) > 0 {
+                break;
+            }
             match batch.claim_task() {
                 Some(next) => task = next,
                 None => break,
@@ -1311,6 +1375,7 @@ impl F8Table {
         };
         #[cfg(not(target_os = "macos"))]
         let mmap = {
+            #[cfg(not(windows))]
             let table_bytes = n_rows.saturating_mul(row_bytes as u64);
             let policy = parse_mmap_policy(std::env::var(ENGRAM_MMAP_ENV).ok().as_deref());
             let want_mmap = allow_mmap
@@ -1318,8 +1383,15 @@ impl F8Table {
                     MmapPolicy::ForceOff => false,
                     MmapPolicy::ForceOn => true,
                     MmapPolicy::Auto => {
-                        crate::accelerator::cuda_ops_available()
-                            && table_bytes >= MIN_AUTO_MMAP_BYTES
+                        #[cfg(windows)]
+                        {
+                            false
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            crate::accelerator::cuda_ops_available()
+                                && table_bytes >= MIN_AUTO_MMAP_BYTES
+                        }
                     }
                 };
             if want_mmap {
@@ -1372,6 +1444,7 @@ impl F8Table {
             cache_enabled: cache.capacity() > 0,
             cache: Mutex::new(cache),
             queue: Mutex::new(QueueState::default()),
+            high_pending: AtomicUsize::new(0),
             ready: Condvar::new(),
             bytes: AtomicU64::new(0),
             ns: AtomicU64::new(0),
@@ -1474,6 +1547,7 @@ impl F8Table {
         let output = RawBuf::from_vec(vec![0f32; n * hd]);
         let miss_raw = RawBuf::from_vec(vec![0u8; n * hd]);
         let batch = Arc::new(EngramBatch {
+            is_high: true,
             cancelled: AtomicBool::new(false),
             completed: AtomicBool::new(false),
             tasks_remaining: AtomicUsize::new(spans.len()),
@@ -1498,6 +1572,8 @@ impl F8Table {
             uniq: miss_ids.clone(),
             miss_ids,
             ids_are_uniq_order: true,
+            #[cfg(not(target_os = "macos"))]
+            mmap_hint: None,
         });
 
         let mut buf = AlignedBuf::new();
@@ -1536,6 +1612,7 @@ impl F8Table {
         let output_view = output.view();
         let miss_raw_view = miss_raw.view();
         let batch = Arc::new(EngramBatch {
+            is_high: true,
             cancelled: AtomicBool::new(false),
             completed: AtomicBool::new(true),
             tasks_remaining: AtomicUsize::new(0),
@@ -1561,6 +1638,8 @@ impl F8Table {
             uniq: Vec::new(),
             miss_ids: Vec::new(),
             ids_are_uniq_order: true,
+            #[cfg(not(target_os = "macos"))]
+            mmap_hint: None,
         });
         PrefetchHandle {
             batch,
@@ -1568,12 +1647,41 @@ impl F8Table {
         }
     }
 
+    fn enqueue_batch(&self, batch: Arc<EngramBatch>, total_tasks: usize) -> Result<()> {
+        if total_tasks == 0 {
+            return Ok(());
+        }
+        {
+            let mut q = lock(&self.shared.queue);
+            if q.shutdown {
+                return Err(bad("engram worker pool is shut down"));
+            }
+            if batch.is_high {
+                q.high.push_back(batch);
+                self.shared
+                    .high_pending
+                    .store(q.high.len(), Ordering::Release);
+            } else {
+                q.low.push_back(batch);
+            }
+        }
+        let wake = total_tasks.min(self.workers.len());
+        if wake >= self.workers.len() {
+            self.shared.ready.notify_all();
+        } else {
+            for _ in 0..wake {
+                self.shared.ready.notify_one();
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(not(target_os = "macos"))]
     fn prefetch_rows_mmap(
         &self,
-        mmap: &os_mmap::MmapRegion,
         ids: &[u32],
-        already_prefetched: bool,
+        shared_hint: Option<Arc<MmapPrefetchHint>>,
+        is_high: bool,
     ) -> Result<PrefetchHandle> {
         let t0 = Instant::now();
         if let Some(&id) = ids.iter().find(|&&id| u64::from(id) >= self.columns.n_rows) {
@@ -1598,13 +1706,20 @@ impl F8Table {
             u
         };
 
-        let total_page_bytes = if !already_prefetched {
+        let (mmap_hint, total_page_bytes) = if let Some(hint) = shared_hint {
+            let bytes =
+                coalesce_mmap_ranges(&[&uniq], self.shared.base, rb, self.shared.file_len).1;
+            (Some(hint), bytes)
+        } else {
             let (ranges, bytes) =
                 coalesce_mmap_ranges(&[&uniq], self.shared.base, rb, self.shared.file_len);
-            mmap.prefetch_ranges(&ranges);
-            bytes
-        } else {
-            coalesce_mmap_ranges(&[&uniq], self.shared.base, rb, self.shared.file_len).1
+            let hint = (!ranges.is_empty()).then(|| {
+                Arc::new(MmapPrefetchHint {
+                    claimed: AtomicBool::new(false),
+                    ranges,
+                })
+            });
+            (hint, bytes)
         };
 
         let chunk_rows = if uniq.len() <= 64 {
@@ -1635,6 +1750,7 @@ impl F8Table {
         let output_view = output.view();
         let miss_raw_view = miss_raw.view();
         let batch = Arc::new(EngramBatch {
+            is_high,
             cancelled: AtomicBool::new(false),
             completed: AtomicBool::new(n_spans == 0),
             tasks_remaining: AtomicUsize::new(n_spans),
@@ -1664,25 +1780,10 @@ impl F8Table {
             uniq: if ids_are_uniq_order { Vec::new() } else { uniq },
             miss_ids: Vec::new(),
             ids_are_uniq_order,
+            mmap_hint,
         });
 
-        if n_spans > 0 {
-            {
-                let mut q = lock(&self.shared.queue);
-                if q.shutdown {
-                    return Err(bad("engram worker pool is shut down"));
-                }
-                q.batches.push_back(Arc::clone(&batch));
-            }
-            let wake = n_spans.min(self.workers.len());
-            if wake >= self.workers.len() {
-                self.shared.ready.notify_all();
-            } else {
-                for _ in 0..wake {
-                    self.shared.ready.notify_one();
-                }
-            }
-        }
+        self.enqueue_batch(Arc::clone(&batch), n_spans)?;
         self.shared
             .ns
             .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1692,17 +1793,31 @@ impl F8Table {
         })
     }
 
-    /// Submits coalesced 16 KiB-aligned misses and (when large or mixed) raw
+    /// Submits coalesced aligned misses and (when large or mixed) raw
     /// LRU hit decoding to the persistent worker pool after copying raw hit
     /// bytes under a single short cache lock.
     pub fn prefetch_rows(&self, ids: &[u32]) -> Result<PrefetchHandle> {
-        self.prefetch_rows_inner(ids, true)
+        let mut fd_verified = false;
+        self.prefetch_rows_inner(ids, true, true, &mut fd_verified)
     }
 
-    fn prefetch_rows_inner(&self, ids: &[u32], offload_hits: bool) -> Result<PrefetchHandle> {
+    /// Like [`Self::prefetch_rows`], queued at low priority so decode waves
+    /// and current-chunk layers preempt it.
+    pub fn prefetch_rows_low(&self, ids: &[u32]) -> Result<PrefetchHandle> {
+        let mut fd_verified = false;
+        self.prefetch_rows_inner(ids, true, false, &mut fd_verified)
+    }
+
+    fn prefetch_rows_inner(
+        &self,
+        ids: &[u32],
+        offload_hits: bool,
+        is_high: bool,
+        fd_verified: &mut bool,
+    ) -> Result<PrefetchHandle> {
         #[cfg(not(target_os = "macos"))]
-        if let Some(mmap) = self.shared.mmap.as_ref() {
-            return self.prefetch_rows_mmap(mmap, ids, false);
+        if self.shared.mmap.is_some() {
+            return self.prefetch_rows_mmap(ids, None, is_high);
         }
         let t0 = Instant::now();
         if let Some(&id) = ids.iter().find(|&&id| u64::from(id) >= self.columns.n_rows) {
@@ -1763,10 +1878,17 @@ impl F8Table {
         }
 
         let miss_ids: Vec<u32> = misses.iter().map(|&(_, id)| id).collect();
-        if !miss_ids.is_empty() {
+        if !miss_ids.is_empty() && !*fd_verified {
             self.shared.shards.verify_shard_fd(self.shared.shard)?;
+            *fd_verified = true;
         }
-        let raw_spans = coalesce_spans(&miss_ids, self.shared.base, rb, self.shared.file_len);
+        let raw_spans = coalesce_spans_aligned(
+            &miss_ids,
+            self.shared.base,
+            rb,
+            self.shared.file_len,
+            ROW_SPAN_ALIGN,
+        );
         let n_spans = raw_spans.len();
         let mut spans = Vec::with_capacity(n_spans);
         let mut targets = Vec::with_capacity(misses.len());
@@ -1830,6 +1952,7 @@ impl F8Table {
         let miss_raw_view = miss_raw.view();
 
         let batch = Arc::new(EngramBatch {
+            is_high,
             cancelled: AtomicBool::new(false),
             completed: AtomicBool::new(total_tasks == 0),
             tasks_remaining: AtomicUsize::new(total_tasks),
@@ -1859,25 +1982,11 @@ impl F8Table {
             uniq,
             miss_ids,
             ids_are_uniq_order,
+            #[cfg(not(target_os = "macos"))]
+            mmap_hint: None,
         });
 
-        if total_tasks > 0 {
-            {
-                let mut q = lock(&self.shared.queue);
-                if q.shutdown {
-                    return Err(bad("engram worker pool is shut down"));
-                }
-                q.batches.push_back(Arc::clone(&batch));
-            }
-            let wake = total_tasks.min(self.workers.len());
-            if wake >= self.workers.len() {
-                self.shared.ready.notify_all();
-            } else {
-                for _ in 0..wake {
-                    self.shared.ready.notify_one();
-                }
-            }
-        }
+        self.enqueue_batch(Arc::clone(&batch), total_tasks)?;
 
         self.shared
             .ns
@@ -1890,7 +1999,52 @@ impl F8Table {
 
     /// Decoded rows `[ids.len(), head_dim]` for any global row ids, in order.
     pub fn read_rows(&self, ids: &[u32]) -> Result<Vec<f32>> {
-        self.prefetch_rows_inner(ids, false)?.wait()
+        let mut fd_verified = false;
+        self.prefetch_rows_inner(ids, false, true, &mut fd_verified)?
+            .wait()
+    }
+
+    fn prefetch_all_with_priority(
+        &self,
+        layers: &[(usize, &[u32])],
+        is_high: bool,
+    ) -> Result<Vec<Option<PrefetchHandle>>> {
+        for &(layer, ids) in layers {
+            self.columns.check(layer, ids)?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        if self.shared.mmap.is_some() {
+            let t0 = Instant::now();
+            let id_slices: Vec<&[u32]> = layers.iter().map(|&(_, ids)| ids).collect();
+            let (ranges, _) = coalesce_mmap_ranges(
+                &id_slices,
+                self.shared.base,
+                self.shared.row_bytes,
+                self.shared.file_len,
+            );
+            let hint = (!ranges.is_empty()).then(|| {
+                Arc::new(MmapPrefetchHint {
+                    claimed: AtomicBool::new(false),
+                    ranges,
+                })
+            });
+            self.shared
+                .ns
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let mut out = Vec::with_capacity(layers.len());
+            for &(_, ids) in layers {
+                out.push(Some(self.prefetch_rows_mmap(ids, hint.clone(), is_high)?));
+            }
+            return Ok(out);
+        }
+        let mut fd_verified = false;
+        layers
+            .iter()
+            .map(|&(_, ids)| {
+                self.prefetch_rows_inner(ids, true, is_high, &mut fd_verified)
+                    .map(Some)
+            })
+            .collect()
     }
 }
 
@@ -1919,33 +2073,16 @@ impl EngramRows for F8Table {
     }
 
     fn prefetch_all(&self, layers: &[(usize, &[u32])]) -> Result<Vec<Option<PrefetchHandle>>> {
-        for &(layer, ids) in layers {
-            self.columns.check(layer, ids)?;
-        }
-        #[cfg(not(target_os = "macos"))]
-        if let Some(mmap) = self.shared.mmap.as_ref() {
-            let t0 = Instant::now();
-            let id_slices: Vec<&[u32]> = layers.iter().map(|&(_, ids)| ids).collect();
-            let (ranges, _) = coalesce_mmap_ranges(
-                &id_slices,
-                self.shared.base,
-                self.shared.row_bytes,
-                self.shared.file_len,
-            );
-            mmap.prefetch_ranges(&ranges);
-            self.shared
-                .ns
-                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            let mut out = Vec::with_capacity(layers.len());
-            for &(_, ids) in layers {
-                out.push(Some(self.prefetch_rows_mmap(mmap, ids, true)?));
-            }
-            return Ok(out);
-        }
-        layers
-            .iter()
-            .map(|&(_, ids)| self.prefetch_rows(ids).map(Some))
-            .collect()
+        self.prefetch_all_with_priority(layers, true)
+    }
+
+    fn prefetch_low(&self, layer: usize, ids: &[u32]) -> Result<Option<PrefetchHandle>> {
+        self.columns.check(layer, ids)?;
+        self.prefetch_rows_low(ids).map(Some)
+    }
+
+    fn prefetch_all_low(&self, layers: &[(usize, &[u32])]) -> Result<Vec<Option<PrefetchHandle>>> {
+        self.prefetch_all_with_priority(layers, false)
     }
 
     fn take_prefetched(&self, handle: PrefetchHandle) -> Result<Vec<f32>> {
@@ -1954,6 +2091,17 @@ impl EngramRows for F8Table {
 
     fn cache_enabled(&self) -> bool {
         self.shared.cache_enabled
+    }
+
+    fn warm_supported(&self) -> bool {
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.shared.cache_enabled || self.shared.mmap.is_some()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.shared.cache_enabled
+        }
     }
 }
 
@@ -2017,4 +2165,123 @@ fn table_rows(loc: &Located, cfg: &EngramConfig) -> Result<(u64, EngramRowFormat
         )));
     }
     Ok((n_rows, format))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::gguf::GgufTensorInfo;
+
+    #[test]
+    fn high_priority_preempts_inflight_low_priority_batch() {
+        // Space rows by 1024 * 64 B = 64 KiB (> MAX_COALESCE_GAP 32 KiB + ROW_IO_ALIGN 16 KiB)
+        // so every requested row forms its own independent span on every OS.
+        const HEAD_DIM: usize = 64;
+        const STRIDE_ROWS: u32 = 1024;
+        const N_SLOTS: u32 = 20;
+        const N_ROWS: u64 = (N_SLOTS * STRIDE_ROWS) as u64;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mlx_node_engram_prio_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("engram.bin");
+
+        // Fill each spaced row with a distinct finite E4M3 code (0x38 = 1.0, 0x40 = 2.0, etc.).
+        let mut raw = vec![0u8; N_ROWS as usize * HEAD_DIM];
+        for s in 0..N_SLOTS {
+            let row = (s * STRIDE_ROWS) as usize;
+            let code = 0x30u8 + (s as u8);
+            raw[row * HEAD_DIM..(row + 1) * HEAD_DIM].fill(code);
+        }
+        std::fs::write(&path, &raw).unwrap();
+
+        let shards = Arc::new(ShardSet::open(&[&path]).unwrap());
+        shards.delay_ms.store(15, Ordering::Relaxed);
+
+        let cfg = EngramConfig {
+            layers: vec![0],
+            max_ngram: 2,
+            n_heads: 1,
+            head_dim: HEAD_DIM,
+            multipliers: vec![1],
+            head_offsets: vec![0],
+            head_vocab_sizes: vec![N_ROWS],
+            pad_token_id: 0,
+            token_map: Vec::new(),
+            compressed_vocab_size: 0,
+            vocab_size: None,
+        };
+        let loc = Located {
+            shard: 0,
+            data_offset: 0,
+            info: GgufTensorInfo {
+                name: ENGRAM_TABLE.to_string(),
+                n_dims: 2,
+                dims: vec![HEAD_DIM as u64, N_ROWS],
+                tensor_type: GgufTensorType::MXFP8,
+                offset: 0,
+            },
+        };
+        // Single worker + uncached + no mmap so mid-batch preemption is deterministic.
+        let table = F8Table::build(Arc::clone(&shards), 0, &loc, &cfg, 1, false, |rb| {
+            F8RowCache::new(0, rb)
+        })
+        .unwrap();
+
+        let low_ids: Vec<u32> = (0..16).map(|s| s * STRIDE_ROWS).collect();
+        let high_ids: Vec<u32> = (16..18).map(|s| s * STRIDE_ROWS).collect();
+
+        let low = table.prefetch_low(0, &low_ids).unwrap().unwrap();
+        // Wait until the single worker has started span 0 of the low-priority batch,
+        // proving true mid-batch preemption rather than initial queue ordering.
+        let wait_start = Instant::now();
+        while low.batch.next_span.load(Ordering::Relaxed) == 0 {
+            assert!(
+                wait_start.elapsed() < std::time::Duration::from_secs(5),
+                "worker did not start low-priority batch"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        let high = table.prefetch(0, &high_ids).unwrap().unwrap();
+        let high_out = high.wait().unwrap();
+        assert!(
+            !low.is_ready(),
+            "high-priority batch must preempt and finish before remaining low-priority spans"
+        );
+        let low_out = low.wait().unwrap();
+
+        // Verify both batches decoded exact values with no lost spans.
+        let mut expect_high = vec![0f32; high_ids.len() * HEAD_DIM];
+        for (i, &id) in high_ids.iter().enumerate() {
+            let off = id as usize * HEAD_DIM;
+            decode_f8_rows(
+                &raw[off..off + HEAD_DIM],
+                &mut expect_high[i * HEAD_DIM..(i + 1) * HEAD_DIM],
+            )
+            .unwrap();
+        }
+        assert_eq!(high_out, expect_high);
+
+        let mut expect_low = vec![0f32; low_ids.len() * HEAD_DIM];
+        for (i, &id) in low_ids.iter().enumerate() {
+            let off = id as usize * HEAD_DIM;
+            decode_f8_rows(
+                &raw[off..off + HEAD_DIM],
+                &mut expect_low[i * HEAD_DIM..(i + 1) * HEAD_DIM],
+            )
+            .unwrap();
+        }
+        assert_eq!(low_out, expect_low);
+
+        drop(table);
+        drop(shards);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

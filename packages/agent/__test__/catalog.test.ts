@@ -50,7 +50,7 @@ const DISCRETE_24G_GPU: CatalogGpuInfo = { backend: 'cuda', totalMemoryBytes: 24
 /** CPU-only host with 128 GiB system RAM. */
 const CPU_ONLY_128G: CatalogGpuInfo = { backend: 'cpu', totalMemoryBytes: 128 * GIB };
 /** The entries the catalog offers only from 96 GiB. */
-const FLOORED = ['Qwen3.8-Flash-Next', 'Hy4-flash'];
+const FLOORED = ['Qwen3.8-Flash-Next', 'Hy4.1-flash'];
 
 /** `[path, bytes]` of every file of a repository listing. */
 type RepoFiles = ReadonlyArray<readonly [string, number]>;
@@ -412,36 +412,22 @@ const FLASH_NEXT_REPO_FILES: RepoFiles = [
   ['mtp-Qwen3.8-Flash-Next-Q8_0.gguf', 4137429120],
 ];
 
-/** `AngelSlim/Hy4-flash-GGUF` files on Hugging Face (2026-11-27, main c50d4dd30be4). */
+/** `AngelSlim/Hy4.1-flash-GGUF` files on Hugging Face (2026-12-30, main dae81fd333b6). */
 const HY4_REPO_FILES: RepoFiles = [
-  ['.gitattributes', 3228],
-  ['Hy4-flash-IQ2_AH-00001-of-00002.gguf', 71635656768],
-  ['Hy4-flash-IQ2_AH-00002-of-00002.gguf', 63360616128],
-  ['Hy4-flash-Q3_K-00001-of-00002.gguf', 92010389504],
-  ['Hy4-flash-Q3_K-00002-of-00002.gguf', 63360616128],
-  ['Hy4-flash-Q4_K_M-00001-of-00002.gguf', 104986517504],
-  ['Hy4-flash-Q4_K_M-00002-of-00002.gguf', 63360616128],
-  ['Hy4-flash-Q4_K_M_MTP_Q8_0-00001-of-00002.gguf', 101480367104],
-  ['Hy4-flash-Q4_K_M_MTP_Q8_0-00002-of-00002.gguf', 63360616128],
-  ['Hy4-flash-Q4_K_M_MTP_Q8_0_Prune25-00001-of-00002.gguf', 78078488544],
-  ['Hy4-flash-Q4_K_M_MTP_Q8_0_Prune25-00002-of-00002.gguf', 63360616128],
-  ['Hy4-flash-SPARK-4Bit-Fast.gguf', 159611554144],
-  ['Hy4-flash-SPARK-4Bit.gguf', 162509777248],
+  ['.gitattributes', 2313],
+  ['Hy4.1-flash-IQ2_AH-00001-of-00002.gguf', 71635656736],
+  ['Hy4.1-flash-IQ2_AH-00002-of-00002.gguf', 63360616128],
+  ['Hy4.1-flash-IQ2_CH-00001-of-00002.gguf', 62736392224],
+  ['Hy4.1-flash-IQ2_CH-00002-of-00002.gguf', 63360616128],
+  ['Hy4.1-flash-Q3_K-00001-of-00002.gguf', 92010389536],
+  ['Hy4.1-flash-Q3_K-00002-of-00002.gguf', 63360616128],
+  ['Hy4.1-flash-Q4_K_M-00001-of-00002.gguf', 104986517536],
+  ['Hy4.1-flash-Q4_K_M-00002-of-00002.gguf', 63360616128],
+  ['Hy4.1-flash-SPARK-4Bit-Fast.gguf', 159611554240],
+  ['Hy4.1-flash-SPARK-4Bit.gguf', 162509777344],
   ['LICENSE', 13942],
-  ['README.md', 7331],
-  ['README_CN.md', 7071],
-  ['README_MAC-Metal.md', 13421],
-  ['README_MAC-Metal.zh-CN.md', 6142],
-  ['README_SPARK-4Bit.md', 15667],
-  ['README_strata.md', 9126],
-  ['README_strata.zh-CN.md', 10397],
-  ['README_strata_MAC-Metal.md', 6579],
-  ['angelslim-hy4flash-edge-light.gif', 8441732],
-  ['hy4-flash-gguf-benchmark.png', 345363],
-  ['hy4-flash_dfly_Q8_0.gguf', 903685664],
-  ['mmproj-Hy4-flash-bf16.gguf', 1044397440],
-  ['patch/hy4-flash-mac-minimal.patch', 626090],
-  ['patch/hy4-flash-spark.patch', 1419366],
+  ['README.md', 7190],
+  ['mmproj-hy4.1-flash-bf16.gguf', 1044397440],
 ];
 
 /** `ggml-org/Clef-Flash-GGUF` files on Hugging Face (2026-11-12, main c3d92545). */
@@ -632,7 +618,7 @@ const REPO_FILES: ReadonlyMap<string, RepoFiles> = new Map([
   ['unsloth/Qwen4-35B-A3B-GGUF', QWEN4_35B_REPO_FILES],
   ['Brooooooklyn/Qwen4-35B-A3B-NVFP4-MXFP8', QWEN4_35B_NVFP4_MXFP8_REPO_FILES],
   ['unsloth/Qwen3.8-Flash-Next-GGUF', FLASH_NEXT_REPO_FILES],
-  ['AngelSlim/Hy4-flash-GGUF', HY4_REPO_FILES],
+  ['AngelSlim/Hy4.1-flash-GGUF', HY4_REPO_FILES],
   ['Brooooooklyn/Clairic-Flash-GGUF', CLAIRIC_FLASH_GGUF_REPO_FILES],
   ['Brooooooklyn/Clairic-GGUF', CLAIRIC_GGUF_REPO_FILES],
   ['ggml-org/Clef-Flash-GGUF', CLEF_FLASH_REPO_FILES],
@@ -661,9 +647,9 @@ describe('install folders', () => {
       ['Muse-Glimmer-1.5-30B', 'UD-Q4_K_XL', 'muse-glimmer-1.5-30b-gguf'],
       ['Muse-Glimmer-1.5-30B', 'NVFP4', 'muse-glimmer-1.5-30b-nvfp4'],
       ['Qwen3.8-Flash-Next', 'UD-Q4_K_XL', 'qwen3.8-flash-next-gguf'],
-      ['Hy4-flash', 'Q4_K_M', 'hy4-flash-gguf'],
-      ['Hy4-flash', 'SPARK-4Bit', 'hy4-flash-gguf-spark-4bit'],
-      ['Hy4-flash', 'SPARK-4Bit-Fast', 'hy4-flash-gguf-spark-4bit-fast'],
+      ['Hy4.1-flash', 'Q4_K_M', 'hy4.1-flash-gguf'],
+      ['Hy4.1-flash', 'SPARK-4Bit-Fast', 'hy4.1-flash-gguf-spark-4bit-fast'],
+      ['Hy4.1-flash', 'SPARK-4Bit', 'hy4.1-flash-gguf-spark-4bit'],
       ['Gemma-4-12B', 'MXFP', 'gemma-4-12b-it-mxfp-mlx'],
       ['Nemotron-3.5-Lightning-30B-A3B', 'NVFP4', 'nvidia-nemotron-3.5-lightning-30b-a3b-nvfp4-mlx'],
       ['Clairic Flash (9B)', 'UD-Q6_K', 'clairic-flash-gguf-ud-q6_k'],
@@ -680,7 +666,6 @@ describe('install folders', () => {
       ['Inkling-2-Mini', 'Inkling-2-Mini DFlash2', 'inkling-2-mini-dflash2'],
       ['Qwen3.8-27B', 'DFlash2', 'qwen3.8-27b-dflash2'],
       ['Muse-Glimmer-1.5-30B', 'Muse-Glimmer-1.5-30B NVFP4 Assistant', 'muse-glimmer-1.5-30b-nvfp4-assistant'],
-      ['Hy4-flash', 'Hy4-flash DFly2-B6', 'hy4-flash-dfly2-b6'],
     ]);
     const names = folders.map((row) => row[2]);
     expect(new Set(names).size).toBe(names.length);
@@ -734,8 +719,8 @@ describe('install folders', () => {
         ['Inkling-2-Mini', 'UD-Q4_K_XL'],
         ['Qwen3.8-27B', 'UD-Q4_K_XL'],
         ['Qwen3.8-27B', 'UD-Q4_K_M'],
-        ['Hy4-flash', 'SPARK-4Bit'],
-        ['Hy4-flash', 'SPARK-4Bit-Fast'],
+        ['Hy4.1-flash', 'SPARK-4Bit-Fast'],
+        ['Hy4.1-flash', 'SPARK-4Bit'],
         ['CLEF Flash (9B)', 'Q8_0'],
         ['CLEF Flash (9B)', 'Q4_K_M'],
         ['CLEF (27B)', 'Q8_0'],
@@ -800,7 +785,7 @@ describe('builds', () => {
         'Qwen3.8-Flash-Next',
         [['UD-Q4_K_XL', 'unsloth/Qwen3.8-Flash-Next-GGUF', 'Qwen/Qwen3.8-Flash-Next', 112.2, 'Unsloth GGUF']],
       ],
-      ['Hy4-flash', [['Q4_K_M', 'AngelSlim/Hy4-flash-GGUF', 'tencent/Hy4-flash', 169.4, 'AngelSlim GGUF']]],
+      ['Hy4.1-flash', [['Q4_K_M', 'AngelSlim/Hy4.1-flash-GGUF', 'tencent/Hy4.1-flash', 169.4, 'AngelSlim GGUF']]],
     ]);
     expect(MODEL_CATALOG.map((entry) => entry.label)).not.toContain('Gemma-4-26B-A4B');
   });
@@ -841,7 +826,7 @@ describe('builds', () => {
       [buildOf('Qwen3.8-27B', 'UD-Q4_K_M'), 'Qwen3.8-27B-UD-Q4_K_M.gguf', undefined],
       [buildOf('Muse-Glimmer-1.5-30B', 'UD-Q4_K_XL'), 'Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf', undefined],
       [buildOf('Qwen3.8-Flash-Next', 'UD-Q4_K_XL'), 'Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf', 'UD-Q4_K_XL'],
-      [buildOf('Hy4-flash', 'Q4_K_M'), 'Hy4-flash-Q4_K_M-00001-of-00002.gguf', undefined],
+      [buildOf('Hy4.1-flash', 'Q4_K_M'), 'Hy4.1-flash-Q4_K_M-00001-of-00002.gguf', undefined],
       [buildOf('Clairic Flash (9B)', 'UD-Q6_K'), 'Clairic-Flash-UD-Q6_K.gguf', undefined],
       [buildOf('Clairic (27B)', 'UD-Q6_K'), 'Clairic-UD-Q6_K.gguf', undefined],
       [buildOf('CLEF Flash (9B)', 'Q8_0'), 'Clef-Flash-Q8_0.gguf', undefined],
@@ -984,18 +969,22 @@ describe('the files each build installs', () => {
         112_242_197_722,
       ],
       [
-        'Hy4-flash',
+        'Hy4.1-flash',
         'Q4_K_M',
-        ['Hy4-flash-Q4_K_M-00001-of-00002.gguf', 'Hy4-flash-Q4_K_M-00002-of-00002.gguf', 'mmproj-Hy4-flash-bf16.gguf'],
-        169_391_531_072,
+        [
+          'Hy4.1-flash-Q4_K_M-00001-of-00002.gguf',
+          'Hy4.1-flash-Q4_K_M-00002-of-00002.gguf',
+          'mmproj-hy4.1-flash-bf16.gguf',
+        ],
+        169_391_531_104,
       ],
-      ['Hy4-flash', 'SPARK-4Bit', ['Hy4-flash-SPARK-4Bit.gguf', 'mmproj-Hy4-flash-bf16.gguf'], 163_554_174_688],
       [
-        'Hy4-flash',
+        'Hy4.1-flash',
         'SPARK-4Bit-Fast',
-        ['Hy4-flash-SPARK-4Bit-Fast.gguf', 'mmproj-Hy4-flash-bf16.gguf'],
-        160_655_951_584,
+        ['Hy4.1-flash-SPARK-4Bit-Fast.gguf', 'mmproj-hy4.1-flash-bf16.gguf'],
+        160_655_951_680,
       ],
+      ['Hy4.1-flash', 'SPARK-4Bit', ['Hy4.1-flash-SPARK-4Bit.gguf', 'mmproj-hy4.1-flash-bf16.gguf'], 163_554_174_784],
       [
         'Clairic Flash (9B)',
         'UD-Q6_K',
@@ -1182,9 +1171,9 @@ describe('the files each build installs', () => {
       'Qwen3.8-27B UD-Q4_K_XL',
       'Qwen3.8-27B UD-Q4_K_M',
       'Qwen3.8-Flash-Next UD-Q4_K_XL',
-      'Hy4-flash Q4_K_M',
-      'Hy4-flash SPARK-4Bit',
-      'Hy4-flash SPARK-4Bit-Fast',
+      'Hy4.1-flash Q4_K_M',
+      'Hy4.1-flash SPARK-4Bit-Fast',
+      'Hy4.1-flash SPARK-4Bit',
     ]);
   });
 
@@ -1211,8 +1200,7 @@ describe('download targets', () => {
       ['draft', 'qwen3.8-27b-dflash2', 'z-lab/Qwen3.8-27B-DFlash2'],
       ['build', 'muse-glimmer-1.5-30b-gguf', 'unsloth/Muse-Glimmer-1.5-30B-GGUF'],
       ['build', 'qwen3.8-flash-next-gguf', 'unsloth/Qwen3.8-Flash-Next-GGUF'],
-      ['build', 'hy4-flash-gguf', 'AngelSlim/Hy4-flash-GGUF'],
-      ['draft', 'hy4-flash-dfly2-b6', 'AngelSlim/Hy4-flash-DFly2-B6'],
+      ['build', 'hy4.1-flash-gguf', 'AngelSlim/Hy4.1-flash-GGUF'],
       ['build', 'clairic-flash-gguf-ud-q6_k', 'Brooooooklyn/Clairic-Flash-GGUF'],
       ['build', 'clairic-gguf-ud-q6_k', 'Brooooooklyn/Clairic-GGUF'],
       ['build', 'clef-flash-gguf', 'ggml-org/Clef-Flash-GGUF'],
@@ -1394,11 +1382,11 @@ describe('catalogUpdateRepos — update discovery covers the sidecar sources', (
     }
   });
 
-  it('routes Hy4-flash and Qwen4-35B-A3B platform builds cleanly across darwin, win32, and linux', () => {
-    expect(catalogTargetForSlug('hy4-flash-gguf', 'darwin')?.repo).toBe('AngelSlim/Hy4-flash-GGUF');
-    expect(catalogTargetForSlug('hy4-flash-gguf-spark-4bit', 'darwin')).toBeUndefined();
-    expect(catalogTargetForSlug('hy4-flash-gguf-spark-4bit-fast', 'darwin')).toBeUndefined();
-    expect(catalogTargetForSlug('hy4-flash-dfly2-b6', 'darwin')?.repo).toBe('AngelSlim/Hy4-flash-DFly2-B6');
+  it('routes Hy4.1-flash and Qwen4-35B-A3B platform builds cleanly across darwin, win32, and linux', () => {
+    expect(catalogTargetForSlug('hy4.1-flash-gguf', 'darwin')?.repo).toBe('AngelSlim/Hy4.1-flash-GGUF');
+    expect(catalogTargetForSlug('hy4.1-flash-gguf-spark-4bit-fast', 'darwin')).toBeUndefined();
+    expect(catalogTargetForSlug('hy4.1-flash-gguf-spark-4bit', 'darwin')).toBeUndefined();
+    expect(catalogTargetForSlug('hy4-flash-dfly2-b6', 'darwin')).toBeUndefined();
     expect(catalogTargetForSlug('qwen4-35b-a3b-gguf-ud-q6_k', 'darwin')?.repo).toBe('unsloth/Qwen4-35B-A3B-GGUF');
     expect(catalogTargetForSlug('qwen4-35b-a3b-gguf', 'darwin')?.repo).toBe('unsloth/Qwen4-35B-A3B-GGUF');
     expect(catalogTargetForSlug('qwen4-35b-a3b-nvfp4-mxfp8', 'darwin')).toBeUndefined();
@@ -1406,7 +1394,7 @@ describe('catalogUpdateRepos — update discovery covers the sidecar sources', (
     expect(catalogTargetForSlug('muse-glimmer-1.5-30b-gguf', 'darwin')?.repo).toBe('unsloth/Muse-Glimmer-1.5-30B-GGUF');
     expect(catalogTargetForSlug('muse-glimmer-1.5-30b-nvfp4', 'darwin')).toBeUndefined();
     expect(catalogTargetForSlug('muse-glimmer-1.5-30b-nvfp4-assistant', 'darwin')).toBeUndefined();
-    expect(catalogUpdateRepos('darwin')).toContain('AngelSlim/Hy4-flash-DFly2-B6');
+    expect(catalogUpdateRepos('darwin')).not.toContain('AngelSlim/Hy4-flash-DFly2-B6');
     expect(catalogUpdateRepos('darwin')).toContain('unsloth/Qwen4-35B-A3B-GGUF');
     expect(catalogUpdateRepos('darwin')).toContain('Qwen/Qwen4-35B-A3B');
     expect(catalogUpdateRepos('darwin')).not.toContain('Brooooooklyn/Qwen4-35B-A3B-NVFP4-MXFP8');
@@ -1424,10 +1412,10 @@ describe('catalogUpdateRepos — update discovery covers the sidecar sources', (
       expect(slugs, platform).toContain('muse-glimmer-1.5-30b-gguf');
       expect(slugs, platform).toContain('muse-glimmer-1.5-30b-nvfp4');
       expect(slugs, platform).toContain('muse-glimmer-1.5-30b-nvfp4-assistant');
-      expect(slugs, platform).not.toContain('hy4-flash-gguf');
-      expect(slugs, platform).toContain('hy4-flash-dfly2-b6');
-      expect(slugs, platform).toContain('hy4-flash-gguf-spark-4bit');
-      expect(slugs, platform).toContain('hy4-flash-gguf-spark-4bit-fast');
+      expect(slugs, platform).not.toContain('hy4.1-flash-gguf');
+      expect(slugs, platform).not.toContain('hy4-flash-dfly2-b6');
+      expect(slugs, platform).toContain('hy4.1-flash-gguf-spark-4bit-fast');
+      expect(slugs, platform).toContain('hy4.1-flash-gguf-spark-4bit');
       expect(catalogTargetForSlug('qwen4-35b-a3b-gguf-ud-q6_k', platform)?.repo).toBe('unsloth/Qwen4-35B-A3B-GGUF');
       expect(catalogTargetForSlug('qwen4-35b-a3b-gguf', platform)?.repo).toBe('unsloth/Qwen4-35B-A3B-GGUF');
       expect(catalogTargetForSlug('qwen4-35b-a3b-nvfp4-mxfp8', platform)?.repo).toBe(
@@ -1443,10 +1431,12 @@ describe('catalogUpdateRepos — update discovery covers the sidecar sources', (
       expect(catalogTargetForSlug('muse-glimmer-1.5-30b-nvfp4-assistant', platform)?.repo).toBe(
         'meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant',
       );
-      expect(catalogTargetForSlug('hy4-flash-gguf', platform)).toBeUndefined();
-      expect(catalogTargetForSlug('hy4-flash-dfly2-b6', platform)?.repo).toBe('AngelSlim/Hy4-flash-DFly2-B6');
-      expect(catalogTargetForSlug('hy4-flash-gguf-spark-4bit', platform)?.repo).toBe('AngelSlim/Hy4-flash-GGUF');
-      expect(catalogTargetForSlug('hy4-flash-gguf-spark-4bit-fast', platform)?.repo).toBe('AngelSlim/Hy4-flash-GGUF');
+      expect(catalogTargetForSlug('hy4.1-flash-gguf', platform)).toBeUndefined();
+      expect(catalogTargetForSlug('hy4-flash-dfly2-b6', platform)).toBeUndefined();
+      expect(catalogTargetForSlug('hy4.1-flash-gguf-spark-4bit-fast', platform)?.repo).toBe(
+        'AngelSlim/Hy4.1-flash-GGUF',
+      );
+      expect(catalogTargetForSlug('hy4.1-flash-gguf-spark-4bit', platform)?.repo).toBe('AngelSlim/Hy4.1-flash-GGUF');
       const updates = catalogUpdateRepos(platform);
       expect(updates).toContain('unsloth/Qwen4-35B-A3B-GGUF');
       expect(updates).toContain('Qwen/Qwen4-35B-A3B');
@@ -1456,18 +1446,19 @@ describe('catalogUpdateRepos — update discovery covers the sidecar sources', (
       expect(updates).toContain('meta-models/Muse-Glimmer-1.5-30B');
       expect(updates).toContain('meta-models/Muse-Glimmer-1.5-30B-NVFP4');
       expect(updates).toContain('meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant');
-      expect(updates).toContain('AngelSlim/Hy4-flash-GGUF');
-      expect(updates).toContain('AngelSlim/Hy4-flash-DFly2-B6');
-      expect(updates).toContain('tencent/Hy4-flash');
+      expect(updates).toContain('AngelSlim/Hy4.1-flash-GGUF');
+      expect(updates).not.toContain('AngelSlim/Hy4-flash-DFly2-B6');
+      expect(updates).toContain('tencent/Hy4.1-flash');
       expect(updates).toContain('unsloth/Qwen3.8-27B-GGUF');
       expect(updates).toContain('unsloth/Qwen3.8-Flash-Next-GGUF');
     }
     expect(catalogTargetForSlug('qwen4-35b-a3b-gguf', 'freebsd')?.repo).toBe('unsloth/Qwen4-35B-A3B-GGUF');
     expect(catalogTargetForSlug('qwen4-35b-a3b-nvfp4-mxfp8', 'freebsd')).toBeUndefined();
     expect(catalogTargetForSlug('qwen4-35b-a3b-dflash2', 'freebsd')?.repo).toBe('RadixArk/Qwen4-35B-A3B-Dflash2');
-    expect(catalogTargetForSlug('hy4-flash-gguf', 'freebsd')).toBeUndefined();
+    expect(catalogTargetForSlug('hy4.1-flash-gguf', 'freebsd')).toBeUndefined();
     expect(catalogTargetForSlug('hy4-flash-dfly2-b6', 'freebsd')).toBeUndefined();
-    expect(catalogTargetForSlug('hy4-flash-gguf-spark-4bit', 'freebsd')).toBeUndefined();
+    expect(catalogTargetForSlug('hy4.1-flash-gguf-spark-4bit-fast', 'freebsd')).toBeUndefined();
+    expect(catalogTargetForSlug('hy4.1-flash-gguf-spark-4bit', 'freebsd')).toBeUndefined();
   });
 });
 
@@ -1480,12 +1471,12 @@ describe('MODEL_CATALOG', () => {
     expect(MODEL_CATALOG[1]!.label).toBe('Inkling-2-Mini');
   });
 
-  it('pins the memory floor of Muse-Glimmer-1.5-30B (24 GiB), Qwen4-35B-A3B / Clef-2 (32 GiB; UD-Q6_K 64 GiB), and Qwen3.8-Flash-Next / Hy4-flash (96 GiB)', () => {
+  it('pins the memory floor of Muse-Glimmer-1.5-30B (24 GiB), Qwen4-35B-A3B / Clef-2 (32 GiB; UD-Q6_K 64 GiB), and Qwen3.8-Flash-Next / Hy4.1-flash (96 GiB)', () => {
     const expectedFloors: Readonly<Record<string, number>> = {
       'Muse-Glimmer-1.5-30B': 24,
       'Qwen4-35B-A3B': 32,
       'Qwen3.8-Flash-Next': 96,
-      'Hy4-flash': 96,
+      'Hy4.1-flash': 96,
       'Clef-2 (35B-A3B)': 32,
     };
     for (const entry of MODEL_CATALOG) {
@@ -1495,11 +1486,11 @@ describe('MODEL_CATALOG', () => {
       const isQ6 = (entry.label === 'Qwen4-35B-A3B' || entry.label === 'Clef-2 (35B-A3B)') && build.id === 'UD-Q6_K';
       expect(build.minMemoryGb, `${entry.label} ${build.id}`).toBe(isQ6 ? 64 : undefined);
     }
-    // Hy4-flash's load admission accepts 39 GiB; the catalog floor must never sit below it.
-    expect(MODEL_CATALOG.find((entry) => entry.label === 'Hy4-flash')!.minMemoryGb).toBeGreaterThanOrEqual(39);
+    // Hy4.1-flash's load admission accepts 39 GiB; the catalog floor must never sit below it.
+    expect(MODEL_CATALOG.find((entry) => entry.label === 'Hy4.1-flash')!.minMemoryGb).toBeGreaterThanOrEqual(39);
   });
 
-  it('Qwen3.8-27B, Inkling-2-Mini, Qwen4-35B-A3B, Muse-Glimmer-1.5-30B, and Hy4-flash carry auto-installed speculative companions', () => {
+  it('Qwen3.8-27B, Inkling-2-Mini, Qwen4-35B-A3B, and Muse-Glimmer-1.5-30B carry auto-installed speculative companions', () => {
     const qwen = MODEL_CATALOG.find((entry) => entry.label === 'Qwen3.8-27B');
     expect(qwen?.draft).toEqual({
       label: 'DFlash2',
@@ -1529,20 +1520,14 @@ describe('MODEL_CATALOG', () => {
       autoInstall: true,
       platforms: ['win32', 'linux'],
     });
-    const hy4 = MODEL_CATALOG.find((entry) => entry.label === 'Hy4-flash');
-    expect(hy4?.draft).toEqual({
-      label: 'Hy4-flash DFly2-B6',
-      hfRepo: 'AngelSlim/Hy4-flash-DFly2-B6',
-      sizeGb: 6.24,
-      autoInstall: true,
-    });
+    const hy4 = MODEL_CATALOG.find((entry) => entry.label === 'Hy4.1-flash');
+    expect(hy4?.draft).toBeUndefined();
     for (const entry of MODEL_CATALOG) {
       if (
         entry.label === 'Qwen3.8-27B' ||
         entry.label === 'Inkling-2-Mini' ||
         entry.label === 'Qwen4-35B-A3B' ||
-        entry.label === 'Muse-Glimmer-1.5-30B' ||
-        entry.label === 'Hy4-flash'
+        entry.label === 'Muse-Glimmer-1.5-30B'
       ) {
         continue;
       }
@@ -1558,7 +1543,7 @@ describe('MODEL_CATALOG', () => {
       ['Inkling-2-Mini', 'inkling2'],
       ['Qwen3.8-27B', 'qwen3_5'],
       ['Qwen3.8-Flash-Next', 'qwen4_exp'],
-      ['Hy4-flash', 'hy_v4_flash'],
+      ['Hy4.1-flash', 'hy_v4_flash'],
       ['CLEF Flash (9B)', 'clef'],
       ['CLEF (27B)', 'clef'],
     ]);
@@ -1589,7 +1574,7 @@ describe('MODEL_CATALOG', () => {
 });
 
 describe('visibleCatalog', () => {
-  it('offers Qwen4-35B-A3B on darwin (>=32 GiB) and win32/linux (>=32 GiB RAM + >=32 GiB CUDA), and Qwen3.8-Flash-Next / Hy4-flash from 96 GiB on darwin', () => {
+  it('offers Qwen4-35B-A3B on darwin (>=32 GiB) and win32/linux (>=32 GiB RAM + >=32 GiB CUDA), and Qwen3.8-Flash-Next / Hy4.1-flash from 96 GiB on darwin', () => {
     const qwen4 = MODEL_CATALOG.find((entry) => entry.label === 'Qwen4-35B-A3B')!;
     expect(qwen4.platforms).toBeUndefined();
     expect(
@@ -1775,8 +1760,8 @@ describe('visibleCatalog', () => {
     expect(catalogBuildSupportedOnHost(q4Build, 'darwin', undefined, 32 * GIB)).toBe(true);
   });
 
-  it('offers Hy4-flash Q4_K_M on darwin and gates SPARK-4Bit / Qwen4-35B-A3B NVFP4 builds on CUDA VRAM on win32 and linux', () => {
-    const hy4 = MODEL_CATALOG.find((entry) => entry.label === 'Hy4-flash')!;
+  it('offers Hy4.1-flash Q4_K_M on darwin and gates SPARK-4Bit / Qwen4-35B-A3B NVFP4 builds on CUDA VRAM on win32 and linux', () => {
+    const hy4 = MODEL_CATALOG.find((entry) => entry.label === 'Hy4.1-flash')!;
     expect(hy4.platforms).toEqual(['darwin', 'win32', 'linux']);
     expect(catalogSupportedOnPlatform(hy4, 'darwin')).toBe(true);
     expect(catalogSupportedOnPlatform(hy4, 'win32')).toBe(true);
@@ -1787,7 +1772,7 @@ describe('visibleCatalog', () => {
     // Only CUDA-gated builds carry a GPU memory floor.
     for (const { entry, build } of ALL_BUILDS) {
       const expectedGpuFloor =
-        entry.label === 'Hy4-flash' && build.id.startsWith('SPARK-')
+        entry.label === 'Hy4.1-flash' && build.id.startsWith('SPARK-')
           ? 96
           : entry.label === 'Qwen4-35B-A3B' ||
               (entry.label === 'Clef-2 (35B-A3B)' && build.id === 'NVFP4-MXFP8') ||
@@ -1802,7 +1787,7 @@ describe('visibleCatalog', () => {
     }
 
     // macOS Metal: no GPU probe needed; Q4_K_M streams routed experts from SSD.
-    const darwinHy4 = visibleCatalog(BIG_MAC, 'darwin').find((e) => e.label === 'Hy4-flash');
+    const darwinHy4 = visibleCatalog(BIG_MAC, 'darwin').find((e) => e.label === 'Hy4.1-flash');
     expect(darwinHy4?.builds.map((b) => b.id)).toEqual(['Q4_K_M']);
 
     // Windows RTX Spark (102 GiB CUDA) and Linux DGX Spark (128 GiB CUDA): offer both SPARK builds and Qwen4 NVFP4.
@@ -1821,7 +1806,7 @@ describe('visibleCatalog', () => {
         'Qwen3.8-27B',
         'Muse-Glimmer-1.5-30B',
         'Qwen3.8-Flash-Next',
-        'Hy4-flash',
+        'Hy4.1-flash',
       ]);
       expect(visible[0]!.isDefault, platform).toBe(true);
       const muse15Entry = visible.find((entry) => entry.label === 'Muse-Glimmer-1.5-30B')!;
@@ -1865,13 +1850,13 @@ describe('visibleCatalog', () => {
         discreteQwen4Builds.map((b) => b.id),
         `${platform} discrete CUDA build order`,
       ).toEqual(['UD-Q6_K', 'UD-Q4_K_XL', 'NVFP4-MXFP8']);
-      const hy4Builds = visible.find((entry) => entry.label === 'Hy4-flash')!.builds;
+      const hy4Builds = visible.find((entry) => entry.label === 'Hy4.1-flash')!.builds;
       expect(
         hy4Builds.map((b) => [b.id, b.hfRepo, b.assetsRepo, b.sizeGb, b.source]),
         platform,
       ).toEqual([
-        ['SPARK-4Bit', 'AngelSlim/Hy4-flash-GGUF', 'tencent/Hy4-flash', 163.6, 'AngelSlim GGUF'],
-        ['SPARK-4Bit-Fast', 'AngelSlim/Hy4-flash-GGUF', 'tencent/Hy4-flash', 160.7, 'AngelSlim GGUF'],
+        ['SPARK-4Bit-Fast', 'AngelSlim/Hy4.1-flash-GGUF', 'tencent/Hy4.1-flash', 160.7, 'AngelSlim GGUF'],
+        ['SPARK-4Bit', 'AngelSlim/Hy4.1-flash-GGUF', 'tencent/Hy4.1-flash', 163.6, 'AngelSlim GGUF'],
       ]);
       expect(visibleSystemOneCatalog(BIG_MAC, platform, sparkGpu).length).toBeGreaterThan(0);
 
@@ -1879,14 +1864,14 @@ describe('visibleCatalog', () => {
       expect(
         visibleCatalog(BIG_MAC, platform, { backend: 'cuda', totalMemoryBytes: 96 * GIB }).map((e) => e.label),
         `${platform} exact 96 GiB CUDA`,
-      ).toContain('Hy4-flash');
+      ).toContain('Hy4.1-flash');
       expect(
         visibleCatalog(BIG_MAC, platform, { backend: 'cuda', totalMemoryBytes: 96 * GIB - 1 }).map((e) => e.label),
         `${platform} 96 GiB - 1 CUDA`,
-      ).not.toContain('Hy4-flash');
+      ).not.toContain('Hy4.1-flash');
 
       // 128 GiB RAM desktop with 24 GiB discrete CUDA GPU offers Muse-Glimmer-1.5-30B (>=24 GiB CUDA),
-      // while neither Hy4-flash (>=96 GiB CUDA) nor Qwen4-35B-A3B (>=32 GiB CUDA) is offered.
+      // while neither Hy4.1-flash (>=96 GiB CUDA) nor Qwen4-35B-A3B (>=32 GiB CUDA) is offered.
       // CPU-only or unknown GPU omits all CUDA-gated entries.
       expect(
         visibleCatalog(BIG_MAC, platform, DISCRETE_24G_GPU).map((entry) => entry.label),
@@ -1913,14 +1898,14 @@ describe('visibleCatalog', () => {
     ]);
 
     // Direct helper checks.
-    const sparkBuild = buildOf('Hy4-flash', 'SPARK-4Bit');
+    const sparkBuild = buildOf('Hy4.1-flash', 'SPARK-4Bit-Fast');
     expect(catalogBuildSupportedOnHost(sparkBuild, 'win32', WIN_SPARK_GPU)).toBe(true);
     expect(catalogBuildSupportedOnHost(sparkBuild, 'linux', LINUX_SPARK_GPU)).toBe(true);
     expect(catalogBuildSupportedOnHost(sparkBuild, 'win32', DISCRETE_24G_GPU)).toBe(false);
     expect(catalogBuildSupportedOnHost(sparkBuild, 'linux', CPU_ONLY_128G)).toBe(false);
     expect(catalogBuildSupportedOnHost(sparkBuild, 'win32', undefined)).toBe(false);
     expect(catalogBuildSupportedOnHost(sparkBuild, 'darwin', WIN_SPARK_GPU)).toBe(false);
-    expect(catalogBuildSupportedOnHost(buildOf('Hy4-flash', 'Q4_K_M'), 'darwin', undefined)).toBe(true);
+    expect(catalogBuildSupportedOnHost(buildOf('Hy4.1-flash', 'Q4_K_M'), 'darwin', undefined)).toBe(true);
 
     const qwen4GgufBuild = buildOf('Qwen4-35B-A3B', 'UD-Q4_K_XL');
     expect(catalogBuildSupportedOnHost(qwen4GgufBuild, 'darwin', undefined)).toBe(true);

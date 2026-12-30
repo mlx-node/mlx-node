@@ -36,6 +36,41 @@ pub fn sample_dense_distribution_array<R: Rng + ?Sized>(
     MxArray::from_handle(raw, "sample_probabilities")
 }
 
+/// Batched device categorical draw from `[M, V]` float32 probability rows using
+/// `[M, 2]` uint32 explicit MLX keys (from [`explicit_keys_batch`]). Returns an
+/// int32 `[M]` array where row `i` is bit-for-bit identical to
+/// [`sample_dense_distribution_array`] on row `i` with `keys[i]`, and `-1`
+/// reports no finite positive probability mass in that row.
+pub fn sample_dense_distribution_batch_array(
+    distributions: &MxArray,
+    keys: &MxArray,
+) -> Result<MxArray> {
+    if distributions.ndim()? != 2
+        || distributions.dtype()? != crate::array::DType::Float32
+        || distributions.shape_at(0)? <= 0
+        || distributions.shape_at(1)? <= 0
+        || distributions.shape_at(1)? > i64::from(i32::MAX)
+    {
+        return Err(Error::from_reason(
+            "Draft distributions batch must be a nonempty 2D [M, V] float32 array",
+        ));
+    }
+    let rows = distributions.shape_at(0)?;
+    if keys.ndim()? != 2
+        || keys.dtype()? != crate::array::DType::Uint32
+        || keys.shape_at(0)? != rows
+        || keys.shape_at(1)? != 2
+    {
+        return Err(Error::from_reason(
+            "Explicit key batch must be a 2D [M, 2] uint32 array matching distributions",
+        ));
+    }
+    let raw = unsafe {
+        mlx_sys::mlx_array_sample_probabilities_batch(distributions.handle.0, keys.handle.0)
+    };
+    MxArray::from_handle(raw, "sample_probabilities_batch")
+}
+
 /// [`sample_dense_distribution_array`] applied to `softmax` of a `[1, V]`
 /// logits row divided by `temperature` (> 0), keeping only the values >= the
 /// `top_k`-th largest when `0 < top_k < V`. Consumes one RNG word per call,
@@ -70,7 +105,6 @@ pub fn explicit_key_array(seed: u64) -> Result<MxArray> {
 }
 
 /// Construct an `[N, 2]` uint32 MLX key batch tensor from `N` 64-bit seeds.
-#[allow(dead_code)]
 pub fn explicit_keys_batch(seeds: &[u64]) -> Result<MxArray> {
     let mut words = Vec::with_capacity(seeds.len() * 2);
     for &seed in seeds {

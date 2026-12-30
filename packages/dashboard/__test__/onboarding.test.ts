@@ -157,18 +157,18 @@ describe('first model onboarding', () => {
     [64, ['Muse-Glimmer-1.5-30B', 'Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B'], 'Qwen4-35B-A3B'],
     [
       96,
-      ['Muse-Glimmer-1.5-30B', 'Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen3.8-Flash-Next', 'Hy4-flash'],
+      ['Muse-Glimmer-1.5-30B', 'Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen3.8-Flash-Next', 'Hy4.1-flash'],
       'Qwen4-35B-A3B',
     ],
     [
       128,
-      ['Muse-Glimmer-1.5-30B', 'Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen3.8-Flash-Next', 'Hy4-flash'],
+      ['Muse-Glimmer-1.5-30B', 'Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen3.8-Flash-Next', 'Hy4.1-flash'],
       'Qwen4-35B-A3B',
     ],
   ])('on a %i GiB Mac offers the models whose memory floor is met', async (gib, expectedLabels, expectedDefault) => {
     const floored = visible.filter((item) => item.minMemoryGb !== undefined);
     expect(floored.map((item) => item.label).sort()).toEqual([
-      'Hy4-flash',
+      'Hy4.1-flash',
       'Muse-Glimmer-1.5-30B',
       'Qwen3.8-Flash-Next',
       'Qwen4-35B-A3B',
@@ -215,7 +215,7 @@ describe('first model onboarding', () => {
       page = await renderPage(createElement(App), (text) => text.includes('Download model'));
       const offered = [...page.container.querySelectorAll<HTMLInputElement>('input[type=radio]')].map((el) => el.value);
       expect(offered).toContain('Qwen4-35B-A3B');
-      expect(offered).toContain('Hy4-flash');
+      expect(offered).toContain('Hy4.1-flash');
       const sparkChecked = page.container.querySelector<HTMLInputElement>('input:checked');
       expect(sparkChecked?.value).toBe('Qwen4-35B-A3B');
       expect(sparkChecked?.closest('label')?.textContent).toContain('Recommended');
@@ -276,7 +276,7 @@ describe('first model onboarding', () => {
         (el) => el.value,
       );
       expect(cpuOffered).not.toContain('Qwen4-35B-A3B');
-      expect(cpuOffered).not.toContain('Hy4-flash');
+      expect(cpuOffered).not.toContain('Hy4.1-flash');
       const cpuChecked = page.container.querySelector<HTMLInputElement>('input:checked');
       expect(cpuChecked?.value).toBe('Inkling-2-Mini');
       expect(cpuChecked?.closest('label')?.textContent).toContain('Recommended');
