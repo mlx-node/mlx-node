@@ -15,7 +15,7 @@
       /// A window of Legato has the keys. That can be while another app is in front.
       var hasKeys: @MainActor () -> Bool
       var root: @Sendable (SourceApp) -> any ForeignElement
-      var press: @MainActor (_ letter: Character, _ app: SourceApp, _ way: KeyPress.Way) -> Void
+      var press: @MainActor (_ letter: Character, _ app: SourceApp) -> Void
       /// The height of the first screen, and the frames of all.
       var screens: @MainActor () -> (height: CGFloat, frames: [CGRect])
       var copies = CopyWatch.System()
@@ -160,7 +160,7 @@
         }
         return self.isReady(app)
       } _: {
-        self.system.press("c", app, self.way)
+        self.system.press("c", app)
       }
       if copied == .notSaved { throw .clipboardNotSaved }
       guard case .text(let text) = copied, text.contains(where: { !$0.isWhitespace }) else { return nil }
@@ -170,8 +170,6 @@
 
     /// A key gets to this app now, and not to the panel of Legato.
     private func isReady(_ app: SourceApp) -> Bool { system.front()?.pid == app.pid && !system.hasKeys() }
-
-    private var way: KeyPress.Way { access.hasAppList && access.control != .allApps ? .toApp : .everywhere }
 
     private func keep(_ selection: FieldSelection, in app: SourceApp) -> DeskText {
       let text = DeskText(
@@ -259,7 +257,7 @@
       } look: {
         await Elsewhere.run(within: self.pace.answer, late: .silent) { FieldWriter.look(for: new, over: now) }
       } _: {
-        self.system.press("v", app, self.way)
+        self.system.press("v", app)
       }
       return switch pasted {
       case .arrived: .replaced
@@ -458,7 +456,7 @@
         activate: { _ = NSRunningApplication(processIdentifier: $0.pid)?.activate() },
         isSecure: { IsSecureEventInputEnabled() }, hasKeys: { NSApp?.keyWindow != nil },
         root: { AccessibleElement(app: $0.pid, patience: 0.5) },
-        press: { KeyPress.command($0, to: $1.pid, way: $2) },
+        press: { KeyPress.command($0, to: $1.pid) },
         screens: { (NSScreen.screens.first?.frame.height ?? 0, NSScreen.screens.map(\.frame)) },
         electron: { ElectronSwitches.App($0.pid) })
     }
