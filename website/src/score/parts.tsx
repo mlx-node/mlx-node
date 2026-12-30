@@ -1,5 +1,6 @@
 import { Explain, Translate } from '@/legato/icons';
 import { LegatoIcon } from '@/legato/Mark';
+import { ModelLogo } from '@dashboard/components/arc-x/model-badge/model-logos';
 import { Check, Camera, FileText, GitMerge, Image as Picture, SquareTerminal, Braces } from 'lucide-react';
 import type { ReactNode } from 'react';
 
@@ -16,6 +17,8 @@ export interface Places {
 export interface Note {
   id: string;
   text: ReactNode;
+  /** The HTTP method before the text. Narrow staves have no room for it. */
+  verb?: string;
   icon?: ReactNode;
   tone: 'amber' | 'sky' | 'violet' | 'teal' | 'plain' | 'wrong' | 'right';
   code?: boolean;
@@ -55,11 +58,15 @@ const bars = (
   </svg>
 );
 
-/** One day on one computer: each part is a way to use the same loaded model, and its name opens its page. */
+/**
+ * One day on one computer: each part is a way to use the same loaded model, and its name opens its page. The devices have
+ * no brand: Portato also runs on DGX Spark and RTX Spark. Only `/v1/systemone` asks another model, a decision model of
+ * Cloudflare (CLEF, Clairic), so that note has Cloudflare's mark.
+ */
 export const PARTS: Part[] = [
   {
     name: 'Portato',
-    where: 'on your Mac',
+    where: 'on your computer',
     href: '#chat-work',
     icon: portato,
     notes: [
@@ -70,7 +77,7 @@ export const PARTS: Part[] = [
         tone: 'amber',
         places: { wide: [2, 25], middle: [2, 38], narrow: [2, 66] },
       },
-      { id: 'bars', text: bars, tone: 'amber', places: { wide: [28.5, 6.5], middle: [42, 10], narrow: [75, 18] } },
+      { id: 'bars', text: bars, tone: 'amber', places: { wide: [31.5, 6.5], middle: [42, 10], narrow: [75, 18] } },
       {
         id: 'merge',
         text: 'Merge the pull request',
@@ -83,14 +90,14 @@ export const PARTS: Part[] = [
         text: 'What does this letter say?',
         icon: <Picture {...glyph} />,
         tone: 'amber',
-        places: { wide: [71, 26] },
+        places: { wide: [69, 26] },
       },
     ],
     slurs: [{ down: true, places: { wide: [51, 14.2] } }],
   },
   {
     name: 'Portato',
-    where: 'on your iPhone',
+    where: 'on your phone',
     href: '#iphone',
     icon: portato,
     notes: [
@@ -112,7 +119,7 @@ export const PARTS: Part[] = [
   },
   {
     name: 'Legato',
-    where: 'on your Mac',
+    where: 'on your computer',
     href: '/legato#mac',
     icon: legato,
     notes: [
@@ -127,7 +134,7 @@ export const PARTS: Part[] = [
         id: 'coat-ja',
         text: '暖かいコートを',
         tone: 'sky',
-        places: { wide: [28.5, 14.5], middle: [39, 22], narrow: [56.5, 37] },
+        places: { wide: [30, 14.5], middle: [39, 22], narrow: [56.5, 37] },
       },
       {
         id: 'explain',
@@ -137,11 +144,11 @@ export const PARTS: Part[] = [
         places: { wide: [72, 24], middle: [64, 34] },
       },
     ],
-    slurs: [{ places: { wide: [16, 20], middle: [19.5, 30.5], narrow: [27, 48] } }],
+    slurs: [{ places: { wide: [16, 21.5], middle: [19.5, 30.5], narrow: [27, 48] } }],
   },
   {
     name: 'Legato',
-    where: 'on your iPhone',
+    where: 'on your phone',
     href: '/legato#iphone',
     icon: legato,
     notes: [
@@ -173,7 +180,7 @@ export const PARTS: Part[] = [
         tone: 'teal',
         places: { wide: [11, 28], middle: [6, 43], narrow: [2, 72] },
       },
-      { id: 'flaky-diff', text: '+18 −4', code: true, tone: 'teal', places: { wide: [41, 9], middle: [52, 13] } },
+      { id: 'flaky-diff', text: '+18 −4', code: true, tone: 'teal', places: { wide: [43, 9], middle: [52, 13] } },
       { id: 'docs', text: 'claude "write the docs"', code: true, tone: 'teal', places: { wide: [71, 25] } },
     ],
   },
@@ -185,21 +192,33 @@ export const PARTS: Part[] = [
     notes: [
       {
         id: 'messages',
-        text: 'POST /v1/messages',
+        verb: 'POST',
+        text: '/v1/messages',
         code: true,
         tone: 'plain',
-        places: { wide: [2, 20], middle: [2, 30], narrow: [38, 54] },
+        places: { wide: [2, 20], middle: [2, 26], narrow: [4, 36] },
+      },
+      {
+        id: 'systemone',
+        verb: 'POST',
+        text: '/v1/systemone',
+        icon: <ModelLogo model="clef-flash" className="size-[18px]" />,
+        code: true,
+        tone: 'plain',
+        places: { wide: [25, 24], middle: [31, 31], narrow: [46, 46] },
       },
       {
         id: 'responses',
-        text: 'POST /v1/responses',
+        verb: 'POST',
+        text: '/v1/responses',
         code: true,
         tone: 'plain',
-        places: { wide: [48, 21], middle: [50, 32] },
+        places: { wide: [52, 21], middle: [66, 29] },
       },
       {
         id: 'messages-2',
-        text: 'POST /v1/messages',
+        verb: 'POST',
+        text: '/v1/messages',
         code: true,
         tone: 'plain',
         places: { wide: [77, 20] },

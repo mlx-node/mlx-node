@@ -28,7 +28,10 @@ function NoteView({ note }: { note: Note }) {
       {...place(note.places)}
     >
       {note.icon}
-      <span className={styles.text}>{note.text}</span>
+      <span className={styles.text}>
+        {note.verb !== undefined && <span className={styles.verb}>{note.verb} </span>}
+        {note.text}
+      </span>
     </span>
   );
 }
@@ -83,7 +86,7 @@ export function Score({ control }: { control: ReactNode }) {
       <div className={styles.sheet}>
         <div className={styles.model}>
           <ModelsView />
-          <p className={styles.modelState}>Loaded on your Mac</p>
+          <p className={styles.modelState}>Loaded on your computer</p>
         </div>
         <span className={styles.brace}>
           <Brace className={styles.upright} />
@@ -123,7 +126,8 @@ export function Score({ control }: { control: ReactNode }) {
       </div>
       <div className={styles.foot}>
         <figcaption className={styles.caption}>
-          A day on one computer, from 8:00 to 18:00. Every app uses the model that is loaded. The requests are examples.
+          A day on one computer, from 8:00 to 18:00. Every app uses the model that is loaded, and decisions use one from
+          Cloudflare. The requests are examples.
         </figcaption>
         {control}
       </div>
