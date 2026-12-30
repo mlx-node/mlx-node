@@ -4,6 +4,11 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vite-plus/test';
 
 import { GENUI_ADDON_FILES } from '../scripts/app-layout.js';
+import {
+  DEFAULT_MSIX_IDENTITY,
+  MICROSOFT_STORE_PACKAGE_FAMILY_NAME,
+  MICROSOFT_STORE_PRODUCT_ID,
+} from '../scripts/windows-msix.js';
 import { WINDOWS_ADDON } from '../scripts/windows-payload.js';
 
 const WORKFLOW = readFileSync(
@@ -134,5 +139,54 @@ describe('desktop-release.yml', () => {
   it('never keeps the binaries that every build makes anew', () => {
     const select = stepBlock(jobBlock('windows'), 'Select the signed binaries to keep');
     for (const name of ['Portato.exe', WINDOWS_ADDON, GENUI_ADDON_FILES.win32]) expect(select).toContain(`'${name}'`);
+  });
+
+  it('is not triggered by pull requests', () => {
+    expect(WORKFLOW).toContain("tags: ['v*']");
+    expect(WORKFLOW).toContain('workflow_dispatch:');
+    expect(WORKFLOW).not.toMatch(/^\s+pull_request:/m);
+  });
+
+  it('publishes the ARM64 MSIX to the Microsoft Store only after a stable GitHub Release', () => {
+    const store = jobBlock('ms-store');
+    expect(needsOf('ms-store')).toEqual(['windows', 'publish']);
+    expect(store).toContain('runs-on: windows-latest');
+    expect(store).toContain('environment: desktop-release');
+    expect(store).toContain("github.repository == 'mlx-node/mlx-node'");
+    expect(store).toContain('github.event.repository.fork == false');
+    expect(store).toContain("needs.publish.outputs.published == 'true'");
+    expect(store).toContain('inputs.dry_run != true');
+    expect(store).toContain("!contains(needs.publish.outputs.version, '-')");
+    expect(store).toContain("!contains(needs.publish.outputs.version, '+')");
+    expect(store).toContain('mlx-node-desktop-windows-arm64-msix');
+    expect(store).toContain('microsoft/microsoft-store-apppublisher@v1.4');
+    expect(store).toContain('version: v0.4.5');
+    expect(store).toContain(`--appId ${MICROSOFT_STORE_PRODUCT_ID}`);
+    expect(store).toContain('--replacePackages');
+    expect(store).toContain('--uploadTimeout 600');
+    expect(store).toContain(DEFAULT_MSIX_IDENTITY.identityName);
+    expect(store).toContain(DEFAULT_MSIX_IDENTITY.publisher);
+    expect(store).toContain(MICROSOFT_STORE_PACKAGE_FAMILY_NAME);
+    expect(store).toContain('verify-store-msix');
+    expect(store).not.toContain('--noCommit');
+    expect(jobBlock('windows')).toContain('windows_msix_name: ${{ steps.version.outputs.windows_msix_name }}');
+  });
+
+  it('hands Partner Center secrets only to the Microsoft Store submit step', () => {
+    const names = [
+      'PARTNER_CENTER_TENANT_ID',
+      'PARTNER_CENTER_SELLER_ID',
+      'PARTNER_CENTER_CLIENT_ID',
+      'PARTNER_CENTER_CLIENT_SECRET',
+    ] as const;
+    const submit = stepBlock(jobBlock('ms-store'), 'Submit the MSIX to Partner Center');
+    for (const name of names) {
+      expect(submit).toContain(`${name}: \${{ secrets.${name} }}`);
+    }
+    const uses = WORKFLOW.split('\n').filter((line) => names.some((name) => line.includes(`secrets.${name}`)));
+    expect(uses).toHaveLength(names.length);
+    for (const job of ['windows', 'macos', 'linux', 'linux-smoke', 'publish', 'winget']) {
+      expect(jobBlock(job)).not.toContain('PARTNER_CENTER_');
+    }
   });
 });

@@ -11,7 +11,12 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statS
 import { delimiter, dirname, join, relative, sep } from 'node:path';
 
 import { PayloadError } from './payload.js';
-import { msixPackageVersion } from './release-version.js';
+import {
+  assertSemver,
+  msixPackageVersion,
+  ReleaseVersionError,
+  versionFromWindowsMsixPath,
+} from './release-version.js';
 import {
   WINDOWS_APP_RUNTIME_DIRS,
   WINDOWS_APP_RUNTIME_FILES,
@@ -38,6 +43,12 @@ export const DEFAULT_MSIX_IDENTITY: Readonly<MsixIdentity> = {
   displayName: 'Portato',
   description: 'Local AI inference and control panel for Apple Silicon and NVIDIA CUDA',
 };
+
+/** Live Microsoft Store product ID for Portato (`LongYinan.Portato`). */
+export const MICROSOFT_STORE_PRODUCT_ID = '9NR38V5FCX2N';
+
+/** Package family name assigned by the Store for `LongYinan.Portato` + the publisher CN above. */
+export const MICROSOFT_STORE_PACKAGE_FAMILY_NAME = 'LongYinan.Portato_h621d7dq4yy36';
 
 /**
  * Microsoft Store Windows App Certification Kit (WACK) Desktop Bridge test 2.1
@@ -641,6 +652,42 @@ function tarExecutable(): string {
   return process.platform === 'win32' ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe') : 'tar';
 }
 
+const MSIX_MEMBER_MAX_BUFFER = 4 * 1024 * 1024;
+const PY_READ_ZIP_MEMBER =
+  'import sys, zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))';
+
+/**
+ * Read one UTF-8 member out of an MSIX (ZIP) without extracting the payload.
+ * Windows `tar.exe` (libarchive) reads ZIP; GNU tar on Linux does not, so POSIX
+ * falls back to `unzip -p` and then `python3`.
+ */
+function readMsixMemberUtf8(msixPath: string, member: string): string {
+  const attempts: { cmd: string; args: readonly string[] }[] = [
+    { cmd: tarExecutable(), args: ['-xOf', msixPath, member] },
+  ];
+  if (process.platform !== 'win32') {
+    attempts.push({ cmd: 'unzip', args: ['-p', msixPath, member] });
+    attempts.push({ cmd: 'python3', args: ['-c', PY_READ_ZIP_MEMBER, msixPath, member] });
+  }
+
+  let lastError: unknown;
+  for (const attempt of attempts) {
+    try {
+      return execFileSync(attempt.cmd, attempt.args, {
+        encoding: 'utf8',
+        maxBuffer: MSIX_MEMBER_MAX_BUFFER,
+      });
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  const summary = lastError instanceof Error ? lastError.message : String(lastError);
+  throw new PayloadError(
+    `Failed to read ${member} from ${msixPath}: ${summary}`,
+    'install unzip or python3, or run on Windows with tar.exe',
+  );
+}
+
 function parseXmlAttributes(rawAttrs: string): Record<string, string> {
   const attrs: Record<string, string> = {};
   const attrPattern = /\b([A-Za-z_][A-Za-z0-9:._-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
@@ -700,11 +747,78 @@ export function readMsixManifest(msixPath: string): ParsedAppxManifest {
   if (!isExistingFile(msixPath)) {
     throw new PayloadError(`MSIX package not found: ${msixPath}`, 'run package-windows.ts to build the MSIX');
   }
-  const xml = execFileSync(tarExecutable(), ['-xOf', msixPath, 'AppxManifest.xml'], {
-    encoding: 'utf8',
-    maxBuffer: 4 * 1024 * 1024,
-  });
-  return parseAppxManifest(xml);
+  return parseAppxManifest(readMsixMemberUtf8(msixPath, 'AppxManifest.xml'));
+}
+
+/** Compare a parsed AppxManifest against the Store identity and mapped 4-part version. */
+export function msixIdentityMismatches(
+  manifest: ParsedAppxManifest,
+  expectedVersion: string,
+  identity: MsixIdentity = DEFAULT_MSIX_IDENTITY,
+): string[] {
+  const expectedMsixVersion = msixPackageVersion(expectedVersion);
+  const mismatches: string[] = [];
+  if (manifest.version !== expectedMsixVersion) {
+    mismatches.push(`Identity/@Version is ${manifest.version}, expected ${expectedMsixVersion}`);
+  }
+  if (manifest.processorArchitecture !== 'arm64') {
+    mismatches.push(`Identity/@ProcessorArchitecture is ${manifest.processorArchitecture}, expected arm64`);
+  }
+  if (manifest.identityName !== identity.identityName) {
+    mismatches.push(`Identity/@Name is ${manifest.identityName}, expected ${identity.identityName}`);
+  }
+  if (manifest.publisher !== identity.publisher) {
+    mismatches.push(`Identity/@Publisher is ${manifest.publisher}, expected ${identity.publisher}`);
+  }
+  if (manifest.displayName !== identity.displayName) {
+    mismatches.push(`Properties/DisplayName is ${manifest.displayName}, expected ${identity.displayName}`);
+  }
+  if (manifest.publisherDisplayName !== identity.publisherDisplayName) {
+    mismatches.push(
+      `Properties/PublisherDisplayName is ${manifest.publisherDisplayName}, expected ${identity.publisherDisplayName}`,
+    );
+  }
+  return mismatches;
+}
+
+export interface AssertStoreMsixReadyOptions {
+  msixPath: string;
+  /** Stable semver version (e.g. `0.0.38`). */
+  expectedVersion: string;
+  identity?: MsixIdentity;
+  env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * Check a Store-bound `.msix` without the packaged app tree: filename, non-empty
+ * archive, and AppxManifest identity / arm64 / mapped version. Partner Center
+ * still signs the package during ingestion.
+ */
+export function assertStoreMsixReady(options: AssertStoreMsixReadyOptions): ParsedAppxManifest {
+  if (!isExistingFile(options.msixPath) || statSync(options.msixPath).size === 0) {
+    throw new PayloadError(
+      `Missing or empty Windows MSIX package: ${options.msixPath}`,
+      'run package-windows.ts to build the MSIX',
+    );
+  }
+  const expectedVersion = assertSemver('expectedVersion', options.expectedVersion);
+  const parsedVersion = versionFromWindowsMsixPath(options.msixPath);
+  if (parsedVersion !== expectedVersion) {
+    throw new ReleaseVersionError(
+      `Windows MSIX filename does not match expected version ${expectedVersion}: ${options.msixPath}`,
+      'name the Windows MSIX Portato-<version>-win32-arm64.msix',
+    );
+  }
+  const identity = options.identity ?? resolveMsixIdentity(options.env ?? process.env);
+  const manifest = readMsixManifest(options.msixPath);
+  const mismatches = msixIdentityMismatches(manifest, expectedVersion, identity);
+  if (mismatches.length > 0) {
+    throw new PayloadError(
+      `Windows MSIX AppxManifest.xml mismatch:\n${mismatches.join('\n')}`,
+      'check MSIX identity settings and --app-version, then repackage',
+    );
+  }
+  return manifest;
 }
 
 /**
@@ -775,7 +889,6 @@ export function verifyWindowsMsix(options: VerifyWindowsMsixOptions): ParsedAppx
       'run package-windows.ts to build the MSIX',
     );
   }
-  const expectedMsixVersion = msixPackageVersion(options.expectedVersion);
   const expectedIdentity = options.identity ?? resolveMsixIdentity(options.env ?? process.env);
 
   const entries = execFileSync(tarExecutable(), ['-tf', options.msixPath], {
@@ -794,27 +907,7 @@ export function verifyWindowsMsix(options: VerifyWindowsMsixOptions): ParsedAppx
   }
 
   const manifest = readMsixManifest(options.msixPath);
-  const mismatches: string[] = [];
-  if (manifest.version !== expectedMsixVersion) {
-    mismatches.push(`Identity/@Version is ${manifest.version}, expected ${expectedMsixVersion}`);
-  }
-  if (manifest.processorArchitecture !== 'arm64') {
-    mismatches.push(`Identity/@ProcessorArchitecture is ${manifest.processorArchitecture}, expected arm64`);
-  }
-  if (manifest.identityName !== expectedIdentity.identityName) {
-    mismatches.push(`Identity/@Name is ${manifest.identityName}, expected ${expectedIdentity.identityName}`);
-  }
-  if (manifest.publisher !== expectedIdentity.publisher) {
-    mismatches.push(`Identity/@Publisher is ${manifest.publisher}, expected ${expectedIdentity.publisher}`);
-  }
-  if (manifest.displayName !== expectedIdentity.displayName) {
-    mismatches.push(`Properties/DisplayName is ${manifest.displayName}, expected ${expectedIdentity.displayName}`);
-  }
-  if (manifest.publisherDisplayName !== expectedIdentity.publisherDisplayName) {
-    mismatches.push(
-      `Properties/PublisherDisplayName is ${manifest.publisherDisplayName}, expected ${expectedIdentity.publisherDisplayName}`,
-    );
-  }
+  const mismatches = msixIdentityMismatches(manifest, options.expectedVersion, expectedIdentity);
   if (mismatches.length > 0) {
     throw new PayloadError(
       `Windows MSIX AppxManifest.xml mismatch:\n${mismatches.join('\n')}`,

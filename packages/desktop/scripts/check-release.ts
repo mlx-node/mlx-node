@@ -5,6 +5,7 @@
  *   check-release.ts verify  --tag <tag> --manifest <package.json> --app <.app> [--dmg <dmg>] [--zip <zip>] [--windows-installer <exe>]
  *   check-release.ts verify-windows --tag <tag> --manifest <package.json> --app <packaged-dir> --installer <exe> [--msix <msix>]
  *   check-release.ts verify-linux --tag <tag> --manifest <package.json> --app <packaged-dir> --deb <deb>
+ *   check-release.ts verify-store-msix --tag <tag> --manifest <package.json> --msix <msix>
  *
  * `resolve` runs BEFORE the ~16-minute build so a stale manifest costs a minute
  * instead of a full release cycle, and emits `version`, `dmg_name`, `zip_name`,
@@ -42,7 +43,7 @@ import {
   windowsInstallerFileName,
   windowsMsixFileName,
 } from './release-version.js';
-import { verifyWindowsMsix } from './windows-msix.js';
+import { assertStoreMsixReady, verifyWindowsMsix } from './windows-msix.js';
 import { verifyWindowsInstaller } from './windows-nsis.js';
 import { readPackagedWindowsApp } from './windows-payload.js';
 
@@ -62,9 +63,15 @@ const { positionals, values } = parseArgs({
 });
 
 const command = positionals[0];
-if (command !== 'resolve' && command !== 'verify' && command !== 'verify-windows' && command !== 'verify-linux') {
+if (
+  command !== 'resolve' &&
+  command !== 'verify' &&
+  command !== 'verify-windows' &&
+  command !== 'verify-linux' &&
+  command !== 'verify-store-msix'
+) {
   console.error(
-    'usage: check-release.ts <resolve|verify|verify-windows|verify-linux> --tag <tag> --manifest <package.json> [--app <path>] [--dmg <dmg>] [--zip <zip>] [--installer <exe>] [--windows-installer <exe>] [--msix <msix>] [--deb <deb>]',
+    'usage: check-release.ts <resolve|verify|verify-windows|verify-linux|verify-store-msix> --tag <tag> --manifest <package.json> [--app <path>] [--dmg <dmg>] [--zip <zip>] [--installer <exe>] [--windows-installer <exe>] [--msix <msix>] [--deb <deb>]',
   );
   process.exit(2);
 }
@@ -94,7 +101,9 @@ try {
         ? verify()
         : command === 'verify-windows'
           ? verifyWindows()
-          : verifyLinux();
+          : command === 'verify-linux'
+            ? verifyLinux()
+            : verifyStoreMsix();
   console.log(`release version: ${version}`);
 } catch (err) {
   if (err instanceof ReleaseVersionError || err instanceof PayloadError) {
@@ -209,6 +218,32 @@ function verifyWindows(): string {
       runtimeFiles: app.runtimeFiles,
     });
   }
+  return version;
+}
+
+/**
+ * Store publish gate: filename, mapped 4-part identity version, publisher, and
+ * arm64. Does not inspect the multi-gigabyte payload; `verify-windows` already
+ * did that on the builder.
+ */
+function verifyStoreMsix(): string {
+  const msix = values.msix.trim();
+  if (msix === '' || versionFromWindowsMsixPath(msix) === null || !existsSync(msix)) {
+    console.error(`::error::Windows MSIX ${msix} must exist and be named Portato-<version>-win32-arm64.msix`);
+    process.exit(1);
+  }
+  const expected = tag ?? manifest;
+  const version = assertVersionsAgree({
+    tag,
+    manifest,
+    dashboard: readManifestVersion(join(dirname(manifestPath), '..', 'dashboard', 'package.json')),
+    bundleShort: expected,
+    bundleVersion: expected,
+    dmg: null,
+    zip: null,
+    windowsMsix: versionFromWindowsMsixPath(msix),
+  });
+  assertStoreMsixReady({ msixPath: msix, expectedVersion: version });
   return version;
 }
 

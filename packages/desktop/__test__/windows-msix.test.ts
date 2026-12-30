@@ -2,19 +2,24 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writ
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { crc32 } from 'node:zlib';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
 import { PayloadError } from '../scripts/payload.js';
 import { ReleaseVersionError } from '../scripts/release-version.js';
 import {
+  assertStoreMsixReady,
   buildWindowsMsix,
   DEFAULT_MSIX_IDENTITY,
   encodeMsixPartName,
   escapeXml,
   findWindowsSdkTool,
   MAX_MSIX_ASSET_BYTES,
+  MICROSOFT_STORE_PACKAGE_FAMILY_NAME,
+  MICROSOFT_STORE_PRODUCT_ID,
   missingWindowsMsixEntries,
+  msixIdentityMismatches,
   parseAppxManifest,
   readMsixManifest,
   renderAppxManifest,
@@ -65,6 +70,8 @@ describe('MSIX identity resolution', () => {
     expect(DEFAULT_MSIX_IDENTITY.publisher).toBe('CN=F04DA088-C2D4-46E8-921E-82D147E19F3F');
     expect(DEFAULT_MSIX_IDENTITY.publisherDisplayName).toBe('LongYinan');
     expect(DEFAULT_MSIX_IDENTITY.displayName).toBe('Portato');
+    expect(MICROSOFT_STORE_PRODUCT_ID).toBe('9NR38V5FCX2N');
+    expect(MICROSOFT_STORE_PACKAGE_FAMILY_NAME).toBe('LongYinan.Portato_h621d7dq4yy36');
   });
 
   it('supports environment overrides and trims surrounding whitespace', () => {
@@ -156,6 +163,20 @@ describe('AppxManifest rendering and parsing', () => {
     expect(() => renderAppxManifest({ version: '0.0.22-rc.1' })).toThrow(ReleaseVersionError);
   });
 
+  it('reports Store identity, architecture, and mapped version mismatches', () => {
+    const ok = parseAppxManifest(renderAppxManifest({ version: '0.0.38' }));
+    expect(msixIdentityMismatches(ok, '0.0.38')).toEqual([]);
+    expect(msixIdentityMismatches({ ...ok, processorArchitecture: 'x64' }, '0.0.38')).toEqual([
+      'Identity/@ProcessorArchitecture is x64, expected arm64',
+    ]);
+    expect(msixIdentityMismatches({ ...ok, version: '1.0.37.0' }, '0.0.38')).toEqual([
+      'Identity/@Version is 1.0.37.0, expected 1.0.38.0',
+    ]);
+    expect(msixIdentityMismatches({ ...ok, identityName: 'Other.App' }, '0.0.38')).toEqual([
+      'Identity/@Name is Other.App, expected LongYinan.Portato',
+    ]);
+  });
+
   it('fails closed when parsing a malformed AppxManifest', () => {
     expect(() => parseAppxManifest('<Package></Package>')).toThrow(PayloadError);
     expect(() => parseAppxManifest('<Package><Identity Name="A" Version="1.0.0.0" /><Properties /></Package>')).toThrow(
@@ -166,6 +187,87 @@ describe('AppxManifest rendering and parsing', () => {
         '<Package><Identity Name="A" Publisher="CN=B" Version="1.0.0.0" ProcessorArchitecture="arm64" /><Properties><DisplayName>App</DisplayName></Properties></Package>',
       ),
     ).toThrow(PayloadError);
+  });
+});
+
+/** Uncompressed ZIP so `readMsixManifest` can be tested on hosts without MakeAppx. */
+function zipStoreFiles(files: Record<string, string>): Buffer {
+  const locals: Buffer[] = [];
+  const centrals: Buffer[] = [];
+  let offset = 0;
+  for (const [name, content] of Object.entries(files)) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const data = Buffer.from(content, 'utf8');
+    const crc = crc32(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(data.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    const localFull = Buffer.concat([local, nameBuf, data]);
+    locals.push(localFull);
+
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(data.length, 20);
+    central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE(offset, 42);
+    centrals.push(Buffer.concat([central, nameBuf]));
+    offset += localFull.length;
+  }
+  const centralBuf = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(centrals.length, 8);
+  eocd.writeUInt16LE(centrals.length, 10);
+  eocd.writeUInt32LE(centralBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, centralBuf, eocd]);
+}
+
+describe('Store MSIX readiness', () => {
+  let root: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'mlx-store-msix-'));
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('accepts a ZIP whose AppxManifest matches the Store identity and mapped version', () => {
+    const msixPath = join(root, 'Portato-0.0.38-win32-arm64.msix');
+    writeFileSync(msixPath, zipStoreFiles({ 'AppxManifest.xml': renderAppxManifest({ version: '0.0.38' }) }));
+    expect(assertStoreMsixReady({ msixPath, expectedVersion: '0.0.38' })).toEqual({
+      identityName: DEFAULT_MSIX_IDENTITY.identityName,
+      publisher: DEFAULT_MSIX_IDENTITY.publisher,
+      version: '1.0.38.0',
+      processorArchitecture: 'arm64',
+      displayName: DEFAULT_MSIX_IDENTITY.displayName,
+      publisherDisplayName: DEFAULT_MSIX_IDENTITY.publisherDisplayName,
+    });
+    expect(readMsixManifest(msixPath).version).toBe('1.0.38.0');
+  });
+
+  it('rejects a missing file, a wrong filename, and an identity mismatch', () => {
+    expect(() => assertStoreMsixReady({ msixPath: join(root, 'missing.msix'), expectedVersion: '0.0.38' })).toThrow(
+      PayloadError,
+    );
+
+    const wrongName = join(root, 'Portato-0.0.37-win32-arm64.msix');
+    writeFileSync(wrongName, zipStoreFiles({ 'AppxManifest.xml': renderAppxManifest({ version: '0.0.38' }) }));
+    expect(() => assertStoreMsixReady({ msixPath: wrongName, expectedVersion: '0.0.38' })).toThrow(ReleaseVersionError);
+
+    const rightName = join(root, 'Portato-0.0.38-win32-arm64.msix');
+    writeFileSync(rightName, zipStoreFiles({ 'AppxManifest.xml': renderAppxManifest({ version: '0.0.37' }) }));
+    expect(() => assertStoreMsixReady({ msixPath: rightName, expectedVersion: '0.0.38' })).toThrow(/1\.0\.37\.0/);
   });
 });
 
