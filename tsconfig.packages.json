@@ -1,0 +1,24 @@
+{
+  // The packages that emit `dist`. `yarn build:ts` and `yarn typecheck` build this
+  // file first, then the root tsconfig.json: the tests, the scripts and the
+  // dashboard UI read these `dist` types but declare no reference to them, so one
+  // `tsc -b` may check them too early. See docs/monorepo-paths.md.
+  "files": [],
+  "references": [
+    { "path": "./packages/core" },
+    { "path": "./packages/genui" },
+    { "path": "./packages/asr" },
+    { "path": "./packages/rerank" },
+    { "path": "./packages/tts" },
+    { "path": "./packages/lm" },
+    { "path": "./packages/agent" },
+    { "path": "./packages/trl" },
+    { "path": "./packages/vlm" },
+    { "path": "./packages/image" },
+    { "path": "./packages/cli" },
+    { "path": "./packages/privacy" },
+    { "path": "./packages/server" },
+    { "path": "./packages/dashboard" },
+    { "path": "./packages/desktop" }
+  ]
+}

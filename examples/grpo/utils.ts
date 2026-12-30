@@ -20,4 +20,4 @@ function parseGitHub(url: string) {
 }
 
 export const [owner, repo] = parseGitHub(remoteUrl);
-export const octokit = new Octokit({ auth: GITHUB_TOKEN });
+export const octokit: Octokit = new Octokit({ auth: GITHUB_TOKEN });
