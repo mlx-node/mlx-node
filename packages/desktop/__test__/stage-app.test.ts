@@ -197,11 +197,21 @@ function seedApp(root: string): void {
   const cli = join(root, 'packages', 'cli');
   write(
     join(cli, 'package.json'),
-    JSON.stringify({ name: '@mlx-node/cli', version: '0.0.7', files: ['dist'], dependencies: { '@mlx-node/lm': '*' } }),
+    JSON.stringify({
+      name: '@mlx-node/cli',
+      version: '0.0.7',
+      files: ['dist', 'assets'],
+      dependencies: { '@mlx-node/lm': '*' },
+    }),
   );
   write(
+    join(cli, 'dist', 'commands', 'delegate.js'),
+    "export const delegateProfileUrl = () => new URL('../../assets/mlx-delegate.md', import.meta.url).href;\n",
+  );
+  write(join(cli, 'assets', 'mlx-delegate.md'), '---\nname: mlx-delegate\n---\n');
+  write(
     join(cli, 'dist', 'cli.js'),
-    "#!/usr/bin/env node\nimport pkg from '../package.json' with { type: 'json' };\nconst { renderClairicDocuments } = await import('@mlx-node/lm');\nexport default [pkg.version, renderClairicDocuments];\n",
+    "#!/usr/bin/env node\nimport pkg from '../package.json' with { type: 'json' };\nimport { delegateProfileUrl } from './commands/delegate.js';\nconst { renderClairicDocuments } = await import('@mlx-node/lm');\nexport default [pkg.version, delegateProfileUrl(), renderClairicDocuments];\n",
   );
 
   const dashboard = join(root, 'packages', 'dashboard');

@@ -54,7 +54,9 @@ import {
 } from '../../packages/server/src/native-progress.js';
 import { SessionRegistry } from '../../packages/server/src/session-registry.js';
 import {
+  CLIENT_SOURCE_HEADER,
   clientSessionOf,
+  clientSourceOf,
   MAX_JSON_OBJECT_KEYS,
   MAX_PROMPT_DIVERGE_MESSAGES,
   MAX_PROMPT_FINGERPRINT_BYTES,
@@ -65,6 +67,7 @@ import {
   stampClient,
   TurnTraceModel,
   turnCounters,
+  type ClientSource,
   type TracedChatConfig,
   type TurnTraceDeps,
 } from '../../packages/server/src/turn-trace.js';
@@ -1535,6 +1538,96 @@ describe('TurnTraceModel', () => {
       undefined,
       undefined,
     ]);
+  });
+
+  it('parses and stamps allowlisted x-mlx-client even without a session header', () => {
+    expect(CLIENT_SOURCE_HEADER).toBe('x-mlx-client');
+    expect(clientSourceOf({ [CLIENT_SOURCE_HEADER]: 'delegate' })).toBe('delegate');
+    expect(clientSourceOf({ [CLIENT_SOURCE_HEADER]: '  Delegate  ' })).toBe('delegate');
+    expect(clientSourceOf({ [CLIENT_SOURCE_HEADER]: ['delegate'] })).toBe('delegate');
+    expect(clientSourceOf({ [CLIENT_SOURCE_HEADER]: [' Delegate '] })).toBe('delegate');
+    expect(clientSourceOf({ [CLIENT_SOURCE_HEADER]: 'other' })).toBeUndefined();
+    expect(clientSourceOf({ [CLIENT_SOURCE_HEADER]: '' })).toBeUndefined();
+    expect(clientSourceOf({ [CLIENT_SOURCE_HEADER]: '   ' })).toBeUndefined();
+    expect(clientSourceOf({ [CLIENT_SOURCE_HEADER]: [] })).toBeUndefined();
+    expect(clientSourceOf({ [CLIENT_SOURCE_HEADER]: ['delegate', 'other'] })).toBeUndefined();
+    expect(clientSourceOf({ [CLIENT_SOURCE_HEADER]: ['delegate', 'delegate'] })).toBeUndefined();
+    expect(clientSourceOf({})).toBeUndefined();
+    expect(clientSourceOf(undefined)).toBeUndefined();
+
+    // Without x-grok-session-id, stampClient still stamps clientSource.
+    const delegateOnly: TracedChatConfig = {};
+    stampClient(delegateOnly, { [CLIENT_SOURCE_HEADER]: 'Delegate' });
+    expect(delegateOnly.clientSource).toBe('delegate');
+    expect('clientSession' in delegateOnly).toBe(false);
+
+    // Unknown or empty values leave clientSource omitted (not set to undefined).
+    for (const raw of ['other', '', '   ', ['delegate', 'other'], []]) {
+      const cfg: TracedChatConfig = {};
+      stampClient(cfg, { [CLIENT_SOURCE_HEADER]: raw });
+      expect('clientSource' in cfg).toBe(false);
+    }
+
+    // Combined with session + turn headers, both are stamped.
+    const uuid = '019ad2b3-5c1e-7f00-8a1b-0123456789ab';
+    const combined: TracedChatConfig = {};
+    stampClient(combined, {
+      [CLIENT_SOURCE_HEADER]: [' delegate '],
+      'x-grok-session-id': uuid,
+      'x-grok-turn-idx': '4',
+    });
+    expect(combined).toEqual({
+      clientSource: 'delegate',
+      clientSession: uuid,
+      clientCall: 'turn',
+      clientTurn: 4,
+    });
+  });
+
+  it('liveTurns includes clientSource when stamped and omits the key otherwise', async () => {
+    const gates: Array<() => void> = [];
+    let streamRelease!: () => void;
+    const streamGate = new Promise<void>((resolve) => {
+      streamRelease = resolve;
+    });
+    const inner = makeInner({
+      chatSessionContinue: vi.fn(
+        () =>
+          new Promise<ChatResult>((resolve) => {
+            gates.push(() => resolve(makeResult()));
+          }),
+      ),
+      chatStreamSessionStart: vi.fn(async function* () {
+        yield { text: 'a', done: false as const };
+        await streamGate;
+        yield { text: '', done: true as const, finishReason: 'stop', toolCalls: [], numTokens: 1, promptTokens: 5 };
+      }),
+    });
+    const model = new TurnTraceModel(inner, deps());
+    const delegateCfg: TracedChatConfig = {};
+    stampClient(delegateCfg, { [CLIENT_SOURCE_HEADER]: 'delegate' });
+    const bogusCfg = { clientSource: 'other' as unknown as ClientSource } as TracedChatConfig;
+
+    const delegateTurn = model.chatSessionContinue([], delegateCfg);
+    const plainTurn = model.chatSessionContinue([]);
+    const bogusTurn = model.chatSessionContinue([], bogusCfg);
+    const streamIter = model.chatStreamSessionStart([], delegateCfg)[Symbol.asyncIterator]();
+    await streamIter.next();
+
+    const live = model.liveTurns();
+    expect(live).toHaveLength(4);
+    expect(live[0]).toMatchObject({ clientSession: null, clientSource: 'delegate', stream: false });
+    expect('clientSource' in live[1]!).toBe(false);
+    expect('clientSource' in live[2]!).toBe(false);
+    expect(live[3]).toMatchObject({ clientSession: null, clientSource: 'delegate', stream: true });
+
+    for (const release of gates) release();
+    streamRelease();
+    await Promise.all([delegateTurn, plainTurn, bogusTurn]);
+    while (!(await streamIter.next()).done) {
+      // Drain stream.
+    }
+    expect(model.liveTurns()).toEqual([]);
   });
 
   it('writes the agent session, call kind and turn index on every outcome, and nothing for a free-text session', async () => {

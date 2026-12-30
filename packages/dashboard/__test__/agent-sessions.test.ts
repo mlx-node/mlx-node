@@ -28,6 +28,7 @@ import {
   MAX_UPDATES_BYTES,
   resumeCommand,
 } from '../src/agent-sessions/reader.js';
+import { DELEGATE_AGENT_NAME, DELEGATE_PROMPT_PREFIX } from '../src/agent-sessions/summary.js';
 import { splitCompleteLines } from '../src/agent-sessions/transcript.js';
 import type { TranscriptEntry } from '../src/agent-sessions/types.js';
 import { deleteSession, renameSession, sweepTombstones, TOMBSTONE_PREFIX } from '../src/agent-sessions/writes.js';
@@ -261,6 +262,99 @@ describe('AgentSessionsReader.list', () => {
   it('returns an empty list when the sessions root does not exist', () => {
     rmSync(join(home, 'sessions'), { recursive: true });
     expect(reader().list()).toEqual({ sessions: [], total: 0, cwds: [] });
+  });
+
+  it('surfaces new and legacy mlx delegate sessions with origin delegate while keeping generic and personal headless hidden', () => {
+    const modernId = id(0x40);
+    const legacyId = id(0x41);
+    const otherHeadlessId = id(0x42);
+    const linkedPromptId = id(0x43);
+
+    const writeHeadless = (
+      targetHome: string,
+      sid: string,
+      agentName: string,
+      updatedAt: string,
+      prompt?: string,
+    ): string => {
+      const dir = join(targetHome, 'sessions', PROJ, sid);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, 'summary.json'),
+        JSON.stringify({
+          info: { id: sid, cwd: '/Users/dev/proj' },
+          session_summary: `Task ${sid.slice(-2)}`,
+          created_at: updatedAt,
+          updated_at: updatedAt,
+          num_messages: 2,
+          current_model_id: 'Qwen3.8-27B-UD-Q4_K_M',
+          agent_name: agentName,
+          session_kind: 'headless',
+        }),
+      );
+      if (prompt !== undefined) writeFileSync(join(dir, 'system_prompt.txt'), prompt);
+      return dir;
+    };
+
+    const modernDir = writeHeadless(home, modernId, DELEGATE_AGENT_NAME, '2026-10-22T10:00:00Z');
+    const legacyDir = writeHeadless(
+      home,
+      legacyId,
+      'grok-build-plan',
+      '2026-10-21T10:00:00Z',
+      `\n  ${DELEGATE_PROMPT_PREFIX}\nStay within src/.`,
+    );
+    const otherDir = writeHeadless(
+      home,
+      otherHeadlessId,
+      'grok-build-plan',
+      '2026-10-21T09:00:00Z',
+      'You are a generic headless assistant.',
+    );
+    const linkedDir = writeHeadless(home, linkedPromptId, 'grok-build-plan', '2026-10-21T08:00:00Z');
+    symlinkSync(join(legacyDir, 'system_prompt.txt'), join(linkedDir, 'system_prompt.txt'));
+    for (const dir of [modernDir, legacyDir, otherDir, linkedDir]) setMtimes(dir, NOW - DAY);
+
+    const r = reader();
+    const list = r.list({ limit: 500 });
+    expect(list.sessions.map((s) => [s.id, s.origin])).toEqual([
+      [modernId, 'delegate'],
+      [legacyId, 'delegate'],
+      [M, 'agent'],
+      [P, 'agent'],
+      [F, 'agent'],
+    ]);
+    // Generic headless fixture H, non-delegate prompt headless, and symlinked prompt stay hidden.
+    const listedIds = new Set(list.sessions.map((s) => s.id));
+    expect(listedIds.has(H)).toBe(false);
+    expect(listedIds.has(otherHeadlessId)).toBe(false);
+    expect(listedIds.has(linkedPromptId)).toBe(false);
+
+    // Detail carries origin: 'delegate' and keeps resumeCommand intact.
+    const modernDetail = r.detail(modernId)!;
+    expect(modernDetail.session).toMatchObject({ id: modernId, origin: 'delegate', kind: 'headless' });
+    expect(modernDetail.resumeCommand).toBe(`cd '/Users/dev/proj' && mlx agent --resume ${modernId}`);
+    expect(r.detail(legacyId)!.session).toMatchObject({ id: legacyId, origin: 'delegate', kind: 'headless' });
+
+    // Legacy system_prompt.txt probe is cached by (mtime, size) and refreshes when either changes.
+    const promptPath = join(legacyDir, 'system_prompt.txt');
+    const originalPrompt = readFileSync(promptPath, 'utf8');
+    // Same size, same mtime: cached true verdict is reused.
+    writeFileSync(promptPath, 'X'.repeat(Buffer.byteLength(originalPrompt, 'utf8')));
+    utimesSync(promptPath, new Date(NOW - DAY), new Date(NOW - DAY));
+    expect(r.list({ limit: 500 }).sessions.some((s) => s.id === legacyId)).toBe(true);
+    // Moving mtime invalidates cache and re-reads the changed prompt.
+    utimesSync(promptPath, new Date(NOW - DAY + 1000), new Date(NOW - DAY + 1000));
+    expect(r.list({ limit: 500 }).sessions.some((s) => s.id === legacyId)).toBe(false);
+
+    // Personal and Chat readers NEVER surface headless delegate sessions.
+    for (const nonAgentOrigin of ['personal', 'chat'] as const) {
+      const otherReader = reader({ origin: nonAgentOrigin });
+      const otherListed = new Set(otherReader.list({ limit: 500 }).sessions.map((s) => s.id));
+      expect(otherListed.has(modernId)).toBe(false);
+      expect(otherListed.has(legacyId)).toBe(false);
+      expect(otherReader.detail(modernId)!.session.origin).toBe(nonAgentOrigin);
+    }
   });
 });
 

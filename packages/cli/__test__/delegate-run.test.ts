@@ -8,16 +8,27 @@ vi.mock('../src/commands/download-model.js', () => ({
 }));
 
 import { run as runAgentCli, type AgentRunDeps } from '../src/commands/agent/index.js';
-import { delegateAgentArgs, run as runDelegate } from '../src/commands/delegate.js';
+import { detectOutputFormat, withStreamingJsonForPlain } from '../src/commands/delegate-output.js';
+import {
+  buildDelegateEnv,
+  delegateAgentArgs,
+  run as runDelegate,
+  type DelegateRunDeps,
+} from '../src/commands/delegate.js';
+
+const FAKE_PROFILE = '/tmp/test-mlx-delegate.md';
 
 function fixture() {
   const launch = vi.fn<NonNullable<AgentRunDeps['launch']>>().mockResolvedValue(0);
-  const deps: AgentRunDeps = {
+  const deps: DelegateRunDeps = {
     resolveModelsDir: (explicit) => explicit ?? '/models',
     discoverModels: vi.fn().mockResolvedValue([{ name: 'local' }]),
     launch,
     readPersistedDefault: () => ({ modelId: 'local' }),
+    readDesktopEndpoint: async () => null,
     wizard: vi.fn().mockRejectedValue(new Error('Install a local model first')),
+    profilePath: FAKE_PROFILE,
+    ensureProfile: (p) => p ?? FAKE_PROFILE,
   };
   return { launch, deps };
 }
@@ -30,14 +41,21 @@ describe('delegate shares agent startup', () => {
     ['--reasoning-effort', 'high', '--output-format', 'json', 'Task'],
     ['--resume', 'existing-session', 'Continue'],
     ['--models-dir', '/other/models', '--model', 'local', '--no-persist-cache', 'Task'],
-    ['--tools', 'read_file,run_terminal_command', '--plugin-dir', './plugin', 'Task'],
+    ['--tools', 'read_file,run_terminal_cmd', '--plugin-dir', './plugin', 'Task'],
     ['--', '--model', '--no-persist-cache'],
-  ])('shares agent runtime configuration apart from the worker profile for %j', async (...args) => {
+  ])('shares agent runtime configuration apart from the delegate profile/guard for %j', async (...args) => {
     const agent = fixture();
     const delegate = fixture();
     const previous = process.exitCode;
     try {
-      await runAgentCli(delegateAgentArgs(args), agent.deps);
+      const parsedArgs = delegateAgentArgs(args, { profilePath: FAKE_PROFILE });
+      const fmt = detectOutputFormat(parsedArgs);
+      const expectedArgs = fmt === 'plain' ? withStreamingJsonForPlain(parsedArgs) : parsedArgs;
+      await runAgentCli(expectedArgs, {
+        ...agent.deps,
+        extraEnv: buildDelegateEnv(process.env),
+        outputGuard: fmt,
+      });
       await runDelegate(args, delegate.deps);
       expect(delegate.launch).toHaveBeenCalledTimes(1);
       expect(delegate.launch.mock.calls[0]![0]).toEqual(agent.launch.mock.calls[0]![0]);
@@ -46,19 +64,20 @@ describe('delegate shares agent startup', () => {
     }
   });
 
-  it('retains local-only model selection and cache/session defaults for legacy GitHub callers', async () => {
+  it('retains local-only model selection, cache/session defaults, and GitHub context for legacy callers', async () => {
     const { launch, deps } = fixture();
     const previous = process.exitCode;
     try {
       await runDelegate(['github', '--repo', 'owner/repo', 'Inspect run 42'], deps);
       const options = launch.mock.calls[0]![0];
-      // The served-launch flags lead the worker profile; positionals fold into -p.
       expect(options.argv.slice(0, 3)).toEqual(['--disable-web-search', '-m', 'local']);
       expect(options.preloadModel).toBe('local');
       expect(options.argv[options.argv.indexOf('-p') + 1]).toBe('Inspect run 42');
       expect(options.argv).toContain('--append-system-prompt');
+      expect(options.argv).not.toContain('--system-prompt-override');
       expect(options.argv).not.toContain('--reasoning-effort');
       expect(options.modelsDir).toBe('/models');
+      expect(options.outputGuard).toBe('plain');
     } finally {
       process.exitCode = previous;
     }
@@ -85,7 +104,7 @@ describe('delegate shares agent startup', () => {
     await expect(runDelegate(['Task'], deps)).rejects.toThrow('Agent failed');
   });
 
-  it('forwards headless one-shots to the binary without a model or server', async () => {
+  it('forwards headless one-shots to the binary without a model, server, or output guard', async () => {
     const { launch, deps } = fixture();
     const previous = process.exitCode;
     try {

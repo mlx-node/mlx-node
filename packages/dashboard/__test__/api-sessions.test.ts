@@ -24,6 +24,7 @@ import { MessageChannel } from 'node:worker_threads';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { AgentSessionsReader } from '../src/agent-sessions/reader.js';
+import { DELEGATE_AGENT_NAME, DELEGATE_PROMPT_PREFIX } from '../src/agent-sessions/summary.js';
 import { parseUpdates } from '../src/agent-sessions/transcript.js';
 import { containedSessionDir, SessionWriteError, validateRenameTitle } from '../src/agent-sessions/writes.js';
 import { routeThreadFor } from '../src/api/dispatch.js';
@@ -211,6 +212,72 @@ describe('GET /api/sessions', () => {
     const { body } = await json<{ sessions: { id: string; live: boolean }[] }>('/api/sessions');
     expect(body.sessions.find((s) => s.id === P)!.live).toBe(true);
     expect(body.sessions.find((s) => s.id === M)!.live).toBe(false);
+  });
+
+  it('lists mlx delegate sessions (modern and legacy) with origin delegate and serves their detail', async () => {
+    const modernId = id(0x4a);
+    const legacyId = id(0x4b);
+    const modernDir = sessionDir(PROJ, modernId);
+    const legacyDir = sessionDir(PROJ, legacyId);
+    mkdirSync(modernDir, { recursive: true });
+    mkdirSync(legacyDir, { recursive: true });
+    writeFileSync(
+      join(modernDir, 'summary.json'),
+      JSON.stringify({
+        info: { id: modernId, cwd: '/Users/dev/proj' },
+        session_summary: 'Fix parser edge case',
+        created_at: '2026-10-22T10:00:00Z',
+        updated_at: '2026-10-22T10:00:00Z',
+        num_messages: 3,
+        current_model_id: 'Qwen3.8-27B-UD-Q4_K_M',
+        agent_name: DELEGATE_AGENT_NAME,
+        session_kind: 'headless',
+      }),
+    );
+    writeFileSync(
+      join(legacyDir, 'summary.json'),
+      JSON.stringify({
+        info: { id: legacyId, cwd: '/Users/dev/proj' },
+        session_summary: 'Legacy delegated check',
+        created_at: '2026-10-21T10:00:00Z',
+        updated_at: '2026-10-21T10:00:00Z',
+        num_messages: 2,
+        current_model_id: 'Qwen3.8-27B-UD-Q4_K_M',
+        agent_name: 'grok-build-plan',
+        session_kind: 'headless',
+      }),
+    );
+    writeFileSync(join(legacyDir, 'system_prompt.txt'), `${DELEGATE_PROMPT_PREFIX}\nComplete the check.`);
+    setMtimes(modernDir, Date.now() - DAY);
+    setMtimes(legacyDir, Date.now() - DAY);
+
+    const list = await json<{ sessions: { id: string; origin: string; kind: string | null }[]; total: number }>(
+      '/api/sessions',
+    );
+    expect(list.status).toBe(200);
+    expect(list.body.total).toBe(5);
+    expect(list.body.sessions.map((s) => [s.id, s.origin])).toEqual([
+      [modernId, 'delegate'],
+      [legacyId, 'delegate'],
+      [M, 'agent'],
+      [P, 'agent'],
+      [F, 'agent'],
+    ]);
+
+    const detail = await json<{
+      session: { id: string; origin: string; kind: string | null; agentName: string | null };
+      resumeCommand: string | null;
+    }>(`/api/sessions/${modernId}`);
+    expect(detail.status).toBe(200);
+    expect(detail.body.session).toMatchObject({
+      id: modernId,
+      origin: 'delegate',
+      kind: 'headless',
+      agentName: DELEGATE_AGENT_NAME,
+    });
+    expect(detail.body.resumeCommand).toBe(
+      `cd '/Users/dev/proj' && MLX_AGENT_HOME='${home}' mlx agent --resume ${modernId}`,
+    );
   });
 });
 

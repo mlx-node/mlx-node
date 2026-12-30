@@ -341,6 +341,7 @@ describe('requestFingerprint (Splash request_fingerprint)', () => {
       true,
     );
     expect(same(messages, { ...config, modelAlias: 'alias' } as ChatConfig)).toBe(true);
+    expect(same(messages, { ...config, clientSource: 'delegate' } as ChatConfig)).toBe(true);
     expect(same(messages, { cacheSalt: 's', temperature: 0.5, maxNewTokens: 8 })).toBe(true);
     expect(same(messages, { ...config, topK: undefined })).toBe(true);
 

@@ -33,7 +33,6 @@
 
 import { createHash, randomUUID, type Hash } from 'node:crypto';
 
-import * as core from '@mlx-node/core';
 import type {
   ChatConfig,
   ChatMessage,
@@ -47,6 +46,7 @@ import type {
   PromptParts,
   TurnGovernorCounters,
 } from '@mlx-node/core';
+import * as core from '@mlx-node/core';
 import {
   isMediaHeldRestartError,
   mtpAutoDefaultAllowed,
@@ -306,6 +306,8 @@ export interface LiveTurn {
   progress: TurnProgressSnapshot | null;
   /** The session the request named ({@link clientSessionOf}); null when it named none. */
   clientSession: string | null;
+  /** Allowlisted client source the request named ({@link clientSourceOf}); omitted when absent. */
+  clientSource?: ClientSource;
 }
 
 /**
@@ -403,6 +405,8 @@ export interface TracedChatConfig extends ChatConfig {
   clientCall?: ClientCall;
   /** The agent's prompt index; `turn` calls only. */
   clientTurn?: number;
+  /** Allowlisted client source ({@link clientSourceOf}), stamped independently of `clientSession`. */
+  clientSource?: ClientSource;
 }
 
 type RequestHeaders = Record<string, string | string[] | undefined> | undefined;
@@ -412,6 +416,10 @@ export const CLIENT_SESSION_HEADER = 'x-grok-session-id';
 /** Sent on the agent's main turns only. */
 export const CLIENT_TURN_HEADER = 'x-grok-turn-idx';
 export const CLIENT_REQUEST_HEADER = 'x-grok-req-id';
+/** Optional per-request header identifying an allowlisted client source (e.g. `delegate`). */
+export const CLIENT_SOURCE_HEADER = 'x-mlx-client';
+/** Allowlisted client sources tagged on live turns. */
+export type ClientSource = 'delegate';
 /** Optional per-request header enabling opt-in native perf metrics (`1` or `true`). */
 export const PERF_METRICS_HEADER = 'x-mlx-perf-metrics';
 const COMPACT_REQUEST_PREFIX = 'xai-compact-';
@@ -421,6 +429,14 @@ const CLIENT_TURN_DIGITS_MAX = 15;
 export function clientSessionOf(headers: RequestHeaders): string | undefined {
   const value = headers?.[CLIENT_SESSION_HEADER];
   return typeof value === 'string' ? clientSessionId(value.trim()) : undefined;
+}
+
+/** The allowlisted client source a request names in {@link CLIENT_SOURCE_HEADER}, or undefined. */
+export function clientSourceOf(headers: RequestHeaders): ClientSource | undefined {
+  const raw = headers?.[CLIENT_SOURCE_HEADER];
+  const value = typeof raw === 'string' ? raw : Array.isArray(raw) && raw.length === 1 ? raw[0] : undefined;
+  if (typeof value !== 'string') return undefined;
+  return value.trim().toLowerCase() === 'delegate' ? 'delegate' : undefined;
 }
 
 function perfMetricsHeaderOn(headers: RequestHeaders): boolean {
@@ -444,10 +460,14 @@ function clientTurnOf(value: string | string[] | undefined): number | undefined 
   return Number.isSafeInteger(turn) ? turn : undefined;
 }
 
-/** Stamp the agent's session, its call kind, turn index, and optional perf-metrics header on the config. */
+/** Stamp the agent's session, its call kind, turn index, client source, and optional perf-metrics header on the config. */
 export function stampClient(config: TracedChatConfig, headers: RequestHeaders): void {
   if (perfMetricsHeaderOn(headers)) {
     config.perfMetrics = true;
+  }
+  const source = clientSourceOf(headers);
+  if (source !== undefined) {
+    config.clientSource = source;
   }
   const session = clientSessionOf(headers);
   if (session === undefined) return;
@@ -904,6 +924,7 @@ interface TurnContext {
   clientSession: string | undefined;
   clientCall: ClientCall | undefined;
   clientTurn: number | undefined;
+  clientSource: ClientSource | undefined;
   startMs: number;
   cold: ColdCacheStats | undefined;
   sidecar: ColdSidecarStats | undefined;
@@ -1143,6 +1164,7 @@ export class TurnTraceModel implements SessionCapableModel {
         dispatch: ctx.dispatch,
         progress,
         clientSession: ctx.clientSession ?? null,
+        ...(ctx.clientSource ? { clientSource: ctx.clientSource } : {}),
       });
     }
     return out;
@@ -1265,6 +1287,7 @@ export class TurnTraceModel implements SessionCapableModel {
       clientSession: traced?.clientSession,
       clientCall: traced?.clientCall,
       clientTurn: traced?.clientTurn,
+      clientSource: traced?.clientSource === 'delegate' ? 'delegate' : undefined,
       startMs,
       cold,
       sidecar,

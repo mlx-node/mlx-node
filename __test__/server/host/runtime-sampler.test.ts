@@ -49,7 +49,14 @@ import type {
   RuntimeTrace,
   RuntimeTraceRecord,
 } from '../../../packages/server/src/runtime-trace.js';
-import { TurnTraceModel, type LiveTurn } from '../../../packages/server/src/turn-trace.js';
+import {
+  CLIENT_SOURCE_HEADER,
+  stampClient,
+  TurnTraceModel,
+  type ClientSource,
+  type LiveTurn,
+  type TracedChatConfig,
+} from '../../../packages/server/src/turn-trace.js';
 import { WorkLedger, type WorkTotals } from '../../../packages/server/src/work-ledger.js';
 
 const T0 = Date.UTC(2026, 6, 21, 12, 0, 0);
@@ -1660,6 +1667,79 @@ describe('runtime sampler', () => {
       ['t-unknown', 'slot', null, null],
       ['t-prepare-memory', 'prepare', null, null],
     ]);
+  });
+
+  it('propagates clientSource on live turns when stamped and omits the key when absent or unknown', async () => {
+    const binding = fakeBinding();
+    binding.state.live = 3;
+    binding.state.turns = [
+      {
+        traceId: 't-delegate',
+        model: 'm',
+        modelId: 'Qwen3.6-27B',
+        ctxWindow: 65536,
+        startedAt: T0,
+        stream: true,
+        dispatch: 'start',
+        progress: { phase: 'decode', generatedTokens: 2 },
+        clientSession: null,
+        clientSource: 'delegate',
+      },
+      {
+        traceId: 't-plain',
+        model: 'm',
+        modelId: 'Qwen3.6-27B',
+        ctxWindow: 65536,
+        startedAt: T0 + 1,
+        stream: true,
+        dispatch: 'start',
+        progress: { phase: 'decode', generatedTokens: 3 },
+        clientSession: 'acp-session-1',
+      },
+      {
+        traceId: 't-bogus',
+        model: 'm',
+        modelId: 'Qwen3.6-27B',
+        ctxWindow: 65536,
+        startedAt: T0 + 2,
+        stream: true,
+        dispatch: 'start',
+        progress: { phase: 'decode', generatedTokens: 4 },
+        clientSession: null,
+        clientSource: 'other' as unknown as ClientSource,
+      },
+    ];
+    start([binding.entry]);
+    await landed();
+    const turns = readLive().turns;
+    expect(turns).toHaveLength(3);
+    expect(turns[0]!.clientSource).toBe('delegate');
+    expect(turns[0]!.clientSession).toBeNull();
+    expect('clientSource' in turns[1]!).toBe(false);
+    expect(turns[1]!.clientSession).toBe('acp-session-1');
+    expect('clientSource' in turns[2]!).toBe(false);
+  });
+
+  it('propagates stampClient delegate source end-to-end from TurnTraceModel into live-<pid>.json', async () => {
+    const binding = tracedBinding();
+    start([binding.entry]);
+    await landed();
+
+    const delegateCfg: TracedChatConfig = {};
+    stampClient(delegateCfg, { [CLIENT_SOURCE_HEADER]: 'delegate' });
+    const delegatePending = binding.traced.chatSessionStart([], delegateCfg);
+    const plainPending = binding.traced.chatSessionStart([]);
+    await vi.advanceTimersByTimeAsync(EDGE_COALESCE_MS);
+    await landed();
+
+    const turns = readLive().turns;
+    expect(turns).toHaveLength(2);
+    expect(turns[0]!.clientSource).toBe('delegate');
+    expect(turns[0]!.clientSession).toBeNull();
+    expect('clientSource' in turns[1]!).toBe(false);
+
+    for (const release of binding.gates) release();
+    await Promise.all([delegatePending, plainPending]);
   });
 
   it('reads lock-free livePoolStats() even while turns stay in flight without queuing schedulerStats()', async () => {

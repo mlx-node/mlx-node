@@ -1,10 +1,11 @@
 import { Ellipsis, FileArchive, GitBranch, RefreshCw } from 'lucide-react';
-import { type ReactElement, useEffect, useMemo, useState } from 'react';
+import { type ReactElement, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 
 import { ButtonLink } from '../components/arc-x/button-link/button-link';
 import { IconButton } from '../components/arc-x/icon-button/icon-button';
 import { KeyValue, type KeyValueItem } from '../components/arc-x/key-value/key-value';
+import { LaneSpeed, laneSpeed, LiveTurnList, LiveTurnRow } from '../components/arc-x/live-turn-row/live-turn-row';
 import { Menu, MenuItem } from '../components/arc-x/menu/menu';
 import { ModelBadge } from '../components/arc-x/model-badge/model-badge';
 import { Panel } from '../components/arc-x/panel/panel';
@@ -24,9 +25,13 @@ import {
 } from '../components/session-dialogs';
 import { Transcript } from '../components/transcript';
 import { CHAT } from '../lib/chat-strings';
+import { dispatchWord, HOST_WORD } from '../lib/engine-view';
 import { EXPORT } from '../lib/export-strings';
-import { formatNumber, formatRelativeTime } from '../lib/format';
+import { formatCount, formatNumber, formatRelativeTime } from '../lib/format';
+import { useRuntimeLive } from '../lib/live';
 import {
+  activeTurnsForSession,
+  type ActiveSessionTurn,
   AGENT_MESSAGES,
   AGENT_MESSAGES_TIP,
   copyResumeCommand,
@@ -41,9 +46,10 @@ import {
   useFreshness,
 } from '../lib/sessions';
 import type { SessionDetail as SessionDetailData, SessionDetailResponse } from '../lib/types';
-import { useJson } from '../lib/use-api';
+import { LIVE_REFETCH_FAST_MS, useJson } from '../lib/use-api';
 import { type AppCommand, useCommands } from '../shell/commands';
 import { Page, PageHeader } from '../shell/page';
+import { askedAlias, servedModel } from './engine/flight-section';
 import { Activity } from './session-detail/activity';
 import { ChildControls } from './session-detail/child-controls';
 import { INSPECTOR_ID } from './session-detail/turn-inspector';
@@ -193,23 +199,102 @@ function facts(data: SessionDetailResponse): KeyValueItem[] {
   return items;
 }
 
+function LiveSessionPanel({ turns }: { turns: readonly ActiveSessionTurn[] }): ReactElement {
+  const lead = turns[0]!;
+  const proc = lead.process;
+  const cached = lead.turn.cachedTokens;
+  const hostLine = `${HOST_WORD[proc.host]} · :${String(proc.port)} · pid ${String(proc.pid)}`;
+  const description =
+    turns.length === 1 && cached !== null && cached > 0
+      ? `${hostLine} · ${formatCount(cached)} cached tokens`
+      : hostLine;
+  const leadSpeedFields = {
+    phase: lead.turn.phase,
+    prefillDone: lead.turn.prefillDone,
+    prefillTotal: lead.turn.prefillTotal,
+    generatedTokens: lead.turn.generatedTokens,
+    prefillElapsedMs: lead.turn.prefillElapsedMs,
+    prefillOwnMs: lead.turn.prefillOwnMs ?? null,
+    decodeElapsedMs: lead.turn.decodeElapsedMs,
+  };
+  const hasLeadSpeed = turns.length === 1 && laneSpeed(leadSpeedFields) !== null;
+  return (
+    <Panel
+      title="Live engine metrics"
+      description={description}
+      actions={
+        hasLeadSpeed ? (
+          <span className="text-body font-medium text-foreground">
+            <LaneSpeed {...leadSpeedFields} />
+          </span>
+        ) : undefined
+      }
+    >
+      <LiveTurnList label="Active engine turns">
+        {turns.map(({ turn, process, now }) => (
+          <LiveTurnRow
+            key={turn.traceId}
+            model={servedModel(turn)}
+            alias={askedAlias(turn)}
+            sourceBadge={turn.clientSource === 'delegate' ? 'Delegate' : undefined}
+            dispatchLabel={dispatchWord(turn.dispatch)}
+            phase={turn.phase}
+            waitMs={turn.waitMs}
+            slotMs={turn.slotMs}
+            slotReason={turn.slotReason}
+            prefillDone={turn.prefillDone}
+            prefillTotal={turn.prefillTotal}
+            prefillElapsedMs={turn.prefillElapsedMs}
+            prefillOwnMs={turn.prefillOwnMs ?? null}
+            decodeElapsedMs={turn.decodeElapsedMs}
+            generatedTokens={turn.generatedTokens}
+            promptTokens={turn.promptTokens}
+            cachedTokens={turn.cachedTokens}
+            ctxWindow={turn.ctxWindow}
+            elapsedMs={Math.max(0, now - turn.startedAt)}
+            live={process.status === 'running'}
+          />
+        ))}
+      </LiveTurnList>
+    </Panel>
+  );
+}
+
 export default function SessionDetail(): ReactElement {
   const { id = '' } = useParams();
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
-  // Live refetching only while the last body said the session runs.
+  const runtimeLive = useRuntimeLive();
+  const activeTurns = useMemo(() => activeTurnsForSession(runtimeLive, id), [runtimeLive, id]);
+  const activeTurn = activeTurns[0] ?? null;
+  // Live refetching only while the session runs (on disk or in an active engine turn).
   const [liveQuery, setLiveQuery] = useState(false);
-  const detail = useJson<SessionDetailResponse>(`/sessions/${encodeURIComponent(id)}`, { live: liveQuery });
+  const detail = useJson<SessionDetailResponse>(`/sessions/${encodeURIComponent(id)}`, {
+    live: liveQuery ? { minIntervalMs: LIVE_REFETCH_FAST_MS } : false,
+  });
   const data = detail.data;
   const bodyLive = data?.session.live === true;
-  if (data !== undefined && bodyLive !== liveQuery) setLiveQuery(bodyLive);
+  const liveActive = bodyLive || activeTurn !== null;
+  if ((data !== undefined || activeTurn !== null) && liveActive !== liveQuery) setLiveQuery(liveActive);
   const { fresh, arrivedAt } = useFreshness(data, LIVE_FRESH_MS);
-  const live = bodyLive && fresh;
+  const live = liveActive && (fresh || activeTurn !== null);
   const reloadDetail = detail.reload;
   useEffect(() => {
     window.addEventListener('focus', reloadDetail);
     return () => window.removeEventListener('focus', reloadDetail);
   }, [reloadDetail]);
+
+  // Refetch session detail whenever the active engine turn transitions (e.g. a new model call
+  // after a tool step or turn completion), driven by SSE without any setInterval timer.
+  const liveTurnKey = activeTurns.map((entry) => entry.turn.traceId).join(',');
+  const prevLiveTurnRef = useRef<{ id: string; key: string } | null>(null);
+  useEffect(() => {
+    const prev = prevLiveTurnRef.current;
+    prevLiveTurnRef.current = { id, key: liveTurnKey };
+    if (prev !== null && prev.id === id && prev.key !== liveTurnKey) {
+      reloadDetail();
+    }
+  }, [id, liveTurnKey, reloadDetail]);
 
   const turns = data?.turns ?? [];
   const groups = useMemo(() => groupTurns(data?.transcript ?? [], data?.turns ?? []), [data]);
@@ -230,7 +315,7 @@ export default function SessionDetail(): ReactElement {
   const hasTurnParam = params.get('turn') !== null && Number.isInteger(rawTurn) && rawTurn >= 1;
   const openGroup = useMemo(() => openTurnGroup(groups), [groups]);
   const count = turns.length + (openGroup !== null ? 1 : 0);
-  const defaultTurn = turns.length === 0 || (bodyLive && openGroup !== null) ? count : turns.length;
+  const defaultTurn = turns.length === 0 || (liveActive && openGroup !== null) ? count : turns.length;
   const selected = hasTurnParam && rawTurn <= count ? rawTurn : defaultTurn;
   const focusTurn = hasTurnParam ? rawTurn : null;
   const [scrollToInspector, setScrollToInspector] = useState(0);
@@ -255,16 +340,19 @@ export default function SessionDetail(): ReactElement {
   }, [scrollToInspector]);
 
   const session = data?.session;
+  const actionSession =
+    session === undefined
+      ? { id, title: '', live: liveActive, subagentCount: 0, origin: 'agent' as const, cwd: '' }
+      : liveActive && !session.live
+        ? { ...session, live: true }
+        : session;
   const reload = detail.reload;
   const onDeleted = (): void => void navigate('/sessions', { replace: true });
-  const handles = useSessionActions(
-    session ?? { id, title: '', live: false, subagentCount: 0, origin: 'agent', cwd: '' },
-    {
-      onRenamed: reload,
-      onDeleted,
-      onConflict: reload,
-    },
-  );
+  const handles = useSessionActions(actionSession, {
+    onRenamed: reload,
+    onDeleted,
+    onConflict: reload,
+  });
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
@@ -289,7 +377,7 @@ export default function SessionDetail(): ReactElement {
       });
     if (isAppConversation(session.origin))
       list.push({ id: 'session:export', label: EXPORT.palette, group: 'Session', run: () => setExportOpen(true) });
-    if (!locked(session)) {
+    if (!locked(actionSession)) {
       list.push(
         { id: 'session:rename', label: 'Rename session…', group: 'Session', run: () => handles.rename() },
         { id: 'session:delete', label: 'Delete session…', group: 'Session', run: () => handles.remove() },
@@ -319,7 +407,7 @@ export default function SessionDetail(): ReactElement {
       });
     }
     return list;
-  }, [session, resumeCommand, tab, parent]);
+  }, [session, liveActive, resumeCommand, tab, parent]);
   useCommands(commands);
 
   if (detail.error !== undefined && data === undefined) {
@@ -371,12 +459,17 @@ export default function SessionDetail(): ReactElement {
         crumbs={CRUMBS}
         meta={
           <>
-            {session.live ? (
+            {liveActive ? (
               <Badge tone="success" size="sm" dot title={LIVE_HINT}>
                 Live
               </Badge>
             ) : null}
-            {session.kind !== null ? (
+            {session.origin === 'delegate' ? (
+              <Badge size="sm" outline>
+                Delegate
+              </Badge>
+            ) : null}
+            {session.kind !== null && !(session.origin === 'delegate' && session.kind === 'headless') ? (
               <Badge size="sm" outline>
                 {session.kind}
               </Badge>
@@ -396,7 +489,7 @@ export default function SessionDetail(): ReactElement {
               </ButtonLink>
             ) : null}
             <SessionActions
-              session={session}
+              session={actionSession}
               resumeCommand={data.resumeCommand}
               onRenamed={reload}
               onDeleted={onDeleted}
@@ -462,6 +555,8 @@ export default function SessionDetail(): ReactElement {
         </div>
       </Panel>
 
+      {activeTurns.length > 0 ? <LiveSessionPanel turns={activeTurns} /> : null}
+
       <Tabs value={tab} onValueChange={(value) => update({ tab: isTab(value) ? value : null })}>
         <TabsList aria-label="Session views">
           <TabsTrigger value="activity">Activity</TabsTrigger>
@@ -480,6 +575,8 @@ export default function SessionDetail(): ReactElement {
               transcriptLink={transcriptLink}
               liveQuery={liveQuery}
               live={live}
+              sessionLive={liveActive}
+              activeTurn={activeTurn}
             />
           ) : null}
         </TabsContent>
@@ -491,7 +588,7 @@ export default function SessionDetail(): ReactElement {
               turns={data.turns}
               focusTurn={focusTurn}
               model={session.model}
-              sessionLive={session.live}
+              sessionLive={liveActive}
               live={live}
               asOfMs={arrivedAt ?? undefined}
               transcriptError={data.transcriptError}

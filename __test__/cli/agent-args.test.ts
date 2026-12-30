@@ -721,6 +721,7 @@ describe('run() argv routing', () => {
     };
     const deps: AgentRunDeps = {
       resolveModelsDir: (explicit) => explicit ?? '/fake/models',
+      readDesktopEndpoint: async () => null,
       discoverModels: (modelsDir) => {
         calls.discover.push(modelsDir);
         return Promise.resolve(discoverBatches[Math.min(calls.discover.length - 1, discoverBatches.length - 1)]!);

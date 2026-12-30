@@ -13,9 +13,10 @@ import { join } from 'node:path';
 
 import { resolveMlxNodeHome } from './host/paths.js';
 import { metricsEnvDisabled, type ExpertResidency } from './metrics-trace.js';
+import type { ClientSource } from './turn-trace.js';
 import type { WorkMs } from './work-ledger.js';
 
-export type { WorkMs };
+export type { ClientSource, WorkMs };
 
 export type HostKind = 'serve' | 'launch' | 'desktop' | 'embedded';
 export const HOST_KINDS: readonly HostKind[] = ['serve', 'launch', 'desktop', 'embedded'];
@@ -610,6 +611,8 @@ export interface RuntimeLiveTurn {
   generatedTokens: number | null;
   /** The session the client named on the request (`x-grok-session-id`); null when it named none. */
   clientSession: string | null;
+  /** Allowlisted client source the request named (`x-mlx-client`); omitted when absent. */
+  clientSource?: ClientSource;
 }
 
 /** One model load in flight. `stepsDone` / `steps` are null when native reports no progress for it. */

@@ -98,6 +98,11 @@ export function isHidden(s: GrokSummary): boolean {
   return s.hidden ?? s.sessionKind?.startsWith('subagent') === true;
 }
 
+/** Agent name stamped on `summary.json` by `mlx delegate`. */
+export const DELEGATE_AGENT_NAME = 'mlx-delegate';
+/** Opening line of the `system_prompt.txt` written by legacy `mlx delegate` runs. */
+export const DELEGATE_PROMPT_PREFIX = 'You are a local worker completing a bounded task for another coding agent.';
+
 export function isHeadless(s: GrokSummary): boolean {
   return s.sessionKind === 'headless';
 }

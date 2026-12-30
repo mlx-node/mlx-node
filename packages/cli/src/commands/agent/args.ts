@@ -522,9 +522,7 @@ export function configureAgentTracing(
   return logFile;
 }
 
-const MODEL_OR_SESSION_CARRIER_ARGS: ReadonlySet<string> = new Set([
-  '-m',
-  '--model',
+const SESSION_CARRIER_ARGS: ReadonlySet<string> = new Set([
   '-c',
   '--continue',
   '-r',
@@ -534,6 +532,10 @@ const MODEL_OR_SESSION_CARRIER_ARGS: ReadonlySet<string> = new Set([
   '--fork-session',
   '--load',
 ]);
+
+const SESSION_CARRIER_EQ_PREFIXES = ['--resume=', '--session-id=', '--load='] as const;
+
+const MODEL_OR_SESSION_CARRIER_ARGS: ReadonlySet<string> = new Set(['-m', '--model', ...SESSION_CARRIER_ARGS]);
 
 function collectAgentOptionNames(argv: readonly string[]): Set<string> {
   const optionNames = new Set<string>();
@@ -548,9 +550,27 @@ function collectAgentOptionNames(argv: readonly string[]): Set<string> {
   return optionNames;
 }
 
+/** Whether `argv` carries a session flag (`--resume`, `--continue`, `--load`, etc.) that keeps a saved session's model. */
+export function hasSessionCarrierArg(argv: readonly string[]): boolean {
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i]!;
+    if (token === '--') return false;
+    if (SESSION_CARRIER_ARGS.has(token) || SESSION_CARRIER_EQ_PREFIXES.some((prefix) => token.startsWith(prefix))) {
+      return true;
+    }
+    if (agentOptionConsumesNext(argv, i)) {
+      i++;
+    }
+  }
+  return false;
+}
+
 export function withDefaultModel(passthrough: string[], defaultModelId: string): string[] {
   const optionNames = collectAgentOptionNames(passthrough);
-  if (Array.from(MODEL_OR_SESSION_CARRIER_ARGS).some((arg) => optionNames.has(arg))) {
+  if (
+    hasSessionCarrierArg(passthrough) ||
+    Array.from(MODEL_OR_SESSION_CARRIER_ARGS).some((arg) => optionNames.has(arg))
+  ) {
     return passthrough;
   }
   return ['-m', defaultModelId, ...passthrough];

@@ -6,7 +6,7 @@
  * the dashboard's database worker, where blocking is expected.
  */
 
-import { type Dirent, lstatSync, readdirSync, readFileSync, type Stats } from 'node:fs';
+import { closeSync, type Dirent, lstatSync, openSync, readdirSync, readFileSync, readSync, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 
@@ -25,6 +25,8 @@ import {
 } from './liveness.js';
 import { MAX_RUN_STATE_BYTES, mergeRunState, parseRunState, type RunState, runStatePath } from './run-state.js';
 import {
+  DELEGATE_AGENT_NAME,
+  DELEGATE_PROMPT_PREFIX,
   displayTitle,
   type GrokSummary,
   instantKey,
@@ -85,12 +87,16 @@ const TRANSCRIPT_CACHE_ENTRIES = 4;
 export const MAX_TIMELINE_CHILD_BYTES = 8 * 1024 * 1024;
 const DIGEST_CACHE_ENTRIES = 32;
 const EVENT_CACHE_ENTRIES = 32;
+/** Bytes inspected from a legacy headless session's `system_prompt.txt` to recognize `mlx delegate`. */
+const DELEGATE_PROMPT_READ_BYTES = 256;
 
 export interface SessionRef {
   id: string;
   /** `<sessionsRoot>/<encodedCwd>/<id>`, a real directory (not a symlink). */
   dir: string;
   summary: GrokSummary;
+  /** True when this is an `mlx delegate` run under the user's `agent` home. */
+  isDelegate: boolean;
 }
 
 export interface ChildLink {
@@ -180,6 +186,26 @@ function regularFile(path: string): Stats | null {
   }
 }
 
+function readHeadUtf8(path: string, maxBytes: number): string | null {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, 'r');
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
+    return buf.subarray(0, bytesRead).toString('utf8');
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close failure on read-only probe.
+      }
+    }
+  }
+}
+
 /** POSIX single-quote: no expansion of any kind; `'` becomes `'\''`. */
 export function shQuote(s: string): string {
   return `'${s.replace(/'/g, "'\\''")}'`;
@@ -212,9 +238,9 @@ export interface AgentSessionsReaderOptions {
   maxTimelineChildBytes?: number;
   /**
    * The origin of every row: `chat` or `personal` for the home of that agent. Work rows are tagged by the caller from
-   * the Work index.
+   * the Work index, and delegate runs are tagged automatically under the default `agent` reader.
    */
-  origin?: Exclude<SessionOrigin, 'work'>;
+  origin?: Exclude<SessionOrigin, 'work' | 'delegate'>;
   /** Sidecar JPEG directory for `use_tool` browser screenshot calls (`ChatPaths.browserShots`). */
   browserShotsDir?: string;
 }
@@ -236,9 +262,11 @@ export class AgentSessionsReader {
   private readonly eventDigests = new Map<string, Cached<ParsedEvents>>();
   /** Each run's `state.json` by path: a detail merges it into the parse of `updates.jsonl`, which never holds it. */
   private readonly runStates = new Map<string, Cached<RunState | null>>();
+  /** Legacy delegate probe of `<dir>/system_prompt.txt`, cached by `(mtimeMs, size)`. */
+  private readonly delegatePrompts = new Map<string, Cached<boolean>>();
   private readonly ownWrites = new Map<string, number>();
   private readonly maxTimelineChildBytes: number;
-  private readonly origin: SessionOrigin;
+  private readonly origin: Exclude<SessionOrigin, 'work' | 'delegate'>;
 
   constructor(options: AgentSessionsReaderOptions) {
     this.agentHome = options.agentHome;
@@ -287,6 +315,7 @@ export class AgentSessionsReader {
     const sessions = new Map<string, SessionRef>();
     const ambiguous = new Set<string>();
     const seenSummaries = new Set<string>();
+    const seenDelegatePrompts = new Set<string>();
     for (const [id, list] of [...candidates].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
       if (list.length !== 1) {
         ambiguous.add(id);
@@ -296,7 +325,31 @@ export class AgentSessionsReader {
       seenSummaries.add(summaryPath);
       const summary = this.cachedRead(this.summaries, summaryPath, st, parseSummary);
       if (summary === null || summary.id !== id) continue;
-      sessions.set(id, { id, dir, summary });
+      let isDelegate = false;
+      if (this.origin === 'agent') {
+        if (summary.agentName === DELEGATE_AGENT_NAME) {
+          isDelegate = true;
+        } else if (isHeadless(summary)) {
+          const promptPath = join(dir, 'system_prompt.txt');
+          const promptSt = regularFile(promptPath);
+          if (promptSt !== null) {
+            seenDelegatePrompts.add(promptPath);
+            const hit = this.delegatePrompts.get(promptPath);
+            if (fresh(hit, promptSt)) {
+              isDelegate = hit!.value;
+            } else {
+              const head = readHeadUtf8(promptPath, DELEGATE_PROMPT_READ_BYTES);
+              isDelegate = head !== null && head.trimStart().startsWith(DELEGATE_PROMPT_PREFIX);
+              this.delegatePrompts.set(promptPath, {
+                mtimeMs: promptSt.mtimeMs,
+                size: promptSt.size,
+                value: isDelegate,
+              });
+            }
+          }
+        }
+      }
+      sessions.set(id, { id, dir, summary, isDelegate });
     }
 
     const parentOf = new Map<string, ChildLink>();
@@ -323,6 +376,7 @@ export class AgentSessionsReader {
     }
 
     for (const key of this.summaries.keys()) if (!seenSummaries.has(key)) this.summaries.delete(key);
+    for (const key of this.delegatePrompts.keys()) if (!seenDelegatePrompts.has(key)) this.delegatePrompts.delete(key);
     for (const key of this.metas.keys()) if (!seenMetas.has(key)) this.metas.delete(key);
     const liveUpdates = new Set([...sessions.values()].map((r) => join(r.dir, 'updates.jsonl')));
     const liveEvents = new Set([...sessions.values()].map((r) => join(r.dir, 'events.jsonl')));
@@ -341,7 +395,11 @@ export class AgentSessionsReader {
   list(query: SessionListQuery = {}): SessionListResponse {
     const index = this.scan();
     const top = [...index.sessions.values()].filter(
-      (r) => !isHidden(r.summary) && !isHeadless(r.summary) && !isUnusedHusk(r.summary) && !index.parentOf.has(r.id),
+      (r) =>
+        !isHidden(r.summary) &&
+        (!isHeadless(r.summary) || r.isDelegate) &&
+        !isUnusedHusk(r.summary) &&
+        !index.parentOf.has(r.id),
     );
     const cwds = [...new Set(top.map((r) => r.summary.cwd))].sort();
     const needle = query.q?.trim().toLowerCase() ?? '';
@@ -687,6 +745,7 @@ export class AgentSessionsReader {
     const prefix = dir.endsWith(sep) ? dir : dir + sep;
     for (const cache of [
       this.summaries,
+      this.delegatePrompts,
       this.metas,
       this.stats,
       this.transcripts,
@@ -709,7 +768,7 @@ export class AgentSessionsReader {
     const stats = this.updateStats(ref);
     return {
       id: ref.id,
-      origin: this.origin,
+      origin: this.origin === 'agent' && ref.isDelegate ? 'delegate' : this.origin,
       title: resolveTitle(displayTitle(s), stats.firstPrompt),
       cwd: s.cwd,
       model: s.currentModelId,

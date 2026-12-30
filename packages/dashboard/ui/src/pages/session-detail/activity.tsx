@@ -31,6 +31,7 @@ import { modelSeries } from '../../lib/model-colors';
 import { parseModelDisplay } from '../../lib/model-display';
 import { PREFILL_MIN_TOKENS, PREFILL_SMALL_HINT } from '../../lib/prefill';
 import {
+  type ActiveSessionTurn,
   decodeAverage,
   openTurnGroup,
   prefillAverage,
@@ -195,6 +196,10 @@ export interface ActivityProps {
   liveQuery: boolean;
   /** The session runs and its last body is fresh. */
   live: boolean;
+  /** True when the session is live on disk or has an active engine turn. */
+  sessionLive?: boolean;
+  /** Active engine turn for this session, if one is currently in flight. */
+  activeTurn?: ActiveSessionTurn | null;
 }
 
 /** What each turn cost, the selected turn up close, and the subagents the session spawned. */
@@ -252,7 +257,8 @@ export function Activity(props: ActivityProps): ReactElement {
         transcriptFailed={data.transcriptError !== undefined}
         liveQuery={props.liveQuery}
         live={props.live}
-        sessionLive={session.live}
+        sessionLive={props.sessionLive ?? session.live}
+        activeTurn={props.activeTurn}
         onSelect={props.onSelect}
         transcriptLink={props.transcriptLink(selected)}
       />

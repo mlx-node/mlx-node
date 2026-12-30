@@ -122,7 +122,7 @@ export function subscribeLiveStore(listener: () => void): () => void {
 
 /** The latest pushed snapshot of the current connection, or undefined before the first push. */
 export function getRuntimeLive(): RuntimeLive | undefined {
-  return snapshot;
+  return boundGeneration === getConnectionGeneration() && getTransportUp() ? snapshot : undefined;
 }
 
 /** Bumped once per `data` event (an ingest wrote records). */

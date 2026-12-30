@@ -28,6 +28,7 @@ const UNFINGERPRINTED_CONFIG: ReadonlySet<string> = new Set([
   'cacheRootOwnerId',
   'clientCall',
   'clientSession',
+  'clientSource',
   'clientTurn',
   'modelAlias',
   'reportPerformance',

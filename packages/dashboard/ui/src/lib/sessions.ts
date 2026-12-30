@@ -5,7 +5,7 @@ import { fill } from './chat-strings';
 import { hostStartWords } from './pdf-run';
 import { prefillRate } from './prefill';
 import { toast } from './toast';
-import type { TranscriptEntry, TurnMetric } from './types';
+import type { RuntimeLive, RuntimeProcessLive, TranscriptEntry, TurnMetric } from './types';
 import { visibleText } from './work-tools';
 
 /** The words for a session with no title: `id` is the first 8 characters of its id. */
@@ -41,6 +41,43 @@ export function isConflict(err: unknown): err is DashboardApiError {
 export { errMessage } from './errors';
 
 export const LIVE_HINT = 'In use by a running agent. Rename and delete are off until it stops.';
+
+export interface ActiveSessionTurn {
+  turn: RuntimeProcessLive['turns'][number];
+  process: RuntimeProcessLive;
+  now: number;
+}
+
+/** Active engine turns keyed by `clientSession`, preferring the newest turn when a session has more than one. */
+export function activeSessionTurns(live: RuntimeLive | undefined): Map<string, ActiveSessionTurn> {
+  const bySession = new Map<string, ActiveSessionTurn>();
+  if (live === undefined) return bySession;
+  for (const proc of live.processes) {
+    if (proc.status !== 'running') continue;
+    for (const turn of proc.turns) {
+      if (turn.clientSession === null) continue;
+      const existing = bySession.get(turn.clientSession);
+      if (existing === undefined || turn.startedAt >= existing.turn.startedAt) {
+        bySession.set(turn.clientSession, { turn, process: proc, now: live.now });
+      }
+    }
+  }
+  return bySession;
+}
+
+/** Active engine turns belonging to one session, newest first. */
+export function activeTurnsForSession(live: RuntimeLive | undefined, sessionId: string): ActiveSessionTurn[] {
+  if (live === undefined || sessionId === '') return [];
+  const matched: ActiveSessionTurn[] = [];
+  for (const proc of live.processes) {
+    if (proc.status !== 'running') continue;
+    for (const turn of proc.turns) {
+      if (turn.clientSession === sessionId) matched.push({ turn, process: proc, now: live.now });
+    }
+  }
+  matched.sort((a, b) => b.turn.startedAt - a.turn.startedAt);
+  return matched;
+}
 
 export function copyResumeCommand(command: string): void {
   void navigator.clipboard.writeText(command).then(

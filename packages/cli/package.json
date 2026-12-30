@@ -15,7 +15,8 @@
     "mlx": "./dist/cli.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "assets"
   ],
   "type": "module",
   "scripts": {

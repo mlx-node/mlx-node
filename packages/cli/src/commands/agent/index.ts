@@ -24,10 +24,12 @@ import { totalmem } from 'node:os';
 // the family list must have exactly ONE definition (the drift guard's).
 import { type CatalogGpuInfo, CHAT_FAMILY_IDS } from '@mlx-node/agent/catalog';
 import { DECODE_SHARE_ERROR } from '@mlx-node/server/host/decode-share';
+import type { DesktopEndpoint } from '@mlx-node/server/host/desktop-endpoint';
 import { IDLE_RELEASE_ERROR } from '@mlx-node/server/host/idle-release';
 import { MAX_CONTEXT_ERROR } from '@mlx-node/server/host/max-context';
 import { MAX_MEMORY_ERROR } from '@mlx-node/server/host/max-memory';
 
+import type { DelegateOutputMode } from '../delegate-output.js';
 import {
   agentModelArg,
   agentOptionConsumesNext,
@@ -43,6 +45,7 @@ import {
   type AgentTracingSetupOptions,
   type PersistedGrokDefault,
 } from './args.js';
+import { resolveDesktopReuse, type DesktopHealthSnapshot } from './desktop-reuse.js';
 import {
   agentUpdateStatus,
   applyAgentUpdate,
@@ -95,6 +98,16 @@ export interface AgentRunDeps {
   applyUpdate?: (deps: AgentUpdateDeps) => Promise<{ status: AgentUpdateStatus; downloaded: boolean }>;
   /** Update-flow seams forwarded to both update functions (test-only). */
   updateDeps?: AgentUpdateDeps;
+  /** Discover a running Portato Desktop inference host; production reads `desktop/inference.json`. */
+  readDesktopEndpoint?: () => Promise<DesktopEndpoint | null>;
+  /** Authenticated `/health` probe for a discovered Desktop endpoint. */
+  probeDesktopHealth?: (endpoint: DesktopEndpoint) => Promise<DesktopHealthSnapshot | null>;
+  /** Preload a cold model on Desktop before booting `mlx-agent`. */
+  preloadDesktopModel?: (endpoint: DesktopEndpoint, modelId: string) => Promise<boolean>;
+  /** Extra environment variables layered onto the spawned `mlx-agent` process. */
+  extraEnv?: Readonly<Record<string, string>>;
+  /** Headless output guard mode (used by `mlx delegate`). */
+  outputGuard?: DelegateOutputMode;
 }
 
 /** Probe host GPU capabilities lazily via `@mlx-node/lm` on non-darwin hosts (fails closed to `undefined`). */
@@ -265,6 +278,30 @@ export async function run(argv: string[], deps: AgentRunDeps = {}): Promise<void
     return;
   }
 
+  const persisted = (deps.readPersistedDefault ?? readPersistedDefaultModel)();
+
+  // Prefer reusing a running Portato Desktop inference host (and its already-loaded
+  // chat model) when no standalone server-shaping flags were passed.
+  const desktop = await resolveDesktopReuse({
+    scan,
+    persisted,
+    readEndpoint: deps.readDesktopEndpoint,
+    probeHealth: deps.probeDesktopHealth,
+    preloadModel: deps.preloadDesktopModel,
+  });
+  if (desktop !== null) {
+    const agentArgv = withWebSearchDisabled(withDefaultModel(scan.passthrough, desktop.modelId));
+    process.exitCode = await launch({
+      argv: agentArgv,
+      needsServer: true,
+      serveUrl: desktop.serveUrl,
+      serveToken: desktop.serveToken,
+      ...(deps.extraEnv !== undefined ? { extraEnv: deps.extraEnv } : {}),
+      ...(deps.outputGuard !== undefined ? { outputGuard: deps.outputGuard } : {}),
+    });
+    return;
+  }
+
   const resolveModelsDir = deps.resolveModelsDir ?? (await import('@mlx-node/server/host/paths')).resolveModelsDir;
   const discover = deps.discoverModels ?? discoverModelNames;
   const modelsDir = resolveModelsDir(scan.modelsDir);
@@ -292,7 +329,6 @@ export async function run(argv: string[], deps: AgentRunDeps = {}): Promise<void
     }
   }
 
-  const persisted = (deps.readPersistedDefault ?? readPersistedDefaultModel)();
   const { modelId } = chooseDefaultModel(
     models.map((m) => m.name),
     persisted,
@@ -315,5 +351,7 @@ export async function run(argv: string[], deps: AgentRunDeps = {}): Promise<void
     persistPagedCache: scan.persistPagedCache,
     ...(scan.cacheDisk !== undefined ? { cacheDisk: scan.cacheDisk } : {}),
     ...(scan.cacheDir !== undefined ? { cacheDir: scan.cacheDir } : {}),
+    ...(deps.extraEnv !== undefined ? { extraEnv: deps.extraEnv } : {}),
+    ...(deps.outputGuard !== undefined ? { outputGuard: deps.outputGuard } : {}),
   });
 }

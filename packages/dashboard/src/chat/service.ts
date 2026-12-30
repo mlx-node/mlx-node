@@ -5408,7 +5408,7 @@ export class ChatService {
     ]);
     if (detail === null) return null;
     const origin = detail.session.origin;
-    if (origin === 'agent') return null;
+    if (origin === 'agent' || origin === 'delegate') return null;
     // A background run is no conversation: the run page reads it with `ThreadHost.entries`.
     if (origin === 'personal' && detail.session.kind === 'headless') return null;
     const existing = this.conversations.get(id);

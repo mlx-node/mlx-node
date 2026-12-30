@@ -5,14 +5,17 @@ import { Link } from 'react-router-dom';
 import { IconButton } from '../../components/arc-x/icon-button/icon-button';
 import { KeyValue, type KeyValueItem } from '../../components/arc-x/key-value/key-value';
 import { LiveLabel } from '../../components/arc-x/live-label/live-label';
+import { LiveTurnList, LiveTurnRow } from '../../components/arc-x/live-turn-row/live-turn-row';
 import { ModelBadge } from '../../components/arc-x/model-badge/model-badge';
 import { Panel } from '../../components/arc-x/panel/panel';
 import { Badge, type BadgeTone } from '../../components/arc/badge/badge';
+import { dispatchWord } from '../../lib/engine-view';
 import { formatClock, formatCount, formatDuration, formatNumber, formatRate, formatTps } from '../../lib/format';
 import { METRIC } from '../../lib/metric-strings';
 import { PREFILL_UNDER_TEXT } from '../../lib/prefill';
-import { turnPrefill, type TurnGroup } from '../../lib/sessions';
+import { type ActiveSessionTurn, turnPrefill, type TurnGroup } from '../../lib/sessions';
 import type { TurnMetric } from '../../lib/types';
+import { askedAlias, servedModel } from '../engine/flight-section';
 import { NO_TRANSCRIPT_TEXT, TurnTimeline } from './turn-timeline';
 
 export const INSPECTOR_ID = 'turn-inspector';
@@ -94,8 +97,10 @@ export interface TurnInspectorProps {
   liveQuery: boolean;
   /** The session runs and its last body is fresh: the open turn's word shimmers. */
   live: boolean;
-  /** The session runs (the last body says so). */
+  /** The session runs (the last body says so or an engine turn is active). */
   sessionLive: boolean;
+  /** Active engine turn for this session, shown when the selected turn is still in progress. */
+  activeTurn?: ActiveSessionTurn | null;
   onSelect: (turn: number) => void;
   transcriptLink: string;
 }
@@ -106,10 +111,11 @@ export function TurnInspector(props: TurnInspectorProps): ReactElement {
   const stop = group?.end?.stopReason ?? null;
   const label = `Turn ${String(number)}`;
   const open = metric === null;
+  const liveTurn = open && props.activeTurn != null ? props.activeTurn : null;
   const suffix = open ? (
     <>
       {' · '}
-      {props.sessionLive ? <LiveLabel active={props.live}>in progress</LiveLabel> : 'not finished'}
+      {props.sessionLive || liveTurn !== null ? <LiveLabel active={props.live}>in progress</LiveLabel> : 'not finished'}
     </>
   ) : undefined;
   return (
@@ -154,7 +160,34 @@ export function TurnInspector(props: TurnInspectorProps): ReactElement {
           <p className="sr-only" aria-live="polite">
             {label}
           </p>
-          {metric !== null ? <KeyValue ariaLabel={`${label} figures`} items={figures(metric)} /> : null}
+          {metric !== null ? (
+            <KeyValue ariaLabel={`${label} figures`} items={figures(metric)} />
+          ) : liveTurn !== null ? (
+            <LiveTurnList label={`${label} live progress`}>
+              <LiveTurnRow
+                model={servedModel(liveTurn.turn)}
+                alias={askedAlias(liveTurn.turn)}
+                sourceBadge={liveTurn.turn.clientSource === 'delegate' ? 'Delegate' : undefined}
+                dispatchLabel={dispatchWord(liveTurn.turn.dispatch)}
+                phase={liveTurn.turn.phase}
+                waitMs={liveTurn.turn.waitMs}
+                slotMs={liveTurn.turn.slotMs}
+                slotReason={liveTurn.turn.slotReason}
+                prefillDone={liveTurn.turn.prefillDone}
+                prefillTotal={liveTurn.turn.prefillTotal}
+                prefillElapsedMs={liveTurn.turn.prefillElapsedMs}
+                prefillOwnMs={liveTurn.turn.prefillOwnMs ?? null}
+                decodeElapsedMs={liveTurn.turn.decodeElapsedMs}
+                generatedTokens={liveTurn.turn.generatedTokens}
+                promptTokens={liveTurn.turn.promptTokens}
+                cachedTokens={liveTurn.turn.cachedTokens}
+                ctxWindow={liveTurn.turn.ctxWindow}
+                elapsedMs={Math.max(0, liveTurn.now - liveTurn.turn.startedAt)}
+                density="compact"
+                live={liveTurn.process.status === 'running'}
+              />
+            </LiveTurnList>
+          ) : null}
           {group !== undefined ? (
             <TurnTimeline sessionId={props.sessionId} turn={number} group={group} liveQuery={props.liveQuery} />
           ) : (

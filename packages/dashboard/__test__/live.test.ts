@@ -344,6 +344,28 @@ describe('live: watcher', () => {
     ]);
   });
 
+  it('preserves clientSource delegate and omits absent or unrecognized clientSource values', () => {
+    const turn = liveFile(31).turns[0]!;
+    const turns = [
+      { ...turn, traceId: 'delegate', clientSource: 'delegate' },
+      { ...turn, traceId: 'absent' },
+      { ...turn, traceId: 'unknown', clientSource: 'agent' },
+      { ...turn, traceId: 'blank', clientSource: '' },
+      { ...turn, traceId: 'null', clientSource: null },
+      { ...turn, traceId: 'number', clientSource: 42 },
+    ];
+    const parsed = parseLiveFile({ ...liveFile(31), turns });
+    expect(parsed).not.toBeNull();
+    expect(parsed?.turns.map((t) => [t.traceId, 'clientSource' in t, t.clientSource])).toEqual([
+      ['delegate', true, 'delegate'],
+      ['absent', false, undefined],
+      ['unknown', false, undefined],
+      ['blank', false, undefined],
+      ['null', false, undefined],
+      ['number', false, undefined],
+    ]);
+  });
+
   it('reads slotReason defensively; exclusive round-trips while absent or unknown values degrade to null', () => {
     const turn = liveFile(31).turns[0]!;
     const { slotReason: _reason, ...older } = turn;

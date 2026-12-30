@@ -583,8 +583,8 @@ export interface SessionTokens {
   cached: number;
 }
 
-/** Who started a session: a terminal `mlx agent`, or the app in Chat, Work or Personal. */
-export type SessionOrigin = 'agent' | 'chat' | 'work' | 'personal';
+/** Who started a session: a terminal `mlx agent`, `mlx delegate`, or the app in Chat, Work or Personal. */
+export type SessionOrigin = 'agent' | 'chat' | 'work' | 'delegate' | 'personal';
 
 export interface SessionRow {
   id: string;
@@ -1658,6 +1658,8 @@ export interface RuntimeProcessLive {
     generatedTokens: number | null;
     /** The session the client named on the request; null when it named none or the engine is older. */
     clientSession: string | null;
+    /** Optional client source tag (e.g. `'delegate'` for `mlx delegate`); omitted when absent or unrecognized. */
+    clientSource?: 'delegate';
   }>;
 }
 
