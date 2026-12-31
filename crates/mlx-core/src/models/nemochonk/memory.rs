@@ -999,7 +999,7 @@ mod tests {
         let abundant =
             clamp_initial_blocks_for_zero_copy_cuda_vmm(8192, 256, 65536, BPB, 46 * GIB, true);
         assert_eq!(abundant, (((4 * GIB) / BPB) as u32) & !255u32);
-        assert!(abundant > 256 && abundant <= 65536);
+        assert!((257..=65536).contains(&abundant));
 
         // Mid headroom (10 GiB -> 2 GiB target, <= 10/4 = 2.5 GiB).
         let mid_10g =

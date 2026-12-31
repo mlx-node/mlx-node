@@ -10382,7 +10382,7 @@ async fn contended_prefill_yields_before_short_replay_tail_when_budget_exhausted
     let chunks_after_first = inner.take_recorded_prefill_chunks_for_test();
     assert_eq!(
         chunks_after_first,
-        vec![(0, 64)],
+        &[(0, 64)],
         "only [0..64) must have run in the budget-exhausted pass"
     );
 
@@ -10403,5 +10403,5 @@ async fn contended_prefill_yields_before_short_replay_tail_when_budget_exhausted
         "next pass must complete the [64..80) replay tail and return logits"
     );
     let chunks_after_second = inner.take_recorded_prefill_chunks_for_test();
-    assert_eq!(chunks_after_second, vec![(64, 80)]);
+    assert_eq!(chunks_after_second, &[(64, 80)]);
 }

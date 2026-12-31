@@ -4663,7 +4663,7 @@ mod batch1_cuda_tests {
         assert_eq!(planned_ram_state_cap(4, 6 * (1 << 30), state_bytes), 16);
         // 128 GiB host (~90 GiB dynamic budget) scales past 96 up to 128 cap.
         let large_cap = planned_ram_state_cap(4, 90 * (1 << 30), state_bytes);
-        assert!(large_cap >= 100 && large_cap <= 128, "got {large_cap}");
+        assert!((100..=128).contains(&large_cap), "got {large_cap}");
         assert_eq!(planned_ram_state_cap(4, 200 * (1 << 30), state_bytes), 128);
     }
 
