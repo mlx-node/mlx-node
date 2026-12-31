@@ -52,6 +52,19 @@ export const WHATS_NEW = {
     remoteModel: 'Qwen4-35B-A3B',
     remoteAsk: 'Review this diff',
     remoteAnswer: 'The change moves the retry into one helper and keeps the old timeout.',
+    /** A page that Personal watches. */
+    watchAsk: 'Tell me when tickets for the spring concert are on sale',
+    watchTitle: 'Spring concert tickets',
+    watchWhen: 'Every hour',
+    watchTarget: 'https://tickets.example/spring',
+    watchTells: 'when tickets are on sale',
+    /** A view in an answer: a slider and what follows from it. */
+    viewAsk: 'How long do I save for a $1,200 bike?',
+    viewTitle: 'Bike savings',
+    viewReady: 'Ready in',
+    viewMonths: 'months',
+    viewSaved: 'Saved after 6 months',
+    viewEachMonth: 'Each month',
     /** What is said, and the text that comes out of it. */
     voiceSaid: 'um book a table for four on Friday, no wait, Saturday at seven',
     voiceText: 'Book a table for four on Saturday at seven.',

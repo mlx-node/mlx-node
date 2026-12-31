@@ -77,9 +77,9 @@ export function useView(options: ViewOptions): View {
     (listener: () => void) => (echo === null ? () => undefined : echo.subscribe(listener)),
     [echo],
   );
-  const local = useSyncExternalStore(subscribe, () =>
-    echo !== null && key !== undefined ? echo.local(key) : NO_LOCAL,
-  );
+  const readLocal = (): UiFenceLocal => (echo !== null && key !== undefined ? echo.local(key) : NO_LOCAL);
+  // The site renders What's new on a server.
+  const local = useSyncExternalStore(subscribe, readLocal, readLocal);
 
   const place = useMemo<UiFenceRef | null>(
     () => (key === undefined ? null : { entry, ordinal: fence.f, key }),
