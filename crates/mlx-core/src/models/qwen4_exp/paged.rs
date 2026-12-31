@@ -613,9 +613,12 @@ fn record_base_gpu_stream(stream: Stream) {
 /// `(device_type, index)` so each distinct stream synchronizes at most once.
 pub(super) fn synchronize_gpu_streams() {
     let generation = Stream::generation();
-    generation.synchronize();
     let default_gpu = Stream::default(DeviceType::Gpu);
-    if !same_stream(default_gpu, generation) {
+    let default_is_gpu = unsafe { mlx_sys::mlx_default_device() } == (DeviceType::Gpu as i32);
+    if !default_is_gpu || !same_stream(default_gpu, generation) {
+        generation.synchronize();
+    }
+    if !default_is_gpu && !same_stream(default_gpu, generation) {
         default_gpu.synchronize();
     }
     if let Some(base) = BASE_GPU_STREAM.with(std::cell::Cell::get)
@@ -624,12 +627,11 @@ pub(super) fn synchronize_gpu_streams() {
     {
         base.synchronize();
     }
-    // `Stream::default(DeviceType::Gpu)` already synchronizes the active GPU
-    // stream (including any `StreamContext` override). Only call
-    // `crate::array::synchronize()` when the thread's default device is not GPU.
-    if unsafe { mlx_sys::mlx_default_device() } != (DeviceType::Gpu as i32) {
-        crate::array::synchronize();
-    }
+    // Always synchronize via `crate::array::synchronize()`: when the thread's
+    // default device is GPU it syncs `default_gpu` (avoiding a duplicate
+    // `default_gpu.synchronize()` above) while keeping `TEST_SYNCHRONIZE_CALLS`
+    // and host-wait hooks accurate.
+    crate::array::synchronize();
 }
 
 /// Flush any lazy native pool-write graphs while the sequence still owns its

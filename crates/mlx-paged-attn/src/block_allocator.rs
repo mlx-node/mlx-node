@@ -66,7 +66,7 @@
 //! - For deterministic reproducibility across processes, switch to
 //!   xxhash with a fixed seed (vLLM's default).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -313,9 +313,8 @@ impl PhysicalBlock {
 
 /// Block allocator managing a pool of physical blocks
 pub struct BlockAllocator {
-    /// Free block IDs ordered lowest-ID-first so allocation keeps live blocks
-    /// packed near the head of the pool and leaves high extents easier to shrink.
-    free_blocks: BTreeSet<u32>,
+    /// Queue of free block IDs
+    free_blocks: VecDeque<u32>,
 
     /// All allocated blocks (block_id -> block)
     allocated: FastIntMap<u32, Arc<PhysicalBlock>>,
@@ -516,7 +515,7 @@ impl BlockAllocator {
             "BlockAllocator::new: max_num_blocks ({max_num_blocks}) must be >= num_blocks \
              ({num_blocks})"
         );
-        let free_blocks: BTreeSet<u32> = (0..num_blocks).collect();
+        let free_blocks: VecDeque<u32> = (0..num_blocks).collect();
 
         Self {
             free_blocks,
@@ -802,11 +801,11 @@ impl BlockAllocator {
         Some(block_id)
     }
 
-    /// Allocate a new block: the lowest free id first, else the oldest dead
-    /// leaf, else the deepest pinned interior (an mlx-node choice, see the
-    /// module doc). `None` when none exists.
+    /// Allocate a new block: a free id first, else the oldest dead leaf,
+    /// else the deepest pinned interior (an mlx-node choice, see the module
+    /// doc). `None` when none exists.
     pub fn allocate(&mut self) -> Option<Arc<PhysicalBlock>> {
-        let block_id = if let Some(id) = self.free_blocks.pop_first() {
+        let block_id = if let Some(id) = self.free_blocks.pop_front() {
             id
         } else if let Some(hash) = self.oldest_dead_leaf() {
             self.take_cached(hash)?
@@ -856,7 +855,7 @@ impl BlockAllocator {
         Ok(taken)
     }
 
-    /// Evict the oldest dead leaf and return its id to the free set.
+    /// Evict the oldest dead leaf and put its id back in the free queue.
     pub fn evict_oldest_dead_leaf(&mut self) -> Option<u32> {
         self.evict_oldest_dead_leaf_outside(&HashSet::new())
     }
@@ -865,12 +864,12 @@ impl BlockAllocator {
     pub fn evict_oldest_dead_leaf_outside(&mut self, keep: &HashSet<u64>) -> Option<u32> {
         let hash = self.oldest_dead_leaf_outside(keep)?;
         let block_id = self.take_cached(hash)?;
-        self.free_blocks.insert(block_id);
+        self.free_blocks.push_back(block_id);
         Some(block_id)
     }
 
     /// Release the cache's logical reference on every cache-only block whose
-    /// hash is outside `keep`, returning its id to the free set. Blocks
+    /// hash is outside `keep`, returning its id to the free queue. Blocks
     /// still held by a request, or on a marked state chain, stay. This is the
     /// administrative counterpart of allocation pressure (`purge_prefix_cache`
     /// narrowed to one set): it does not count in `cached_evictions`.
@@ -892,7 +891,7 @@ impl BlockAllocator {
             let block_id = block.block_id;
             let _ = block.decref();
             self.allocated.remove(&block_id);
-            self.free_blocks.insert(block_id);
+            self.free_blocks.push_back(block_id);
             evicted += 1;
         }
         evicted
@@ -1203,7 +1202,7 @@ impl BlockAllocator {
                 self.forget(hash);
                 self.block_hashes.remove(&block_id);
             }
-            self.free_blocks.insert(block_id);
+            self.free_blocks.push_back(block_id);
             return;
         }
         let Some(&hash) = self.block_hashes.get(&block_id) else {
@@ -1256,7 +1255,7 @@ impl BlockAllocator {
             if batch.decref(&entry.block) {
                 let block_id = entry.block.block_id;
                 self.allocated.remove(&block_id);
-                self.free_blocks.insert(block_id);
+                self.free_blocks.push_back(block_id);
             }
         }
         batch.finish();
@@ -2062,10 +2061,10 @@ impl BlockAllocator {
     /// `max_num_blocks`. Returns the number of blocks actually added (0 when
     /// already at the cap).
     ///
-    /// The new ids (`old_num_blocks..new_num_blocks`) are inserted into the
-    /// lowest-ID-first free set (`BTreeSet<u32>`), so any lower free ids are
-    /// allocated before them; existing allocations, prefix-cache entries, and
-    /// stamps are untouched. `num_blocks` bumps to the new total.
+    /// The new ids (`old_num_blocks..new_num_blocks`) are pushed onto the
+    /// back of the free queue, behind any previously freed ids; existing
+    /// allocations, prefix-cache entries, and stamps are untouched.
+    /// `num_blocks` bumps to the new total.
     ///
     /// The caller must have already grown the backing `LayerKVPool` to cover
     /// the new id range (the allocator owns no GPU memory) — the adapter
@@ -2193,7 +2192,7 @@ impl BlockAllocator {
 
     /// Apply a [`Self::shrink_plan`] after the pool copied every moved
     /// block: each moved entry keeps its hash under its new id, ids at or
-    /// above the cut leave the free set, and `num_blocks` becomes the cut.
+    /// above the cut leave the free queue, and `num_blocks` becomes the cut.
     /// Stamps, child rows and marks are keyed by hash, so they stay.
     /// Checks the whole plan first; on `Err` nothing changed.
     pub fn apply_shrink(&mut self, plan: &ShrinkPlan) -> Result<(), &'static str> {
@@ -2534,30 +2533,6 @@ mod tests {
 
         allocator.free(block);
         assert_eq!(allocator.num_free_blocks(), 10);
-    }
-
-    #[test]
-    fn allocate_reuses_lowest_free_block_id_first() {
-        let mut allocator = BlockAllocator::new(4, 6, 4);
-        let b0 = allocator.allocate().unwrap();
-        let b1 = allocator.allocate().unwrap();
-        let b2 = allocator.allocate().unwrap();
-        let b3 = allocator.allocate().unwrap();
-        assert_eq!(
-            [b0.block_id, b1.block_id, b2.block_id, b3.block_id],
-            [0, 1, 2, 3]
-        );
-
-        // Free a higher id before a lower id, then grow the pool: allocation
-        // must hand out the lowest free id first (1, then 3, then grown 4..6).
-        allocator.free(b3);
-        allocator.free(b1);
-        assert_eq!(allocator.grow_by(2), 2);
-
-        let reused: Vec<u32> =
-            std::iter::from_fn(|| allocator.allocate().map(|b| b.block_id)).collect();
-        assert_eq!(reused, vec![1, 3, 4, 5]);
-        assert_eq!(allocator.num_free_blocks(), 0);
     }
 
     #[test]
@@ -3626,7 +3601,7 @@ mod tests {
         );
     }
 
-    /// Mutation: skip `free_blocks.insert` in `evict_oldest_dead_leaf`
+    /// Mutation: skip `free_blocks.push_back` in `evict_oldest_dead_leaf`
     /// -> red (the id leaks: not free, not allocated).
     #[test]
     fn evicted_dead_leaf_returns_to_the_free_pool() {
@@ -3661,18 +3636,16 @@ mod tests {
         assert_eq!(allocator.evict_oldest_dead_leaf(), Some(0));
         assert_eq!(allocator.cached_evictions(), 1);
 
-        // Both ids {0, 1} are free; min-ID allocation hands out 0 and caches it.
         let block = allocator.allocate().unwrap();
-        assert_eq!(block.block_id, 0);
         allocator.register_prefix(Arc::clone(&block), hash);
         allocator.free(block);
-        // Free id 1 is still available, so this allocation does not evict.
+        // A free id is available, so this allocation does not evict.
         let taken = allocator.allocate().unwrap();
-        assert_eq!(taken.block_id, 1);
+        assert_eq!(taken.block_id, 0);
         assert_eq!(allocator.cached_evictions(), 1);
-        // With no free id left, allocation takes the cached leaf (0) and counts it.
+        // With no free id left, allocation takes the cached leaf and counts it.
         let evicted = allocator.allocate().unwrap();
-        assert_eq!(evicted.block_id, 0);
+        assert_eq!(evicted.block_id, 1);
         assert_eq!(allocator.cached_evictions(), 2);
     }
 
@@ -5494,7 +5467,7 @@ mod tests {
         let removed_direct = allocator.forget(0xCAFE_BABE).unwrap();
         assert!(removed_direct.decref());
         allocator.allocated.remove(&removed_direct.block_id);
-        allocator.free_blocks.insert(removed_direct.block_id);
+        allocator.free_blocks.push_back(removed_direct.block_id);
         for b in filler {
             allocator.free(b);
         }

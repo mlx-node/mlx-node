@@ -950,6 +950,14 @@ impl Disk {
             .finish_poll_landings(store, &mut PoolBlocks(adapter), pending)
     }
 
+    pub(super) fn poll_landings(
+        &mut self,
+        store: &mut Store,
+        adapter: &mut PagedKVCacheAdapter,
+    ) -> bool {
+        self.0.poll_landings(store, &mut PoolBlocks(adapter))
+    }
+
     pub(super) fn step(&mut self, store: &mut Store, adapter: &mut PagedKVCacheAdapter) -> bool {
         self.0.step(store, &mut PoolBlocks(adapter))
     }

@@ -4110,12 +4110,6 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                     return Some(deadline);
                 }
                 self.due_points(store, now);
-                // Pace retries of blocked/in-use due points to `STEP_TOP_UP`
-                // so active decode polls never spin calling `due_points` /
-                // sidecar packing on every tick.
-                if !self.points.is_empty() {
-                    self.step_after = now + STEP_TOP_UP;
-                }
                 self.store_plan();
                 None
             }
