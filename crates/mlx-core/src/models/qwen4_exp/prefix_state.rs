@@ -411,7 +411,7 @@ fn synchronize_producer_stream_checked(
 /// disk encode, or warm restore).
 pub enum StoredDraftWindow {
     Device {
-        window: DraftContextWindow,
+        window: Arc<DraftContextWindow>,
         captured_at: Instant,
         fusion_fingerprint: [u8; 32],
         producer_stream: crate::stream::Stream,
@@ -511,6 +511,75 @@ pub fn restore_dflash2_context_from_packed(
     }
     let window = packed.to_window()?;
     crate::models::qwen3_5::dflash2::DFlash2ContextCache::restore(ring, model, &window, lineage)
+}
+
+/// Staged 4-bit draft context window restored for a warm prefix hit until the
+/// DFlash2 lane initializes (`begin_draft_turn` / `draft_stepper`).
+///
+/// Keeping `Device` snapshots directly on GPU avoids a redundant GPU->CPU
+/// `to_uint8()` pack + CPU->GPU re-upload on every warm RAM prefix hit while
+/// `Host` handles SSD-restored or already-packed entries seamlessly.
+#[derive(Clone)]
+pub enum RestoredDraftWindow {
+    Device {
+        window: Arc<DraftContextWindow>,
+        fusion_fingerprint: [u8; 32],
+    },
+    Host(Arc<PackedDraftWindow>),
+}
+
+impl From<Arc<PackedDraftWindow>> for RestoredDraftWindow {
+    fn from(packed: Arc<PackedDraftWindow>) -> Self {
+        Self::Host(packed)
+    }
+}
+
+impl RestoredDraftWindow {
+    pub fn end(&self) -> u32 {
+        match self {
+            Self::Device { window, .. } => window.end(),
+            Self::Host(packed) => packed.end(),
+        }
+    }
+
+    pub fn restore_dflash2_context(
+        &self,
+        ring: crate::models::qwen3_5::dflash2::DFlash2ContextCache,
+        model: &crate::models::qwen3_5::dflash2::DFlash2Model,
+        lineage: &[u32],
+    ) -> napi::Result<crate::models::qwen3_5::dflash2::DFlash2ContextCache> {
+        match self {
+            Self::Device {
+                window,
+                fusion_fingerprint,
+            } => {
+                let expected_fp = model.context_fusion_fingerprint_32()?;
+                if fusion_fingerprint != &expected_fp
+                    || window.width() as usize != model.config.hidden_size
+                    || window.slots() == 0
+                    || window.begin() >= window.end()
+                    || window.end() - window.begin() > window.slots()
+                    || window.end() as usize != lineage.len()
+                {
+                    return Err(napi::Error::from_reason(format!(
+                        "device DFlash2 context window [{}, {}) width={} does not match draft hidden={} depth={} or fusion fingerprint",
+                        window.begin(),
+                        window.end(),
+                        window.width(),
+                        model.config.hidden_size,
+                        lineage.len(),
+                    )));
+                }
+                crate::models::qwen3_5::dflash2::DFlash2ContextCache::restore(
+                    ring,
+                    model,
+                    window.as_ref(),
+                    lineage,
+                )
+            }
+            Self::Host(packed) => restore_dflash2_context_from_packed(ring, model, packed, lineage),
+        }
+    }
 }
 
 /// Heap-pinned key identifying a live RAM [`Cell`] during synchronous
@@ -1290,6 +1359,10 @@ pub struct States {
     /// Active Design B rolling decode trackers (also populated on `warm == true`
     /// live continuations where `turns` has no prefill entry).
     pub decode_tracks: HashMap<SeqId, DecodeTrack>,
+    /// Incrementally maintained block-hash chains for active text-only rolling
+    /// decode tracks (`(salt, chain)`), avoiding O(L) full-prefix SipHash
+    /// recomputation on every 512-token rolling checkpoint.
+    pub(super) decode_chains: HashMap<SeqId, (u64, Vec<u64>)>,
     /// 4-bit DFlash2 context windows paired 1:1 with RAM-resident entries in
     /// `store` (keyed by `EntryId`). Newly published checkpoints store a
     /// zero-sync device-side snapshot (`StoredDraftWindow::Device`) and are
@@ -1307,7 +1380,7 @@ pub struct States {
     pub draft_windows: HashMap<SeqId, DraftContextWindow>,
     /// Restored `PackedDraftWindow`s handed off from `prime_prefix_state_inner`
     /// to DFlash2 lane initialization (`begin_draft_turn` / `draft_stepper`).
-    restored_draft_windows: HashMap<SeqId, Arc<PackedDraftWindow>>,
+    restored_draft_windows: HashMap<SeqId, RestoredDraftWindow>,
     /// Cached `(Weak<DFlash2Model>, [u8; 32])` content-bound fusion fingerprint
     /// (`DFlash2Model::context_fusion_fingerprint`) for the currently attached
     /// draft model. Automatically invalidates on any in-process `set_draft`
@@ -1382,6 +1455,7 @@ impl States {
             store: HybridStateStore::new(BLOCK_ROWS as u32),
             turns: HashMap::new(),
             decode_tracks: HashMap::new(),
+            decode_chains: HashMap::new(),
             entry_draft_windows: HashMap::new(),
             draft_window_pack_min_age: None,
             draft_windows: HashMap::new(),
@@ -1552,7 +1626,7 @@ impl States {
         self.entry_draft_windows.insert(
             id,
             StoredDraftWindow::Device {
-                window,
+                window: Arc::new(window),
                 captured_at: Instant::now(),
                 fusion_fingerprint,
                 producer_stream: crate::stream::Stream::default(
@@ -1575,7 +1649,7 @@ impl States {
         self.entry_draft_windows.insert(
             id,
             StoredDraftWindow::Device {
-                window,
+                window: Arc::new(window),
                 captured_at: Instant::now(),
                 fusion_fingerprint,
                 producer_stream,
@@ -1884,16 +1958,20 @@ impl States {
         map
     }
 
-    pub fn set_restored_draft_window(&mut self, seq: SeqId, window: Arc<PackedDraftWindow>) {
-        self.restored_draft_windows.insert(seq, window);
+    pub fn set_restored_draft_window(
+        &mut self,
+        seq: SeqId,
+        window: impl Into<RestoredDraftWindow>,
+    ) {
+        self.restored_draft_windows.insert(seq, window.into());
     }
 
-    pub fn take_restored_draft_window(&mut self, seq: SeqId) -> Option<Arc<PackedDraftWindow>> {
+    pub fn take_restored_draft_window(&mut self, seq: SeqId) -> Option<RestoredDraftWindow> {
         self.restored_draft_windows.remove(&seq)
     }
 
-    pub fn peek_restored_draft_window(&self, seq: SeqId) -> Option<Arc<PackedDraftWindow>> {
-        self.restored_draft_windows.get(&seq).cloned()
+    pub fn peek_restored_draft_window(&self, seq: SeqId) -> Option<&RestoredDraftWindow> {
+        self.restored_draft_windows.get(&seq)
     }
 
     pub fn clear_seq_draft_window(&mut self, seq: SeqId) {
@@ -2050,6 +2128,107 @@ impl States {
         true
     }
 
+    /// Resolve which disposable checkpoints in `candidates` have at least one
+    /// deeper, non-media, SSD-intact entry covering their salt and chain
+    /// prefix. Scans `self.store.entries()` at most once and indexes
+    /// candidates by `(salt, chain.len(), chain.last().copied())` so unrelated
+    /// lineages and diverging shared-prefix branches reject in O(1) without
+    /// full-chain comparisons or `ssd_intact` probes, verifying full chain
+    /// equality only on a terminal-hash match.
+    fn collect_covered_checkpoints<'a>(
+        &'a self,
+        candidates: &[&'a Entry<Cell>],
+        is_media: &impl Fn(&Entry<Cell>) -> bool,
+        intact_memo: &mut HashMap<EntryId, bool>,
+        ssd_intact: &impl Fn(&Entry<Cell>) -> bool,
+    ) -> Vec<EntryId> {
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let mut by_terminal: HashMap<(u64, usize, Option<u64>), Vec<usize>> = HashMap::new();
+        let mut lens_by_salt: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut min_depth = usize::MAX;
+        for (idx, ckpt) in candidates.iter().enumerate() {
+            min_depth = min_depth.min(ckpt.depth());
+            let salt = ckpt.salt();
+            let chain = ckpt.chain();
+            let len = chain.len();
+            by_terminal
+                .entry((salt, len, chain.last().copied()))
+                .or_default()
+                .push(idx);
+            lens_by_salt.entry(salt).or_default().push(len);
+        }
+        for lens in lens_by_salt.values_mut() {
+            lens.sort_unstable();
+            lens.dedup();
+        }
+        let mut covered = vec![false; candidates.len()];
+        let mut remaining = candidates.len();
+        for other in self.store.entries() {
+            if remaining == 0 {
+                break;
+            }
+            if other.depth() <= min_depth
+                || is_media(other)
+                || intact_memo.get(&other.id()) == Some(&false)
+            {
+                continue;
+            }
+            let salt = other.salt();
+            let Some(salt_lens) = lens_by_salt.get(&salt) else {
+                continue;
+            };
+            let other_chain = other.chain();
+            let mut other_intact: Option<bool> = None;
+            for &ckpt_len in salt_lens {
+                if ckpt_len > other_chain.len() {
+                    break;
+                }
+                let term = ckpt_len.checked_sub(1).map(|i| other_chain[i]);
+                let key = (salt, ckpt_len, term);
+                let has_depth_candidate = by_terminal.get(&key).is_some_and(|bucket| {
+                    bucket
+                        .iter()
+                        .any(|&idx| other.depth() > candidates[idx].depth())
+                });
+                if !has_depth_candidate {
+                    continue;
+                }
+                let is_intact = *other_intact.get_or_insert_with(|| {
+                    *intact_memo
+                        .entry(other.id())
+                        .or_insert_with(|| ssd_intact(other))
+                });
+                if !is_intact {
+                    break;
+                }
+                if let Some(bucket) = by_terminal.get_mut(&key) {
+                    bucket.retain(|&idx| {
+                        let ckpt = candidates[idx];
+                        let is_covered = other.depth() > ckpt.depth()
+                            && other_chain[..ckpt_len] == ckpt.chain()[..];
+                        if is_covered {
+                            covered[idx] = true;
+                            remaining -= 1;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if bucket.is_empty() {
+                        by_terminal.remove(&key);
+                    }
+                }
+            }
+        }
+        candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, ckpt)| covered[idx].then_some(ckpt.id()))
+            .collect()
+    }
+
     /// Select durable RAM entries (and covered disposable checkpoints) whose
     /// per-entry idle age `>= delay` so `maybe_demote_idle_owners_while_active`
     /// can demote them to SSD without touching entries in use, media entries,
@@ -2060,6 +2239,13 @@ impl States {
         delay: Duration,
         ssd_intact: &impl Fn(&Entry<Cell>) -> bool,
     ) -> (Vec<EntryId>, Vec<EntryId>) {
+        if !self
+            .entry_last_used_at
+            .values()
+            .any(|&last_used| now.saturating_duration_since(last_used) >= delay)
+        {
+            return (Vec::new(), Vec::new());
+        }
         let is_media = |entry: &Entry<Cell>| {
             entry.ram().is_some_and(Cell::is_media) || is_media_extra_keys(entry.extra_keys())
         };
@@ -2077,22 +2263,9 @@ impl States {
                 referenced.insert(rid);
             }
         }
-        let intact_entries: Vec<(EntryId, usize, u64, Vec<u64>)> = self
-            .store
-            .entries()
-            .filter(|entry| !is_media(entry) && ssd_intact(entry))
-            .map(|entry| {
-                (
-                    entry.id(),
-                    entry.depth(),
-                    entry.salt(),
-                    entry.chain().to_vec(),
-                )
-            })
-            .collect();
-        let intact: HashSet<EntryId> = intact_entries.iter().map(|entry| entry.0).collect();
         let mut durable = Vec::new();
-        let mut checkpoints = Vec::new();
+        let mut checkpoint_candidates: Vec<&Entry<Cell>> = Vec::new();
+        let mut intact_memo: HashMap<EntryId, bool> = HashMap::new();
         for entry in self.store.entries() {
             let id = entry.id();
             if entry.ram().is_none()
@@ -2108,20 +2281,20 @@ impl States {
             if now.saturating_duration_since(last_used) < delay {
                 continue;
             }
-            if intact.contains(&id) {
+            let is_intact = ssd_intact(entry);
+            intact_memo.insert(id, is_intact);
+            if is_intact {
                 durable.push(id);
-            } else if entry.checkpoint()
-                && entry.disk().is_none()
-                && intact_entries.iter().any(|(_, depth, salt, chain)| {
-                    *depth > entry.depth()
-                        && *salt == entry.salt()
-                        && chain.len() >= entry.chain().len()
-                        && chain[..entry.chain().len()] == entry.chain()[..]
-                })
-            {
-                checkpoints.push(id);
+            } else if entry.checkpoint() && entry.disk().is_none() {
+                checkpoint_candidates.push(entry);
             }
         }
+        let checkpoints = self.collect_covered_checkpoints(
+            &checkpoint_candidates,
+            &is_media,
+            &mut intact_memo,
+            ssd_intact,
+        );
         (durable, checkpoints)
     }
 
@@ -2139,41 +2312,28 @@ impl States {
         let is_media = |entry: &Entry<Cell>| {
             entry.ram().is_some_and(Cell::is_media) || is_media_extra_keys(entry.extra_keys())
         };
-        let intact_entries: Vec<(EntryId, usize, u64, Vec<u64>)> = self
-            .store
-            .entries()
-            .filter(|entry| !is_media(entry) && ssd_intact(entry))
-            .map(|entry| {
-                (
-                    entry.id(),
-                    entry.depth(),
-                    entry.salt(),
-                    entry.chain().to_vec(),
-                )
-            })
-            .collect();
-        let intact: HashSet<EntryId> = intact_entries.iter().map(|entry| entry.0).collect();
         let mut durable = Vec::new();
-        let mut checkpoints = Vec::new();
+        let mut checkpoint_candidates: Vec<&Entry<Cell>> = Vec::new();
+        let mut intact_memo: HashMap<EntryId, bool> = HashMap::new();
         for entry in self.store.entries() {
             if entry.ram().is_none() || self.store.in_use(entry.mark()) || is_media(entry) {
                 continue;
             }
             let id = entry.id();
-            if intact.contains(&id) {
+            let is_intact = ssd_intact(entry);
+            intact_memo.insert(id, is_intact);
+            if is_intact {
                 durable.push(id);
-            } else if entry.checkpoint()
-                && entry.disk().is_none()
-                && intact_entries.iter().any(|(_, depth, salt, chain)| {
-                    *depth > entry.depth()
-                        && *salt == entry.salt()
-                        && chain.len() >= entry.chain().len()
-                        && chain[..entry.chain().len()] == entry.chain()[..]
-                })
-            {
-                checkpoints.push(id);
+            } else if entry.checkpoint() && entry.disk().is_none() {
+                checkpoint_candidates.push(entry);
             }
         }
+        let checkpoints = self.collect_covered_checkpoints(
+            &checkpoint_candidates,
+            &is_media,
+            &mut intact_memo,
+            ssd_intact,
+        );
         let demoted: HashSet<EntryId> = durable.iter().chain(checkpoints.iter()).copied().collect();
         let mut keep = HashSet::new();
         for entry in self.store.entries() {
@@ -2204,7 +2364,6 @@ impl States {
         self.entry_draft_windows.remove(&id);
         self.entry_last_used_at.remove(&id);
         self.counters.retired = self.counters.retired.saturating_add(1);
-        self.counters.dropped_memory = self.counters.dropped_memory.saturating_add(1);
         self.counters.ram_dropped = self.counters.ram_dropped.saturating_add(1);
         self.bump_probe_generation();
         true
@@ -2220,6 +2379,7 @@ impl States {
         self.last_pruned = None;
         self.probed_text_chains.borrow_mut().clear();
         self.decode_tracks.clear();
+        self.decode_chains.clear();
         self.draft_windows.clear();
         self.restored_draft_windows.clear();
         self.seq_prefix_breakpoints.clear();
@@ -3445,6 +3605,230 @@ mod tests {
         assert_eq!(plan.checkpoints, vec![checkpoint]);
         let kept: Vec<u64> = states.store.get(replay).unwrap().chain().to_vec();
         assert!(kept.iter().all(|hash| plan.keep.contains(hash)));
+    }
+
+    #[test]
+    fn per_owner_demotion_skips_unaged_and_disk_only_ssd_intact_probes() {
+        use crate::disk_tier::store::StateClass;
+        use std::cell::Cell as StdCell;
+
+        let mut states = States::with_user_open(Vec::new(), Vec::new());
+        let deep: Vec<u32> = (0..(BLOCK_ROWS * 2) as u32).map(|i| 200 + i).collect();
+        let ckpt = states
+            .store
+            .insert(
+                Lineage::text(&deep[..BLOCK_ROWS], 0),
+                dummy_cell(false),
+                StateClass::Checkpoint,
+            )
+            .unwrap()
+            .id;
+        let cover = states
+            .store
+            .insert(
+                Lineage::text(&deep, 0),
+                dummy_cell(false),
+                StateClass::Ordinary,
+            )
+            .unwrap()
+            .id;
+        let unrelated_disk = insert_dummy(&mut states, 42, StateClass::Ordinary, false);
+        // Simulate an already-demoted disk-only entry (`ram().is_none()`).
+        assert!(states.store.drop_ram(unrelated_disk).is_some());
+
+        let now = Instant::now();
+        let delay = Duration::from_secs(10);
+        states.touch_entry(ckpt, now);
+        states.touch_entry(cover, now);
+
+        // 1. When nothing is aged past `delay`, zero `ssd_intact` probes run.
+        let probes = StdCell::new(0usize);
+        let (durable, checkpoints) =
+            states.plan_per_owner_ram_demotion(now + Duration::from_secs(5), delay, &|_| {
+                probes.set(probes.get() + 1);
+                true
+            });
+        assert!(durable.is_empty());
+        assert!(checkpoints.is_empty());
+        assert_eq!(
+            probes.get(),
+            0,
+            "unaged entries must not trigger any ssd_intact probe"
+        );
+
+        // 2. When `cover` is aged and durable, only `cover` is probed (not
+        //    `unrelated_disk` or the unaged `ckpt`).
+        states.touch_entry(ckpt, now + Duration::from_secs(15));
+        let probes = StdCell::new(0usize);
+        let (durable, checkpoints) =
+            states.plan_per_owner_ram_demotion(now + Duration::from_secs(15), delay, &|entry| {
+                probes.set(probes.get() + 1);
+                entry.id() == cover || entry.id() == unrelated_disk
+            });
+        assert_eq!(durable, vec![cover]);
+        assert!(checkpoints.is_empty());
+        assert_eq!(
+            probes.get(),
+            1,
+            "only the aged RAM candidate should be probed when no checkpoints are aged"
+        );
+
+        // 3. When `ckpt` is aged and `cover` is disk-only (still intact on SSD),
+        //    `ckpt` is retired while `unrelated_disk` (non-matching prefix) is never probed.
+        assert!(states.store.drop_ram(cover).is_some());
+        states.remove_entry_timestamp(cover);
+        let probed_ids = std::cell::RefCell::new(Vec::new());
+        let (durable, checkpoints) =
+            states.plan_per_owner_ram_demotion(now + Duration::from_secs(30), delay, &|entry| {
+                probed_ids.borrow_mut().push(entry.id());
+                entry.id() == cover || entry.id() == unrelated_disk
+            });
+        assert!(durable.is_empty());
+        assert_eq!(checkpoints, vec![ckpt]);
+        let probed = probed_ids.into_inner();
+        assert!(probed.contains(&ckpt));
+        assert!(probed.contains(&cover));
+        assert!(
+            !probed.contains(&unrelated_disk),
+            "unrelated disk-only entries must not be probed during checkpoint cover check"
+        );
+
+        // 4. Multiple uncovered checkpoints + deeper unrelated disk-only entries:
+        //    no valid cover exists -> zero checkpoints retired, zero probes on
+        //    deeper unrelated disk-only entries, and `cover` probed at most once.
+        let deep_b: Vec<u32> = (0..(BLOCK_ROWS * 3) as u32).map(|i| 500 + i).collect();
+        let ckpt_b1 = states
+            .store
+            .insert(
+                Lineage::text(&deep_b[..BLOCK_ROWS], 0),
+                dummy_cell(false),
+                StateClass::Checkpoint,
+            )
+            .unwrap()
+            .id;
+        let ckpt_b2 = states
+            .store
+            .insert(
+                Lineage::text(&deep_b[..BLOCK_ROWS * 2], 0),
+                dummy_cell(false),
+                StateClass::Checkpoint,
+            )
+            .unwrap()
+            .id;
+        let deeper_unrelated_toks: Vec<u32> =
+            (0..(BLOCK_ROWS * 4) as u32).map(|i| 900 + i).collect();
+        let deeper_unrelated_disk = states
+            .store
+            .insert(
+                Lineage::text(&deeper_unrelated_toks, 0),
+                dummy_cell(false),
+                StateClass::Ordinary,
+            )
+            .unwrap()
+            .id;
+        assert!(states.store.drop_ram(deeper_unrelated_disk).is_some());
+        states.touch_entry(ckpt_b1, now);
+        states.touch_entry(ckpt_b2, now);
+
+        let probed_no_cover = std::cell::RefCell::new(Vec::new());
+        let (durable, checkpoints) =
+            states.plan_per_owner_ram_demotion(now + Duration::from_secs(30), delay, &|entry| {
+                probed_no_cover.borrow_mut().push(entry.id());
+                false
+            });
+        assert!(durable.is_empty());
+        assert!(checkpoints.is_empty());
+        let probed = probed_no_cover.into_inner();
+        assert!(
+            !probed.contains(&deeper_unrelated_disk),
+            "deeper unrelated disk-only entries must be rejected by root index before ssd_intact"
+        );
+        assert_eq!(
+            probed.iter().filter(|&&id| id == cover).count(),
+            1,
+            "potential covering entry must be probed at most once even when not intact"
+        );
+
+        // When a single deeper cover for lineage B IS intact, both checkpoints
+        // in lineage B are retired in one pass while unrelated entries stay unprobed.
+        let cover_b = states
+            .store
+            .insert(
+                Lineage::text(&deep_b, 0),
+                dummy_cell(false),
+                StateClass::Ordinary,
+            )
+            .unwrap()
+            .id;
+        assert!(states.store.drop_ram(cover_b).is_some());
+        let probed_multi = std::cell::RefCell::new(Vec::new());
+        let (durable, checkpoints) =
+            states.plan_per_owner_ram_demotion(now + Duration::from_secs(30), delay, &|entry| {
+                probed_multi.borrow_mut().push(entry.id());
+                entry.id() == cover_b
+            });
+        assert!(durable.is_empty());
+        assert_eq!(checkpoints, vec![ckpt_b1, ckpt_b2]);
+        let probed = probed_multi.into_inner();
+        assert!(
+            !probed.contains(&deeper_unrelated_disk),
+            "deeper unrelated disk-only entries must not be probed when lineage B is covered"
+        );
+        assert_eq!(
+            probed.iter().filter(|&&id| id == cover_b).count(),
+            1,
+            "shared covering entry must be probed once to retire both checkpoints"
+        );
+
+        // 5. Same-salt branches sharing a long prefix that diverge right at the
+        //    checkpoint block must reject in O(1) via terminal-hash lookup
+        //    without triggering any `ssd_intact` probes on diverging branches.
+        let mut diverging_ids = Vec::new();
+        for branch_idx in 0..8u32 {
+            let mut toks = deep_b[..BLOCK_ROWS * 3].to_vec();
+            // Diverge in block 2 (before `ckpt_b2` at 2*BLOCK_ROWS) and stay
+            // deeper than `ckpt_b2` (depth 3*BLOCK_ROWS).
+            toks[BLOCK_ROWS * 2 - 1] = 10_000 + branch_idx;
+            toks[BLOCK_ROWS * 3 - 1] = 20_000 + branch_idx;
+            let id = states
+                .store
+                .insert(
+                    Lineage::text(&toks, 0),
+                    dummy_cell(false),
+                    StateClass::Ordinary,
+                )
+                .unwrap()
+                .id;
+            assert!(states.store.drop_ram(id).is_some());
+            diverging_ids.push(id);
+        }
+        // Only keep `ckpt_b2` aged so `ckpt_b1` (depth 1*BLOCK_ROWS, shared by
+        // the branches) is not a candidate and `ckpt_b2` (depth 2*BLOCK_ROWS,
+        // diverged in block 2) has zero terminal-hash matches among the branches.
+        states.touch_entry(ckpt, now + Duration::from_secs(30));
+        states.touch_entry(ckpt_b1, now + Duration::from_secs(30));
+        states.touch_entry(ckpt_b2, now);
+        let probed_div = std::cell::RefCell::new(Vec::new());
+        let (durable, checkpoints) =
+            states.plan_per_owner_ram_demotion(now + Duration::from_secs(30), delay, &|entry| {
+                probed_div.borrow_mut().push(entry.id());
+                false
+            });
+        assert!(durable.is_empty());
+        assert!(checkpoints.is_empty());
+        let probed = probed_div.into_inner();
+        for div_id in &diverging_ids {
+            assert!(
+                !probed.contains(div_id),
+                "shared-prefix branch diverging before checkpoint must not trigger ssd_intact probe"
+            );
+        }
+        assert!(probed.contains(&ckpt_b2));
+        assert_eq!(
+            probed.iter().filter(|&&id| id == cover_b).count(),
+            1,
+            "only the true prefix-matching cover should be probed"
+        );
     }
 
     #[test]

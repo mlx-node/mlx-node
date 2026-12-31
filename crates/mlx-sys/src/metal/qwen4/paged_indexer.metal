@@ -491,38 +491,39 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
   }
 
   // Coalesced SIMD path for mixed-lane or narrow (<4 rows) tiles.
-  for (uint tile_idx = tile_begin; tile_idx < tile_end; ++tile_idx) {
-    const uint block0 = tile_idx * kIdxScoreBlocks;
-    for (uint r = 0u; r < n_rows; ++r) {
-      const uint row = row0 + r;
-      const int nb_i = nb_per_row[row];
-      if ((p.emit_scores == 0u && nb_i <= int(p.topk)) || nb_i <= 0) {
-        continue;
-      }
-      const uint nb = min(uint(nb_i), p.max_blocks);
-      if (block0 >= nb) {
-        continue;
-      }
-      uint sg_m = 0xFu;
+  // Row-outer order hoists per-row bounds/residency resolution and Q loads
+  // across all K tiles handled by this threadgroup.
+  for (uint r = 0u; r < n_rows; ++r) {
+    const uint row = row0 + r;
+    const int nb_i = nb_per_row[row];
+    if ((p.emit_scores == 0u && nb_i <= int(p.topk)) || nb_i <= 0) {
+      continue;
+    }
+    const uint nb = min(uint(nb_i), p.max_blocks);
+    uint row_tile_end = min(tile_end, (nb + kIdxScoreBlocks - 1u) / kIdxScoreBlocks);
+    uint r_words = 0u;
+    const device uint* r_res = nullptr;
+    if constexpr (ResidentOnly) {
+      r_res = resolve_row_resident_bits(
+          row, resident_bits, row_to_lane, rp, r_words);
+      row_tile_end = min(row_tile_end, r_words);
+    }
+    if (tile_begin >= row_tile_end) {
+      continue;
+    }
+    const int row_lane = row_to_lane[row];
+    const device bfloat* qbase = iq_rot + ulong(row) * ulong(kIdxHeads * kIdxDim);
+    const float4 q0 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 0u * kIdxDim + lane * 4u));
+    const float4 q1 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 1u * kIdxDim + lane * 4u));
+    const float4 q2 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 2u * kIdxDim + lane * 4u));
+    const float4 q3 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 3u * kIdxDim + lane * 4u));
+    const ulong out_row_base = ulong(r_local0 + r) * ulong(p.score_stride);
+
+    for (uint tile_idx = tile_begin; tile_idx < row_tile_end; ++tile_idx) {
+      const uint block0 = tile_idx * kIdxScoreBlocks;
       if constexpr (ResidentOnly) {
-        uint r_words = 0u;
-        const device uint* r_res = resolve_row_resident_bits(
-            row, resident_bits, row_to_lane, rp, r_words);
-        const uint rmask = (tile_idx < r_words)
-            ? resident_word_masked(tile_idx, nb, r_res)
-            : 0u;
-        sg_m = (rmask >> (sg * 4u)) & 0xFu;
-        if (sg_m == 0u) {
-          continue;
-        }
-      }
-      const int row_lane = row_to_lane[row];
-      const device bfloat* qbase = iq_rot + ulong(row) * ulong(kIdxHeads * kIdxDim);
-      const float4 q0 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 0u * kIdxDim + lane * 4u));
-      const float4 q1 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 1u * kIdxDim + lane * 4u));
-      const float4 q2 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 2u * kIdxDim + lane * 4u));
-      const float4 q3 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 3u * kIdxDim + lane * 4u));
-      if constexpr (ResidentOnly) {
+        const uint rmask = resident_word_masked(tile_idx, nb, r_res);
+        uint sg_m = (rmask >> (sg * 4u)) & 0xFu;
         while (sg_m != 0u) {
           const uint bi = ctz(sg_m);
           sg_m &= (sg_m - 1u);
@@ -539,7 +540,7 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
             score = (max(d0, 0.0f) + max(d1, 0.0f) + max(d2, 0.0f) + max(d3, 0.0f)) * p.scale;
           }
           if (lane == 0u) {
-            scores[ulong(r_local0 + r) * ulong(p.score_stride) + ulong(blk)] = score;
+            scores[out_row_base + ulong(blk)] = score;
           }
         }
       } else {
@@ -557,7 +558,7 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
             score = (max(d0, 0.0f) + max(d1, 0.0f) + max(d2, 0.0f) + max(d3, 0.0f)) * p.scale;
           }
           if (lane == 0u) {
-            scores[ulong(r_local0 + r) * ulong(p.score_stride) + ulong(blk)] = score;
+            scores[out_row_base + ulong(blk)] = score;
           }
         }
       }
@@ -641,6 +642,27 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
       PagedIndexerResidencyParams{0u, 0.0f, 0u, 0u}, tile, group, tid, lane, sg);
 }
 
+// Versioned m16 qres entrypoint advertising multi-K-tile `tile_stride` support
+// on the 9..16-row branch so older metallibs stay fail-closed on 1 K-tile/TG.
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_paged_indexer_score_nax_m16_qres_v2(
+    const device bfloat* iq_rot [[buffer(0)]],       // [all_rows, 4, 128]
+    const device bfloat* plane [[buffer(1)]],        // [num_pages, index_rows_per_page, 128]
+    const device int* block_tables [[buffer(2)]],    // [num_lanes, max_pages_per_lane]
+    const device int* row_to_lane [[buffer(3)]],     // [all_rows]
+    const device int* nb_per_row [[buffer(4)]],      // [all_rows]
+    device float* scores [[buffer(5)]],              // [tile_rows, score_stride]
+    constant PagedIndexerParams& p [[buffer(6)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup IndexerScoreTile tile;
+  qwen4_paged_indexer_score_nax_impl<16u, false, false>(
+      iq_rot, reinterpret_cast<const device uchar*>(plane), block_tables,
+      row_to_lane, nb_per_row, scores, p, nullptr,
+      PagedIndexerResidencyParams{0u, 0.0f, 0u, 0u}, tile, group, tid, lane, sg);
+}
+
 [[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_paged_indexer_score_nax_fp8(
     const device bfloat* iq_rot [[buffer(0)]],       // [all_rows, 4, 128]
     const device uchar* plane [[buffer(1)]],         // [num_pages, index_rows_per_page, 128] FP8 E4M3FN
@@ -696,6 +718,24 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
 }
 
 [[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_paged_indexer_score_nax_m16_qres_fp8(
+    const device bfloat* iq_rot [[buffer(0)]],       // [all_rows, 4, 128]
+    const device uchar* plane [[buffer(1)]],         // [num_pages, index_rows_per_page, 128] FP8 E4M3FN
+    const device int* block_tables [[buffer(2)]],    // [num_lanes, max_pages_per_lane]
+    const device int* row_to_lane [[buffer(3)]],     // [all_rows]
+    const device int* nb_per_row [[buffer(4)]],      // [all_rows]
+    device float* scores [[buffer(5)]],              // [tile_rows, score_stride]
+    constant PagedIndexerParams& p [[buffer(6)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup IndexerScoreTile tile;
+  qwen4_paged_indexer_score_nax_impl<16u, true, false>(
+      iq_rot, plane, block_tables, row_to_lane, nb_per_row, scores, p, nullptr,
+      PagedIndexerResidencyParams{0u, 0.0f, 0u, 0u}, tile, group, tid, lane, sg);
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_paged_indexer_score_nax_m16_qres_fp8_v2(
     const device bfloat* iq_rot [[buffer(0)]],       // [all_rows, 4, 128]
     const device uchar* plane [[buffer(1)]],         // [num_pages, index_rows_per_page, 128] FP8 E4M3FN
     const device int* block_tables [[buffer(2)]],    // [num_lanes, max_pages_per_lane]

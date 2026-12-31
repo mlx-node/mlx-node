@@ -1021,13 +1021,18 @@ pub struct Decoder {
     /// `logits` so `argmax` fuses into a single GPU sync per token.
     pub cuda_ar_lazy_logits: bool,
     /// Set to `true` by `step_resumable_prefill_pass` when its `Done` path
-    /// already ran `synchronize_gpu_streams_checked("qwen4::decoder::logits::sync")`
+    /// already ran `synchronize_active_gpu_stream_checked("qwen4::decoder::logits::sync")`
     /// inside `StreamContext`, so `paged.rs::run_scheduled_prefill_pass` does not
-    /// redundantly synchronize the same GPU streams a second time.
-    pub(in super::super) last_resumable_prefill_synced_gpu_streams: bool,
+    /// redundantly synchronize the active prefill stream a second time.
+    pub(in super::super) last_resumable_prefill_synced_active_stream: bool,
     /// Host PLE join/decode/upload wait (ns) accumulated during the latest
     /// resumable prefill slice, excluded from GPU pacing and decode debt.
     pub(in super::super) last_prefill_ple_wait_ns: u64,
+    /// Most recent measured prefill GPU window `(ms, chunk_rows, window_layers)`
+    /// for chunks with `>= 256` tokens, persisted across sequence resets so a
+    /// fresh contended chunk predicts its Pass-0 window time instead of cold-
+    /// launching two overlapping windows and doubling decode ITL.
+    pub(in super::super) last_prefill_window: Option<(f64, usize, usize)>,
     /// The target's YaRN; `None` within the native window.
     pub(super) yarn: Option<math::Yarn>,
     /// Precomputed `(inv_freq [rope_dims/2] F32, attention_mscale)` for fused
@@ -1242,6 +1247,38 @@ impl Decoder {
         }
     }
 
+    /// Record a measured prefill GPU window `(ms, chunk_rows, window_layers)`
+    /// for chunks large enough (`>= 256` tokens) that linear row/layer scaling
+    /// predicts subsequent contended Pass-0 window durations reliably.
+    pub(super) fn record_prefill_window_ms(
+        &mut self,
+        ms: f64,
+        chunk_rows: usize,
+        window_layers: usize,
+    ) {
+        if ms.is_finite() && ms > 0.0 && chunk_rows >= 256 && window_layers > 0 {
+            self.last_prefill_window = Some((ms, chunk_rows, window_layers));
+        }
+    }
+
+    /// Estimate the Pass-0 GPU window duration (ms) for a fresh contended
+    /// prefill chunk from the most recently measured prefill window, scaled by
+    /// `(chunk_rows / prev_rows) * (window_layers / prev_layers)`.
+    pub(super) fn estimate_prefill_window_ms(
+        &self,
+        chunk_rows: usize,
+        window_layers: usize,
+    ) -> Option<f64> {
+        if chunk_rows < 256 || window_layers == 0 {
+            return None;
+        }
+        let (prev_ms, prev_rows, prev_layers) = self.last_prefill_window?;
+        let est = prev_ms
+            * (chunk_rows as f64 / prev_rows as f64)
+            * (window_layers as f64 / prev_layers as f64);
+        (est.is_finite() && est > 0.0).then_some(est)
+    }
+
     pub fn set_precision_plan(&mut self, plan: super::precision::Plan) {
         self.precision = plan;
     }
@@ -1311,8 +1348,9 @@ impl Decoder {
             cuda_verify_final_window: None,
             cuda_verify_final_normed: None,
             cuda_ar_lazy_logits: false,
-            last_resumable_prefill_synced_gpu_streams: false,
+            last_resumable_prefill_synced_active_stream: false,
             last_prefill_ple_wait_ns: 0,
+            last_prefill_window: None,
             config: Arc::new(config),
             precision: super::precision::Plan::current(),
             weights,
@@ -2389,15 +2427,28 @@ impl Decoder {
     /// Keeps [`Self::pending_tree_commit_seqs`] armed until checked GPU
     /// completion (`eval_pending_tree_commit` / `clear_pending_tree_commit_confirmed`).
     pub fn flush_pending_tree_commit(&mut self, ctx: &str) -> Result<()> {
-        self.drain_pending_tree_commit(ctx, false)
+        self.drain_pending_tree_commit(ctx, false, false)
     }
 
     /// Synchronously evaluate and confirm any pending Metal tree-commit arrays
     /// and dirty/submitted KV/index pool writes via checked GPU stream sync
-    /// (used on turn close, peer release/preemption, and tree entry so a GPU
-    /// execution failure quarantines owners and invalidates warm reuse).
+    /// (used on turn close, peer release/preemption, and cross-stream prefill
+    /// entry so a GPU execution failure quarantines owners and invalidates
+    /// warm reuse).
     pub(in super::super) fn eval_pending_tree_commit(&mut self, ctx: &str) -> Result<()> {
-        self.drain_pending_tree_commit(ctx, true)
+        self.drain_pending_tree_commit(ctx, true, false)
+    }
+
+    /// Active-stream variant of [`Self::eval_pending_tree_commit`] for hot
+    /// single-stream Metal tree decode boundaries (`solo_tree_entry`,
+    /// `solo_tree_checkpoint`, `multi_lane_tree_checkpoint`), avoiding an extra
+    /// empty `Stream::generation()` synchronize CB since Metal tree commits
+    /// execute exclusively on the active GPU stream.
+    pub(in super::super) fn eval_pending_tree_commit_active_stream(
+        &mut self,
+        ctx: &str,
+    ) -> Result<()> {
+        self.drain_pending_tree_commit(ctx, true, true)
     }
 
     #[cfg(feature = "test-hooks")]
@@ -2416,11 +2467,33 @@ impl Decoder {
         default_owner: crate::transformer::paged_kv_cache_adapter::SeqId,
         ctx: &str,
     ) -> Result<()> {
+        self.eval_and_quarantine_pending_tree_commit_inner(default_owner, ctx, false)
+    }
+
+    pub(in super::super) fn eval_and_quarantine_pending_tree_commit_active_stream(
+        &mut self,
+        default_owner: crate::transformer::paged_kv_cache_adapter::SeqId,
+        ctx: &str,
+    ) -> Result<()> {
+        self.eval_and_quarantine_pending_tree_commit_inner(default_owner, ctx, true)
+    }
+
+    fn eval_and_quarantine_pending_tree_commit_inner(
+        &mut self,
+        default_owner: crate::transformer::paged_kv_cache_adapter::SeqId,
+        ctx: &str,
+        active_stream_only: bool,
+    ) -> Result<()> {
         if !self.has_pending_tree_commit() {
             return Ok(());
         }
         let owners = self.pending_tree_commit_owners().to_vec();
-        if let Err(err) = self.eval_pending_tree_commit(ctx) {
+        let res = if active_stream_only {
+            self.eval_pending_tree_commit_active_stream(ctx)
+        } else {
+            self.eval_pending_tree_commit(ctx)
+        };
+        if let Err(err) = res {
             crate::array::synchronize();
             self.discard_pending_tree_commit();
             if owners.is_empty() {
@@ -2435,7 +2508,12 @@ impl Decoder {
         Ok(())
     }
 
-    fn drain_pending_tree_commit(&mut self, ctx: &str, sync_eval: bool) -> Result<()> {
+    fn drain_pending_tree_commit(
+        &mut self,
+        ctx: &str,
+        sync_eval: bool,
+        active_stream_only: bool,
+    ) -> Result<()> {
         if !sync_eval {
             if !self.has_deferred_tree_commit_writes() {
                 return Ok(());
@@ -2508,7 +2586,13 @@ impl Decoder {
         // GPU command buffer fails closed before `finalize_paged_turn`, next
         // wave, or peer release continues.
         let sync_ctx = format!("{ctx}::sync");
-        crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(&sync_ctx)?;
+        if active_stream_only {
+            crate::transformer::paged_kv_cache_adapter::synchronize_active_gpu_stream_checked(
+                &sync_ctx,
+            )?;
+        } else {
+            crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(&sync_ctx)?;
+        }
         self.clear_pending_tree_commit_confirmed();
         Ok(())
     }

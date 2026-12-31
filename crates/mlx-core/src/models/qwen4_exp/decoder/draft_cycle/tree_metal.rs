@@ -449,6 +449,7 @@ pub struct MetalDecodeAhead {
     /// on `Drop` if this entry is ever discarded unused.
     pub(super) build_elapsed: Duration,
     pub(super) live: Arc<super::super::super::live::Live>,
+    pub(super) from_multi_lane: bool,
     pub(super) consumed: bool,
 }
 
@@ -461,8 +462,13 @@ impl MetalDecodeAhead {
 impl Drop for MetalDecodeAhead {
     fn drop(&mut self) {
         if !self.consumed && !self.build_elapsed.is_zero() {
-            self.live
-                .record_solo_tree_commit(self.build_elapsed.as_secs_f64() * 1e3);
+            if self.from_multi_lane {
+                self.live
+                    .record_multi_tree_commit(self.build_elapsed.as_secs_f64() * 1e3);
+            } else {
+                self.live
+                    .record_solo_tree_commit(self.build_elapsed.as_secs_f64() * 1e3);
+            }
         }
     }
 }
@@ -470,10 +476,12 @@ impl Drop for MetalDecodeAhead {
 /// Keeps `build_elapsed` conserved between `consume_solo_tree_metal_decode_ahead`
 /// and `live.record_solo_tree` without holding GPU tensor handles alive; if the
 /// cycle exits early before `record_solo_tree`, refunds `build_elapsed` back to
-/// `record_solo_tree_commit`.
+/// the originating commit counter (`record_solo_tree_commit` or
+/// `record_multi_tree_commit`).
 struct SoloDecodeAheadMetricsGuard {
     live: Arc<super::super::super::live::Live>,
     build_elapsed: Duration,
+    from_multi_lane: bool,
     recorded: bool,
 }
 
@@ -486,8 +494,13 @@ impl SoloDecodeAheadMetricsGuard {
 impl Drop for SoloDecodeAheadMetricsGuard {
     fn drop(&mut self) {
         if !self.recorded && !self.build_elapsed.is_zero() {
-            self.live
-                .record_solo_tree_commit(self.build_elapsed.as_secs_f64() * 1e3);
+            if self.from_multi_lane {
+                self.live
+                    .record_multi_tree_commit(self.build_elapsed.as_secs_f64() * 1e3);
+            } else {
+                self.live
+                    .record_solo_tree_commit(self.build_elapsed.as_secs_f64() * 1e3);
+            }
         }
     }
 }
@@ -2023,7 +2036,7 @@ impl Decoder {
                     && indexer_head_dim == 128
                     && metal_fast_ok
                     && plane_opt.as_ref().is_some_and(|plane| {
-                        plane.dtype().ok() == Some(DType::BFloat16)
+                        matches!(plane.dtype().ok(), Some(DType::BFloat16 | DType::Uint8))
                             && plane.shape_at(2).ok() == Some(128)
                     });
 
@@ -2292,6 +2305,15 @@ impl Decoder {
                         false,
                     )?
                     .reshape(&[k_new as i64, id])?
+                };
+
+                let plane_is_fp8 = plane_opt
+                    .as_ref()
+                    .is_some_and(|plane| plane.dtype().ok() == Some(DType::Uint8));
+                let new_block_keys = if plane_is_fp8 {
+                    round_trip_fp8_e4m3fn_like_pool(&new_block_keys)?
+                } else {
+                    new_block_keys
                 };
 
                 // Fused 1-TG Metal new-block scoring + top-k merge + ancestor mask update.
@@ -2650,7 +2672,10 @@ impl Decoder {
                     return Ok(None);
                 };
                 if sample_plane.ndim().ok() != Some(3)
-                    || sample_plane.dtype().ok() != Some(DType::BFloat16)
+                    || !matches!(
+                        sample_plane.dtype().ok(),
+                        Some(DType::BFloat16 | DType::Uint8)
+                    )
                     || sample_plane.shape_at(2).ok() != Some(indexer_head_dim as i64)
                 {
                     return Ok(None);
@@ -3582,11 +3607,13 @@ fn consume_solo_tree_metal_decode_ahead(
     decoder.clear_pending_tree_commit_confirmed();
     let lattice = draft.lattice_from_arrays(&ahead.cands, &ahead.scores, ahead.draft_slots)?;
     let build_elapsed = ahead.build_elapsed;
+    let from_multi_lane = ahead.from_multi_lane;
     let live = Arc::clone(&ahead.live);
     ahead.consumed = true;
     let guard = SoloDecodeAheadMetricsGuard {
         live,
         build_elapsed,
+        from_multi_lane,
         recorded: false,
     };
     Ok((lattice, build_elapsed + t_wait.elapsed(), guard))
@@ -4601,22 +4628,99 @@ impl Inner {
             return Ok(None);
         };
 
-        if let Some(slot) = self.draft.as_mut() {
-            slot.clear_multi_lane_decode_ahead_for(req.seq_id);
+        if let Err(err) = self.decoder.check_tree_commit_failed(req.seq_id) {
+            if let Some(slot) = self.draft.as_mut() {
+                slot.clear_multi_lane_decode_ahead_for(req.seq_id);
+            }
+            return Err(err);
         }
-        self.decoder.check_tree_commit_failed(req.seq_id)?;
         // Confirm any peer-owned pending Metal tree commit (e.g. paused prior
-        // multi-lane owners) BEFORE constructing this solo proposal so a prior
-        // peer's GPU fault quarantines its owners without failing an innocent
-        // healthy solo turn; preserve the zero-sync fused CB #1 path whenever
-        // `req.seq_id` is the sole owner!
+        // multi-lane owners) on the active GPU stream BEFORE constructing this
+        // solo proposal so a prior peer's GPU fault quarantines its owners
+        // without failing an innocent healthy solo turn; preserve the zero-sync
+        // fused CB #1 path whenever `req.seq_id` is the sole owner!
+        let mut peer_commit_confirmed_ok = true;
         if self.decoder.has_pending_tree_commit()
             && !self.decoder.pending_tree_commit_only_owner(req.seq_id)
         {
-            self.confirm_pending_tree_commit_for_peer(
+            let wait_started = Instant::now();
+            match self.confirm_pending_tree_commit_for_peer_active_stream(
                 Some(req.seq_id),
                 "qwen4::decoder::solo_tree_entry",
-            )?;
+            ) {
+                Ok(confirmed) => {
+                    self.decoder
+                        .weights
+                        .live
+                        .record_tree_commit_wait(wait_started.elapsed());
+                    peer_commit_confirmed_ok = confirmed;
+                }
+                Err(err) => {
+                    self.decoder
+                        .weights
+                        .live
+                        .record_tree_commit_wait(wait_started.elapsed());
+                    if let Some(slot) = self.draft.as_mut() {
+                        slot.metal_multi_lane_decode_ahead = None;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        // Multi -> Solo DecodeAhead handoff: if the prior multi-lane wave
+        // already prefetched `(cands, scores)` for `req.seq_id` and its GPU
+        // commit confirmed cleanly (or `req.seq_id` is still the sole owner),
+        // promote that entry into `lane.metal_decode_ahead` instead of throwing
+        // it away and re-running synchronous DFlash2 propose.
+        if let Some(slot) = self.draft.as_mut() {
+            if !peer_commit_confirmed_ok {
+                slot.metal_multi_lane_decode_ahead = None;
+            } else if slot.lanes.contains_key(&req.seq_id) {
+                let promoted = slot
+                    .metal_multi_lane_decode_ahead
+                    .as_mut()
+                    .and_then(|ahead| {
+                        let remaining_before = ahead.entries.len() as u32;
+                        let entry = ahead.entries.remove(&req.seq_id)?;
+                        let empty_after = ahead.entries.is_empty();
+                        let share = if empty_after || remaining_before <= 1 {
+                            std::mem::take(&mut ahead.build_elapsed)
+                        } else {
+                            let s = ahead.build_elapsed / remaining_before;
+                            ahead.build_elapsed = ahead.build_elapsed.saturating_sub(s);
+                            s
+                        };
+                        if empty_after {
+                            ahead.consumed = true;
+                        }
+                        let promoted = MetalDecodeAhead {
+                            anchor: entry.anchor,
+                            committed: entry.committed,
+                            draft_slots: ahead.draft_slots,
+                            cands: entry.cands,
+                            scores: entry.scores,
+                            fused_pending_commit: self.decoder.has_pending_tree_commit(),
+                            cache_salt: entry.cache_salt,
+                            lookup_synced_len: entry.lookup_synced_len,
+                            lookup_tail_len: entry.lookup_tail_len,
+                            frontier_verified: entry.frontier_verified,
+                            context_history_verified: entry.context_history_verified,
+                            build_elapsed: share,
+                            live: Arc::clone(&ahead.live),
+                            from_multi_lane: true,
+                            consumed: false,
+                        };
+                        Some((promoted, empty_after))
+                    });
+                if let Some((promoted, empty_after)) = promoted {
+                    if empty_after {
+                        slot.metal_multi_lane_decode_ahead = None;
+                    }
+                    if let Some(lane) = slot.lanes.get_mut(&req.seq_id) {
+                        lane.metal_decode_ahead = Some(promoted);
+                    }
+                }
+            }
         }
         let fixed_max_nodes = metal_tree_fixed_max_nodes();
         let lookup_enabled = metal_tree_lookup_enabled();
@@ -5513,6 +5617,7 @@ impl Inner {
                                                                 live: Arc::clone(
                                                                     &self.decoder.weights.live,
                                                                 ),
+                                                                from_multi_lane: false,
                                                                 consumed: false,
                                                             });
                                                         ahead_build_elapsed = build_elapsed;
@@ -5785,10 +5890,11 @@ impl Inner {
         );
         if needs_checkpoint {
             if self.decoder.has_pending_tree_commit() {
-                self.decoder.eval_and_quarantine_pending_tree_commit(
-                    seq,
-                    "qwen4::prefix::solo_tree_checkpoint",
-                )?;
+                self.decoder
+                    .eval_and_quarantine_pending_tree_commit_active_stream(
+                        seq,
+                        "qwen4::prefix::solo_tree_checkpoint",
+                    )?;
             }
             self.decoder.check_tree_commit_failed(seq)?;
             let ckpt_res = if let Some((boundary, cell)) = boundary_capture {
@@ -5906,9 +6012,29 @@ impl Inner {
     }
 }
 
+/// Quantize and dequantize speculative index keys with the exact OCP E4M3FN
+/// semantics of the Metal RAM index writer (`qwen4_fp8_e4m3_encode` +
+/// 5-ALU FP8 decode: NaN -> `0.0`, finite overflow saturates to `±448.0`,
+/// ties-to-even). Ensures Regime 3 speculative scoring ranks newly completed
+/// blocks identically to blocks stored in an FP8 `LayerKVPool`.
+pub fn round_trip_fp8_e4m3fn_like_pool(keys: &MxArray) -> Result<MxArray> {
+    if keys.shape_at(0)? == 0 {
+        return Ok(keys.clone());
+    }
+    let dt = keys.dtype()?;
+    let is_nan = keys.isnan()?;
+    let zero = MxArray::scalar_float(0.0)?.astype(dt)?;
+    let sanitized = is_nan.where_(&zero, keys)?;
+    sanitized.to_fp8()?.from_fp8(dt)
+}
+
 /// Gather indexer block keys from the paged index plane `[num_pages, rows_per_page, id]`
 /// for `[rows, k]` block IDs (`0 <= id < pre_index_blocks`) via `block_tables [1, max_pages]`,
 /// touching ONLY the `rows * k` requested blocks (zero full-context scan).
+///
+/// When `plane` stores FP8 E4M3FN keys (`DType::Uint8`), dequantizes the gathered
+/// slice to `DType::BFloat16` via `from_fp8` so downstream callers calling
+/// `.astype(DType::Float32)` never cast raw FP8 bytes as integer `0..255`.
 fn gather_plane_blocks(
     plane: &MxArray,
     block_tables: &MxArray,
@@ -5919,6 +6045,10 @@ fn gather_plane_blocks(
     let id = plane.shape_at(2)?;
     let rows = block_ids.shape_at(0)?;
     let k = block_ids.shape_at(1)?;
+    let is_fp8 = plane.dtype()? == DType::Uint8;
+    if is_fp8 && (rows == 0 || k == 0) {
+        return MxArray::zeros(&[rows, k, id], Some(DType::BFloat16));
+    }
     let rpp = MxArray::from_int32(&[rows_per_page as i32], &[1])?;
     let bt_1d = block_tables.reshape(&[-1])?;
     let flat_ids = block_ids.reshape(&[-1])?;
@@ -5927,7 +6057,12 @@ fn gather_plane_blocks(
     let phys_page = bt_1d.take(&page_idx, 0)?;
     let flat_plane_idx = phys_page.mul(&rpp)?.add(&slot)?;
     let plane_2d = plane.reshape(&[num_pages * rows_per_page, id])?;
-    plane_2d.take(&flat_plane_idx, 0)?.reshape(&[rows, k, id])
+    let gathered = plane_2d.take(&flat_plane_idx, 0)?.reshape(&[rows, k, id])?;
+    if is_fp8 {
+        gathered.from_fp8(DType::BFloat16)
+    } else {
+        Ok(gathered)
+    }
 }
 
 /// Legacy Regime 3 old-block selection + score recomputation for older

@@ -1136,11 +1136,28 @@ bool mlx_array_to_uint16(mlx_array* handle, uint16_t* out, size_t len) {
     }
 #endif
 
-    // Flatten on the CPU device. flatten() otherwise inherits the ambient
-    // default device; if that is the GPU, a single tensor larger than the GPU
-    // per-buffer cap — e.g. gemma4's embed_tokens_per_layer.weight (~4.7 GB) —
-    // is migrated into one Metal buffer and trips metal::malloc on memory-
-    // constrained GPUs. Host RAM has no per-buffer cap, so pin the read to CPU.
+    // Fast path: already evaluated and row-contiguous. Check after eval()
+    // because unscheduled arrays default flags to row_contiguous=true until
+    // their primitive runs. Avoids constructing and evaluating a CPU
+    // flatten() graph node per BF16/F16 tensor (e.g. 61-73 tensors per Qwen4
+    // prefix state serialization).
+    if (arr->flags().row_contiguous) {
+      if (dtype == mlx::core::bfloat16) {
+        const auto* data = arr->data<mlx::core::bfloat16_t>();
+        std::memcpy(out, data, len * sizeof(uint16_t));
+      } else {
+        const auto* data = arr->data<mlx::core::float16_t>();
+        std::memcpy(out, data, len * sizeof(uint16_t));
+      }
+      return true;
+    }
+
+    // Non-contiguous fallback: flatten on the CPU device. flatten() otherwise
+    // inherits the ambient default device; if that is the GPU, a single tensor
+    // larger than the GPU per-buffer cap — e.g. gemma4's
+    // embed_tokens_per_layer.weight (~4.7 GB) — is migrated into one Metal
+    // buffer and trips metal::malloc on memory-constrained GPUs. Host RAM has
+    // no per-buffer cap, so pin the read to CPU.
     auto flat = flatten(*arr, mlx::core::Device::cpu);
     flat.eval();
 

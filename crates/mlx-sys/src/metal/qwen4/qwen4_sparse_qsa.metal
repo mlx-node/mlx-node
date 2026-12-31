@@ -3317,3 +3317,10 @@ qwen4_block_indexer_k_pool_store_tail(
 kernel void qwen4_sparse_qsa_varpage_v1(device uint* out [[buffer(0)]]) {
   out[0] = 1u;
 }
+
+// Capability marker exported by metallibs whose `qwen4_block_indexer_k_pool_store`
+// and `qwen4_block_indexer_k_pool_store_tail` kernels honor `params.plane_is_fp8`
+// and write 1-byte OCP E4M3FN index keys into `uint8` planes.
+kernel void qwen4_block_indexer_k_pool_store_fp8_v1(device uint* out [[buffer(0)]]) {
+  out[0] = 1u;
+}

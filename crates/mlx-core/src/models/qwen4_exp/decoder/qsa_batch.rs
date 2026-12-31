@@ -3628,7 +3628,7 @@ impl Decoder {
                     return Ok(None);
                 };
                 if plane.ndim()? != 3
-                    || plane.dtype()? != DType::BFloat16
+                    || !matches!(plane.dtype()?, DType::BFloat16 | DType::Uint8)
                     || plane.shape_at(2)? != id
                 {
                     return Ok(None);

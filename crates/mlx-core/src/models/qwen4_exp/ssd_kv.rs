@@ -116,6 +116,79 @@ pub const SSD_KV_INDEX_DIM: usize = mlx_paged_attn::ssd_kv_planes::SSD_KV_INDEX_
 const SOURCE_PAGE_TOKENS: u32 = (SSD_KV_PAGE_TOKENS * SSD_KV_INDEX_ROWS_PER_PAGE) as u32;
 const MAX_COALESCE_BLOCKS: usize = 64;
 
+/// Byte size of one 8-row index page in `dtype` (`1,024` for FP8 E4M3FN, `2,048` for BF16).
+#[inline]
+const fn index_page_bytes_for_dtype(dtype: MetalDtype) -> usize {
+    match dtype {
+        MetalDtype::Fp8E4M3 => SSD_KV_INDEX_PAGE_BYTES_FP8,
+        _ => SSD_KV_INDEX_PAGE_BYTES_BF16,
+    }
+}
+
+/// Write one staged 8-row index page (`staged_slice`) of `staged_index_dtype`
+/// into `planes` at `(layer, dst_page)` with `target_index_dtype`, handling all
+/// 4 `(BFloat16 | Fp8E4M3) -> (BFloat16 | Fp8E4M3)` pairs cleanly.
+///
+/// # Safety
+///
+/// Caller guarantees all prior GPU writes/reads touching `(layer, dst_page)` in
+/// `planes` have completed and no concurrent reader/writer accesses it.
+#[allow(clippy::too_many_arguments)]
+unsafe fn write_staged_index_page(
+    planes: &SsdKvPlanes,
+    layer: usize,
+    dst_page: u32,
+    staged_slice: &[u8],
+    staged_index_dtype: MetalDtype,
+    target_index_dtype: MetalDtype,
+    idx_fp8_buf: &mut [u8; SSD_KV_INDEX_PAGE_BYTES_FP8],
+    idx_bf16_bits: &mut [u16; SSD_KV_INDEX_ROWS_PER_PAGE * SSD_KV_INDEX_DIM],
+    idx_bf16_buf: &mut [u8; SSD_KV_INDEX_PAGE_BYTES_BF16],
+    ctx: &str,
+) -> Result<()> {
+    match (staged_index_dtype, target_index_dtype) {
+        (MetalDtype::BFloat16, MetalDtype::BFloat16)
+        | (MetalDtype::Fp8E4M3, MetalDtype::Fp8E4M3) => {
+            // SAFETY: Preconditions forwarded directly from caller.
+            unsafe { planes.write_index_page_bytes(layer, dst_page, staged_slice) }
+                .map_err(Error::from_reason)
+        }
+        (MetalDtype::BFloat16, MetalDtype::Fp8E4M3) => {
+            let idx_bf16: &[u8; SSD_KV_INDEX_PAGE_BYTES_BF16] =
+                staged_slice.try_into().map_err(|_| {
+                    Error::from_reason(format!("{ctx}: BF16 index page byte length mismatch"))
+                })?;
+            quantize_bf16_index_page_to_fp8(idx_bf16, idx_fp8_buf);
+            // SAFETY: Preconditions forwarded directly from caller.
+            unsafe { planes.write_index_page_bytes(layer, dst_page, idx_fp8_buf) }
+                .map_err(Error::from_reason)
+        }
+        (MetalDtype::Fp8E4M3, MetalDtype::BFloat16) => {
+            if staged_slice.len() != SSD_KV_INDEX_PAGE_BYTES_FP8 {
+                return Err(Error::from_reason(format!(
+                    "{ctx}: FP8 index page byte length {} != {SSD_KV_INDEX_PAGE_BYTES_FP8}",
+                    staged_slice.len()
+                )));
+            }
+            dequantize_fp8_index_bytes_to_bf16_bits(staged_slice, idx_bf16_bits);
+            for (dst, &bits) in idx_bf16_buf
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(idx_bf16_bits.iter())
+            {
+                *dst = bits.to_le_bytes();
+            }
+            // SAFETY: Preconditions forwarded directly from caller.
+            unsafe { planes.write_index_page_bytes(layer, dst_page, idx_bf16_buf) }
+                .map_err(Error::from_reason)
+        }
+        (src, dst) => Err(Error::from_reason(format!(
+            "{ctx}: unsupported staged->target index dtype conversion ({src:?} -> {dst:?})"
+        ))),
+    }
+}
+
 /// On-disk swap record size in bytes for `format`:
 /// - `SsdKvFormat::Int8` (Metal): exact 4 KiB (`SSD_KV_DISK_RECORD_BYTES = 4,096` B)
 ///   with 16 F32 scales held in the compact resident host-RAM sidecar (`scales_sidecar`).
@@ -156,6 +229,8 @@ const _: () = {
     assert!(MAX_SCALE_IO_BLOCKS.is_multiple_of(SSD_KV_SLAB_BLOCKS));
     assert!(SSD_KV_DISK_RECORD_BYTES == 4_096);
     assert!(SSD_KV_SLAB_BLOCKS * SSD_KV_SCALE_BYTES_PER_BLOCK == 16 * 1024);
+    assert!((SSD_KV_SLAB_INDEX_PAGES * SSD_KV_INDEX_PAGE_BYTES_BF16).is_multiple_of(16 * 1024));
+    assert!((SSD_KV_SLAB_INDEX_PAGES * SSD_KV_INDEX_PAGE_BYTES_FP8).is_multiple_of(16 * 1024));
     assert!(SSD_KV_SLAB_BLOCKS.is_multiple_of(SSD_KV_INDEX_ROWS_PER_PAGE));
     assert!(SSD_KV_SLAB_BLOCKS.is_multiple_of(4));
     assert!(SSD_KV_SLAB_TOKENS == 1024);
@@ -871,6 +946,7 @@ struct SwapFile {
     #[cfg(any(test, feature = "test-hooks"))]
     scale_write_ops: AtomicU64,
     format: SsdKvFormat,
+    staged_index_dtype: MetalDtype,
     max_logical_blocks: u32,
     num_idx_pages: u32,
     index_area_base: u64,
@@ -884,6 +960,7 @@ impl SwapFile {
         max_logical_blocks: u32,
         num_idx_pages: u32,
         format: SsdKvFormat,
+        staged_index_dtype: MetalDtype,
     ) -> Result<Self> {
         if num_layers == 0 || max_logical_blocks == 0 || num_idx_pages == 0 {
             return Err(Error::from_reason(format!(
@@ -891,7 +968,7 @@ impl SwapFile {
             )));
         }
         let rec_bytes = disk_record_bytes(format) as u64;
-        let idx_page_bytes = format.index_page_bytes() as u64;
+        let idx_page_bytes = index_page_bytes_for_dtype(staged_index_dtype) as u64;
         let kv_area_bytes = (num_layers as u64)
             .checked_mul(u64::from(max_logical_blocks))
             .and_then(|blocks| blocks.checked_mul(rec_bytes))
@@ -1041,6 +1118,7 @@ impl SwapFile {
             #[cfg(any(test, feature = "test-hooks"))]
             scale_write_ops: AtomicU64::new(0),
             format,
+            staged_index_dtype,
             max_logical_blocks,
             num_idx_pages,
             index_area_base,
@@ -1055,6 +1133,11 @@ impl SwapFile {
     }
 
     #[inline]
+    fn index_page_bytes(&self) -> usize {
+        index_page_bytes_for_dtype(self.staged_index_dtype)
+    }
+
+    #[inline]
     fn kv_offset(&self, layer: usize, block: u32) -> u64 {
         ((layer as u64) * u64::from(self.max_logical_blocks) + u64::from(block))
             * (self.record_bytes() as u64)
@@ -1064,7 +1147,7 @@ impl SwapFile {
     fn index_staging_offset(&self, layer: usize, page_idx: u32) -> u64 {
         self.index_area_base
             + ((layer as u64) * u64::from(self.num_idx_pages) + u64::from(page_idx))
-                * (self.format.index_page_bytes() as u64)
+                * (self.index_page_bytes() as u64)
     }
 
     #[inline]
@@ -2113,6 +2196,7 @@ impl Drop for WriteBehind {
 }
 
 fn writer_loop(shared: Arc<WriteBehindShared>) {
+    crate::utils::host::set_current_thread_qos_user_initiated();
     let _panic_guard = WriterPanicGuard { shared: &shared };
     let mut write_scratch = AlignedSwapBuf::new();
     loop {
@@ -2896,6 +2980,7 @@ impl Drop for ReadPool {
 }
 
 fn reader_worker_loop(shared: Arc<ReadPoolShared>) {
+    crate::utils::host::set_current_thread_qos_user_initiated();
     let mut last_job_id = 0u64;
     let mut reader = WorkerReader::new();
     loop {
@@ -3140,6 +3225,7 @@ fn round_up_virtual_blocks(blocks: u32) -> Result<u32> {
 pub struct SsdKvStaging {
     swap_file: Arc<SwapFile>,
     format: SsdKvFormat,
+    staged_index_dtype: MetalDtype,
     num_layers: usize,
     max_tokens: u32,
     max_logical_blocks: u32,
@@ -3153,6 +3239,11 @@ impl SsdKvStaging {
     /// On-GPU / on-SSD KV storage format of this staged snapshot.
     pub fn format(&self) -> SsdKvFormat {
         self.format
+    }
+
+    /// Staged index plane dtype extracted from the source `LayerKVPool`.
+    pub fn staged_index_dtype(&self) -> MetalDtype {
+        self.staged_index_dtype
     }
 
     /// Streams live K/V/scales and index pages from `source_pool` in `format`
@@ -3208,6 +3299,25 @@ impl SsdKvStaging {
             )));
         }
 
+        let staged_index_dtype = source_pool.index_dtype();
+        let valid_index_dtype = match format {
+            SsdKvFormat::Int8 => {
+                matches!(
+                    staged_index_dtype,
+                    MetalDtype::BFloat16 | MetalDtype::Fp8E4M3
+                )
+            }
+            SsdKvFormat::Nvfp4 | SsdKvFormat::Bf16 => {
+                staged_index_dtype == format.index_metal_dtype()
+            }
+        };
+        if !valid_index_dtype {
+            return Err(Error::from_reason(format!(
+                "SsdKvStaging::extract_from_paged: unsupported source index_dtype {staged_index_dtype:?} for format {format:?}"
+            )));
+        }
+        let staged_idx_bytes = index_page_bytes_for_dtype(staged_index_dtype);
+
         check_cancelled()?;
 
         let swap_file = Arc::new(SwapFile::create(
@@ -3215,19 +3325,16 @@ impl SsdKvStaging {
             virtual_capacity_blocks,
             num_idx_pages,
             format,
+            staged_index_dtype,
         )?);
 
         if format == SsdKvFormat::Int8 {
             // Single O(1) host staging buffer reused across all layers & pages;
             // splits 4,096 B NVMe-aligned KV payloads from the 64 B F32 scales sidecar.
-            let mut kv_packed_vec = vec![[0u8; SSD_KV_RECORD_BYTES]; SSD_KV_INDEX_ROWS_PER_PAGE];
-            let kv_batch: &mut [[u8; SSD_KV_RECORD_BYTES]; SSD_KV_INDEX_ROWS_PER_PAGE] =
-                kv_packed_vec.as_mut_slice().try_into().map_err(|_| {
-                    Error::from_reason("SsdKvStaging: internal kv staging buffer mismatch")
-                })?;
+            let mut kv_packed_buf = vec![0u8; SSD_KV_INDEX_ROWS_PER_PAGE * SSD_KV_RECORD_BYTES];
             let mut kv_disk_buf = vec![0u8; SSD_KV_INDEX_ROWS_PER_PAGE * SSD_KV_DISK_RECORD_BYTES];
             let mut slab_scales_buf = vec![0u8; SSD_KV_SLAB_BLOCKS * SSD_KV_SCALE_BYTES_PER_BLOCK];
-            let mut idx_buf = [0u8; SSD_KV_INDEX_PAGE_BYTES_BF16];
+            let mut idx_buf = vec![0u8; staged_idx_bytes];
             let mut swap_scratch = AlignedSwapBuf::new();
 
             for layer in 0..num_layers {
@@ -3243,10 +3350,11 @@ impl SsdKvStaging {
                     // in `source_pool` have completed on every GPU stream and no
                     // concurrent GPU or host thread mutates those pages during staging.
                     unsafe {
-                        source_pool.read_page_layer_split_4tok(
+                        source_pool.read_page_layer_split_4tok_slice(
                             layer,
                             phys_block_id,
-                            kv_batch,
+                            SsdKvFormat::Int8,
+                            &mut kv_packed_buf,
                             &mut idx_buf,
                         )
                     }
@@ -3259,7 +3367,9 @@ impl SsdKvStaging {
                     let sub_page = logical_page_idx % SSD_KV_SLAB_INDEX_PAGES;
                     let slab_block_off = sub_page * SSD_KV_INDEX_ROWS_PER_PAGE;
                     if sub_count > 0 {
-                        for (i, rec) in kv_batch.iter().enumerate().take(sub_count) {
+                        for i in 0..sub_count {
+                            let rec = &kv_packed_buf
+                                [i * SSD_KV_RECORD_BYTES..(i + 1) * SSD_KV_RECORD_BYTES];
                             let kv_dst_off = i * SSD_KV_DISK_RECORD_BYTES;
                             kv_disk_buf[kv_dst_off..kv_dst_off + SSD_KV_DISK_RECORD_BYTES]
                                 .copy_from_slice(&rec[..SSD_KV_DISK_RECORD_BYTES]);
@@ -3315,7 +3425,7 @@ impl SsdKvStaging {
             }
         } else {
             let rec_bytes = format.record_bytes();
-            let idx_bytes = format.index_page_bytes();
+            let idx_bytes = staged_idx_bytes;
             // Keep host staging <= 1 MiB across CUDA formats (up to 32 pages for Nvfp4, 15 for Bf16).
             let max_batch_pages = match format {
                 SsdKvFormat::Int8 => unreachable!(),
@@ -3402,6 +3512,7 @@ impl SsdKvStaging {
         Ok(Self {
             swap_file,
             format,
+            staged_index_dtype,
             num_layers,
             max_tokens,
             max_logical_blocks,
@@ -3686,6 +3797,17 @@ impl SsdKvStaging {
             }
         }
 
+        let staged_index_dtype = source_pool.index_dtype();
+        if !matches!(
+            staged_index_dtype,
+            MetalDtype::BFloat16 | MetalDtype::Fp8E4M3
+        ) {
+            return Err(Error::from_reason(format!(
+                "SsdKvStaging::extract_from_paged_multi: unsupported source index_dtype {staged_index_dtype:?} (expected BFloat16 or Fp8E4M3)"
+            )));
+        }
+        let staged_idx_bytes = index_page_bytes_for_dtype(staged_index_dtype);
+
         check_cancelled()?;
 
         let swap_file = Arc::new(SwapFile::create(
@@ -3693,16 +3815,13 @@ impl SsdKvStaging {
             virtual_capacity_blocks,
             num_idx_pages,
             SsdKvFormat::Int8,
+            staged_index_dtype,
         )?);
 
-        let mut kv_packed_vec = vec![[0u8; SSD_KV_RECORD_BYTES]; SSD_KV_INDEX_ROWS_PER_PAGE];
-        let kv_batch: &mut [[u8; SSD_KV_RECORD_BYTES]; SSD_KV_INDEX_ROWS_PER_PAGE] = kv_packed_vec
-            .as_mut_slice()
-            .try_into()
-            .map_err(|_| Error::from_reason("SsdKvStaging: internal kv staging buffer mismatch"))?;
+        let mut kv_packed_buf = vec![0u8; SSD_KV_INDEX_ROWS_PER_PAGE * SSD_KV_RECORD_BYTES];
         let mut slab_kv_buf = vec![0u8; SSD_KV_SLAB_BLOCKS * SSD_KV_DISK_RECORD_BYTES];
         let mut slab_scales_buf = vec![0u8; SSD_KV_SLAB_BLOCKS * SSD_KV_SCALE_BYTES_PER_BLOCK];
-        let mut slab_idx_buf = vec![0u8; SSD_KV_SLAB_INDEX_PAGES * SSD_KV_INDEX_PAGE_BYTES_BF16];
+        let mut slab_idx_buf = vec![0u8; SSD_KV_SLAB_INDEX_PAGES * staged_idx_bytes];
         let mut swap_scratch = AlignedSwapBuf::new();
 
         for layer in 0..num_layers {
@@ -3735,21 +3854,16 @@ impl SsdKvStaging {
                         if logical_page_idx > 0 && logical_page_idx.is_multiple_of(16) {
                             check_cancelled()?;
                         }
-                        let idx_dst_off = sub_page * SSD_KV_INDEX_PAGE_BYTES_BF16;
-                        let idx_dst: &mut [u8; SSD_KV_INDEX_PAGE_BYTES_BF16] = (&mut slab_idx_buf
-                            [idx_dst_off..idx_dst_off + SSD_KV_INDEX_PAGE_BYTES_BF16])
-                            .try_into()
-                            .map_err(|_| {
-                                Error::from_reason(
-                                    "SsdKvStaging: internal index staging buffer mismatch",
-                                )
-                            })?;
+                        let idx_dst_off = sub_page * staged_idx_bytes;
+                        let idx_dst =
+                            &mut slab_idx_buf[idx_dst_off..idx_dst_off + staged_idx_bytes];
                         // SAFETY: Caller guarantees GPU completion and exclusive read access.
                         unsafe {
-                            source_pool.read_page_layer_split_4tok(
+                            source_pool.read_page_layer_split_4tok_slice(
                                 layer,
                                 phys_block_id,
-                                kv_batch,
+                                SsdKvFormat::Int8,
+                                &mut kv_packed_buf,
                                 idx_dst,
                             )
                         }
@@ -3761,7 +3875,9 @@ impl SsdKvStaging {
                             .min(SSD_KV_INDEX_ROWS_PER_PAGE);
                         let slab_block_off = sub_page * SSD_KV_INDEX_ROWS_PER_PAGE;
                         if sub_count > 0 {
-                            for (i, rec) in kv_batch.iter().enumerate().take(sub_count) {
+                            for i in 0..sub_count {
+                                let rec = &kv_packed_buf
+                                    [i * SSD_KV_RECORD_BYTES..(i + 1) * SSD_KV_RECORD_BYTES];
                                 let kv_dst_off = (slab_block_off + i) * SSD_KV_DISK_RECORD_BYTES;
                                 slab_kv_buf[kv_dst_off..kv_dst_off + SSD_KV_DISK_RECORD_BYTES]
                                     .copy_from_slice(&rec[..SSD_KV_DISK_RECORD_BYTES]);
@@ -3811,7 +3927,7 @@ impl SsdKvStaging {
                     swap_file
                         .write_all_at_with_buf(
                             idx_off,
-                            &slab_idx_buf[..slab_idx_filled * SSD_KV_INDEX_PAGE_BYTES_BF16],
+                            &slab_idx_buf[..slab_idx_filled * staged_idx_bytes],
                             &mut swap_scratch,
                         )
                         .map_err(|e| {
@@ -3832,6 +3948,7 @@ impl SsdKvStaging {
         Ok(Self {
             swap_file,
             format: SsdKvFormat::Int8,
+            staged_index_dtype,
             num_layers,
             max_tokens,
             max_logical_blocks,
@@ -3959,6 +4076,7 @@ pub struct SsdKvPreflight {
     writer: WriteBehind,
     swap_file: Arc<SwapFile>,
     format: SsdKvFormat,
+    staged_index_dtype: MetalDtype,
     num_layers: usize,
     max_tokens: u32,
     max_logical_blocks: u32,
@@ -3990,11 +4108,13 @@ impl SsdKvPreflight {
         let max_logical_blocks = max_tokens.div_ceil(SSD_KV_PAGE_TOKENS as u32);
         let virtual_capacity_blocks = round_up_virtual_blocks(max_logical_blocks)?;
         let num_idx_pages = virtual_capacity_blocks / (SSD_KV_INDEX_ROWS_PER_PAGE as u32);
+        let staged_index_dtype = default_index_dtype_for_format(format);
         let swap_file = Arc::new(SwapFile::create(
             num_layers,
             virtual_capacity_blocks,
             num_idx_pages,
             format,
+            staged_index_dtype,
         )?);
         let writer = WriteBehind::new(Arc::clone(&swap_file))?;
         let readers = ReadPool::new()?;
@@ -4003,6 +4123,7 @@ impl SsdKvPreflight {
             writer,
             swap_file,
             format,
+            staged_index_dtype,
             num_layers,
             max_tokens,
             max_logical_blocks,
@@ -4028,11 +4149,13 @@ impl SsdKvPreflight {
         let agg_blocks = max_aggregate_tokens.div_ceil(SSD_KV_PAGE_TOKENS as u32);
         let virtual_capacity_blocks = round_up_virtual_blocks(agg_blocks)?;
         let num_idx_pages = virtual_capacity_blocks / (SSD_KV_INDEX_ROWS_PER_PAGE as u32);
+        let staged_index_dtype = default_ssd_kv_index_dtype();
         let swap_file = Arc::new(SwapFile::create(
             num_layers,
             virtual_capacity_blocks,
             num_idx_pages,
             SsdKvFormat::Int8,
+            staged_index_dtype,
         )?);
         let writer = WriteBehind::new(Arc::clone(&swap_file))?;
         let readers = ReadPool::new()?;
@@ -4041,6 +4164,7 @@ impl SsdKvPreflight {
             writer,
             swap_file,
             format: SsdKvFormat::Int8,
+            staged_index_dtype,
             num_layers,
             max_tokens,
             max_logical_blocks,
@@ -4068,6 +4192,7 @@ impl SsdKvPreflight {
             writer,
             swap_file: staging.swap_file,
             format: staging.format,
+            staged_index_dtype: staging.staged_index_dtype,
             num_layers: staging.num_layers,
             max_tokens: staging.max_tokens,
             max_logical_blocks: staging.max_logical_blocks,
@@ -5299,6 +5424,7 @@ pub enum SsdKvResetOutcome {
 /// any partial frontier blocks from the swap file.
 pub struct SsdKvHydration {
     format: SsdKvFormat,
+    staged_index_dtype: MetalDtype,
     staged_seqs: Vec<StagedSeqMeta>,
 }
 
@@ -5497,6 +5623,7 @@ impl SsdKvPool {
         let has_hydration = !staged_seqs.is_empty();
         let hydration = has_hydration.then_some(SsdKvHydration {
             format: preflight.format,
+            staged_index_dtype: preflight.staged_index_dtype,
             staged_seqs: staged_seqs.clone(),
         });
 
@@ -5666,7 +5793,7 @@ impl SsdKvPool {
             // index pages in batches and pre-fault any partial frontier block.
             const HYDRATE_IDX_BATCH_PAGES: usize = 128;
             let meta = &hydration.staged_seqs[0];
-            let idx_bytes = self.format.index_page_bytes();
+            let idx_bytes = index_page_bytes_for_dtype(hydration.staged_index_dtype);
             let rec_bytes = self.format.record_bytes();
             let staged_pages = meta.staged_idx_pages as usize;
             let mut scratch = AlignedSwapBuf::new();
@@ -5758,8 +5885,12 @@ impl SsdKvPool {
             return Ok(());
         }
 
+        let staged_index_dtype = hydration.staged_index_dtype;
+        let staged_idx_bytes = index_page_bytes_for_dtype(staged_index_dtype);
         let target_index_dtype = self.planes.index_dtype();
         let mut idx_fp8_buf = [0u8; SSD_KV_INDEX_PAGE_BYTES_FP8];
+        let mut idx_bf16_bits = [0u16; SSD_KV_INDEX_ROWS_PER_PAGE * SSD_KV_INDEX_DIM];
+        let mut idx_bf16_buf = [0u8; SSD_KV_INDEX_PAGE_BYTES_BF16];
         let mut swap_scratch = AlignedSwapBuf::new();
 
         // Track `(seq_slot, num_blocks, frontier_resident_local_block)` for Step 4 warm hydration.
@@ -5796,9 +5927,9 @@ impl SsdKvPool {
             let mut frontier_prefaulted = false;
 
             for layer in 0..num_layers {
-                // 1. Stream staged BF16 index pages per slab (`<= 32` pages = `<= 64 KiB`
-                //    in ONE aligned `pread` per slab per layer) into Metal index planes,
-                //    quantizing BF16 -> FP8 E4M3FN when target plane is FP8.
+                // 1. Stream staged index pages per slab (`<= 32` pages = `<= 64 KiB` BF16
+                //    or `<= 32 KiB` FP8 in ONE aligned `pread` per slab per layer) into
+                //    Metal index planes, handling all 4 `(staged, target)` dtype pairs.
                 let total_idx_pages = meta.staged_idx_pages as usize;
                 let mut local_page_base = 0usize;
                 while local_page_base < total_idx_pages {
@@ -5812,7 +5943,7 @@ impl SsdKvPool {
                     }
                     let global_idx_start = global_slab * (SSD_KV_SLAB_INDEX_PAGES as u32);
                     let off = self.swap_file.index_staging_offset(layer, global_idx_start);
-                    let byte_len = pages_in_slab * SSD_KV_INDEX_PAGE_BYTES_BF16;
+                    let byte_len = pages_in_slab * staged_idx_bytes;
                     let slab_idx_slice = self
                         .swap_file
                         .read_exact_at_aligned(off, byte_len, &mut swap_scratch)
@@ -5823,37 +5954,23 @@ impl SsdKvPool {
                             ))
                         })?;
                     for sub_page in 0..pages_in_slab {
-                        let p_off = sub_page * SSD_KV_INDEX_PAGE_BYTES_BF16;
-                        let idx_bf16_slice =
-                            &slab_idx_slice[p_off..p_off + SSD_KV_INDEX_PAGE_BYTES_BF16];
+                        let p_off = sub_page * staged_idx_bytes;
+                        let staged_slice = &slab_idx_slice[p_off..p_off + staged_idx_bytes];
                         let global_idx_page = global_idx_start + sub_page as u32;
-                        if target_index_dtype == MetalDtype::Fp8E4M3 {
-                            let idx_bf16: &[u8; SSD_KV_INDEX_PAGE_BYTES_BF16] =
-                                idx_bf16_slice.try_into().map_err(|_| {
-                                    Error::from_reason(
-                                        "SsdKvPool::hydrate_from_staging: index page byte length mismatch",
-                                    )
-                                })?;
-                            quantize_bf16_index_page_to_fp8(idx_bf16, &mut idx_fp8_buf);
-                            // SAFETY: Freshly allocated `self.planes`, exclusive `&mut self`, no GPU work.
-                            unsafe {
-                                self.planes.write_index_page_bytes(
-                                    layer,
-                                    global_idx_page,
-                                    &idx_fp8_buf,
-                                )
-                            }
-                            .map_err(Error::from_reason)?;
-                        } else {
-                            // SAFETY: Freshly allocated `self.planes`, exclusive `&mut self`, no GPU work.
-                            unsafe {
-                                self.planes.write_index_page_bytes(
-                                    layer,
-                                    global_idx_page,
-                                    idx_bf16_slice,
-                                )
-                            }
-                            .map_err(Error::from_reason)?;
+                        // SAFETY: Freshly allocated `self.planes`, exclusive `&mut self`, no GPU work.
+                        unsafe {
+                            write_staged_index_page(
+                                &self.planes,
+                                layer,
+                                global_idx_page,
+                                staged_slice,
+                                staged_index_dtype,
+                                target_index_dtype,
+                                &mut idx_fp8_buf,
+                                &mut idx_bf16_bits,
+                                &mut idx_bf16_buf,
+                                "SsdKvPool::hydrate_from_staging",
+                            )?;
                         }
                     }
                     local_page_base += pages_in_slab;
@@ -6461,9 +6578,13 @@ impl SsdKvPool {
             self.sync_all_layers_gpu(false, "qwen4::ssd_kv::install_staged_multi")?;
         }
 
+        let staged_index_dtype = staging.staged_index_dtype;
+        let staged_idx_bytes = index_page_bytes_for_dtype(staged_index_dtype);
         let target_index_dtype = self.planes.index_dtype();
         let num_layers = self.layers.len();
         let mut idx_fp8_buf = [0u8; SSD_KV_INDEX_PAGE_BYTES_FP8];
+        let mut idx_bf16_bits = [0u16; SSD_KV_INDEX_ROWS_PER_PAGE * SSD_KV_INDEX_DIM];
+        let mut idx_bf16_buf = [0u8; SSD_KV_INDEX_PAGE_BYTES_BF16];
         let mut src_scratch = AlignedSwapBuf::new();
         let mut dst_scratch = AlignedSwapBuf::new();
 
@@ -6505,45 +6626,28 @@ impl SsdKvPool {
                         let dst_idx_page =
                             dst_slab * (SSD_KV_SLAB_INDEX_PAGES as u32) + sub_page as u32;
                         let off = staging.swap_file.index_staging_offset(layer, src_idx_page);
-                        let idx_bf16_slice = staging
+                        let staged_slice = staging
                             .swap_file
-                            .read_exact_at_aligned(
-                                off,
-                                SSD_KV_INDEX_PAGE_BYTES_BF16,
-                                &mut src_scratch,
-                            )
+                            .read_exact_at_aligned(off, staged_idx_bytes, &mut src_scratch)
                             .map_err(|e| {
                                 Error::from_reason(format!(
                                     "SsdKvPool::install_staged_multi: read index failed: {e}"
                                 ))
                             })?;
-                        if target_index_dtype == MetalDtype::Fp8E4M3 {
-                            let idx_bf16: &[u8; SSD_KV_INDEX_PAGE_BYTES_BF16] =
-                                idx_bf16_slice.try_into().map_err(|_| {
-                                    Error::from_reason(
-                                        "SsdKvPool::install_staged_multi: index page byte length mismatch",
-                                    )
-                                })?;
-                            quantize_bf16_index_page_to_fp8(idx_bf16, &mut idx_fp8_buf);
-                            // SAFETY: GPU synced above and `&mut self` holds exclusive CPU access.
-                            unsafe {
-                                self.planes.write_index_page_bytes(
-                                    layer,
-                                    dst_idx_page,
-                                    &idx_fp8_buf,
-                                )
-                            }
-                            .map_err(Error::from_reason)?;
-                        } else {
-                            // SAFETY: GPU synced above and `&mut self` holds exclusive CPU access.
-                            unsafe {
-                                self.planes.write_index_page_bytes(
-                                    layer,
-                                    dst_idx_page,
-                                    idx_bf16_slice,
-                                )
-                            }
-                            .map_err(Error::from_reason)?;
+                        // SAFETY: GPU synced above and `&mut self` holds exclusive CPU access.
+                        unsafe {
+                            write_staged_index_page(
+                                &self.planes,
+                                layer,
+                                dst_idx_page,
+                                staged_slice,
+                                staged_index_dtype,
+                                target_index_dtype,
+                                &mut idx_fp8_buf,
+                                &mut idx_bf16_bits,
+                                &mut idx_bf16_buf,
+                                "SsdKvPool::install_staged_multi",
+                            )?;
                         }
                     }
 
@@ -14744,14 +14848,26 @@ impl SsdKvPool {
     /// unsubmitted writes, `index_dirty`, `sync_forced`, unattached shared-BT
     /// reader views, cross-stream work, or still-in-flight handles GPU-busy.
     pub fn note_gpu_streams_synced_checked(&mut self) {
+        let cur_stream = active_gpu_stream();
+        let gen_stream = crate::stream::Stream::generation();
+        self.note_synced_streams_checked(|s| stream_eq(s, cur_stream) || stream_eq(s, gen_stream));
+    }
+
+    /// Active-stream-only counterpart to [`Self::note_gpu_streams_synced_checked`]:
+    /// records that ONLY the thread's active GPU stream passed a checked
+    /// synchronize (e.g. `synchronize_active_gpu_stream_checked`), so layers
+    /// whose work ran on a distinct `Stream::generation()` stay GPU-busy until
+    /// that stream is checked-synced too.
+    pub fn note_active_gpu_stream_synced_checked(&mut self) {
+        let cur_stream = active_gpu_stream();
+        self.note_synced_streams_checked(|s| stream_eq(s, cur_stream));
+    }
+
+    fn note_synced_streams_checked(&mut self, is_synced: impl Fn(crate::stream::Stream) -> bool) {
         if self.gpu_fault.is_some() {
             return;
         }
-        let cur_stream = active_gpu_stream();
-        let gen_stream = crate::stream::Stream::generation();
-        let stream_synced = |st: Option<crate::stream::Stream>| {
-            st.is_some_and(|s| stream_eq(s, cur_stream) || stream_eq(s, gen_stream))
-        };
+        let stream_synced = |st: Option<crate::stream::Stream>| st.is_some_and(&is_synced);
         for state in &mut self.layers {
             if state.sync_forced || !state.pending_writers.is_empty() || state.index_dirty {
                 continue;
@@ -15820,6 +15936,7 @@ impl TestWriteBehind {
             max_logical_blocks,
             num_idx_pages,
             SsdKvFormat::Int8,
+            MetalDtype::BFloat16,
         )?);
         WriteBehind::new(swap).map(Self)
     }
@@ -15845,6 +15962,7 @@ pub fn test_swap_file_create(
         max_logical_blocks,
         num_idx_pages,
         SsdKvFormat::Int8,
+        MetalDtype::BFloat16,
     )
     .map(|_| ())
 }
@@ -15886,6 +16004,7 @@ impl TestSwapFile {
             max_logical_blocks,
             num_idx_pages,
             SsdKvFormat::Int8,
+            MetalDtype::BFloat16,
         )
         .map(Self)
     }
@@ -16014,7 +16133,14 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_query_swap_available_bytes_returns_positive_and_enforces_preflight() {
-        let swap = SwapFile::create(2, 16, 2, SsdKvFormat::Nvfp4).unwrap();
+        let swap = SwapFile::create(
+            2,
+            16,
+            2,
+            SsdKvFormat::Nvfp4,
+            SsdKvFormat::Nvfp4.index_metal_dtype(),
+        )
+        .unwrap();
         let file = swap.file.as_ref().expect("SwapFile open on Windows");
         let avail = query_swap_available_bytes(file)
             .expect("GetDiskFreeSpaceExW must return Some on Windows");
@@ -16028,9 +16154,15 @@ mod tests {
         );
 
         let _guard = scoped_swap_free_space_override(Some(1));
-        let err = SwapFile::create(2, 16, 2, SsdKvFormat::Bf16)
-            .err()
-            .expect("insufficient disk space must fail SwapFile::create");
+        let err = SwapFile::create(
+            2,
+            16,
+            2,
+            SsdKvFormat::Bf16,
+            SsdKvFormat::Bf16.index_metal_dtype(),
+        )
+        .err()
+        .expect("insufficient disk space must fail SwapFile::create");
         assert!(err.reason.contains("insufficient free disk space"));
     }
 
@@ -16039,7 +16171,7 @@ mod tests {
     fn windows_swap_file_parallel_reads_across_independent_handles() {
         for fmt in [SsdKvFormat::Nvfp4, SsdKvFormat::Bf16] {
             let rec_bytes = fmt.record_bytes();
-            let swap = Arc::new(SwapFile::create(2, 32, 4, fmt).unwrap());
+            let swap = Arc::new(SwapFile::create(2, 32, 4, fmt, fmt.index_metal_dtype()).unwrap());
             let swap_path = swap.path.clone();
             for layer in 0..2 {
                 for block in 0..32u32 {
@@ -16226,6 +16358,7 @@ mod tests {
             max_logical_blocks,
             num_idx_pages,
             SsdKvFormat::Bf16,
+            SsdKvFormat::Bf16.index_metal_dtype(),
         )
         .expect("create 256K BF16 sparse SwapFile");
         assert!(

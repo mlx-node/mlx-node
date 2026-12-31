@@ -1869,6 +1869,7 @@ dependencies = [
  "napi",
  "napi-build",
  "napi-derive",
+ "objc2",
  "objc2-foundation",
  "parquet",
  "rand",

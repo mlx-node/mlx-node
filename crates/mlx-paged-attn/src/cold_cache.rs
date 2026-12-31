@@ -5462,6 +5462,19 @@ impl ColdCacheManager {
         std::thread::Builder::new()
             .name("mlx-paged-ssd-reader".to_string())
             .spawn(move || {
+                #[cfg(target_os = "macos")]
+                {
+                    // From <sys/qos.h>: QOS_CLASS_USER_INITIATED = 0x19.
+                    const QOS_CLASS_USER_INITIATED: std::ffi::c_uint = 0x19;
+                    unsafe extern "C" {
+                        fn pthread_set_qos_class_self_np(
+                            qos_class: std::ffi::c_uint,
+                            relative_priority: std::ffi::c_int,
+                        ) -> std::ffi::c_int;
+                    }
+                    // SAFETY: adjusts only the calling thread's QoS class.
+                    let _ = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0) };
+                }
                 // The queued chunks plus the worker's current chunk bound
                 // duplicate host payloads independently of prefix length.
                 let mut blocks = Vec::new();

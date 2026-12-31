@@ -1512,3 +1512,475 @@ fn sparse_qsa_varpage_supported_reports_metallib_capability_and_respects_overrid
     }
     assert_eq!(sparse_qsa_varpage_supported(), baseline);
 }
+
+/// Deterministic page-, head-, token-, and dim-varying Int8 KV pool so every
+/// selected block produces distinct attention weights and values (catching wrong
+/// page tables, dropped union blocks, or cross-slab assembly bugs).
+fn alloc_varying_int8_pool(
+    pool_blocks: usize,
+    kv_heads: usize,
+    page_size: usize,
+    head_dim: usize,
+) -> (PagedPool, Vec<i8>, Vec<i8>, Vec<f32>, Vec<f32>) {
+    let pool_shape = [
+        pool_blocks as i64,
+        kv_heads as i64,
+        page_size as i64,
+        head_dim as i64,
+    ];
+    let scale_shape = [pool_blocks as i64, kv_heads as i64, page_size as i64];
+    let elems = pool_blocks * kv_heads * page_size * head_dim;
+    let scale_elems = pool_blocks * kv_heads * page_size;
+    let mut k_vals = vec![0i8; elems];
+    let mut v_vals = vec![0i8; elems];
+    let mut k_sc = vec![0.0f32; scale_elems];
+    let mut v_sc = vec![0.0f32; scale_elems];
+    for p in 0..pool_blocks {
+        for h in 0..kv_heads {
+            for t in 0..page_size {
+                let row = (p * kv_heads + h) * page_size + t;
+                let mut s = (p as u64)
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .wrapping_add((h as u64) << 40)
+                    .wrapping_add((t as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                s ^= s >> 30;
+                s = s.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                k_sc[row] = 0.008 + ((s & 0xFF) as f32) * (0.012 / 255.0);
+                v_sc[row] = 0.006 + (((s >> 8) & 0xFF) as f32) * (0.014 / 255.0);
+                let base = row * head_dim;
+                let k_phase = ((s >> 16) as u32) | 1u32;
+                let v_phase = ((s >> 32) as u32) | 1u32;
+                for d in 0..head_dim {
+                    let kh = k_phase
+                        .wrapping_mul((d as u32).wrapping_add(17))
+                        .wrapping_add(row as u32);
+                    let vh = v_phase
+                        .wrapping_mul((d as u32).wrapping_add(31))
+                        .wrapping_add((row as u32).wrapping_mul(3));
+                    k_vals[base + d] = ((kh % 241) as i32 - 120) as i8;
+                    v_vals[base + d] = ((vh % 241) as i32 - 120) as i8;
+                }
+            }
+        }
+    }
+    let pool = PagedPool {
+        k_pool: MxArray::from_int8(&k_vals, &pool_shape).unwrap(),
+        v_pool: MxArray::from_int8(&v_vals, &pool_shape).unwrap(),
+        k_scales: Some(MxArray::from_float32(&k_sc, &scale_shape).unwrap()),
+        v_scales: Some(MxArray::from_float32(&v_sc, &scale_shape).unwrap()),
+    };
+    (pool, k_vals, v_vals, k_sc, v_sc)
+}
+
+#[test]
+#[ignore = "sparse QSA G=8 split vs indep GPU microbenchmark"]
+fn sparse_qsa_prefill_g8_union_vs_indep_microbench() {
+    if !metal_available() {
+        return;
+    }
+    assert!(
+        mlx_core::accelerator::caps().metal_nax
+            && sparse_qsa_prefill_supported(16, true)
+            && sparse_qsa_varpage_supported()
+            && !mlx_core::models::qwen4_exp::precision::cpp_nax_disabled(),
+        "G=8 Int8 SPLIT vs INDEP microbench requires active Metal NAX + fresh metallib"
+    );
+    const ROWS: usize = 4096;
+    const BASE: usize = 100_352; // 25,088 blocks
+    const PAGE_SIZE: usize = 32;
+    const RATIO: usize = 4;
+    const TOPK: usize = 512;
+    const KV_HEADS: usize = 2;
+    const GROUP: usize = 8;
+    const HEAD_DIM: usize = 256;
+    const SCALE: f32 = 1.0 / 16.0;
+
+    let total_tokens = BASE + ROWS;
+    let pages = total_tokens.div_ceil(PAGE_SIZE);
+    let mut rng = Rng::new(0x5A17_BEEF);
+    let bt_vec = make_permuted_block_table(&mut rng, pages, pages);
+    let bt = MxArray::from_int32(&bt_vec, &[pages as i64]).unwrap();
+
+    let (pool, ..) = alloc_varying_int8_pool(pages, KV_HEADS, PAGE_SIZE, HEAD_DIM);
+    let q_vals: Vec<f32> = (0..(KV_HEADS * ROWS * GROUP * HEAD_DIM))
+        .map(|i| (((i * 17) % 97) as f32 - 48.0) * 0.01)
+        .collect();
+    let q_staged = bf16_array(
+        &q_vals,
+        &[KV_HEADS as i64, ROWS as i64, GROUP as i64, HEAD_DIM as i64],
+    );
+    let qg_vals: Vec<f32> = (0..(ROWS * KV_HEADS * GROUP * 2 * HEAD_DIM))
+        .map(|i| (((i * 13) % 89) as f32 - 44.0) * 0.01)
+        .collect();
+    let qg = bf16_array(
+        &qg_vals,
+        &[1, ROWS as i64, (KV_HEADS * GROUP * 2 * HEAD_DIM) as i64],
+    );
+    // Block-aligned query ends so each 4-row tile's effective union equals
+    // `target_union` exactly without adding an extra tail block.
+    let qe_vec = vec![BASE as i32; ROWS];
+    let qe = MxArray::from_int32(&qe_vec, &[ROWS as i64]).unwrap();
+    let total_blocks = BASE / RATIO;
+
+    for &target_union in &[768usize, 1024, 1280, 1536, 1792, 1793, 2040] {
+        // `force_split=false`: natural route (`SPLIT` <= 1792, `INDEP` > 1792).
+        // `force_split=true`: 1 duplicate ID in row 0 forces `SPLIT` above 1792
+        // to compare `INDEP` vs `SPLIT` directly on the same union size.
+        let variants: &[bool] = if target_union > 1792 {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for &force_split in variants {
+            let mut sel = vec![0i32; ROWS * TOPK];
+            let step = (target_union.saturating_sub(TOPK)) / 3;
+            let rem = target_union.saturating_sub(TOPK + 3 * step);
+            for tile in 0..(ROWS / 4) {
+                let tile_base = (tile * 97) % (total_blocks - target_union - 8);
+                for r in 0..4 {
+                    let row = tile * 4 + r;
+                    let off = tile_base + r * step + if r == 3 { rem } else { 0 };
+                    for j in 0..TOPK {
+                        let b = if force_split && r == 0 && j == TOPK - 1 {
+                            off
+                        } else {
+                            off + j
+                        };
+                        sel[row * TOPK + j] = ((b * 173 + 29) % total_blocks) as i32;
+                    }
+                }
+            }
+            let sel_arr = MxArray::from_int32(&sel, &[ROWS as i64, TOPK as i64]).unwrap();
+            let run_once = || -> f64 {
+                let t0 = std::time::Instant::now();
+                let out = sparse_qsa_prefill(
+                    &q_staged,
+                    &pool.k_pool,
+                    &pool.v_pool,
+                    pool.k_scales.as_ref(),
+                    pool.v_scales.as_ref(),
+                    &bt,
+                    Some(&sel_arr),
+                    Some(&qe),
+                    Some(&qg),
+                    BASE,
+                    ROWS,
+                    PAGE_SIZE,
+                    RATIO,
+                    SCALE,
+                )
+                .unwrap()
+                .expect("sparse_qsa_prefill");
+                out.eval();
+                mlx_core::array::synchronize();
+                t0.elapsed().as_secs_f64() * 1e3
+            };
+            for _ in 0..2 {
+                let _ = run_once();
+            }
+            let mut samples: Vec<f64> = (0..7).map(|_| run_once()).collect();
+            samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let mode = if !force_split && target_union > 1792 {
+                "INDEP"
+            } else {
+                "SPLIT"
+            };
+            println!(
+                "sparse_qsa_g8 T={ROWS} base={BASE} union={target_union:4} mode={mode} \
+                 med={:.3}ms/layer min={:.3}ms/layer (10L={:.1}ms)",
+                samples[samples.len() / 2],
+                samples[0],
+                samples[samples.len() / 2] * 10.0
+            );
+        }
+    }
+}
+
+#[test]
+fn sparse_qsa_prefill_g8_int8_indep_threshold_parity() {
+    use std::collections::HashSet;
+
+    if !metal_available() {
+        return;
+    }
+    const ROWS: usize = 8; // two 4-row tiles
+    // > 65,536 tokens (> 16,384 blocks = kSparseSlabBlocks) so `qwen4_sparse_block_lists`
+    // exercises multi-slab union assembly across slab 0 (<16,384) and slab 1 (>=16,384).
+    const BASE: usize = 66_560; // 16,640 blocks
+    const PAGE_SIZE: usize = 32;
+    const RATIO: usize = 4;
+    const TOPK: usize = 512;
+    const KV_HEADS: usize = 2;
+    const GROUP: usize = 8;
+    const HEAD_DIM: usize = 256;
+    const SCALE: f32 = 1.0 / 16.0;
+    const SLAB_BLOCKS: usize = 16_384;
+
+    let total_tokens = BASE + ROWS;
+    let pages = total_tokens.div_ceil(PAGE_SIZE);
+    let mut rng = Rng::new(0x71E5_1792);
+    let bt_vec = make_permuted_block_table(&mut rng, pages, pages);
+    let bt = MxArray::from_int32(&bt_vec, &[pages as i64]).unwrap();
+
+    let (pool, k_raw, v_raw, k_sc, v_sc) =
+        alloc_varying_int8_pool(pages, KV_HEADS, PAGE_SIZE, HEAD_DIM);
+    let q_vals: Vec<f32> = (0..(KV_HEADS * ROWS * GROUP * HEAD_DIM))
+        .map(|i| (((i * 17) % 97) as f32 - 48.0) * 0.015)
+        .collect();
+    let q_staged = bf16_array(
+        &q_vals,
+        &[KV_HEADS as i64, ROWS as i64, GROUP as i64, HEAD_DIM as i64],
+    );
+    let q_bf16_f32 = q_staged
+        .astype(DType::Float32)
+        .unwrap()
+        .to_float32()
+        .unwrap();
+    let qg_vals: Vec<f32> = (0..(ROWS * KV_HEADS * GROUP * 2 * HEAD_DIM))
+        .map(|i| (((i * 13) % 89) as f32 - 44.0) * 0.02)
+        .collect();
+    let qg = bf16_array(
+        &qg_vals,
+        &[1, ROWS as i64, (KV_HEADS * GROUP * 2 * HEAD_DIM) as i64],
+    );
+    let qg_bf16_f32 = qg.astype(DType::Float32).unwrap().to_float32().unwrap();
+    // Exact block-aligned query ends (`(BASE + r + 1)` would add a tail block; use
+    // multiple-of-4 `BASE` so the tile union is strictly the selected blocks' union,
+    // hitting exact 1792 and 1793 without tail-block drift).
+    let qe_vec = vec![BASE as i32; ROWS];
+    let qe = MxArray::from_int32(&qe_vec, &[ROWS as i64]).unwrap();
+    let total_blocks = BASE / RATIO;
+    // Route-switch assertion (`assert_ne!` at `union == 1793`) requires the
+    // freshly built metallib (with `qwen4_sparse_attn_q8_indep_kv2_g8_d256`)
+    // and active NAX; an external override via `MLX_PAGED_ATTN_METALLIB` may
+    // point at an older split-only metallib, in which case the independent CPU
+    // oracle check below still validates numerical parity.
+    let expect_indep_switch = mlx_core::accelerator::caps().metal_nax
+        && sparse_qsa_prefill_supported(16, true)
+        && sparse_qsa_varpage_supported()
+        && !mlx_core::models::qwen4_exp::precision::cpp_nax_disabled()
+        && std::env::var_os("MLX_PAGED_ATTN_METALLIB").is_none();
+
+    // Independent per-row f64 sparse gated attention oracle over varying Int8 KV.
+    let cpu_oracle_row = |row: usize, row_blocks: &[i32]| -> Vec<f32> {
+        let mut out = vec![0.0f32; KV_HEADS * GROUP * HEAD_DIM];
+        let causal_end = BASE + row + 1;
+        let qg_stride = KV_HEADS * GROUP * 2 * HEAD_DIM;
+        for kv in 0..KV_HEADS {
+            for g in 0..GROUP {
+                let qh = kv * GROUP + g;
+                let q_off = ((kv * ROWS + row) * GROUP + g) * HEAD_DIM;
+                let q_row = &q_bf16_f32[q_off..q_off + HEAD_DIM];
+                let mut scores = Vec::with_capacity(row_blocks.len() * RATIO);
+                let mut tok_rows = Vec::with_capacity(row_blocks.len() * RATIO);
+                let mut max_s = f64::NEG_INFINITY;
+                for &b_raw in row_blocks {
+                    let b = b_raw as usize;
+                    let page_idx = b / (PAGE_SIZE / RATIO);
+                    let phys_page = bt_vec[page_idx] as usize;
+                    let block_in_page = b % (PAGE_SIZE / RATIO);
+                    for sub in 0..RATIO {
+                        let abs_tok = b * RATIO + sub;
+                        if abs_tok >= causal_end {
+                            continue;
+                        }
+                        let page_tok = block_in_page * RATIO + sub;
+                        let kv_row = (phys_page * KV_HEADS + kv) * PAGE_SIZE + page_tok;
+                        let k_base = kv_row * HEAD_DIM;
+                        let ks = k_sc[kv_row] as f64;
+                        let mut dot = 0.0f64;
+                        for d in 0..HEAD_DIM {
+                            dot += (q_row[d] as f64) * (k_raw[k_base + d] as f64) * ks;
+                        }
+                        let s = dot * (SCALE as f64);
+                        if s > max_s {
+                            max_s = s;
+                        }
+                        scores.push(s);
+                        tok_rows.push(kv_row);
+                    }
+                }
+                let mut acc = vec![0.0f64; HEAD_DIM];
+                let mut sum_w = 0.0f64;
+                for (&s, &kv_row) in scores.iter().zip(tok_rows.iter()) {
+                    let w = (s - max_s).exp();
+                    sum_w += w;
+                    let v_base = kv_row * HEAD_DIM;
+                    let vs = v_sc[kv_row] as f64;
+                    for d in 0..HEAD_DIM {
+                        acc[d] += w * (v_raw[v_base + d] as f64) * vs;
+                    }
+                }
+                let inv = if sum_w > 0.0 { 1.0 / sum_w } else { 0.0 };
+                let g_off = row * qg_stride + qh * 512 + 256;
+                let o_off = qh * HEAD_DIM;
+                for d in 0..HEAD_DIM {
+                    let gate = 1.0 / (1.0 + (-(qg_bf16_f32[g_off + d] as f64)).exp());
+                    out[o_off + d] = (acc[d] * inv * gate) as f32;
+                }
+            }
+        }
+        out
+    };
+
+    // Exact boundary test at `union == 1792` (SPLIT) and `union == 1793` (INDEP),
+    // spanning BOTH slabs (`< 16,384` and `>= 16,384`).
+    for &(target_union, expect_split) in &[(1792usize, true), (1793usize, false)] {
+        let extra = target_union - TOPK; // 1280 or 1281
+        let step = extra / 3;
+        let rem = extra - 3 * step;
+        // Start close to `SLAB_BLOCKS` so every 4-row tile spans slab 0 AND slab 1.
+        let build_sel = |force_split: bool| -> Vec<i32> {
+            let mut sel = vec![0i32; ROWS * TOPK];
+            for tile in 0..(ROWS / 4) {
+                let tile_base = SLAB_BLOCKS - (target_union - 128) + tile * 16;
+                assert!(tile_base < SLAB_BLOCKS && tile_base + target_union > SLAB_BLOCKS);
+                assert!(tile_base + target_union <= total_blocks);
+                for r in 0..4 {
+                    let row = tile * 4 + r;
+                    let off = tile_base + r * step + if r == 3 { rem } else { 0 };
+                    for j in 0..TOPK {
+                        let b = if force_split && r == 0 && j == TOPK - 1 {
+                            off
+                        } else {
+                            off + j
+                        };
+                        sel[row * TOPK + j] = b as i32;
+                    }
+                }
+            }
+            sel
+        };
+
+        let sel_nat_vec = build_sel(false);
+        let sel_split_vec = build_sel(true);
+        // Verify exact union cardinality and cross-slab presence in both tiles.
+        for tile in 0..(ROWS / 4) {
+            let mut union_set: HashSet<i32> = HashSet::new();
+            for r in 0..4 {
+                let row = tile * 4 + r;
+                let row_slice = &sel_nat_vec[row * TOPK..(row + 1) * TOPK];
+                let row_set: HashSet<i32> = row_slice.iter().copied().collect();
+                assert_eq!(row_set.len(), TOPK, "natural row must be duplicate-free");
+                union_set.extend(row_set);
+            }
+            assert_eq!(
+                union_set.len(),
+                target_union,
+                "tile {tile} union must equal exact target {target_union}"
+            );
+            assert!(union_set.iter().any(|&b| (b as usize) < SLAB_BLOCKS));
+            assert!(union_set.iter().any(|&b| (b as usize) >= SLAB_BLOCKS));
+        }
+
+        let sel_nat = MxArray::from_int32(&sel_nat_vec, &[ROWS as i64, TOPK as i64]).unwrap();
+        let sel_split = MxArray::from_int32(&sel_split_vec, &[ROWS as i64, TOPK as i64]).unwrap();
+
+        let out_nat = sparse_qsa_prefill(
+            &q_staged,
+            &pool.k_pool,
+            &pool.v_pool,
+            pool.k_scales.as_ref(),
+            pool.v_scales.as_ref(),
+            &bt,
+            Some(&sel_nat),
+            Some(&qe),
+            Some(&qg),
+            BASE,
+            ROWS,
+            PAGE_SIZE,
+            RATIO,
+            SCALE,
+        )
+        .unwrap()
+        .expect("natural sparse_qsa_prefill");
+        let out_split = sparse_qsa_prefill(
+            &q_staged,
+            &pool.k_pool,
+            &pool.v_pool,
+            pool.k_scales.as_ref(),
+            pool.v_scales.as_ref(),
+            &bt,
+            Some(&sel_split),
+            Some(&qe),
+            Some(&qg),
+            BASE,
+            ROWS,
+            PAGE_SIZE,
+            RATIO,
+            SCALE,
+        )
+        .unwrap()
+        .expect("forced-split sparse_qsa_prefill");
+
+        let nat_f32 = out_nat
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap();
+        let split_f32 = out_split
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap();
+        let row_elems = KV_HEADS * GROUP * HEAD_DIM;
+
+        for tile in 0..(ROWS / 4) {
+            let start = (tile * 4 + 1) as i64;
+            let end = (tile * 4 + 4) as i64;
+            let nat_slice = out_nat.slice_axis(1, start, end).unwrap();
+            let split_slice = out_split.slice_axis(1, start, end).unwrap();
+
+            if expect_split {
+                // `union == 1792 <= k_indep_threshold`: natural and forced-split
+                // must both run `split_kv2_g8` -> bit-exact on rows 1..4.
+                assert_bf16_bit_exact(
+                    &format!("G=8 int8 cross-slab union={target_union} tile={tile} stays SPLIT"),
+                    &nat_slice,
+                    &split_slice,
+                );
+            } else if expect_indep_switch {
+                // `union == 1793 > k_indep_threshold`: on NAX with fresh metallib,
+                // natural runs BF16-Q `indep_kv2_g8` while forced-split runs
+                // Int8-Q `split_kv2_g8`, so BF16 bits diverge (confirming route switch).
+                let nb = nat_slice.to_uint16_native().unwrap();
+                let sb = split_slice.to_uint16_native().unwrap();
+                assert_ne!(
+                    nb, sb,
+                    "G=8 int8 union={target_union} tile={tile} should switch to INDEP on NAX"
+                );
+            }
+
+            // Validate BOTH natural and forced-split rows 1..4 against independent CPU oracle.
+            for r_in_tile in 1..4 {
+                let row = tile * 4 + r_in_tile;
+                let row_blocks = &sel_nat_vec[row * TOPK..(row + 1) * TOPK];
+                let want = cpu_oracle_row(row, row_blocks);
+                for (route_lbl, got_all) in [
+                    ("natural", nat_f32.as_ref()),
+                    ("forced_split", split_f32.as_ref()),
+                ] {
+                    let got = &got_all[row * row_elems..(row + 1) * row_elems];
+                    let mut max_abs = 0.0f32;
+                    let mut diff_sq = 0.0f64;
+                    let mut ref_sq = 0.0f64;
+                    for (&x, &y) in got.iter().zip(want.iter()) {
+                        assert!(x.is_finite() && y.is_finite());
+                        let d = (x - y).abs();
+                        if d > max_abs {
+                            max_abs = d;
+                        }
+                        diff_sq += (d as f64) * (d as f64);
+                        ref_sq += (y as f64) * (y as f64);
+                    }
+                    let rel_l2 = (diff_sq / ref_sq.max(1e-12)).sqrt();
+                    assert!(
+                        max_abs < 0.05 && rel_l2 < 0.02,
+                        "G=8 int8 cross-slab union={target_union} row={row} route={route_lbl} \
+                         vs CPU oracle mismatch: max_abs={max_abs:.5} rel_l2={rel_l2:.5}"
+                    );
+                }
+            }
+        }
+    }
+}

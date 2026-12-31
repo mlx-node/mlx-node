@@ -9934,6 +9934,17 @@ fn codex_finding2_verify_tree_metal_exact_sparse_qsa_mask_parity_vs_ar() {
         return;
     }
     let _host = memory::scoped_fixture_host();
+    // Pin BF16 RAM index plane here: this test asserts strict `max_diff < 5e-2`
+    // and exact argmax parity between Splash-GDN tree verify and sequential
+    // forward-GDN AR on a 3-block top-2 synthetic fixture. Under FP8 E4M3FN
+    // index quantization (macOS `KvFormat::Int8` default), a 1-2 BF16 ULP GDN
+    // difference across Apple Silicon FMA orders (NAX vs non-NAX) can straddle
+    // an E4M3FN midpoint and flip a near-tied block selection. FP8 index tree
+    // and pool-commit parity are covered directly by
+    // `fp8_regime3_cutoff_tie_matches_sequential_metal_ar`,
+    // `fp8_end_to_end_k_pool_store_and_paged_index_store_to_indexer_select`, and
+    // `ram_int8_fp8_index_rows_gather_plane_blocks_and_solo_multilane_verify_parity`.
+    let _bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
 
     let dir = Temp::new();
     let gguf_path = dir.0.join("metal-tree-sparse.gguf");

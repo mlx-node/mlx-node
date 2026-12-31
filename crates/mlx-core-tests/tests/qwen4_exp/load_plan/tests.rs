@@ -269,6 +269,7 @@ fn replan_after_load_keeps_the_allowance() {
 #[test]
 fn pool_starts_at_the_runway_and_grows_to_the_plan() {
     use mlx_paged_attn::metal::MetalDtype;
+    let _idx = mlx_core::models::qwen4_exp::paged::scoped_ram_index_fp8_override(Some(false));
     let int8 = int8_config();
     for (c, plan, dtype, block, runway, max_blocks, extent) in [
         (
@@ -539,6 +540,7 @@ const M3_PRO_WORKING_SET: u64 = 28_991_029_248;
 /// Mutation X1: `page_layout` without the index plane → red (399,360).
 #[test]
 fn flash_next_pool_block_is_the_priced_page() {
+    let _idx = mlx_core::models::qwen4_exp::paged::scoped_ram_index_fp8_override(Some(false));
     for (c, page) in [(flash_next_config(), 811_008), (int8_config(), 423_936)] {
         assert_eq!(flash_next_layout(&c).page_bytes(), page);
         let adapter = mlx_core::models::qwen4_exp::paged::create_with_blocks(&c, 1, 1).unwrap();
@@ -610,6 +612,7 @@ fn flash_next_kv_format_defaults_to_int8_where_pages_serve() {
 /// `flash_next_layout` keeps bf16 → red (page 811,008).
 #[test]
 fn int8_pool_window_from_the_plan() {
+    let _idx = mlx_core::models::qwen4_exp::paged::scoped_ram_index_fp8_override(Some(false));
     let c = int8_config();
     let layout = flash_next_layout(&c);
     assert_eq!(layout.page_bytes(), 423_936);
@@ -647,6 +650,7 @@ fn int8_pool_window_from_the_plan() {
 #[test]
 fn mtp_state_prices_the_one_pool_window() {
     const DYNAMIC: u64 = 4_468_093_952;
+    let _idx = mlx_core::models::qwen4_exp::paged::scoped_ram_index_fp8_override(Some(false));
     let c = int8_config();
     let transient = |window: u32| transient(&c, window);
     let state = lane_state(&c, true, DraftPrice::default());
@@ -894,6 +898,7 @@ fn room(c: &Config, plan: &MemoryPlan) -> u64 {
 /// below one state).
 #[test]
 fn a_71g_plan_leaves_room_for_three_states() {
+    let _idx = mlx_core::models::qwen4_exp::paged::scoped_ram_index_fp8_override(Some(false));
     let c = int8_config();
     let (decision, plan) = logged_load(Some(LOGGED_71G));
     let pool = plan.pool.unwrap();
@@ -5518,4 +5523,69 @@ fn windows_vmm_growth_max_step_caps_at_512_mib_while_non_windows_keeps_16x() {
     let non_win_step =
         effective_vmm_growth_max_step_blocks(extent_blocks, max_blocks, BPB, true, false);
     assert!(non_win_step >= extent_blocks * 16);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn int8_fp8_index_page_pricing_and_pool_creation() {
+    use mlx_core::models::qwen4_exp::load_plan::projected_initial_pool_resident_bytes;
+    use mlx_core::models::qwen4_exp::paged::{
+        create_with_blocks, default_ram_index_dtype, ram_index_fp8_enabled_for_int8,
+        scoped_ram_index_fp8_override,
+    };
+    use mlx_paged_attn::metal::MetalDtype;
+
+    {
+        let _off = scoped_ram_index_fp8_override(Some(false));
+        assert!(!ram_index_fp8_enabled_for_int8());
+        assert_eq!(
+            default_ram_index_dtype(KvFormat::Int8),
+            MetalDtype::BFloat16
+        );
+        assert_eq!(
+            default_ram_index_dtype(KvFormat::Bf16),
+            MetalDtype::BFloat16
+        );
+        assert_eq!(
+            default_ram_index_dtype(KvFormat::Nvfp4),
+            MetalDtype::Fp8E4M3
+        );
+    }
+
+    let _on = scoped_ram_index_fp8_override(Some(true));
+    assert!(ram_index_fp8_enabled_for_int8());
+    assert_eq!(default_ram_index_dtype(KvFormat::Int8), MetalDtype::Fp8E4M3);
+    assert_eq!(
+        default_ram_index_dtype(KvFormat::Bf16),
+        MetalDtype::BFloat16
+    );
+    assert_eq!(
+        default_ram_index_dtype(KvFormat::Nvfp4),
+        MetalDtype::Fp8E4M3
+    );
+
+    // Flash Next Int8 + FP8 index: 12 layers * (2 * (16,384 + 256) + 1,024) = 411,648 B/page,
+    // 12,864 B/row; 256-page alignment/runway preserved.
+    let c = int8_config();
+    let layout = flash_next_layout(&c);
+    assert!(layout.index_fp8);
+    assert_eq!(layout.page_bytes(), 411_648);
+    assert_eq!(layout.row_bytes(), 12_864);
+    assert_eq!(layout.extent_alignment_pages(), 256);
+    assert_eq!(layout.minimum_extent_pages(), 256);
+    assert_eq!(layout.runway_pages(), 256);
+    assert_eq!(projected_initial_pool_resident_bytes(&c, 2, 4), 2 * 411_648);
+
+    // BF16 config remains unaffected by Int8 FP8 index policy.
+    let bf16 = flash_next_config();
+    let bf16_layout = flash_next_layout(&bf16);
+    assert!(!bf16_layout.index_fp8);
+    assert_eq!(bf16_layout.page_bytes(), 811_008);
+
+    // Live Metal pool uses Fp8E4M3 index plane and matches priced page bytes 1-to-1.
+    let adapter = create_with_blocks(&c, 2, 4).unwrap();
+    assert_eq!(adapter.cache_dtype(), MetalDtype::Int8);
+    assert_eq!(adapter.layer_kv_pool().index_dtype(), MetalDtype::Fp8E4M3);
+    assert_eq!(adapter.bytes_per_block().unwrap(), 411_648);
+    assert_eq!(adapter.layer_kv_pool().resident_bytes(), 2 * 411_648);
 }

@@ -286,11 +286,13 @@ enum class Qwen4AotKernel : uint8_t {
   PagedIndexerScoreNaxM16,
   PagedIndexerScoreNaxQres,
   PagedIndexerScoreNaxM16Qres,
+  PagedIndexerScoreNaxM16QresV2,
   PagedIndexerScoreSimd,
   PagedIndexerScoreNaxFp8,
   PagedIndexerScoreNaxM16Fp8,
   PagedIndexerScoreNaxQresFp8,
   PagedIndexerScoreNaxM16QresFp8,
+  PagedIndexerScoreNaxM16QresFp8V2,
   PagedIndexerScoreSimdFp8,
   PagedIndexerScoreSimdResident,
   PagedIndexerScoreSimdResidentFp8,
@@ -374,11 +376,13 @@ constexpr const char *qwen4_aot_kernel_symbol(Qwen4AotKernel k) {
     case Qwen4AotKernel::PagedIndexerScoreNaxM16: return "qwen4_paged_indexer_score_nax_m16";
     case Qwen4AotKernel::PagedIndexerScoreNaxQres: return "qwen4_paged_indexer_score_nax_qres";
     case Qwen4AotKernel::PagedIndexerScoreNaxM16Qres: return "qwen4_paged_indexer_score_nax_m16_qres";
+    case Qwen4AotKernel::PagedIndexerScoreNaxM16QresV2: return "qwen4_paged_indexer_score_nax_m16_qres_v2";
     case Qwen4AotKernel::PagedIndexerScoreSimd: return "qwen4_paged_indexer_score_simd";
     case Qwen4AotKernel::PagedIndexerScoreNaxFp8: return "qwen4_paged_indexer_score_nax_fp8";
     case Qwen4AotKernel::PagedIndexerScoreNaxM16Fp8: return "qwen4_paged_indexer_score_nax_m16_fp8";
     case Qwen4AotKernel::PagedIndexerScoreNaxQresFp8: return "qwen4_paged_indexer_score_nax_qres_fp8";
     case Qwen4AotKernel::PagedIndexerScoreNaxM16QresFp8: return "qwen4_paged_indexer_score_nax_m16_qres_fp8";
+    case Qwen4AotKernel::PagedIndexerScoreNaxM16QresFp8V2: return "qwen4_paged_indexer_score_nax_m16_qres_fp8_v2";
     case Qwen4AotKernel::PagedIndexerScoreSimdFp8: return "qwen4_paged_indexer_score_simd_fp8";
     case Qwen4AotKernel::PagedIndexerScoreSimdResident: return "qwen4_paged_indexer_score_simd_resident";
     case Qwen4AotKernel::PagedIndexerScoreSimdResidentFp8: return "qwen4_paged_indexer_score_simd_resident_fp8";
@@ -1982,13 +1986,24 @@ public:
       return;
     }
 
+    // Bucket only the outer row dimension of `partial_o` / `partial_ml` for
+    // small decode/verify batches so MLX BufferCache reuses a single size class
+    // across fluctuating row counts. Safe because row is outermost and both
+    // split-K and reduce kernels stride strictly by
+    // `num_q_heads * k_splits * {D, 2}` with exact `params.total_rows` and
+    // `grid.x = total_rows`.
+    const uint32_t partial_alloc_rows =
+        (total_rows <= 8u) ? 8u
+        : (total_rows <= 16u) ? 16u
+        : (total_rows <= 32u) ? 32u
+        : total_rows;
     auto dummy_out = make_temp_array({1}, mlx::core::bfloat16, enc);
     auto partial_o = make_temp_array(
-        {static_cast<int>(total_rows), static_cast<int>(num_q_heads),
-         static_cast<int>(k_splits), head_dim_},
+        {static_cast<int>(partial_alloc_rows), static_cast<int>(num_q_heads),
+         static_cast<int>(k_splits), static_cast<int>(head_dim_)},
         mlx::core::float32, enc);
     auto partial_ml = make_temp_array(
-        {static_cast<int>(total_rows), static_cast<int>(num_q_heads),
+        {static_cast<int>(partial_alloc_rows), static_cast<int>(num_q_heads),
          static_cast<int>(k_splits), 2},
         mlx::core::float32, enc);
     enc.set_input_array(dummy_out, 12);
@@ -2405,6 +2420,10 @@ public:
     MTL::ComputePipelineState *score_nax_pipe = nullptr;
     uint32_t nax_chunk_rows = 8u;
     bool score_nax_has_qres = false;
+    // Only set when the loaded metallib exports a kernel proven to walk
+    // `tile_begin..tile_end` (`p.tile_stride`) on 9..16-row spans (`*_v2` or
+    // `*_resident*`); legacy `m16_qres` stays fail-closed on `<= 8` rows.
+    bool score_nax_m16_multi_k = false;
     if (nax_avail) {
       if (resident_only_) {
         const auto &nax_res_e = try_get_qwen4_aot_pipe_entry(
@@ -2414,35 +2433,46 @@ public:
           score_nax_pipe = nax_res_e.pipe;
           nax_chunk_rows = 16u;
           score_nax_has_qres = true;
+          score_nax_m16_multi_k = true;
         }
       } else {
-        const auto &nax_m16_qres_e = try_get_qwen4_aot_pipe_entry(
-            d, plane_is_fp8 ? Qwen4AotKernel::PagedIndexerScoreNaxM16QresFp8
-                            : Qwen4AotKernel::PagedIndexerScoreNaxM16Qres);
-        if (nax_m16_qres_e.pipe && nax_m16_qres_e.max_tg_threads >= 256u) {
-          score_nax_pipe = nax_m16_qres_e.pipe;
+        const auto &nax_m16_qres_v2_e = try_get_qwen4_aot_pipe_entry(
+            d, plane_is_fp8 ? Qwen4AotKernel::PagedIndexerScoreNaxM16QresFp8V2
+                            : Qwen4AotKernel::PagedIndexerScoreNaxM16QresV2);
+        if (nax_m16_qres_v2_e.pipe && nax_m16_qres_v2_e.max_tg_threads >= 256u) {
+          score_nax_pipe = nax_m16_qres_v2_e.pipe;
           nax_chunk_rows = 16u;
           score_nax_has_qres = true;
+          score_nax_m16_multi_k = true;
         } else {
-          const auto &nax_m16_e = try_get_qwen4_aot_pipe_entry(
-              d, plane_is_fp8 ? Qwen4AotKernel::PagedIndexerScoreNaxM16Fp8
-                              : Qwen4AotKernel::PagedIndexerScoreNaxM16);
-          if (nax_m16_e.pipe && nax_m16_e.max_tg_threads >= 256u) {
-            score_nax_pipe = nax_m16_e.pipe;
+          const auto &nax_m16_qres_e = try_get_qwen4_aot_pipe_entry(
+              d, plane_is_fp8 ? Qwen4AotKernel::PagedIndexerScoreNaxM16QresFp8
+                              : Qwen4AotKernel::PagedIndexerScoreNaxM16Qres);
+          if (nax_m16_qres_e.pipe && nax_m16_qres_e.max_tg_threads >= 256u) {
+            score_nax_pipe = nax_m16_qres_e.pipe;
             nax_chunk_rows = 16u;
+            score_nax_has_qres = true;
           } else {
-            const auto &nax_m8_qres_e = try_get_qwen4_aot_pipe_entry(
-                d, plane_is_fp8 ? Qwen4AotKernel::PagedIndexerScoreNaxQresFp8
-                                : Qwen4AotKernel::PagedIndexerScoreNaxQres);
-            if (nax_m8_qres_e.pipe && nax_m8_qres_e.max_tg_threads >= 256u) {
-              score_nax_pipe = nax_m8_qres_e.pipe;
-              score_nax_has_qres = true;
+            const auto &nax_m16_e = try_get_qwen4_aot_pipe_entry(
+                d, plane_is_fp8 ? Qwen4AotKernel::PagedIndexerScoreNaxM16Fp8
+                                : Qwen4AotKernel::PagedIndexerScoreNaxM16);
+            if (nax_m16_e.pipe && nax_m16_e.max_tg_threads >= 256u) {
+              score_nax_pipe = nax_m16_e.pipe;
+              nax_chunk_rows = 16u;
             } else {
-              const auto &nax_m8_e = try_get_qwen4_aot_pipe_entry(
-                  d, plane_is_fp8 ? Qwen4AotKernel::PagedIndexerScoreNaxFp8
-                                  : Qwen4AotKernel::PagedIndexerScoreNax);
-              if (nax_m8_e.pipe && nax_m8_e.max_tg_threads >= 256u) {
-                score_nax_pipe = nax_m8_e.pipe;
+              const auto &nax_m8_qres_e = try_get_qwen4_aot_pipe_entry(
+                  d, plane_is_fp8 ? Qwen4AotKernel::PagedIndexerScoreNaxQresFp8
+                                  : Qwen4AotKernel::PagedIndexerScoreNaxQres);
+              if (nax_m8_qres_e.pipe && nax_m8_qres_e.max_tg_threads >= 256u) {
+                score_nax_pipe = nax_m8_qres_e.pipe;
+                score_nax_has_qres = true;
+              } else {
+                const auto &nax_m8_e = try_get_qwen4_aot_pipe_entry(
+                    d, plane_is_fp8 ? Qwen4AotKernel::PagedIndexerScoreNaxFp8
+                                    : Qwen4AotKernel::PagedIndexerScoreNax);
+                if (nax_m8_e.pipe && nax_m8_e.max_tg_threads >= 256u) {
+                  score_nax_pipe = nax_m8_e.pipe;
+                }
               }
             }
           }
@@ -2558,21 +2588,168 @@ public:
       }
     }
 
-    if (max_scratch_floats > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+    // On single-tile decode / multi-lane decode (`total_rows <= 32`), active
+    // row count T fluctuates across cycles (e.g. 1..32 across speculative tree
+    // widths and concurrent lanes) while `max_blocks` grows every 32 tokens.
+    // Without bucketing, each `(T, max_blocks)` hits a distinct 6.25% MLX
+    // BufferCache size class, triggering `device->newBuffer` +
+    // `MTLResidencySet::commit` churn on `"mlx-model"` across all 10 QSA
+    // layers. Bucket only the backing allocation size (`PagedIndexerParams`
+    // keeps the exact `tile_rows` and `tile_score_stride`).
+    uint64_t alloc_scratch_floats = max_scratch_floats;
+    if (tiles.size() == 1u && total_rows <= 32u && max_scratch_floats > 1ull) {
+      const uint32_t alloc_rows =
+          (total_rows <= 8u) ? 8u : ((total_rows <= 16u) ? 16u : 32u);
+      const uint64_t stride_bucket =
+          ((static_cast<uint64_t>(tiles[0].score_stride) + 4095ull) / 4096ull) * 4096ull;
+      const uint64_t bucketed = static_cast<uint64_t>(alloc_rows) * stride_bucket;
+      alloc_scratch_floats = std::max<uint64_t>(
+          max_scratch_floats, std::min<uint64_t>(kMaxScoreFloats, bucketed));
+    }
+    if (alloc_scratch_floats > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
       throw std::runtime_error(
           "Qwen4PagedIndexerSelect: score scratch buffer exceeds int32 shape limit");
     }
     auto scores = make_temp_array(
-        {static_cast<int>(max_scratch_floats)}, mlx::core::float32, enc);
+        {static_cast<int>(alloc_scratch_floats)}, mlx::core::float32, enc);
 
+    // Precompute 2-stage chunked radix11 plan across all tiles so we can hoist
+    // and bucket one `(cand_ids, cand_scores)` scratch pair (reused across
+    // tiles and across resident Step A / all-blocks Step B):
+    //   - Decode/verify (`tile_rows <= 32`): active from > 8K ctx (> 2048 blocks),
+    //     balancing Stage 1 vs Stage 2 (`sqrt(N / K)`) while keeping >= 2:1
+    //     Stage-1 reduction (`tile_max_blocks / (2 * topk)`).
+    //   - Prefill (`tile_rows > 32`): active past 32K ctx (> 8192 blocks) so each
+    //     partition fits in register pass1 cache (`<= 16 * tg_part`), eliminating
+    //     the 3-4x DRAM re-read cliff at 64K/128K context.
+    constexpr uint64_t kMaxCandElems = 16ull * 1024ull * 1024ull; // 128 MiB cap
+    struct Tile2StagePlan {
+      bool skip_score = false;
+      bool use_2stage_res = false;
+      bool use_2stage = false;
+      uint32_t num_parts = 1u;
+      uint32_t tg_part = 512u;
+      uint32_t tg_merge = 1024u;
+      uint32_t tg_res_part = 512u;
+      uint32_t tg_res_merge = 1024u;
+    };
+    std::vector<Tile2StagePlan> tile_plans;
+    tile_plans.reserve(tiles.size());
+    uint64_t max_cand_elems = 0ull;
     for (const auto &tile : tiles) {
+      Tile2StagePlan plan{};
+      const uint32_t tile_rows = tile.rows;
+      const uint32_t tile_max_blocks = tile.max_blocks;
+      plan.skip_score =
+          (!emit_scores_ && tile_max_blocks <= topk) ||
+          (emit_scores_ && tile_max_blocks == 0u);
+      const bool is_decode_tile = (tile_rows <= 32u);
+      const bool tile_2stage_geom =
+          !plan.skip_score &&
+          tile_max_blocks >= 4u * topk &&
+          topk <= 2048u &&
+          (is_decode_tile ? (tile_max_blocks > 2048u)
+                          : (tile_max_blocks > 8192u));
+      plan.use_2stage_res =
+          tile_2stage_geom && has_resident && res_words > 0u && can_2stage_res_pipes;
+      plan.use_2stage =
+          tile_2stage_geom && !resident_only_ && can_2stage;
+      if (plan.use_2stage_res || plan.use_2stage) {
+        if (plan.use_2stage) {
+          plan.tg_part = std::min<uint32_t>(
+              512u, floor_pow2_u32(part_entry.max_tg_threads));
+          plan.tg_merge = std::min<uint32_t>(
+              1024u, floor_pow2_u32(merge_entry.max_tg_threads));
+        }
+        if (plan.use_2stage_res) {
+          plan.tg_res_part = std::min<uint32_t>(
+              512u, floor_pow2_u32(select_res_part_entry.max_tg_threads));
+          plan.tg_res_merge = std::min<uint32_t>(
+              1024u, floor_pow2_u32(select_res_merge_entry.max_tg_threads));
+        }
+        const uint32_t eff_tg_part =
+            (plan.use_2stage_res && plan.use_2stage)
+                ? std::min(plan.tg_part, plan.tg_res_part)
+                : (plan.use_2stage_res ? plan.tg_res_part : plan.tg_part);
+        const uint32_t eff_tg_merge =
+            (plan.use_2stage_res && plan.use_2stage)
+                ? std::min(plan.tg_merge, plan.tg_res_merge)
+                : (plan.use_2stage_res ? plan.tg_res_merge : plan.tg_merge);
+        const uint32_t part_cache_cap = 16u * eff_tg_part;
+        const uint32_t merge_cache_cap = 16u * eff_tg_merge;
+        const uint32_t max_p = std::min<uint32_t>(
+            32u, std::min<uint32_t>(
+                     merge_cache_cap / topk, tile_max_blocks / (2u * topk)));
+        const uint32_t cache_p =
+            (tile_max_blocks + part_cache_cap - 1u) / part_cache_cap;
+        if (is_decode_tile) {
+          const uint32_t target_tgs = std::max<uint32_t>(32u, cores);
+          const uint32_t occ_p = (target_tgs + tile_rows - 1u) / tile_rows;
+          const uint32_t balanced_p = std::max<uint32_t>(
+              2u,
+              static_cast<uint32_t>(std::ceil(
+                  std::sqrt(static_cast<double>(tile_max_blocks) /
+                            static_cast<double>(topk)))));
+          const uint32_t want_p = std::max<uint32_t>(
+              2u, std::max(cache_p, std::min(occ_p, balanced_p)));
+          plan.num_parts = std::min(max_p, want_p);
+        } else {
+          const uint32_t want_p = std::max<uint32_t>(2u, cache_p);
+          plan.num_parts = std::min(max_p, want_p);
+        }
+        const uint64_t raw_cand =
+            static_cast<uint64_t>(tile_rows) *
+            static_cast<uint64_t>(plan.num_parts) *
+            static_cast<uint64_t>(topk);
+        if (plan.num_parts < 2u || raw_cand > kMaxCandElems) {
+          plan.use_2stage_res = false;
+          plan.use_2stage = false;
+          plan.num_parts = 1u;
+        } else {
+          uint64_t tile_cand = raw_cand;
+          if (is_decode_tile) {
+            const uint32_t alloc_cand_rows =
+                (tile_rows <= 8u) ? 8u : ((tile_rows <= 16u) ? 16u : 32u);
+            const uint32_t alloc_cand_parts =
+                (plan.num_parts <= 4u) ? 4u
+                : (plan.num_parts <= 8u) ? 8u
+                : (plan.num_parts <= 16u) ? 16u
+                : 32u;
+            const uint64_t bucketed_cand =
+                static_cast<uint64_t>(alloc_cand_rows) *
+                static_cast<uint64_t>(alloc_cand_parts) *
+                static_cast<uint64_t>(topk);
+            tile_cand = std::max<uint64_t>(
+                raw_cand, std::min<uint64_t>(kMaxCandElems, bucketed_cand));
+          }
+          max_cand_elems = std::max(max_cand_elems, tile_cand);
+        }
+      }
+      tile_plans.push_back(plan);
+    }
+
+    std::optional<array> cand_ids_opt;
+    std::optional<array> cand_scores_opt;
+    if (max_cand_elems > 0ull) {
+      if (max_cand_elems >
+          static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+        throw std::runtime_error(
+            "Qwen4PagedIndexerSelect: candidate scratch buffer exceeds int32 shape limit");
+      }
+      cand_ids_opt.emplace(make_temp_array(
+          {static_cast<int>(max_cand_elems)}, mlx::core::int32, enc));
+      cand_scores_opt.emplace(make_temp_array(
+          {static_cast<int>(max_cand_elems)}, mlx::core::float32, enc));
+    }
+
+    for (size_t ti = 0; ti < tiles.size(); ++ti) {
+      const auto &tile = tiles[ti];
+      const auto &plan = tile_plans[ti];
       const uint32_t r0 = tile.r0;
       const uint32_t tile_rows = tile.rows;
       const uint32_t tile_max_blocks = tile.max_blocks;
       const uint32_t tile_score_stride = tile.score_stride;
-      const bool skip_score =
-          (!emit_scores_ && tile_max_blocks <= topk) ||
-          (emit_scores_ && tile_max_blocks == 0u);
+      const bool skip_score = plan.skip_score;
       const bool use_inline = !inline_tiles_.empty() &&
                               tile_rows == total_rows && r0 == 0u &&
                               max_span_len_ <= nax_chunk_rows;
@@ -2598,12 +2775,24 @@ public:
             : tile_rows;
         uint32_t score_grid_y = tile_block_groups;
         if (use_nax) {
-          if (score_nax_has_qres) {
-            const bool q_resident_rows =
-                use_inline ? (max_span_len_ <= 8u) : (tile_rows <= 8u);
-            if (q_resident_rows && tile_block_groups > 1u) {
-              const uint32_t min_y = std::max<uint32_t>(
-                  1u, (2u * cores + grid_q - 1u) / grid_q);
+          // Both `<= 8` and `9..16` direct-device Q paths in `paged_indexer.metal`
+          // support multi-K-tile software prefetch via `p.tile_stride` once the
+          // metallib exports `*_v2` or `*_resident*` (`score_nax_m16_multi_k`).
+          // Legacy `m16_qres` metallibs stay restricted to `<= 8`-row spans so
+          // their single-tile `9..16` branch never leaves K tiles unwritten.
+          const bool allow_multi_k =
+              score_nax_m16_multi_k ||
+              (score_nax_has_qres &&
+               (use_inline ? (max_span_len_ <= 8u) : (tile_rows <= 8u)));
+          if (allow_multi_k && tile_block_groups > 1u) {
+            const uint32_t min_y = std::max<uint32_t>(
+                1u, (2u * cores + grid_q - 1u) / grid_q);
+            const uint32_t target_tiles = (grid_q >= 2u * cores) ? 8u : 4u;
+            const uint32_t reduced_y =
+                (tile_block_groups + target_tiles - 1u) / target_tiles;
+            if (reduced_y >= min_y) {
+              score_grid_y = reduced_y;
+            } else if (target_tiles > 4u) {
               const uint32_t quarter = (tile_block_groups + 3u) / 4u;
               if (quarter >= min_y) {
                 score_grid_y = quarter;
@@ -2629,82 +2818,13 @@ public:
                                   MTL::Size(256u, 1u, 1u));
       }
 
-      // 2-stage chunked radix11 top-k (computed before Step A so resident
-      // Step A and all-blocks Step B share one `(cand_ids, cand_scores)` pair):
-      //   - Decode/verify (`tile_rows <= 32`): active from > 8K ctx (> 2048 blocks),
-      //     targeting >= max(32, cores) TGs so wide GPUs are saturated.
-      //   - Prefill (`tile_rows > 32`): active past 32K ctx (> 8192 blocks) so each
-      //     partition fits in register pass1 cache (`<= 16 * tg_part`), eliminating
-      //     the 3-4x DRAM re-read cliff at 64K/128K context!
-      const bool is_decode_tile = (tile_rows <= 32u);
-      const bool tile_2stage_geom =
-          !skip_score &&
-          tile_max_blocks >= 4u * topk &&
-          topk <= 2048u &&
-          (is_decode_tile ? (tile_max_blocks > 2048u)
-                          : (tile_max_blocks > 8192u));
-      bool use_2stage_res =
-          tile_2stage_geom && has_resident && res_words > 0u && can_2stage_res_pipes;
-      bool use_2stage =
-          tile_2stage_geom && !resident_only_ && can_2stage;
-      uint32_t num_parts = 1u;
-      uint32_t tg_part = 512u;
-      uint32_t tg_merge = 1024u;
-      uint32_t tg_res_part = 512u;
-      uint32_t tg_res_merge = 1024u;
-      if (use_2stage_res || use_2stage) {
-        if (use_2stage) {
-          tg_part = std::min<uint32_t>(512u, floor_pow2_u32(part_entry.max_tg_threads));
-          tg_merge = std::min<uint32_t>(1024u, floor_pow2_u32(merge_entry.max_tg_threads));
-        }
-        if (use_2stage_res) {
-          tg_res_part = std::min<uint32_t>(
-              512u, floor_pow2_u32(select_res_part_entry.max_tg_threads));
-          tg_res_merge = std::min<uint32_t>(
-              1024u, floor_pow2_u32(select_res_merge_entry.max_tg_threads));
-        }
-        const uint32_t eff_tg_part =
-            (use_2stage_res && use_2stage)
-                ? std::min(tg_part, tg_res_part)
-                : (use_2stage_res ? tg_res_part : tg_part);
-        const uint32_t eff_tg_merge =
-            (use_2stage_res && use_2stage)
-                ? std::min(tg_merge, tg_res_merge)
-                : (use_2stage_res ? tg_res_merge : tg_merge);
-        const uint32_t part_cache_cap = 16u * eff_tg_part;
-        const uint32_t merge_cache_cap = 16u * eff_tg_merge;
-        const uint32_t max_p = std::min<uint32_t>(
-            32u, std::min<uint32_t>(merge_cache_cap / topk, tile_max_blocks / topk));
-        const uint32_t cache_p =
-            (tile_max_blocks + part_cache_cap - 1u) / part_cache_cap;
-        if (is_decode_tile) {
-          const uint32_t target_tgs = std::max<uint32_t>(32u, cores);
-          const uint32_t occ_p = (target_tgs + tile_rows - 1u) / tile_rows;
-          const uint32_t want_p = std::max<uint32_t>(2u, std::max(cache_p, occ_p));
-          num_parts = std::min(max_p, want_p);
-        } else {
-          const uint32_t want_p = std::max<uint32_t>(2u, cache_p);
-          num_parts = std::min(max_p, want_p);
-        }
-        constexpr uint64_t kMaxCandElems = 16ull * 1024ull * 1024ull; // 128 MiB cap
-        if (num_parts < 2u ||
-            static_cast<uint64_t>(tile_rows) * static_cast<uint64_t>(num_parts) *
-                    static_cast<uint64_t>(topk) >
-                kMaxCandElems) {
-          use_2stage_res = false;
-          use_2stage = false;
-        }
-      }
-
-      std::optional<array> cand_ids_opt;
-      std::optional<array> cand_scores_opt;
-      if (use_2stage_res || use_2stage) {
-        const int cand_cols = static_cast<int>(num_parts * topk);
-        cand_ids_opt.emplace(make_temp_array(
-            {static_cast<int>(tile_rows), cand_cols}, mlx::core::int32, enc));
-        cand_scores_opt.emplace(make_temp_array(
-            {static_cast<int>(tile_rows), cand_cols}, mlx::core::float32, enc));
-      }
+      const bool use_2stage_res = plan.use_2stage_res;
+      const bool use_2stage = plan.use_2stage;
+      const uint32_t num_parts = plan.num_parts;
+      const uint32_t tg_part = plan.tg_part;
+      const uint32_t tg_merge = plan.tg_merge;
+      const uint32_t tg_res_part = plan.tg_res_part;
+      const uint32_t tg_res_merge = plan.tg_res_merge;
 
       // Dual / Resident-only Step A: select strictly resident top-k into outputs[0].
       if (has_resident) {
@@ -4605,16 +4725,23 @@ static bool build_paged_indexer_select(
                             : Qwen4AotKernel::PagedIndexerScoreNaxResident);
       has_nax_m16 = (nax_res_e.pipe && nax_res_e.max_tg_threads >= 256u);
     } else {
-      const auto &qres_e = try_get_qwen4_aot_pipe_entry(
-          dev, plane_is_fp8 ? Qwen4AotKernel::PagedIndexerScoreNaxM16QresFp8
-                            : Qwen4AotKernel::PagedIndexerScoreNaxM16Qres);
-      if (qres_e.pipe && qres_e.max_tg_threads >= 256u) {
+      const auto &qres_v2_e = try_get_qwen4_aot_pipe_entry(
+          dev, plane_is_fp8 ? Qwen4AotKernel::PagedIndexerScoreNaxM16QresFp8V2
+                            : Qwen4AotKernel::PagedIndexerScoreNaxM16QresV2);
+      if (qres_v2_e.pipe && qres_v2_e.max_tg_threads >= 256u) {
         has_nax_m16 = true;
       } else {
-        const auto &legacy_e = try_get_qwen4_aot_pipe_entry(
-            dev, plane_is_fp8 ? Qwen4AotKernel::PagedIndexerScoreNaxM16Fp8
-                              : Qwen4AotKernel::PagedIndexerScoreNaxM16);
-        has_nax_m16 = (legacy_e.pipe && legacy_e.max_tg_threads >= 256u);
+        const auto &qres_e = try_get_qwen4_aot_pipe_entry(
+            dev, plane_is_fp8 ? Qwen4AotKernel::PagedIndexerScoreNaxM16QresFp8
+                              : Qwen4AotKernel::PagedIndexerScoreNaxM16Qres);
+        if (qres_e.pipe && qres_e.max_tg_threads >= 256u) {
+          has_nax_m16 = true;
+        } else {
+          const auto &legacy_e = try_get_qwen4_aot_pipe_entry(
+              dev, plane_is_fp8 ? Qwen4AotKernel::PagedIndexerScoreNaxM16Fp8
+                                : Qwen4AotKernel::PagedIndexerScoreNaxM16);
+          has_nax_m16 = (legacy_e.pipe && legacy_e.max_tg_threads >= 256u);
+        }
       }
     }
   }

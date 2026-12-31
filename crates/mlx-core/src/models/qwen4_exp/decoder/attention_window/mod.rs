@@ -663,7 +663,7 @@ impl Decoder {
                     if let Some(adapter) = self.paged.as_ref() {
                         let plane = adapter.index_pool_array(layer).ok()?;
                         if plane.ndim().ok() != Some(3)
-                            || plane.dtype().ok() != Some(DType::BFloat16)
+                            || !matches!(plane.dtype().ok(), Some(DType::BFloat16 | DType::Uint8))
                             || plane.shape_at(2).ok() != Some(id)
                         {
                             return None;

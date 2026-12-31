@@ -898,6 +898,18 @@ impl Disk {
         f: impl FnOnce(&mut Self, &mut Store) -> R,
     ) -> R {
         let encode_map = states.build_cell_draft_window_encode_map(allow_gpu_sync);
+        self.with_prepacked_draft_windows(states, encode_map, f)
+    }
+
+    pub(super) fn with_prepacked_draft_windows<R>(
+        &mut self,
+        states: &mut super::prefix_state::States,
+        encode_map: std::collections::HashMap<
+            super::prefix_state::CellEncodeKey,
+            Arc<super::prefix_state::PackedDraftWindow>,
+        >,
+        f: impl FnOnce(&mut Self, &mut Store) -> R,
+    ) -> R {
         let guard = if encode_map.is_empty() {
             None
         } else {
@@ -913,8 +925,29 @@ impl Disk {
         out
     }
 
-    pub(super) fn step(&mut self, store: &mut Store, adapter: &mut PagedKVCacheAdapter) -> bool {
-        self.0.step(store, &mut PoolBlocks(adapter))
+    pub(super) fn take_close_request(&mut self) -> Option<Instant> {
+        self.0.take_close_request()
+    }
+
+    pub(super) fn begin_poll_landings(
+        &mut self,
+        store: &mut Store,
+        adapter: &mut PagedKVCacheAdapter,
+    ) -> (
+        bool,
+        Option<crate::disk_tier::prefix_disk::PollLandingsEncode>,
+    ) {
+        self.0.begin_poll_landings(store, &mut PoolBlocks(adapter))
+    }
+
+    pub(super) fn finish_poll_landings(
+        &mut self,
+        store: &mut Store,
+        adapter: &mut PagedKVCacheAdapter,
+        pending: crate::disk_tier::prefix_disk::PollLandingsEncode,
+    ) -> Option<Instant> {
+        self.0
+            .finish_poll_landings(store, &mut PoolBlocks(adapter), pending)
     }
 
     pub(super) fn poll_landings(
@@ -923,6 +956,10 @@ impl Disk {
         adapter: &mut PagedKVCacheAdapter,
     ) -> bool {
         self.0.poll_landings(store, &mut PoolBlocks(adapter))
+    }
+
+    pub(super) fn step(&mut self, store: &mut Store, adapter: &mut PagedKVCacheAdapter) -> bool {
+        self.0.step(store, &mut PoolBlocks(adapter))
     }
 
     pub(super) fn closed_step_due(&self) -> bool {

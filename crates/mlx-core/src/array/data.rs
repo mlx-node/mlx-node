@@ -777,13 +777,24 @@ impl MxArray {
     #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub fn to_int8(&self) -> Result<Vec<i8>> {
         let len = unsafe { sys::mlx_array_size(self.handle.0) };
-        let mut buffer = vec![0i8; len];
+        let mut buffer = Vec::with_capacity(len);
         #[cfg(any(test, feature = "test-hooks"))]
         let watch = host_waits::begin("to_int8", &[self.handle.0]);
-        let ok = unsafe { sys::mlx_array_to_int8(self.handle.0, buffer.as_mut_ptr(), len) };
+        let ok = unsafe {
+            sys::mlx_array_to_int8(
+                self.handle.0,
+                buffer.spare_capacity_mut().as_mut_ptr().cast::<i8>(),
+                len,
+            )
+        };
         #[cfg(any(test, feature = "test-hooks"))]
         host_waits::end(watch);
         if ok {
+            // SAFETY: `mlx_array_to_int8` returns `true` only after verifying `size == len`
+            // and initializing all `len` elements in `buffer`.
+            unsafe {
+                buffer.set_len(len);
+            }
             Ok(buffer)
         } else {
             Err(Error::from_reason(
@@ -797,13 +808,24 @@ impl MxArray {
     #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub fn to_uint16_native(&self) -> Result<Vec<u16>> {
         let len = unsafe { sys::mlx_array_size(self.handle.0) };
-        let mut buffer = vec![0u16; len];
+        let mut buffer = Vec::with_capacity(len);
         #[cfg(any(test, feature = "test-hooks"))]
         let watch = host_waits::begin("to_uint16", &[self.handle.0]);
-        let ok = unsafe { sys::mlx_array_to_uint16(self.handle.0, buffer.as_mut_ptr(), len) };
+        let ok = unsafe {
+            sys::mlx_array_to_uint16(
+                self.handle.0,
+                buffer.spare_capacity_mut().as_mut_ptr().cast::<u16>(),
+                len,
+            )
+        };
         #[cfg(any(test, feature = "test-hooks"))]
         host_waits::end(watch);
         if ok {
+            // SAFETY: `mlx_array_to_uint16` returns `true` only after verifying `size == len`
+            // and initializing all `len` elements in `buffer`.
+            unsafe {
+                buffer.set_len(len);
+            }
             Ok(buffer)
         } else {
             Err(Error::from_reason(
