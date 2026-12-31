@@ -3516,8 +3516,8 @@ impl super::super::Inner {
                 let keep = ring_rows(&slot.model);
                 lane.push_taps(active_passes, keep);
             }
-            if let Some(packed) = self.prefix_states.take_restored_draft_window(seq) {
-                let end = packed.end() as usize;
+            if let Some(restored_window) = self.prefix_states.take_restored_draft_window(seq) {
+                let end = restored_window.end() as usize;
                 let history = self.decoder.history.as_slice();
                 if end > 0 && end <= history.len() {
                     let fresh = DFlash2ContextCache::new_with_guard_slots(
@@ -3525,10 +3525,9 @@ impl super::super::Inner {
                         DRAFT_RING_GUARD_SLOTS,
                     );
                     let ring = std::mem::replace(&mut lane.context, fresh);
-                    match super::super::prefix_state::restore_dflash2_context_from_packed(
+                    match restored_window.restore_dflash2_context(
                         ring,
                         &slot.model,
-                        &packed,
                         &history[..end],
                     ) {
                         Ok(restored) => {
@@ -3673,24 +3672,23 @@ impl super::super::Inner {
         lane.verify_budget = VerifyBudget::new();
         lane.open_tree = None;
         lane.metal_decode_ahead = None;
-        if let Some(packed) = self.prefix_states.take_restored_draft_window(seq) {
+        if let Some(restored_window) = self.prefix_states.take_restored_draft_window(seq) {
             let cached_history = if self.active_seq == Some(seq) {
                 Some(self.decoder.history.as_slice())
             } else {
                 self.rows.get(&seq).map(|row| row.history.as_slice())
             };
             if let Some(history) = cached_history {
-                let end = packed.end() as usize;
+                let end = restored_window.end() as usize;
                 if end > 0 && end <= history.len() {
                     let fresh = DFlash2ContextCache::new_with_guard_slots(
                         &slot.model.config,
                         DRAFT_RING_GUARD_SLOTS,
                     );
                     let ring = std::mem::replace(&mut lane.context, fresh);
-                    match super::super::prefix_state::restore_dflash2_context_from_packed(
+                    match restored_window.restore_dflash2_context(
                         ring,
                         &slot.model,
-                        &packed,
                         &history[..end],
                     ) {
                         Ok(restored) => {

@@ -92,6 +92,8 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static TEST_PASS_INVARIANT_TEXT_KEYS_OVERRIDE: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    static RAM_INDEX_FP8_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
     static TEST_MULTI_SEQ_SSD_PROMOTE_FAULT: std::cell::RefCell<
         Option<(MultiSeqSsdPromoteFaultStage, String)>,
     > = const { std::cell::RefCell::new(None) };
@@ -181,6 +183,72 @@ pub fn scoped_pass_invariant_text_keys_override(
         prev
     });
     PassInvariantTextKeysOverrideGuard(prev)
+}
+
+/// RAII guard restoring the thread-local RAM FP8 index override on drop.
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct RamIndexFp8OverrideGuard(Option<bool>);
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for RamIndexFp8OverrideGuard {
+    fn drop(&mut self) {
+        RAM_INDEX_FP8_OVERRIDE.with(|cell| cell.set(self.0));
+    }
+}
+
+/// Temporarily override `MLX_QWEN4_INDEX_FP8` on the current thread for tests.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn scoped_ram_index_fp8_override(enabled: Option<bool>) -> RamIndexFp8OverrideGuard {
+    RamIndexFp8OverrideGuard(RAM_INDEX_FP8_OVERRIDE.with(|cell| cell.replace(enabled)))
+}
+
+/// Whether in-RAM `LayerKVPool` index planes use FP8 E4M3FN (`1` byte/elem)
+/// for `KvFormat::Int8` on this platform.
+///
+/// Enabled by default on macOS Metal unless `MLX_QWEN4_INDEX_FP8` is
+/// explicitly set to `0|false|no|off`; always `false` on non-macOS targets.
+pub fn ram_index_fp8_enabled_for_int8() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(enabled) = RAM_INDEX_FP8_OVERRIDE.with(std::cell::Cell::get) {
+            return enabled;
+        }
+        !matches!(
+            std::env::var("MLX_QWEN4_INDEX_FP8")
+                .ok()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "false" | "no" | "off")
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Default in-RAM `LayerKVPool` index plane dtype for `kv_format`:
+/// - `KvFormat::Nvfp4` -> `MetalDtype::Fp8E4M3`
+/// - `KvFormat::Bf16` -> `MetalDtype::BFloat16`
+/// - `KvFormat::Int8` -> `MetalDtype::Fp8E4M3` when [`ram_index_fp8_enabled_for_int8`]
+///   is `true` (macOS Metal default), else `MetalDtype::BFloat16`.
+pub fn default_ram_index_dtype(
+    kv_format: crate::transformer::KvFormat,
+) -> mlx_paged_attn::metal::MetalDtype {
+    match kv_format {
+        crate::transformer::KvFormat::Nvfp4 => mlx_paged_attn::metal::MetalDtype::Fp8E4M3,
+        crate::transformer::KvFormat::Bf16 | crate::transformer::KvFormat::Fp8 => {
+            mlx_paged_attn::metal::MetalDtype::BFloat16
+        }
+        crate::transformer::KvFormat::Int8 => {
+            if ram_index_fp8_enabled_for_int8() {
+                mlx_paged_attn::metal::MetalDtype::Fp8E4M3
+            } else {
+                mlx_paged_attn::metal::MetalDtype::BFloat16
+            }
+        }
+    }
 }
 
 /// Whether scheduled multi-sequence `SsdKvPool` routing is enabled. Defaults to
@@ -359,25 +427,17 @@ fn page_layout(config: &super::config::Config) -> mlx_paged_attn::PageLayout {
 /// The pool's block dtype and physical bytes per block in the load's
 /// format: the priced page (Splash `bytesPerModelPage`).
 fn pool_block(config: &super::config::Config) -> Result<(mlx_paged_attn::metal::MetalDtype, u64)> {
-    let (dtype, index_dtype) = match config.kv_format {
-        crate::transformer::KvFormat::Int8 => (
-            mlx_paged_attn::metal::MetalDtype::Int8,
-            mlx_paged_attn::metal::MetalDtype::BFloat16,
-        ),
-        crate::transformer::KvFormat::Bf16 => (
-            mlx_paged_attn::metal::MetalDtype::BFloat16,
-            mlx_paged_attn::metal::MetalDtype::BFloat16,
-        ),
-        crate::transformer::KvFormat::Nvfp4 => (
-            mlx_paged_attn::metal::MetalDtype::Nvfp4,
-            mlx_paged_attn::metal::MetalDtype::Fp8E4M3,
-        ),
+    let dtype = match config.kv_format {
+        crate::transformer::KvFormat::Int8 => mlx_paged_attn::metal::MetalDtype::Int8,
+        crate::transformer::KvFormat::Bf16 => mlx_paged_attn::metal::MetalDtype::BFloat16,
+        crate::transformer::KvFormat::Nvfp4 => mlx_paged_attn::metal::MetalDtype::Nvfp4,
         crate::transformer::KvFormat::Fp8 => {
             return Err(Error::from_reason(
                 "Qwen4 paged KV pool does not support fp8 kvFormat; load with 'bf16', 'int8', or 'nvfp4'",
             ));
         }
     };
+    let index_dtype = default_ram_index_dtype(config.kv_format);
     let layers = super::load_plan::full_attention_layers(config) as u32;
     let bytes = mlx_paged_attn::profile::bytes_per_block(
         layers,
@@ -431,17 +491,7 @@ fn build(
     max: u32,
 ) -> Result<PagedKVCacheAdapter> {
     let (dtype, _) = pool_block(config)?;
-    let index_dtype = match config.kv_format {
-        crate::transformer::KvFormat::Nvfp4 => mlx_paged_attn::metal::MetalDtype::Fp8E4M3,
-        crate::transformer::KvFormat::Int8 | crate::transformer::KvFormat::Bf16 => {
-            mlx_paged_attn::metal::MetalDtype::BFloat16
-        }
-        crate::transformer::KvFormat::Fp8 => {
-            return Err(Error::from_reason(
-                "Qwen4 paged KV pool does not support fp8 kvFormat; load with 'bf16', 'int8', or 'nvfp4'",
-            ));
-        }
-    };
+    let index_dtype = default_ram_index_dtype(config.kv_format);
     let allocator = Arc::new(Mutex::new(mlx_paged_attn::BlockAllocator::new(
         initial, max, 32,
     )));
@@ -545,9 +595,13 @@ fn take_invalidated_ssd_kv_seqs_for(inner: &Inner) -> Vec<SeqId> {
     }
 }
 
+fn same_stream(a: Stream, b: Stream) -> bool {
+    a.inner.device_type == b.inner.device_type && a.inner.index == b.inner.index
+}
+
 fn record_base_gpu_stream(stream: Stream) {
     let generation = Stream::generation();
-    if stream.inner.index != generation.inner.index {
+    if !same_stream(stream, generation) {
         BASE_GPU_STREAM.with(|slot| slot.set(Some(stream)));
     }
 }
@@ -555,14 +609,27 @@ fn record_base_gpu_stream(stream: Stream) {
 /// Synchronize `Stream::generation()`, `Stream::default(DeviceType::Gpu)`, any
 /// thread-local recorded base GPU stream (for callers nested inside
 /// `StreamContext`), and the thread's active default stream
-/// (`crate::array::synchronize()`).
+/// (`crate::array::synchronize()`), deduplicating identical streams by
+/// `(device_type, index)` so each distinct stream synchronizes at most once.
 pub(super) fn synchronize_gpu_streams() {
-    Stream::generation().synchronize();
-    Stream::default(DeviceType::Gpu).synchronize();
-    if let Some(base) = BASE_GPU_STREAM.with(std::cell::Cell::get) {
+    let generation = Stream::generation();
+    generation.synchronize();
+    let default_gpu = Stream::default(DeviceType::Gpu);
+    if !same_stream(default_gpu, generation) {
+        default_gpu.synchronize();
+    }
+    if let Some(base) = BASE_GPU_STREAM.with(std::cell::Cell::get)
+        && !same_stream(base, generation)
+        && !same_stream(base, default_gpu)
+    {
         base.synchronize();
     }
-    crate::array::synchronize();
+    // `Stream::default(DeviceType::Gpu)` already synchronizes the active GPU
+    // stream (including any `StreamContext` override). Only call
+    // `crate::array::synchronize()` when the thread's default device is not GPU.
+    if unsafe { mlx_sys::mlx_default_device() } != (DeviceType::Gpu as i32) {
+        crate::array::synchronize();
+    }
 }
 
 /// Flush any lazy native pool-write graphs while the sequence still owns its
@@ -571,15 +638,14 @@ pub(super) fn synchronize_gpu_streams() {
 /// `Stream::generation()` and `Stream::default(DeviceType::Gpu)` before
 /// releasing pages back to the pool.
 pub fn drain_paged_writes_before_release(adapter: &mut PagedKVCacheAdapter) {
-    Stream::generation().synchronize();
-    Stream::default(DeviceType::Gpu).synchronize();
-    if let Some(base) = BASE_GPU_STREAM.with(std::cell::Cell::get) {
-        base.synchronize();
-    }
+    synchronize_gpu_streams();
+    let had_pending = !adapter.pending_pool_write_arrays_for_eval().is_empty();
     if adapter.eval_pending_pool_writes().is_err() {
         adapter.discard_pending_pool_writes();
+        synchronize_gpu_streams();
+    } else if had_pending {
+        synchronize_gpu_streams();
     }
-    synchronize_gpu_streams();
 }
 
 /// The native bridge compacts strided inputs and preserves offsets for
@@ -3933,6 +3999,7 @@ impl Inner {
         }
         self.prefix_states.turns.clear();
         self.prefix_states.decode_tracks.clear();
+        self.prefix_states.decode_chains.clear();
         self.decoder.reset();
         self.active_seq = None;
         self.clear_saved_history();
@@ -5928,30 +5995,59 @@ impl Inner {
         caller_seq: Option<SeqId>,
         ctx: &str,
     ) -> Result<()> {
+        let _ = self.confirm_pending_tree_commit_for_peer_inner(caller_seq, ctx, false)?;
+        Ok(())
+    }
+
+    /// Active-stream variant of [`Self::confirm_pending_tree_commit_for_peer`]
+    /// for hot single-stream Metal decode transitions (`Multi -> Solo`).
+    /// Returns `Ok(true)` when no commit was pending or confirmation succeeded,
+    /// `Ok(false)` when a peer-only commit failed and was quarantined without
+    /// affecting `caller_seq`, and `Err` when `caller_seq` owned the fault.
+    pub(super) fn confirm_pending_tree_commit_for_peer_active_stream(
+        &mut self,
+        caller_seq: Option<SeqId>,
+        ctx: &str,
+    ) -> Result<bool> {
+        self.confirm_pending_tree_commit_for_peer_inner(caller_seq, ctx, true)
+    }
+
+    fn confirm_pending_tree_commit_for_peer_inner(
+        &mut self,
+        caller_seq: Option<SeqId>,
+        ctx: &str,
+        active_stream_only: bool,
+    ) -> Result<bool> {
         if !self.decoder.has_pending_tree_commit() {
-            return Ok(());
+            return Ok(true);
         }
         let owners = self.decoder.pending_tree_commit_owners().to_vec();
         let fallback = caller_seq.or(self.active_seq).unwrap_or(0);
-        if let Err(err) = self
-            .decoder
-            .eval_and_quarantine_pending_tree_commit(fallback, ctx)
-        {
+        let res = if active_stream_only {
+            self.decoder
+                .eval_and_quarantine_pending_tree_commit_active_stream(fallback, ctx)
+        } else {
+            self.decoder
+                .eval_and_quarantine_pending_tree_commit(fallback, ctx)
+        };
+        if let Err(err) = res {
             self.prefix_states
                 .discard_unverified_device_draft_windows_for_stream(Stream::default(
                     crate::accelerator::default_stream_device(),
                 ));
-            self.prefix_states
-                .discard_unverified_device_draft_windows_for_stream(Stream::generation());
+            if !active_stream_only {
+                self.prefix_states
+                    .discard_unverified_device_draft_windows_for_stream(Stream::generation());
+            }
             if let Some(seq) = caller_seq {
                 if owners.is_empty() || owners.contains(&seq) {
                     return Err(err);
                 }
-            } else {
-                return Err(err);
+                return Ok(false);
             }
+            return Err(err);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Confirm any unconfirmed Metal tree commit (and quarantine affected
@@ -6350,29 +6446,111 @@ impl Inner {
         }) else {
             return false;
         };
-        let allow_gpu_sync = self.resolve_disk_draft_window_sync_ready(closing);
-        let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut()) else {
-            return false;
+        let mut allow_gpu_sync = self.resolve_disk_draft_window_sync_ready(closing);
+        // Always run landing settlement, eviction cleanup, and closed-cursor
+        // draining even when a tree commit is pending (`!allow_gpu_sync`); only
+        // defer routine `DuePoints` dispatch below if unpacked `Device` draft
+        // windows still need GPU sync so unrelated SSD landings never stall.
+        let (landed, pending) = {
+            let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut())
+            else {
+                return false;
+            };
+            disk.drops(memory_drops(&self.prefix_states.counters));
+            disk.begin_poll_landings(&mut self.prefix_states.store, adapter)
         };
-        if !allow_gpu_sync
-            && !closing
-            && self.prefix_states.has_unpacked_disk_device_draft_windows()
-        {
-            return false;
+        if let Some(mut pending) = pending {
+            let is_close_flush = matches!(
+                pending,
+                crate::disk_tier::prefix_disk::PollLandingsEncode::CloseFlush { .. }
+            );
+            if !is_close_flush
+                && !allow_gpu_sync
+                && !closing
+                && self.prefix_states.has_unpacked_disk_device_draft_windows()
+            {
+                self.prefix_states.retain_ram_draft_windows();
+                return landed;
+            }
+            if is_close_flush && !allow_gpu_sync {
+                allow_gpu_sync = self.resolve_disk_draft_window_sync_ready(true);
+            }
+            let Some(delay) = self.disk.as_ref().map(|disk| disk.delay) else {
+                return landed;
+            };
+            // Avoid packing freshly detached `Device` draft windows during active
+            // decode polling unless a close flush was requested or `disk.delay`
+            // elapsed; closed turns pack their windows in
+            // `close_prefix_turn_with_final`.
+            let prev_min_age = self.prefix_states.draft_window_pack_min_age;
+            self.prefix_states.draft_window_pack_min_age = if is_close_flush || closing {
+                None
+            } else {
+                Some(delay)
+            };
+            let mut encode_map = self
+                .prefix_states
+                .build_cell_draft_window_encode_map(allow_gpu_sync);
+            // If shutdown arrived while packing routine `DuePoints` draft
+            // windows, upgrade to `CloseFlush` and pack remaining close-eligible
+            // sidecars BEFORE dispatching so shutdown flushes newest-first
+            // without losing the sole staging buffer to a routine write.
+            if !is_close_flush
+                && let Some(deadline) = self.disk.as_mut().and_then(|d| d.take_close_request())
+            {
+                pending =
+                    crate::disk_tier::prefix_disk::PollLandingsEncode::CloseFlush { deadline };
+                if !allow_gpu_sync {
+                    allow_gpu_sync = self.resolve_disk_draft_window_sync_ready(true);
+                }
+                self.prefix_states.draft_window_pack_min_age = None;
+                encode_map = self
+                    .prefix_states
+                    .build_cell_draft_window_encode_map(allow_gpu_sync);
+            }
+            let late_close = if let (Some(disk), Some(adapter)) =
+                (self.disk.as_mut(), self.decoder.paged.as_mut())
+            {
+                disk.with_prepacked_draft_windows(
+                    &mut self.prefix_states,
+                    encode_map,
+                    |disk, store| disk.finish_poll_landings(store, adapter, pending),
+                )
+            } else {
+                None
+            };
+            // If shutdown arrived after the pre-dispatch check above,
+            // `finish_poll_landings` returned `Some(deadline)` without flushing
+            // under the routine age-filtered map. Rebuild with close-flush
+            // sidecar policy and flush newest-first now.
+            if let Some(deadline) = late_close {
+                if !allow_gpu_sync {
+                    allow_gpu_sync = self.resolve_disk_draft_window_sync_ready(true);
+                }
+                self.prefix_states.draft_window_pack_min_age = None;
+                if let (Some(disk), Some(adapter)) =
+                    (self.disk.as_mut(), self.decoder.paged.as_mut())
+                {
+                    disk.with_draft_windows(
+                        &mut self.prefix_states,
+                        allow_gpu_sync,
+                        |disk, store| {
+                            let _ = disk.finish_poll_landings(
+                                store,
+                                adapter,
+                                crate::disk_tier::prefix_disk::PollLandingsEncode::CloseFlush {
+                                    deadline,
+                                },
+                            );
+                        },
+                    );
+                }
+            }
+            self.prefix_states.draft_window_pack_min_age = prev_min_age;
+        } else {
+            self.prefix_states.retain_ram_draft_windows();
         }
-        disk.drops(memory_drops(&self.prefix_states.counters));
-        // Avoid packing freshly detached `Device` draft windows during active
-        // decode polling unless a close flush was requested or `disk.delay`
-        // elapsed; closed turns pack their windows in
-        // `close_prefix_turn_with_final`.
-        let prev_min_age = self.prefix_states.draft_window_pack_min_age;
-        self.prefix_states.draft_window_pack_min_age = (!closing).then_some(disk.delay);
-        let out =
-            disk.with_draft_windows(&mut self.prefix_states, allow_gpu_sync, |disk, store| {
-                disk.poll_landings(store, adapter)
-            });
-        self.prefix_states.draft_window_pack_min_age = prev_min_age;
-        out
+        landed
     }
 
     /// Active-turn SSD tick used on live CUDA fast mode during `Tick::Full`:
@@ -8063,12 +8241,107 @@ impl Inner {
     /// `StateClass::Checkpoint` without touching published prefill / `BP1` /
     /// `BP2` anchors.
     pub fn discard_bf16_decode_checkpoint(&mut self, seq: SeqId) {
+        self.prefix_states.decode_chains.remove(&seq);
         if let Some(track) = self.prefix_states.decode_tracks.remove(&seq)
             && let Some((cp_id, cp_pub, _)) = track.checkpoint
         {
             self.retire_rolling_decode_checkpoint(cp_id, cp_pub);
             self.telemetry.sync(&self.prefix_states);
         }
+    }
+
+    /// Incrementally build or extend the text-only block-hash chain for `seq`
+    /// up to `depth` tokens (`depth` must be a non-zero multiple of
+    /// `BLOCK_ROWS` with `self.decoder.history.len() >= depth`).
+    ///
+    /// - Requires `self.active_seq == Some(seq)` so `self.decoder.history`
+    ///   belongs to `seq`.
+    /// - Only reuses a cached prefix in `self.prefix_states.decode_chains[seq]`
+    ///   while it matches `adapter.request_tokens()` (preventing stale hashes
+    ///   across rollbacks or uncommitted speculative probes).
+    /// - Only writes back to `self.prefix_states.decode_chains[seq]` when
+    ///   `commit == true` AND `adapter.request_tokens()[..depth]` matches
+    ///   `self.decoder.history[..depth]`.
+    fn compute_decode_checkpoint_chain(
+        &mut self,
+        seq: SeqId,
+        depth: usize,
+        salt: u64,
+        commit: bool,
+    ) -> Option<Vec<u64>> {
+        let bs = prefix_state::BLOCK_ROWS;
+        if self.active_seq != Some(seq)
+            || depth == 0
+            || !depth.is_multiple_of(bs)
+            || self.decoder.history.len() < depth
+        {
+            return None;
+        }
+        let blocks = depth / bs;
+        let history = &self.decoder.history[..depth];
+        let req_tokens = self
+            .decoder
+            .paged
+            .as_ref()
+            .filter(|a| a.active_seq_id() == Some(seq))
+            .map(|a| a.request_tokens())?;
+        if commit && (req_tokens.len() < depth || req_tokens[..depth] != *history) {
+            return None;
+        }
+        let turn_seed: Option<Vec<u64>> = self
+            .prefix_states
+            .turns
+            .get(&seq)
+            .filter(|turn| {
+                !turn.is_media
+                    && turn.salt == salt
+                    && !turn.chain.is_empty()
+                    && turn.chain.len() <= blocks
+                    && turn.keys.iter().all(Vec::is_empty)
+                    && turn.lineage.len() >= turn.chain.len() * bs
+                    && history[..turn.chain.len() * bs] == turn.lineage[..turn.chain.len() * bs]
+            })
+            .map(|turn| turn.chain.clone());
+
+        let mut chain = match self.prefix_states.decode_chains.get(&seq) {
+            Some((cached_salt, cached_chain))
+                if *cached_salt == salt
+                    && !cached_chain.is_empty()
+                    && cached_chain.len() <= blocks
+                    && cached_chain.len() * bs <= req_tokens.len()
+                    && req_tokens[..cached_chain.len() * bs]
+                        == history[..cached_chain.len() * bs] =>
+            {
+                cached_chain.clone()
+            }
+            _ => Vec::new(),
+        };
+        if chain.is_empty() {
+            if let Some(seed) = turn_seed {
+                chain = seed;
+            } else {
+                chain = mlx_paged_attn::chain_hashes(history, bs as u32, &[], salt);
+            }
+        }
+        if chain.len() < blocks {
+            let prev_blocks = chain.len();
+            chain.reserve(blocks - prev_blocks);
+            let mut parent = chain.last().copied().unwrap_or(0);
+            for block_tokens in history[prev_blocks * bs..].chunks_exact(bs) {
+                let hash = mlx_paged_attn::hash_tokens(block_tokens, parent, &[]);
+                chain.push(hash);
+                parent = hash;
+            }
+        }
+        if chain.len() != blocks {
+            return None;
+        }
+        if commit {
+            self.prefix_states
+                .decode_chains
+                .insert(seq, (salt, chain.clone()));
+        }
+        Some(chain)
     }
 
     /// Confirm that every GPU operation backing a Metal INT8 rolling decode
@@ -8085,7 +8358,10 @@ impl Inner {
         if !refs.is_empty() {
             MxArray::eval_arrays_with_context(&refs, "qwen4::prefix::decode_checkpoint")?;
         }
-        crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+        // Decode checkpoints execute exclusively on the active GPU stream
+        // (`default(Gpu)`): checked-sync only the active stream instead of
+        // also emitting an empty `Stream::generation()` synchronize CB.
+        crate::transformer::paged_kv_cache_adapter::synchronize_active_gpu_stream_checked(
             "qwen4::prefix::decode_checkpoint::sync",
         )?;
         Ok(())
@@ -8156,41 +8432,33 @@ impl Inner {
         }
         let blocks = depth / prefix_state::BLOCK_ROWS;
         let grid = self.decoder.prefill_slice_size();
-        if self.decoder.history.len() < depth {
+        if self.active_seq != Some(seq) || self.decoder.history.len() < depth {
             return Ok(());
         }
-        let keys = vec![Vec::new(); blocks];
-        let chain =
-            match crate::models::qwen3_5::gdn_checkpoint_store::compute_paged_prefix_block_hashes(
-                &self.decoder.history[..depth],
-                depth as u32,
-                prefix_state::BLOCK_ROWS as u32,
-                &keys,
-                track.salt,
-            ) {
-                Some(c) if c.len() == blocks => c,
-                _ => return Ok(()),
-            };
         {
             let Some(adapter) = self.decoder.paged.as_ref() else {
                 return Ok(());
             };
-            if adapter.request_tokens().len() < depth
+            if adapter.active_seq_id() != Some(seq)
+                || adapter.request_tokens().len() < depth
                 || adapter.request_tokens()[..depth] != self.decoder.history[..depth]
             {
                 return Ok(());
             }
             self.prefix_states.prune(adapter, grid);
         }
+        let Some(chain) = self.compute_decode_checkpoint_chain(seq, depth, track.salt, true) else {
+            return Ok(());
+        };
         // Check for an existing RAM entry on this lineage BEFORE evicting any
         // victims so a duplicate lineage never evicts useful peer/cached state
         // or the shared checkpoint itself.
         let lineage = Lineage {
             tokens: &self.decoder.history[..depth],
-            extra_keys: &keys,
+            extra_keys: &[],
             salt: track.salt,
         };
-        let (_, on_block) = self.prefix_states.store.locate(lineage);
+        let (_, on_block) = self.prefix_states.store.locate_with_chain(lineage, &chain);
         if let Some(existing_id) = on_block
             && let Some((existing_pub, is_cp)) = self
                 .prefix_states
@@ -8217,7 +8485,7 @@ impl Inner {
                 return Err(err);
             }
             let registered = self.decoder.paged.as_mut().is_some_and(|adapter| {
-                register_committed_blocks_incremental(adapter, depth, &keys, track.salt, &chain)
+                register_committed_blocks_incremental(adapter, depth, &[], track.salt, &chain)
             });
             if !registered {
                 self.prefix_states.counters.refused_register += 1;
@@ -8316,7 +8584,7 @@ impl Inner {
                 return Ok(());
             };
             let registered =
-                register_committed_blocks_incremental(adapter, depth, &keys, track.salt, &chain);
+                register_committed_blocks_incremental(adapter, depth, &[], track.salt, &chain);
             if !registered {
                 self.prefix_states.counters.refused_register += 1;
                 return Ok(());
@@ -8335,10 +8603,10 @@ impl Inner {
         }
         let lineage = Lineage {
             tokens: &self.decoder.history[..depth],
-            extra_keys: &keys,
+            extra_keys: &[],
             salt: track.salt,
         };
-        let (_, on_block) = states.store.locate(lineage);
+        let (_, on_block) = states.store.locate_with_chain(lineage, &chain);
         let disk_only =
             on_block.filter(|&id| states.store.get(id).is_some_and(|e| e.ram().is_none()));
         let (id, is_new) = if let Some(id) = disk_only {
@@ -8346,7 +8614,10 @@ impl Inner {
             states.store.reuse(id, true);
             (id, true)
         } else {
-            match states.store.insert(lineage, cell, StateClass::Checkpoint) {
+            match states
+                .store
+                .insert_with_chain(lineage, chain, cell, StateClass::Checkpoint)
+            {
                 Ok(inserted) => (inserted.id, inserted.new),
                 Err(_) => {
                     states.counters.refused_register += 1;
@@ -8486,15 +8757,14 @@ impl Inner {
             return false;
         }
         let blocks = depth / prefix_state::BLOCK_ROWS;
-        if self.decoder.history.len() >= depth {
+        if let Some(chain) = self.compute_decode_checkpoint_chain(seq, depth, track.salt, false) {
             use crate::models::qwen3_5::dflash2_state::store::Lineage;
-            let keys = vec![Vec::new(); blocks];
             let lineage = Lineage {
                 tokens: &self.decoder.history[..depth],
-                extra_keys: &keys,
+                extra_keys: &[],
                 salt: track.salt,
             };
-            let (_, on_block) = self.prefix_states.store.locate(lineage);
+            let (_, on_block) = self.prefix_states.store.locate_with_chain(lineage, &chain);
             if on_block.is_some_and(|id| {
                 self.prefix_states
                     .store
@@ -8688,6 +8958,7 @@ impl Inner {
                 );
             }
         }
+        self.prefix_states.decode_chains.remove(&seq);
         let Some(track) = self.prefix_states.decode_tracks.remove(&seq) else {
             return (None, capture_failed);
         };
@@ -11554,8 +11825,9 @@ impl HybridSchedulerBackend for Inner {
                                 let is_anchor =
                                     self.ssd_kv_shared_anchor_row(seq, source.len(), Some(source))
                                         == Some(sub_end);
-                                let _ =
-                                    self.publish_ssd_kv_prefix_point(seq, sub_end, is_anchor)?;
+                                if self.publish_ssd_kv_prefix_point(seq, sub_end, is_anchor)? {
+                                    post_eval_async_work = true;
+                                }
                             }
                             subchunks_in_pass += 1;
                             if sub_end < end {
@@ -11739,11 +12011,12 @@ impl HybridSchedulerBackend for Inner {
                     .iter()
                     .flat_map(super::decoder::LayerCache::arrays)
                     .all(MxArray::is_available);
+                let is_intermediate_slice = matches!(outcome, Ok(ScheduledPrefillPass::Done(None)));
                 if !post_eval_async_work && no_pending_writes && all_state_available {
                     let default_gpu = Stream::default(DeviceType::Gpu);
                     let thread_gen = Stream::generation();
-                    if !self.decoder.last_resumable_prefill_synced_gpu_streams {
-                        // `prefill.rs` skipped `synchronize_gpu_streams_checked`
+                    if !self.decoder.last_resumable_prefill_synced_active_stream {
+                        // `prefill.rs` skipped `synchronize_active_gpu_stream_checked`
                         // (e.g., unbudgeted non-`DirectIdentity` resume on
                         // `Stream::generation()`): checked-sync `stream`,
                         // `thread_gen`, and `default_gpu` now.
@@ -11799,30 +12072,37 @@ impl HybridSchedulerBackend for Inner {
                             crate::array::clear_cache();
                             return Err(err);
                         }
-                    } else if stream.inner.index != default_gpu.inner.index
-                        && stream.inner.index != thread_gen.inner.index
-                        && default_gpu.inner.index != thread_gen.inner.index
+                    }
+                    crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
+                    set_last_prefill_slice_synchronized(self, true);
+                } else if is_intermediate_slice
+                    && post_eval_async_work
+                    && no_pending_writes
+                    && all_state_available
+                    && self.decoder.last_resumable_prefill_synced_active_stream
+                {
+                    // All post-eval async work (`observe_mtp_chunk`,
+                    // `cell_from_caches`, `detach_stored_draft_window_at`,
+                    // `flush_live_draft_window_async`) ran inside
+                    // `StreamContext::new(stream)`. Sync ONLY `stream` here so
+                    // `hybrid_scheduler` skips its redundant 2-stream sync
+                    // (avoiding an extra empty CB on idle `default(Gpu)`).
+                    if let Err(err) =
+                        crate::transformer::paged_kv_cache_adapter::synchronize_stream_checked(
+                            stream,
+                            "qwen4::resumable_prefill::post_eval_stream",
+                        )
                     {
-                        // `prefill.rs` already ran `synchronize_gpu_streams_checked`
-                        // inside `StreamContext::new(stream)` (which synced
-                        // `thread_gen` and `stream`, plus `BASE_GPU_STREAM` ==
-                        // `default_gpu` when `stream == thread_gen`). Only a
-                        // third distinct GPU stream still needs `default_gpu`
-                        // synced.
-                        if let Err(err) = crate::array::memory::synchronize_checked(
-                            "qwen4::resumable_prefill::default_stream",
-                        ) {
-                            if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
-                                ssd_kv.latch_gpu_fault(&err);
-                            }
-                            if self.decoder.ssd_kv.is_some() {
-                                self.clear_ssd_prefix_cells();
-                            }
-                            self.prefix_states
-                                .discard_unverified_device_draft_windows_for_stream(default_gpu);
-                            crate::array::clear_cache();
-                            return Err(err);
+                        if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
+                            ssd_kv.latch_gpu_fault(&err);
                         }
+                        if self.decoder.ssd_kv.is_some() {
+                            self.clear_ssd_prefix_cells();
+                        }
+                        self.prefix_states
+                            .discard_unverified_device_draft_windows_for_stream(stream);
+                        crate::array::clear_cache();
+                        return Err(err);
                     }
                     crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
                     set_last_prefill_slice_synchronized(self, true);
@@ -12624,6 +12904,7 @@ impl HybridSchedulerBackend for Inner {
                         });
                         if registered {
                             self.prefix_states.decode_tracks.remove(&seq);
+                            self.prefix_states.decode_chains.remove(&seq);
                             self.prefix_states.store.reuse(cp_id, false);
                             self.prefix_states
                                 .touch_entry(cp_id, std::time::Instant::now());
@@ -14363,7 +14644,7 @@ fn detach_stored_draft_window_at(
                 }
                 Some((
                     prefix_state::StoredDraftWindow::Device {
-                        window: frozen,
+                        window: Arc::new(frozen),
                         captured_at: std::time::Instant::now(),
                         fusion_fingerprint,
                         producer_stream,
@@ -14745,70 +15026,82 @@ impl Inner {
                 return;
             }
         }
-        let live_from_device = match self.prefix_states.entry_stored_draft_window(hit_id) {
-            Some(prefix_state::StoredDraftWindow::Device { window, .. }) => {
-                let res = if window.slots() == slots {
+        let (live_win, restored_window) = match self.prefix_states.entry_stored_draft_window(hit_id)
+        {
+            Some(prefix_state::StoredDraftWindow::Device {
+                window,
+                fusion_fingerprint,
+                ..
+            }) => {
+                // Keep hot RAM entries directly on GPU: snapshot into `seq`'s
+                // mutable live window and share the immutable
+                // `Arc<DraftContextWindow>` for DFlash2 lane restoration
+                // without a GPU->CPU `to_uint8()` pack + CPU->GPU re-upload.
+                let live_res = if window.slots() == slots {
                     window.snapshot()
                 } else {
                     window.repack_into_slots(slots)
                 };
-                Some(res)
+                match live_res {
+                    Ok(live_win) => (
+                        live_win,
+                        prefix_state::RestoredDraftWindow::Device {
+                            window: Arc::clone(window),
+                            fusion_fingerprint: *fusion_fingerprint,
+                        },
+                    ),
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "mlx_core::qwen4_exp::prefix",
+                            seq,
+                            cached,
+                            error = %err,
+                            "failed to snapshot device DraftContextWindow on warm prefix hit; falling back to cold draft context"
+                        );
+                        return;
+                    }
+                }
             }
-            Some(prefix_state::StoredDraftWindow::Host(_)) => None,
-            None => return,
-        };
-        let live_win_opt = match live_from_device {
-            Some(Ok(win)) => Some(win),
-            Some(Err(err)) => {
-                tracing::warn!(
-                    target: "mlx_core::qwen4_exp::prefix",
-                    seq,
-                    cached,
-                    error = %err,
-                    "failed to snapshot device DraftContextWindow on warm prefix hit; falling back to cold draft context"
-                );
-                return;
-            }
-            None => None,
-        };
-        let Some(packed) = self.prefix_states.pack_entry_draft_window(hit_id) else {
-            return;
-        };
-        if !packed.matches_draft_with_fingerprint(&draft_model.config, &current_fp)
-            || packed.width() != width
-            || packed.end() as usize != cached
-        {
-            if packed.fusion_fingerprint() != &current_fp {
-                tracing::warn!(
-                    target: "mlx_core::qwen4_exp::prefix",
-                    seq,
-                    cached,
-                    "discarding packed DFlash2 draft window due to fusion_fingerprint mismatch; preserving target prefix hit"
-                );
-                self.prefix_states.remove_entry_draft_window(hit_id);
-                self.telemetry.sync(&self.prefix_states);
-            }
-            return;
-        }
-        let live_win = match live_win_opt {
-            Some(win) => win,
-            None => match packed.to_window_with_slots(slots) {
-                Ok(win) => win,
-                Err(err) => {
-                    tracing::warn!(
-                        target: "mlx_core::qwen4_exp::prefix",
-                        seq,
-                        cached,
-                        error = %err,
-                        "failed to upload restored PackedDraftWindow into live DraftContextWindow; falling back to cold draft context"
-                    );
+            Some(prefix_state::StoredDraftWindow::Host(packed)) => {
+                if !packed.matches_draft_with_fingerprint(&draft_model.config, &current_fp)
+                    || packed.width() != width
+                    || packed.end() as usize != cached
+                {
+                    if packed.fusion_fingerprint() != &current_fp {
+                        tracing::warn!(
+                            target: "mlx_core::qwen4_exp::prefix",
+                            seq,
+                            cached,
+                            "discarding packed DFlash2 draft window due to fusion_fingerprint mismatch; preserving target prefix hit"
+                        );
+                        self.prefix_states.remove_entry_draft_window(hit_id);
+                        self.telemetry.sync(&self.prefix_states);
+                    }
                     return;
                 }
-            },
+                let live_win = match packed.to_window_with_slots(slots) {
+                    Ok(win) => win,
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "mlx_core::qwen4_exp::prefix",
+                            seq,
+                            cached,
+                            error = %err,
+                            "failed to upload restored PackedDraftWindow into live DraftContextWindow; falling back to cold draft context"
+                        );
+                        return;
+                    }
+                };
+                (
+                    live_win,
+                    prefix_state::RestoredDraftWindow::Host(Arc::clone(packed)),
+                )
+            }
+            None => return,
         };
         self.prefix_states.draft_windows.insert(seq, live_win);
         self.prefix_states
-            .set_restored_draft_window(seq, Arc::clone(&packed));
+            .set_restored_draft_window(seq, restored_window.clone());
         #[cfg(any(test, feature = "test-hooks"))]
         if let Some(ctx) = self.draft_lane_context_mut(seq) {
             let fresh = crate::models::qwen3_5::dflash2::DFlash2ContextCache::new_with_guard_slots(
@@ -14816,12 +15109,7 @@ impl Inner {
                 crate::models::qwen3_5::dflash2::DRAFT_RING_GUARD_SLOTS,
             );
             let ring = std::mem::replace(ctx, fresh);
-            match prefix_state::restore_dflash2_context_from_packed(
-                ring,
-                &draft_model,
-                &packed,
-                lineage,
-            ) {
+            match restored_window.restore_dflash2_context(ring, &draft_model, lineage) {
                 Ok(restored) => {
                     *ctx = restored;
                     let _ = self.prefix_states.take_restored_draft_window(seq);

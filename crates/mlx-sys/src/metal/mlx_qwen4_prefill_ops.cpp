@@ -99,6 +99,7 @@ const std::vector<std::string>& sparse_qsa_kernel_names() {
       "qwen4_sparse_attn_q8_simd_kv2_g8_d256",
       "qwen4_sparse_attn_bf16_simd_kv2_g8_d256",
       "qwen4_sparse_qsa_varpage_v1",
+      "qwen4_block_indexer_k_pool_store_fp8_v1",
   };
   return names;
 }
@@ -277,6 +278,7 @@ struct PrefillCaps {
   static constexpr size_t kCount = static_cast<size_t>(PrefillKernel::Count);
   std::array<bool, kCount> has_kernel{};
   bool has_varpage = false;
+  bool has_index_store_fp8 = false;
   bool has_paged_indexer_score_simd = false;
   bool has_paged_indexer_score_nax = false;
   bool has_paged_indexer_select_radix11 = false;
@@ -310,6 +312,10 @@ const PrefillCaps& get_prefill_caps(metal::Device& d) {
         const char* s = name->utf8String();
         if (std::strcmp(s, "qwen4_sparse_qsa_varpage_v1") == 0) {
           caps.has_varpage = true;
+          continue;
+        }
+        if (std::strcmp(s, "qwen4_block_indexer_k_pool_store_fp8_v1") == 0) {
+          caps.has_index_store_fp8 = true;
           continue;
         }
         if (std::strcmp(s, "qwen4_paged_indexer_score_simd") == 0) {
@@ -1124,7 +1130,12 @@ class Qwen4SparseQsaPrefill final : public UnaryPrimitive {
             : PrefillPipeEntry{};
     const bool has_indep =
         (indep_entry.pipe != nullptr && indep_entry.max_tg_threads >= 128u);
-    const uint32_t k_indep_threshold = (tile_rows == 4u) ? 1024u : 1280u;
+    // For G=8 Int8 KV (`tile_rows == 4 && is_int8_`), the 2-barrier double-buffered
+    // int8xint8 NAX `split_kv2_g8` kernel beats the 6-barrier BF16xint8 `indep`
+    // fallback up to 1792 union blocks (M5 Max: 1.36x at U=1280, 1.15x at U=1536,
+    // crossover at U=1792); keep 1024 for BF16 G=8 and 1280 for G=12.
+    const uint32_t k_indep_threshold =
+        (tile_rows == 4u) ? (is_int8_ ? 1792u : 1024u) : 1280u;
     const uint32_t indep_threshold =
         (has_indep && block_stride > k_indep_threshold) ? k_indep_threshold : 0u;
 
@@ -4562,7 +4573,8 @@ static bool qwen4_block_indexer_k_pool_store_impl(
     const PrefillKernel req_k = (tail_len > 0)
         ? PrefillKernel::BlockIndexerKPoolStoreTail
         : PrefillKernel::BlockIndexerKPoolStore;
-    if (!get_prefill_caps(d).has(req_k)) {
+    const auto& caps = get_prefill_caps(d);
+    if (!caps.has(req_k)) {
       return false;
     }
 
@@ -4658,6 +4670,9 @@ static bool qwen4_block_indexer_k_pool_store_impl(
         return false;
       }
       plane_is_fp8 = (plane.dtype() == uint8);
+      if (plane_is_fp8 && !caps.has_index_store_fp8) {
+        return false;
+      }
       inputs.push_back(slots);
       inputs.push_back(plane);
       shapes.push_back(plane.shape());

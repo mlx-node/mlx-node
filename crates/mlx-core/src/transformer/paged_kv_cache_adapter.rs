@@ -13925,6 +13925,18 @@ impl PagedKVCacheAdapter {
             .and_then(|rows| rows.slice_axis(0, 0, i64::from(blocks)))
             .map_err(|e| e.to_string())?;
         if self.layer_kv_pool.index_dtype() == mlx_paged_attn::metal::MetalDtype::Fp8E4M3 {
+            if !crate::accelerator::cuda_ops_available() {
+                if blocks == 0 {
+                    return MxArray::zeros(
+                        &[0, i64::from(layout.index_dimension)],
+                        Some(DType::BFloat16),
+                    )
+                    .map_err(|e| e.to_string());
+                }
+                return gathered
+                    .from_fp8(DType::BFloat16)
+                    .map_err(|e| e.to_string());
+            }
             // SAFETY: `gathered` is a valid owning `MxArray` of dtype `uint8`;
             // returns null on non-CUDA builds or error.
             let raw = unsafe { mlx_sys::mlx_paged_index_dequant_fp8_cuda(gathered.as_raw_ptr()) };

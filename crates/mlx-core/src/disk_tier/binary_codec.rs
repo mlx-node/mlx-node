@@ -278,6 +278,7 @@ impl<S: Sink> Writer<S> {
     }
 
     /// `values` little-endian, a chunk at a time.
+    #[cfg(not(target_endian = "little"))]
     pub(crate) fn values<const N: usize, T: Copy>(
         &mut self,
         values: &[T],
@@ -356,10 +357,58 @@ impl<S: Sink> Writer<S> {
     }
 
     fn write_arrays_scalar(&mut self, arrays: &[Option<&MxArray>], codes: &[u8]) -> Result<()> {
+        // Evaluate all unmaterialized arrays in one batched GPU/MLX pass
+        // rather than triggering one synchronous eval barrier per array.
+        let pending: Vec<&MxArray> = arrays
+            .iter()
+            .filter_map(|opt| opt.filter(|arr| !arr.is_available()))
+            .collect();
+        if !pending.is_empty() {
+            MxArray::eval_arrays_with_context(&pending, "binary_codec::arrays")?;
+        }
         for (array, &code) in arrays.iter().zip(codes) {
             let Some(array) = array else {
                 continue;
             };
+            #[cfg(target_endian = "little")]
+            match code {
+                DTYPE_F32 => {
+                    let values = array.to_float32()?;
+                    let slice: &[f32] = &values;
+                    // SAFETY: `f32` has no padding bytes and on little-endian
+                    // targets its memory layout is identical to `f32::to_le_bytes`.
+                    let raw = unsafe {
+                        std::slice::from_raw_parts(
+                            slice.as_ptr().cast::<u8>(),
+                            std::mem::size_of_val(slice),
+                        )
+                    };
+                    self.0.put(raw);
+                }
+                DTYPE_I8 => {
+                    let values = array.to_int8()?;
+                    let slice: &[i8] = &values;
+                    // SAFETY: `i8` has the same 1-byte layout as `u8`.
+                    let raw = unsafe {
+                        std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), slice.len())
+                    };
+                    self.0.put(raw);
+                }
+                _ => {
+                    let values = array.to_uint16_native()?;
+                    let slice: &[u16] = &values;
+                    // SAFETY: `u16` has no padding bytes and on little-endian
+                    // targets its memory layout is identical to `u16::to_le_bytes`.
+                    let raw = unsafe {
+                        std::slice::from_raw_parts(
+                            slice.as_ptr().cast::<u8>(),
+                            std::mem::size_of_val(slice),
+                        )
+                    };
+                    self.0.put(raw);
+                }
+            }
+            #[cfg(not(target_endian = "little"))]
             match code {
                 DTYPE_F32 => self.values(&array.to_float32()?, f32::to_le_bytes),
                 DTYPE_I8 => self.values(&array.to_int8()?, i8::to_le_bytes),
@@ -647,10 +696,10 @@ pub(crate) fn segment_sidecar_fits(
     .as_ref()
         == Some(found)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::array::DType;
 
     fn encode_scalar_vec(arrays: &[Option<&MxArray>], allow_bf16: bool) -> Result<Option<Vec<u8>>> {
         let mut w = Writer(Vec::new());
@@ -765,5 +814,109 @@ mod tests {
         // 5. allow_bf16 = false rejects BFloat16 cleanly.
         let mut reject_writer = Writer(Vec::new());
         assert!(!reject_writer.arrays(&[Some(&bf16)], false).unwrap());
+    }
+
+    #[test]
+    fn writer_arrays_roundtrips_contiguous_sliced_transposed_and_lazy_tensors() {
+        // Contiguous f32, i8, bf16, f16 + non-zero-offset contiguous slice +
+        // non-contiguous transposed bf16 + unevaluated lazy bf16/f32 tensors.
+        let f32_arr = MxArray::from_float32(&[1.25, -2.5, 3.75, 0.0, 4.5, -6.25], &[2, 3])
+            .expect("f32 array");
+        let i8_arr = MxArray::from_int8(&[-128, -1, 0, 1, 42, 127], &[2, 3]).expect("i8 array");
+        let bf16_base = MxArray::from_float32(
+            &(0..24).map(|i| (i as f32 - 11.5) * 0.5).collect::<Vec<_>>(),
+            &[4, 6],
+        )
+        .expect("bf16 base")
+        .astype(DType::BFloat16)
+        .expect("bf16 cast");
+        let bf16_contig = bf16_base.clone();
+        bf16_contig.eval();
+
+        // Contiguous slice with non-zero offset (rows 1..3 of [4, 6]).
+        let bf16_slice = bf16_contig.slice(&[1, 0], &[3, 6]).expect("bf16 slice");
+        bf16_slice.eval();
+
+        // Non-contiguous transposed bf16 (exercises CPU flatten fallback).
+        let bf16_transposed = bf16_contig
+            .transpose(Some(&[1, 0]))
+            .expect("bf16 transpose");
+        bf16_transposed.eval();
+
+        // Float16 contiguous + non-contiguous transposed.
+        let f16_contig = MxArray::from_float32(&[0.5, -1.5, 2.0, -3.25, 4.0, 5.5], &[2, 3])
+            .expect("f16 base")
+            .astype(DType::Float16)
+            .expect("f16 cast");
+        f16_contig.eval();
+        let f16_transposed = f16_contig.transpose(Some(&[1, 0])).expect("f16 transpose");
+        f16_transposed.eval();
+
+        // Lazy unevaluated tensors (exercises batched eval_arrays_with_context).
+        let ones_f32 = MxArray::from_float32(&[1.0; 6], &[2, 3]).expect("ones");
+        let lazy_f32 = f32_arr.add(&ones_f32).expect("lazy f32");
+        let lazy_bf16 = lazy_f32.astype(DType::BFloat16).expect("lazy bf16");
+
+        let inputs: Vec<Option<&MxArray>> = vec![
+            Some(&f32_arr),
+            None,
+            Some(&i8_arr),
+            Some(&bf16_contig),
+            Some(&bf16_slice),
+            Some(&bf16_transposed),
+            Some(&f16_contig),
+            Some(&f16_transposed),
+            Some(&lazy_f32),
+            Some(&lazy_bf16),
+        ];
+
+        let mut writer = Writer(Vec::<u8>::new());
+        assert!(writer.arrays(&inputs, true).expect("write arrays"));
+        let bytes = writer.into_inner();
+
+        let mut reader = Reader::new(&bytes);
+        let decoded = reader.arrays(inputs.len(), true).expect("decode arrays");
+        assert!(reader.at_end());
+        assert_eq!(decoded.len(), inputs.len());
+        assert!(decoded[1].is_none());
+
+        for (idx, (orig, dec)) in inputs.iter().zip(decoded.iter()).enumerate() {
+            let (Some(orig), Some(dec)) = (orig, dec) else {
+                assert_eq!(
+                    orig.is_some(),
+                    dec.is_some(),
+                    "slot {idx} presence mismatch"
+                );
+                continue;
+            };
+            assert_eq!(
+                orig.dtype().unwrap(),
+                dec.dtype().unwrap(),
+                "slot {idx} dtype"
+            );
+            assert_eq!(
+                orig.shape().unwrap().as_ref(),
+                dec.shape().unwrap().as_ref(),
+                "slot {idx} shape"
+            );
+            match orig.dtype().unwrap() {
+                DType::Float32 => assert_eq!(
+                    orig.to_float32().unwrap().as_ref(),
+                    dec.to_float32().unwrap().as_ref(),
+                    "slot {idx} f32 values"
+                ),
+                DType::Int8 => assert_eq!(
+                    orig.to_int8().unwrap(),
+                    dec.to_int8().unwrap(),
+                    "slot {idx} i8 values"
+                ),
+                DType::BFloat16 | DType::Float16 => assert_eq!(
+                    orig.to_uint16_native().unwrap(),
+                    dec.to_uint16_native().unwrap(),
+                    "slot {idx} u16 raw bits"
+                ),
+                other => panic!("unexpected dtype {other:?}"),
+            }
+        }
     }
 }

@@ -327,6 +327,14 @@ fn parker_item_object_key(item: &ParkerItem) -> (ColdCacheKey, ColdGroup) {
     }
 }
 
+/// State-encoding work discovered by [`PrefixDisk::begin_poll_landings`] that
+/// the caller completes via [`PrefixDisk::finish_poll_landings`] once any
+/// transient codec sidecar maps (e.g. Qwen4 `PackedDraftWindow`s) are prepared.
+pub(crate) enum PollLandingsEncode {
+    CloseFlush { deadline: Instant },
+    DuePoints { now: Instant },
+}
+
 /// Eagerly materialize the first queued `ParkerItem::Pinned` item into an
 /// owned host `ParkerItem::Ready` copy (releasing `Slot`'s lock around the
 /// host memcpy and immediately dropping its `PinnedPoolBlock`). Returns
@@ -3973,19 +3981,21 @@ impl<C: PrefixCodec> PrefixDisk<C> {
     /// `max_pinned_blocks` and hand off to the parker thread) and cleaned up
     /// once `!self.owes(seq)`.
     ///
-    /// When a state write lands, a closed cursor progresses, or the cold block
-    /// writer advances while `self.owed` is non-empty, runs `judge_owed`,
-    /// dispatches already-due queued states if staging is free, and refreshes
-    /// the parker plan.
-    pub(crate) fn poll_landings(
+    /// Non-encoding half of [`Self::poll_landings`]: settles landings, checks
+    /// for a close flush, applies evictions, drains closed shared-pin cursors
+    /// without GPU syncs, and judges owed chains. Returns `(landed, pending)`
+    /// where `pending` is `Some` iff the caller must follow up with
+    /// [`Self::finish_poll_landings`] (allowing callers such as Qwen4 to build
+    /// transient draft-window encode maps lazily ONLY when an encode will
+    /// actually run, with zero TOCTOU gap on `Instant::now()` or `closing`).
+    pub(crate) fn begin_poll_landings(
         &mut self,
         store: &mut HybridStateStore<C::StoreState>,
         source: &mut dyn Blocks,
-    ) -> bool {
+    ) -> (bool, Option<PollLandingsEncode>) {
         let landed = self.take_landings(store);
         if let Some(deadline) = self.take_close() {
-            self.flush_points(store, source, deadline);
-            return landed;
+            return (landed, Some(PollLandingsEncode::CloseFlush { deadline }));
         }
         self.take_evictions(store);
         let mut cursor_progressed = false;
@@ -4054,17 +4064,82 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             && self.lane.staging.is_some()
             && now >= self.step_after
             && self.points.front().is_some_and(|point| point.due <= now);
-        if landed || cursor_progressed || writer_progressed || periodic_owed || due_point_ready {
+        let progressed =
+            landed || cursor_progressed || writer_progressed || periodic_owed || due_point_ready;
+        if progressed {
             self.judge_owed(store, now);
-            if self.lane.staging.is_some()
-                && self.points.front().is_some_and(|point| point.due <= now)
-            {
-                self.due_points(store, now);
-            }
             if cursor_progressed || periodic_owed || due_point_ready {
                 self.step_after = now + STEP_TOP_UP;
             }
             self.store_plan();
+        }
+        if progressed
+            && !self.has_read_waiters()
+            && self.lane.staging.is_some()
+            && self.points.front().is_some_and(|point| point.due <= now)
+        {
+            return (landed, Some(PollLandingsEncode::DuePoints { now }));
+        }
+        (landed, None)
+    }
+
+    /// Non-blocking check for a pending shutdown request (`Closer::close()`).
+    pub(crate) fn take_close_request(&mut self) -> Option<Instant> {
+        self.take_close()
+    }
+
+    /// Completes the state-encoding step returned by [`Self::begin_poll_landings`].
+    ///
+    /// Returns `Some(deadline)` if a shutdown request (`Closer::close()`)
+    /// arrived while the caller was preparing sidecars for `DuePoints` and the
+    /// routine write was skipped so the caller can prepare close-flush sidecars
+    /// and re-invoke with [`PollLandingsEncode::CloseFlush`].
+    pub(crate) fn finish_poll_landings(
+        &mut self,
+        store: &mut HybridStateStore<C::StoreState>,
+        source: &mut dyn Blocks,
+        pending: PollLandingsEncode,
+    ) -> Option<Instant> {
+        match pending {
+            PollLandingsEncode::CloseFlush { deadline } => {
+                self.flush_points(store, source, deadline);
+                None
+            }
+            PollLandingsEncode::DuePoints { now } => {
+                if let Some(deadline) = self.take_close() {
+                    return Some(deadline);
+                }
+                self.due_points(store, now);
+                // Pace retries of blocked/in-use due points to `STEP_TOP_UP`
+                // so active decode polls never spin calling `due_points` /
+                // sidecar packing on every tick.
+                if !self.points.is_empty() {
+                    self.step_after = now + STEP_TOP_UP;
+                }
+                self.store_plan();
+                None
+            }
+        }
+    }
+
+    /// When a state write lands, a closed cursor progresses, or the cold block
+    /// writer advances while `self.owed` is non-empty, runs `judge_owed`,
+    /// dispatches already-due queued states if staging is free, and refreshes
+    /// the parker plan.
+    pub(crate) fn poll_landings(
+        &mut self,
+        store: &mut HybridStateStore<C::StoreState>,
+        source: &mut dyn Blocks,
+    ) -> bool {
+        let (landed, pending) = self.begin_poll_landings(store, source);
+        if let Some(pending) = pending
+            && let Some(deadline) = self.finish_poll_landings(store, source, pending)
+        {
+            let _ = self.finish_poll_landings(
+                store,
+                source,
+                PollLandingsEncode::CloseFlush { deadline },
+            );
         }
         landed
     }

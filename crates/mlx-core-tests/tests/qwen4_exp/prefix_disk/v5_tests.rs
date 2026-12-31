@@ -249,4 +249,67 @@ fn prefix_disk_v5_roundtrip_and_fingerprint_epoch() {
             );
         }
     }
+
+    // macOS Metal Int8 + FP8 E4M3 index pool must produce a distinct prefix-disk
+    // fingerprint from Int8 + BF16 index pool so persisted prefix files never
+    // alias across index dtypes.
+    #[cfg(target_os = "macos")]
+    {
+        let mut metal_pool_cfg = pool_cfg;
+        metal_pool_cfg.gpu_memory_mb = mlx_paged_attn::MIN_GPU_MEMORY_MB;
+        let layout = mlx_paged_attn::PageLayout {
+            values_token_major: true,
+            keys_token_major: false,
+            index_rows: 8,
+            index_dimension: 128,
+        };
+        let int8_bf16_pool = mlx_paged_attn::LayerKVPool::new_with_index_dtype(
+            metal_pool_cfg.clone(),
+            2,
+            2,
+            mlx_paged_attn::metal::MetalDtype::Int8,
+            layout,
+            mlx_paged_attn::metal::MetalDtype::BFloat16,
+        )
+        .expect("macOS Metal Int8+BF16 LayerKVPool must build");
+        let int8_fp8_pool = mlx_paged_attn::LayerKVPool::new_with_index_dtype(
+            metal_pool_cfg,
+            2,
+            2,
+            mlx_paged_attn::metal::MetalDtype::Int8,
+            layout,
+            mlx_paged_attn::metal::MetalDtype::Fp8E4M3,
+        )
+        .expect("macOS Metal Int8+FP8 LayerKVPool must build");
+        let fp_int8_bf16 = fingerprint_with_gpu_cores(
+            "ckpt",
+            None,
+            None,
+            &cfg,
+            &int8_bf16_pool,
+            1024,
+            &[],
+            None,
+            false,
+            40,
+        )
+        .unwrap();
+        let fp_int8_fp8 = fingerprint_with_gpu_cores(
+            "ckpt",
+            None,
+            None,
+            &cfg,
+            &int8_fp8_pool,
+            1024,
+            &[],
+            None,
+            false,
+            40,
+        )
+        .unwrap();
+        assert_ne!(
+            fp_int8_bf16, fp_int8_fp8,
+            "Int8+FP8 index pool must not collide with Int8+BF16 prefix-disk fingerprint"
+        );
+    }
 }

@@ -1646,19 +1646,19 @@ impl LayerKVPool {
         self.index_dtype
     }
 
-    /// An index plane holds bf16, f16, or (on CUDA) fp8_e4m3 / fp8_e4m3_ue8m0
+    /// An index plane holds bf16, f16, fp8_e4m3, or (on CUDA) fp8_e4m3_ue8m0
     /// elements ([`PageLayout::index_bytes_for`]).
     fn check_index_dtype(index_dtype: MetalDtype) -> Result<(), String> {
         match index_dtype {
-            MetalDtype::BFloat16 | MetalDtype::Float16 => Ok(()),
+            MetalDtype::BFloat16 | MetalDtype::Float16 | MetalDtype::Fp8E4M3 => Ok(()),
             #[cfg(not(target_os = "macos"))]
-            MetalDtype::Fp8E4M3 | MetalDtype::Fp8E4M3Ue8m0 => Ok(()),
+            MetalDtype::Fp8E4M3Ue8m0 => Ok(()),
             other => Err(format!(
-                "LayerKVPool::new: a {other:?} index plane is not supported (bf16 or f16{})",
+                "LayerKVPool::new: a {other:?} index plane is not supported (bf16, f16, fp8_e4m3{})",
                 if cfg!(target_os = "macos") {
                     ""
                 } else {
-                    ", fp8_e4m3, or fp8_e4m3_ue8m0"
+                    ", or fp8_e4m3_ue8m0"
                 }
             )),
         }
@@ -6613,10 +6613,10 @@ impl LayerKVPool {
     /// Format-aware extraction of one 32-token page at `(layer_idx, block_id)`
     /// split into 8 contiguous 4-token packed KV records (`out_kv`, length
     /// `8 * format.record_bytes()`) and its 8-row index page (`out_index`,
-    /// length `format.index_page_bytes()`).
+    /// length `2,048` B for `BFloat16` or `1,024` B for `Fp8E4M3`).
     ///
-    /// Works on both macOS Metal (`Int8` + `BF16` index) and CUDA (`Nvfp4` +
-    /// `Fp8E4M3` index, `Bf16` + `BF16` index).
+    /// Works on both macOS Metal (`Int8` + `BFloat16` or `Fp8E4M3` index) and
+    /// CUDA (`Nvfp4` + `Fp8E4M3` index, `Bf16` + `BFloat16` index).
     ///
     /// # Safety
     ///
@@ -6647,7 +6647,8 @@ impl LayerKVPool {
     /// `layer_idx`, splitting each page into 8 contiguous 4-token packed KV
     /// records (`out_kv`, length `block_ids.len() * 8 * format.record_bytes()`)
     /// and copying each page's 8-row index plane (`out_index`, length
-    /// `block_ids.len() * format.index_page_bytes()`).
+    /// `block_ids.len() * index_page_bytes`, where `index_page_bytes` is `2,048`
+    /// for `BFloat16` and `1,024` for `Fp8E4M3`).
     ///
     /// On CUDA, all requested blocks' K, V, optional scale, and index planes
     /// are transferred from VRAM in a single `mlx_cuda_kv_copy_d2h_batch` call
@@ -6667,8 +6668,9 @@ impl LayerKVPool {
         out_index: &mut [u8],
     ) -> Result<(), String> {
         use crate::ssd_kv_planes::{
-            SSD_KV_HEAD_DIM, SSD_KV_INDEX_DIM, SSD_KV_INDEX_ROWS_PER_PAGE, SSD_KV_NUM_HEADS,
-            SSD_KV_PAGE_TOKENS,
+            SSD_KV_HEAD_DIM, SSD_KV_INDEX_DIM, SSD_KV_INDEX_PAGE_BYTES_BF16,
+            SSD_KV_INDEX_PAGE_BYTES_FP8, SSD_KV_INDEX_ROWS_PER_PAGE, SSD_KV_NUM_HEADS,
+            SSD_KV_PAGE_TOKENS, SsdKvFormat,
         };
 
         const CTX: &str = "LayerKVPool::read_pages_layer_split_4tok_batch";
@@ -6682,10 +6684,17 @@ impl LayerKVPool {
                 self.cache_dtype
             ));
         }
-        if self.index_dtype != format.index_metal_dtype() {
+        let index_dtype_ok = match format {
+            SsdKvFormat::Int8 => {
+                matches!(self.index_dtype, MetalDtype::BFloat16 | MetalDtype::Fp8E4M3)
+            }
+            SsdKvFormat::Nvfp4 | SsdKvFormat::Bf16 => {
+                self.index_dtype == format.index_metal_dtype()
+            }
+        };
+        if !index_dtype_ok {
             return Err(format!(
-                "{CTX}: format {format:?} requires index_dtype {:?}, got {:?}",
-                format.index_metal_dtype(),
+                "{CTX}: format {format:?} does not support index_dtype {:?}",
                 self.index_dtype
             ));
         }
@@ -6709,7 +6718,11 @@ impl LayerKVPool {
         }
 
         let rec_bytes = format.record_bytes();
-        let idx_bytes = format.index_page_bytes();
+        let idx_bytes = match self.index_dtype {
+            MetalDtype::Fp8E4M3 => SSD_KV_INDEX_PAGE_BYTES_FP8,
+            MetalDtype::BFloat16 => SSD_KV_INDEX_PAGE_BYTES_BF16,
+            _ => unreachable!(),
+        };
         let expected_kv_len = block_ids
             .len()
             .checked_mul(SUB_BLOCKS)
@@ -10661,6 +10674,165 @@ mod split_latent_tests {
             assert_eq!(plane, &values[PLANE..], "layer {layer} index plane");
         }
     }
+
+    /// macOS Metal `Int8 + Fp8E4M3` pool lifecycle: `check_index_dtype`,
+    /// `bytes_per_block` (`34,304 B/layer`), `block_blob_bytes` (`16,640`,
+    /// `17,664`), `index_array_raw` (`UINT8` code 5), host blob round-trip,
+    /// `read_page_layer_split_4tok_slice` / `read_pages_layer_split_4tok_batch`
+    /// (`1,024 B` FP8 index page), `grow_to`, `move_blocks`, and `shrink_to`.
+    #[test]
+    fn metal_int8_fp8_index_pool_lifecycle_and_roundtrip() {
+        assert!(LayerKVPool::check_index_dtype(MetalDtype::Fp8E4M3).is_ok());
+        assert!(LayerKVPool::check_index_dtype(MetalDtype::Fp8E4M3Ue8m0).is_err());
+
+        if crate::metal::MetalState::get().is_err() {
+            return;
+        }
+        let num_layers = 4u32;
+        let cfg = PagedAttentionConfig {
+            block_size: 32,
+            gpu_memory_mb: 256,
+            head_size: 256,
+            num_kv_heads: 2,
+            num_layers,
+            max_seq_len: Some(1024),
+            max_batch_size: Some(4),
+        };
+        let layout = PageLayout {
+            values_token_major: true,
+            keys_token_major: false,
+            index_rows: 8,
+            index_dimension: 128,
+        };
+        let pool = LayerKVPool::new_with_index_dtype(
+            cfg,
+            4,
+            12,
+            MetalDtype::Int8,
+            layout,
+            MetalDtype::Fp8E4M3,
+        )
+        .unwrap();
+
+        // Per layer: K=16,384 + Ks=256 = 16,640; V=16,384 + Vs=256 + Idx(FP8)=1,024 = 17,664.
+        // Total = 34,304 B/layer -> 4 * 34,304 = 137,216 B/block.
+        assert_eq!(pool.cache_dtype(), MetalDtype::Int8);
+        assert_eq!(pool.index_dtype(), MetalDtype::Fp8E4M3);
+        assert_eq!(pool.bytes_per_block(), Ok(u64::from(num_layers) * 34_304));
+        assert_eq!(pool.block_blob_bytes(), Ok((16_640, 17_664)));
+        assert_eq!(pool.total_bytes(), 4 * u64::from(num_layers) * 34_304);
+
+        for layer in [0, num_layers - 1] {
+            assert_eq!(
+                shape_and_code(pool.index_array_raw(layer).unwrap()),
+                (vec![4, 8, 128], 5),
+                "layer {layer} FP8 index view must be UINT8 [4, 8, 128]"
+            );
+        }
+
+        // Write distinct bytes across all 5 planes for blocks 0..4 and verify round-trip.
+        let (k_len, v_len) = pool.block_blob_bytes().unwrap();
+        let seeds: Vec<Vec<BlockLayerBytes>> = (0..4usize)
+            .map(|b| {
+                (0..num_layers as usize)
+                    .map(|layer| {
+                        let k = (0..k_len as usize)
+                            .map(|i| ((i * 7 + b * 131 + layer * 37 + 11) % 251) as u8)
+                            .collect();
+                        let v = (0..v_len as usize)
+                            .map(|i| ((i * 13 + b * 97 + layer * 61 + 23) % 251) as u8)
+                            .collect();
+                        (k, v)
+                    })
+                    .collect()
+            })
+            .collect();
+        let uploads: Vec<BlockUpload<'_>> = seeds
+            .iter()
+            .enumerate()
+            .map(|(b, p)| upload(b as u32, p))
+            .collect();
+        pool.write_blocks_all_layers(&uploads).unwrap();
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(&pool.read_block_all_layers(b as u32).unwrap(), seed);
+        }
+
+        // Verify split-4tok extraction reads exact 1,024-byte FP8 index pages and
+        // rejects BF16-sized output slices.
+        use crate::ssd_kv_planes::{
+            SSD_KV_INDEX_PAGE_BYTES_BF16, SSD_KV_INDEX_PAGE_BYTES_FP8, SSD_KV_RECORD_BYTES,
+            SsdKvFormat,
+        };
+        let mut out_kv = vec![0u8; 8 * SSD_KV_RECORD_BYTES];
+        let mut out_idx = vec![0u8; SSD_KV_INDEX_PAGE_BYTES_FP8];
+        let mut wrong_idx = vec![0u8; SSD_KV_INDEX_PAGE_BYTES_BF16];
+        for (b, block_seeds) in seeds.iter().enumerate() {
+            for (layer, (_, v_blob)) in block_seeds.iter().enumerate() {
+                // SAFETY: Single-threaded test with exclusive ownership of `pool`.
+                unsafe {
+                    pool.read_page_layer_split_4tok_slice(
+                        layer,
+                        b as u32,
+                        SsdKvFormat::Int8,
+                        &mut out_kv,
+                        &mut out_idx,
+                    )
+                }
+                .unwrap();
+                assert_eq!(
+                    out_idx.as_slice(),
+                    &v_blob[16_640..16_640 + SSD_KV_INDEX_PAGE_BYTES_FP8],
+                    "layer {layer} block {b} FP8 index page mismatch"
+                );
+            }
+        }
+        // SAFETY: Single-threaded test validating error rejection on wrong slice length.
+        assert!(
+            unsafe {
+                pool.read_page_layer_split_4tok_slice(
+                    0,
+                    0,
+                    SsdKvFormat::Int8,
+                    &mut out_kv,
+                    &mut wrong_idx,
+                )
+            }
+            .is_err(),
+            "BF16-sized index buffer must be rejected for Fp8E4M3 index pool"
+        );
+
+        // Grow to 10 blocks, verify seeded blocks survive and tail is zeroed.
+        assert!(pool.grow_to(10).unwrap());
+        assert_eq!(pool.num_blocks(), 10);
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(&pool.read_block_all_layers(b as u32).unwrap(), seed);
+        }
+        for b in 4..10u32 {
+            let layers = pool.read_block_all_layers(b).unwrap();
+            assert!(
+                layers
+                    .iter()
+                    .all(|(k, v)| k.iter().chain(v.iter()).all(|&byte| byte == 0)),
+                "grown block {b} must be zero-initialized"
+            );
+        }
+
+        // Move blocks into disjoint destination slots (as required by `move_blocks`),
+        // then relocate high slot 7 down below the shrink cut before shrinking to 6.
+        pool.move_blocks(&[(0, 4), (1, 5), (3, 7)]).unwrap();
+        assert_eq!(&pool.read_block_all_layers(4).unwrap(), &seeds[0]);
+        assert_eq!(&pool.read_block_all_layers(5).unwrap(), &seeds[1]);
+        assert_eq!(&pool.read_block_all_layers(7).unwrap(), &seeds[3]);
+        pool.move_blocks(&[(7, 3)]).unwrap();
+
+        // Shrink back to 6 blocks and verify blocks 0..6 survive bit-exact.
+        assert!(pool.shrink_to(6).unwrap());
+        assert_eq!(pool.num_blocks(), 6);
+        assert_eq!(&pool.read_block_all_layers(4).unwrap(), &seeds[0]);
+        assert_eq!(&pool.read_block_all_layers(5).unwrap(), &seeds[1]);
+        assert_eq!(&pool.read_block_all_layers(2).unwrap(), &seeds[2]);
+        assert_eq!(&pool.read_block_all_layers(3).unwrap(), &seeds[3]);
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -13308,7 +13480,7 @@ mod cuda_tests {
                 )
                 .is_err()
             );
-            assert!(LayerKVPool::check_index_dtype(MetalDtype::Fp8E4M3).is_err());
+            assert!(LayerKVPool::check_index_dtype(MetalDtype::Fp8E4M3).is_ok());
         }
     }
 

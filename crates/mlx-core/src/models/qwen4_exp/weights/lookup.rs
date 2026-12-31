@@ -884,6 +884,7 @@ fn pop_live_safe_ple_job(queue: &mut VecDeque<Weak<SafePleJob>>) -> Option<Arc<S
 
 #[cfg(any(unix, windows))]
 fn safe_ple_worker_loop(shared: Arc<SafePoolShared>) {
+    crate::utils::host::set_current_thread_qos_user_initiated();
     loop {
         let (job, priority) = {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());

@@ -514,6 +514,7 @@ fn ssd_kv_decoder_prefill_subtiling_and_ar_decode_match_in_ram_paged_bit_exact()
         return;
     }
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     assert!(
         mlx_core::kernels::qwen4::metal::sparse_qsa_prefill_supported(
@@ -601,6 +602,7 @@ fn ssd_kv_verify_chunk_and_rollback_match_in_ram_paged_bit_exact() {
         return;
     }
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
 
     // 384 prompt tokens (96 4-token blocks) in chunks of 64 with `hot_slots = 36`
@@ -760,6 +762,7 @@ fn ssd_kv_live_migration_multiturn_continuation_and_restore_parity() {
         return;
     }
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let salt = 42u64;
 
@@ -1073,6 +1076,7 @@ fn ssd_kv_failed_second_owner_abort_preserves_first_owner_warm_pool() {
         return;
     }
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let salt_a = 101u64;
     let salt_b = 202u64;
@@ -1509,6 +1513,7 @@ fn ssd_kv_late_write_error_recovers_on_handoff_without_stranding_pool() {
         return;
     }
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let salt_a = 401u64;
     let salt_b = 402u64;
@@ -2283,6 +2288,7 @@ fn ssd_kv_whole_turn_migration_cancel_preserves_warm_session_and_retries() {
         return;
     }
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let salt_a = 901u64;
     let salt_b = 902u64;
@@ -2543,6 +2549,7 @@ fn ssd_kv_migration_hydrates_staged_pages_outside_pool_growth_lock() {
         return;
     }
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let salt = 951u64;
 
@@ -3090,6 +3097,7 @@ fn ssd_kv_early_cancel_on_warm_ssd_continuation_preserves_owner_and_retries_warm
         return;
     }
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let salt_a = 1101u64;
 
@@ -3329,6 +3337,7 @@ fn ssd_kv_failed_short_image_turn_preserves_other_owners_warm_ssd_cache() {
         return;
     }
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let salt_a = 1201u64;
     let salt_b = 1202u64;
@@ -3539,6 +3548,7 @@ fn ssd_kv_speculative_barrier_migrates_mid_turn_when_outgrowing_ram_pool() {
         return;
     }
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let _host = memory::scoped_fixture_host();
     let (dir, c) = metal_qsa_int8_fixture();
     let salt_a = 1301u64;
@@ -3963,6 +3973,7 @@ fn ssd_kv_short_peer_turn_headroom_refusal_preserves_healthy_ssd_owner() {
         return;
     }
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let salt_a = 1401u64;
     let salt_b = 1402u64;
@@ -4256,6 +4267,7 @@ fn ssd_kv_handoff_cancel_during_writer_drain_preserves_current_owner() {
         return;
     }
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let salt_a = 1501u64;
     let salt_b = 1502u64;
@@ -4555,6 +4567,7 @@ fn ssd_kv_short_peer_turn_sibling_growth_during_quiesce_preserves_healthy_ssd_ow
         return;
     }
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let salt_a = 1601u64;
     let salt_b = 1602u64;
@@ -6974,6 +6987,7 @@ fn ssd_kv_layer_grouped_prefill_matches_in_ram_paged_bit_exact() {
         return;
     }
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
 
     // 8 layers = 2 QSA layers (3, 7).
@@ -7640,6 +7654,7 @@ fn ssd_kv_layer_prefill_combined_disk_budget_falls_back_to_chunked() {
         return;
     }
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
 
     // Same 8-layer (2 QSA) geometry as `ssd_kv_layer_grouped_prefill_matches_in_ram_paged_bit_exact`:
@@ -8670,6 +8685,7 @@ fn ssd_kv_cold_exclusive_dflash2_preserves_prefill_hidden_taps() {
         return;
     }
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let _host = memory::scoped_fixture_host();
     let (dir, c) = metal_qsa_int8_fixture();
     let draft = synthetic_ssd_kv_draft(c);
@@ -9033,6 +9049,7 @@ fn ssd_kv_submitted_gpu_completion_skips_redundant_syncs_and_full_accept_rollbac
         return;
     }
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
 
     // Part 1: Pool-level submitted GPU completion, zero-sync rollback & prefetch
     // wave, and `discard_pending_gpu_writes()` abort-forced sync safety.
@@ -9452,6 +9469,7 @@ fn ssd_kv_failed_async_write_and_cross_stream_preserve_gpu_busy() {
         return;
     }
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
 
     const NUM_LAYERS: usize = 2;
     const HOT_SLOTS: u32 = 8;
@@ -9972,6 +9990,7 @@ fn ssd_kv_hot_solo_ar_paged_step_performs_zero_gpu_syncs() {
         return;
     }
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
 
     let (dir, c) = metal_qsa_int8_fixture();
     let salt = 7701u64;
@@ -10195,6 +10214,7 @@ fn ssd_kv_direct_write_plane_index_store_tail_carry_parity() {
         return;
     }
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let num_qsa_layers = full_attention_layers(c);
     assert_eq!(num_qsa_layers, 2);
@@ -11051,6 +11071,7 @@ fn ssd_kv_first_commit_barrier_failure_on_lazy_logits_poisons_pool() {
         return;
     }
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
 
     let (dir, c) = metal_qsa_int8_fixture();
     let draft = synthetic_ssd_kv_draft(c);
@@ -13010,15 +13031,18 @@ fn ssd_kv_multi_seq_lanes_step_shared_lru_matches_solo_reference() {
     ];
     let seq_ids = [11u32, 22u32, 33u32];
 
-    // 1. Build 3 independent solo in-RAM `LayerKVPool` references.
-    let mut refs: Vec<Inner> = (0..3)
-        .map(|idx| {
-            let mut r = build_inner(dir, c, 16, 16, 512, None, 1024);
-            r.activate_paged_seq(seq_ids[idx]).unwrap();
-            let _ = r.decoder.prefill_chunk(&prompts[idx], None, true).unwrap();
-            r
-        })
-        .collect();
+    // 1. Build 3 independent solo in-RAM `LayerKVPool` references (BF16 index for `bf16_exact`).
+    let mut refs: Vec<Inner> = {
+        let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
+        (0..3)
+            .map(|idx| {
+                let mut r = build_inner(dir, c, 16, 16, 512, None, 1024);
+                r.activate_paged_seq(seq_ids[idx]).unwrap();
+                let _ = r.decoder.prefill_chunk(&prompts[idx], None, true).unwrap();
+                r
+            })
+            .collect()
+    };
 
     // 2. Test strict bit-exact parity with BF16 index + prefetch disabled first,
     //    then verify FP8 index + prefetch enabled runs cleanly with coherent logits.
@@ -13028,6 +13052,7 @@ fn ssd_kv_multi_seq_lanes_step_shared_lru_matches_solo_reference() {
         (true, true, "fp8_prefetch"),
     ] {
         let _fp8_guard = scoped_ssd_kv_index_fp8_override(Some(use_fp8));
+        let _ram_fp8_guard = paged::scoped_ram_index_fp8_override(Some(use_fp8));
         let index_dtype = default_ssd_kv_index_dtype();
         let mut cand = build_inner(dir, c, 8, 8, 256, None, 1024);
         cand.decoder.paged = None;
@@ -13150,6 +13175,7 @@ fn ssd_kv_multi_seq_verify_lanes_commit_and_rollback_matches_reference() {
         return;
     }
     let _fp8_off = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let num_qsa_layers = full_attention_layers(c);
 
@@ -13267,6 +13293,7 @@ fn ssd_kv_live_peer_promotion_preserves_siblings_surgical_release_and_restore() 
         return;
     }
     let _fp8_off = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
     let (dir, c) = metal_qsa_int8_fixture();
 
@@ -15243,6 +15270,7 @@ fn ssd_kv_hot_only_multi_lane_decode_crosses_page_boundary_with_o_delta_and_zero
         return;
     }
     let _bf16_guard = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let num_qsa_layers = full_attention_layers(c);
 
@@ -16887,6 +16915,7 @@ fn ssd_kv_scheduled_non_zero_seq_layer_prefill_parity_and_proactive_aligned_flus
         return;
     }
     let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let num_qsa = full_attention_layers(c);
     assert_eq!(num_qsa, 2);
@@ -17297,6 +17326,7 @@ fn ssd_kv_layer_prefill_late_cancel_after_warm_exit_cleans_up_seq_and_preserves_
     // B1: Standalone Decoder — cancel immediately after `exit_layer_prefill_and_warm`,
     // then retry without hitting `Qwen4 SSD KV/recurrent frontier mismatch`.
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let long_prompt = varied_tokens(142, 0xCAFE_1122_3344_5566, c.vocab_size);
     let mut ref_dec = new_in_ram_decoder(dir, c, 12);
     let ref_logits = ref_dec.prefill_chunk(&long_prompt, None, true).unwrap();
@@ -17825,6 +17855,7 @@ fn ssd_kv_contended_one_token_final_slice_uses_budgeted_nonblocking_flush_and_de
     // leave dirty blocks intact, and preserve bit-exact logits for BOTH sequences.
     {
         let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+        let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
         let mut ssd_plan = make_ssd_plan(c, 1024, 185, 32);
         ssd_plan.aggregate_window_tokens = 8192;
         let mut inner = build_inner(dir, c, 6, 6, 185, Some(ssd_plan), 1024);
@@ -18184,6 +18215,7 @@ fn ssd_kv_non_identity_solo_primary_sparse_decode_on_demand_and_prefetch_bit_exa
     let verify_tokens = varied_tokens(4, 0xFEDC_BA98_7654_3210, c.vocab_size);
 
     // Reference 1: In-RAM `LayerKVPool` decoder for exact on-demand sparse decode & verify.
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let mut ref_in_ram = new_in_ram_decoder(dir, &c, 16);
     let ref_prefill = ref_in_ram.prefill_chunk(&prompt0, None, true).unwrap();
     let ref_ar: Vec<MxArray> = ar_tokens
@@ -18582,6 +18614,7 @@ fn ssd_kv_scheduled_abort_retries_plane_restore_and_preserves_parked_sibling() {
     // and produce bit-exact logits when resuming seq 10.
     {
         let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+        let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
         let mut ssd_plan = make_ssd_plan(c, 1024, 185, 8);
         ssd_plan.aggregate_window_tokens = 8192;
         let mut inner = build_inner(dir, c, 6, 6, 185, Some(ssd_plan), 1024);
@@ -18865,6 +18898,7 @@ fn ssd_kv_budgeted_final_flush_runs_before_post_eval_async_work_without_waiting(
         let (dir, c) = metal_qsa_int8_fixture();
         let num_qsa = full_attention_layers(c);
         let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+        let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
         let mut ssd_plan = make_ssd_plan(c, 1024, 185, 32);
         ssd_plan.aggregate_window_tokens = 8192;
         let mut inner = build_inner(dir, c, 6, 6, 185, Some(ssd_plan), 1024);
@@ -20260,6 +20294,7 @@ fn ssd_kv_multi_seq_stateless_multiturn_prefix_reuse_and_teardown_hysteresis() {
     }
     let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let num_qsa = full_attention_layers(c);
 
@@ -20390,6 +20425,7 @@ fn ssd_kv_multi_seq_cross_subagent_shared_prefix_and_concurrent_decode() {
     }
     let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let num_qsa = full_attention_layers(c);
 
@@ -20533,6 +20569,7 @@ fn ssd_kv_multi_seq_layer_grouped_prefill_seals_prefix_and_next_turn_hits() {
     }
     let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let num_qsa = full_attention_layers(c);
     assert_eq!(num_qsa, 2);
@@ -20634,6 +20671,7 @@ fn ssd_kv_promotion_from_paged_migrates_ram_prefix_cells_for_instant_hit() {
     let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
     let _pass_inv = paged::scoped_pass_invariant_text_keys_override(Some(true));
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
 
     let salt = 33u64;
@@ -20740,6 +20778,7 @@ fn ssd_kv_budgeted_scheduled_prefill_clamps_and_publishes_slab_prefix() {
     }
     let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let num_qsa = full_attention_layers(c);
 
@@ -20835,6 +20874,7 @@ fn ssd_kv_reuse_cache_false_opt_out_across_windowed_layer_grouped_and_promotion(
     }
     let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let num_qsa = full_attention_layers(c);
 
@@ -21054,6 +21094,7 @@ fn ssd_kv_recovery_with_only_cached_slabs_preserves_index_planes_bit_exact() {
     }
     let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let num_qsa = full_attention_layers(c);
 
@@ -21201,6 +21242,7 @@ fn ssd_kv_promotion_skips_ram_cell_with_mismatched_page_chain() {
     let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
     let _pass_inv = paged::scoped_pass_invariant_text_keys_override(Some(true));
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
 
     let salt = 44u64;
@@ -21330,6 +21372,7 @@ fn ssd_kv_release_seq_quiesces_pending_gpu_writes_on_all_sealed_seq() {
         return;
     }
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
 
     const NUM_LAYERS: usize = 2;
     const HOT_SLOTS: u32 = 256;
@@ -21461,6 +21504,7 @@ fn ssd_kv_cold_prefill_does_not_publish_cell_against_promoted_slab_digest() {
     let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
     let _pass_inv = paged::scoped_pass_invariant_text_keys_override(Some(true));
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let num_qsa = full_attention_layers(c);
 
@@ -21703,6 +21747,7 @@ fn ssd_kv_resumable_prefill_pause_and_chunk_gpu_fault_latches_pool_fault() {
     }
     let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let num_qsa = full_attention_layers(c);
 
@@ -22022,6 +22067,7 @@ fn ssd_kv_reuse_cache_false_preserved_across_poisoned_pool_recovery_in_prime() {
     }
     let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let num_qsa = full_attention_layers(c);
 
@@ -22116,6 +22162,7 @@ fn ssd_kv_promotion_skips_pass_keyed_entries_and_non_pass_invariant_loads() {
     }
     let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
 
     let salt_a = 141u64;
@@ -22318,6 +22365,7 @@ fn ssd_kv_65th_distinct_owner_reclaims_idle_slot_and_open_cap_blocks_cleanly() {
     }
     let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let num_qsa = full_attention_layers(c);
 
@@ -22468,6 +22516,7 @@ fn ssd_kv_layer_grouped_prefill_gates_captures_on_cell_budget() {
     }
     let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let num_qsa = full_attention_layers(c);
     assert_eq!(num_qsa, 2);
@@ -22597,6 +22646,7 @@ fn ssd_kv_promotion_without_1024_cells_leaves_hash_map_empty_and_allows_followup
     let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
     let _pass_inv = paged::scoped_pass_invariant_text_keys_override(Some(true));
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
 
     let salt = 211u64;
@@ -22771,6 +22821,7 @@ fn ssd_kv_four_subagents_retain_tips_retire_ancestors_protect_anchor_and_unseal_
     }
     let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let num_qsa = full_attention_layers(c);
 
@@ -23027,6 +23078,7 @@ fn ssd_kv_idle_disk_fallback_respects_deeper_cached_prefix() {
     let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
     let _pass_inv = paged::scoped_pass_invariant_text_keys_override(Some(true));
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
 
     let cache_dir = TempDir::new("ssd_kv_fix3_cache");
@@ -23264,6 +23316,7 @@ fn ssd_kv_promotion_zero_and_tiny_cell_budget_leaves_no_unbacked_seals() {
     let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
     let _pass_inv = paged::scoped_pass_invariant_text_keys_override(Some(true));
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
 
     let salt = 521u64;
@@ -23582,6 +23635,7 @@ fn ssd_kv_promotion_deduplicates_shared_live_branches_and_allows_independent_pub
     let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
     let _pass_inv = paged::scoped_pass_invariant_text_keys_override(Some(true));
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
 
     let salt = 631u64;
@@ -23793,6 +23847,7 @@ fn ssd_kv_prune_orphaned_slabs_prunes_dead_cell_before_collecting_live_slabs() {
     }
     let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
     let num_qsa = full_attention_layers(c);
 
@@ -23966,6 +24021,7 @@ fn ssd_kv_multi_lineage_sibling_subagents_publish_and_hit_despite_promoted_deep_
     let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
     let _pass_inv = paged::scoped_pass_invariant_text_keys_override(Some(true));
     let _bf16_index = scoped_ssd_kv_index_fp8_override(Some(false));
+    let _ram_bf16_index = paged::scoped_ram_index_fp8_override(Some(false));
     let (dir, c) = metal_qsa_int8_fixture();
 
     let salt = 857u64;
@@ -25709,4 +25765,624 @@ fn ssd_kv_reverse_cross_stream_checks_recorded_base_stream_without_pre_sync() {
     })
     .join()
     .expect("sub-case D thread panicked");
+}
+
+/// Verify RAM `Int8 + Fp8E4M3` -> `SsdKvPool` migration across both target index
+/// dtypes:
+/// - `(Fp8E4M3 -> Fp8E4M3)`: lossless raw-byte copy across single-seq
+///   `hydrate_from_staging`, multi-seq `from_staging_multi`, and live
+///   `install_staged_multi`.
+/// - `(Fp8E4M3 -> BFloat16)`: exact LUT dequantization matching
+///   `dequantize_fp8_index_bytes_to_bf16_bits` across both single-seq and
+///   multi-seq paths, preserving K/V and exact F32 scales bit-for-bit.
+#[cfg(target_os = "macos")]
+#[test]
+fn ram_int8_fp8_index_migration_lossless_fp8_and_dequant_bf16_roundtrip() {
+    use mlx_paged_attn::metal::MetalDtype;
+    use mlx_paged_attn::ssd_kv_planes::dequantize_fp8_index_bytes_to_bf16_bits;
+    use mlx_paged_attn::{LayerKVPool, PageLayout, PagedAttentionConfig};
+
+    if !metal_ssd_kv_available() {
+        return;
+    }
+
+    const NUM_LAYERS: usize = 2;
+    const NUM_PAGES: u32 = 3;
+    // 70 tokens = 2 full 32-token pages + 6 tokens in page 2 =>
+    // 18 logical 4-token blocks with a partial frontier at block 17 (70 % 4 == 2).
+    const SEQ_TOKENS: usize = 70;
+
+    let cfg = PagedAttentionConfig {
+        num_kv_heads: 2,
+        head_size: 256,
+        block_size: 32,
+        num_layers: NUM_LAYERS as u32,
+        ..Default::default()
+    };
+    let layout = PageLayout {
+        values_token_major: true,
+        keys_token_major: false,
+        index_rows: 8,
+        index_dimension: 128,
+    };
+    let source = LayerKVPool::new_with_index_dtype(
+        cfg,
+        NUM_PAGES,
+        NUM_PAGES,
+        MetalDtype::Int8,
+        layout,
+        MetalDtype::Fp8E4M3,
+    )
+    .unwrap();
+    assert_eq!(source.index_dtype(), MetalDtype::Fp8E4M3);
+    let (k_blob_len, v_blob_len) = source.block_blob_bytes().unwrap();
+    assert_eq!((k_blob_len, v_blob_len), (16_640, 17_664));
+
+    // Populate deterministic K/V/scales and valid FP8 E4M3FN index bytes
+    // (avoiding NaN encodings 0x7F/0xFF and negative zero 0x80).
+    let page_ids: Vec<u32> = (0..NUM_PAGES).collect();
+    let mut expected_fp8_idx =
+        vec![vec![[0u8; SSD_KV_INDEX_PAGE_BYTES_FP8]; NUM_PAGES as usize]; NUM_LAYERS];
+    for &pid in &page_ids {
+        let blobs: Vec<(Vec<u8>, Vec<u8>)> = (0..NUM_LAYERS)
+            .map(|layer| {
+                let k_blob: Vec<u8> = (0..k_blob_len as usize)
+                    .map(|i| ((layer * 53 + pid as usize * 29 + i * 7 + 3) & 0xFF) as u8)
+                    .collect();
+                let mut v_blob: Vec<u8> = (0..v_blob_len as usize)
+                    .map(|i| ((layer * 61 + pid as usize * 31 + i * 11 + 5) & 0xFF) as u8)
+                    .collect();
+                for j in 0..SSD_KV_INDEX_PAGE_BYTES_FP8 {
+                    let raw = ((layer * 41 + pid as usize * 17 + j * 13 + 9) & 0xFF) as u8;
+                    let safe_fp8 = if raw == 0x7F || raw == 0xFF || raw == 0x80 {
+                        0x38
+                    } else {
+                        raw
+                    };
+                    v_blob[16_640 + j] = safe_fp8;
+                    expected_fp8_idx[layer][pid as usize][j] = safe_fp8;
+                }
+                (k_blob, v_blob)
+            })
+            .collect();
+        let refs: Vec<(&[u8], &[u8])> = blobs
+            .iter()
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .collect();
+        source.write_block_all_layers(pid, &refs).unwrap();
+    }
+
+    // Capture ground-truth split 4-token KV records from `source`.
+    let mut expected_kv =
+        vec![vec![0u8; (NUM_PAGES as usize) * 8 * SSD_KV_RECORD_BYTES]; NUM_LAYERS];
+    let mut check_idx = vec![0u8; (NUM_PAGES as usize) * SSD_KV_INDEX_PAGE_BYTES_FP8];
+    for layer in 0..NUM_LAYERS {
+        // SAFETY: Single-threaded test with exclusive ownership of `source`.
+        unsafe {
+            source
+                .read_pages_layer_split_4tok_batch(
+                    layer,
+                    &page_ids,
+                    SsdKvFormat::Int8,
+                    &mut expected_kv[layer],
+                    &mut check_idx,
+                )
+                .unwrap();
+        }
+        for p in 0..NUM_PAGES as usize {
+            assert_eq!(
+                &check_idx[p * SSD_KV_INDEX_PAGE_BYTES_FP8..(p + 1) * SSD_KV_INDEX_PAGE_BYTES_FP8],
+                &expected_fp8_idx[layer][p]
+            );
+        }
+    }
+
+    let tokens = vec![42u32; SEQ_TOKENS];
+
+    // 1. Single-seq `extract_from_paged` -> FP8 target (lossless) AND BF16 target (LUT dequant).
+    for target_dtype in [MetalDtype::Fp8E4M3, MetalDtype::BFloat16] {
+        // SAFETY: Single-threaded test with exclusive ownership of `source`.
+        let staging =
+            unsafe { SsdKvStaging::extract_from_paged(&source, &page_ids, SEQ_TOKENS, 256) }
+                .unwrap();
+        assert_eq!(staging.staged_index_dtype(), MetalDtype::Fp8E4M3);
+
+        let mut pool =
+            SsdKvPool::from_staging_with_index_dtype(staging, 8, tokens.clone(), target_dtype)
+                .unwrap();
+        assert_eq!(pool.index_dtype(), target_dtype);
+
+        for layer in 0..NUM_LAYERS {
+            for p in 0..NUM_PAGES {
+                if target_dtype == MetalDtype::Fp8E4M3 {
+                    let mut got_fp8 = [0u8; SSD_KV_INDEX_PAGE_BYTES_FP8];
+                    // SAFETY: Single-threaded test, no GPU work in flight.
+                    unsafe {
+                        pool.planes_for_test()
+                            .read_index_page_bytes(layer, p, &mut got_fp8)
+                            .unwrap();
+                    }
+                    assert_eq!(
+                        got_fp8, expected_fp8_idx[layer][p as usize],
+                        "single-seq FP8->FP8 lossless copy mismatch (layer={layer}, page={p})"
+                    );
+                } else {
+                    let mut got_bf16 = [0u8; SSD_KV_INDEX_PAGE_BYTES];
+                    // SAFETY: Single-threaded test, no GPU work in flight.
+                    unsafe {
+                        pool.planes_for_test()
+                            .read_index_page_bytes(layer, p, &mut got_bf16)
+                            .unwrap();
+                    }
+                    let mut exp_bits = [0u16; SSD_KV_INDEX_ROWS_PER_PAGE * SSD_KV_INDEX_DIM];
+                    dequantize_fp8_index_bytes_to_bf16_bits(
+                        &expected_fp8_idx[layer][p as usize],
+                        &mut exp_bits,
+                    );
+                    let mut exp_bf16 = [0u8; SSD_KV_INDEX_PAGE_BYTES];
+                    for (dst, &bits) in exp_bf16
+                        .as_chunks_mut::<2>()
+                        .0
+                        .iter_mut()
+                        .zip(exp_bits.iter())
+                    {
+                        *dst = bits.to_le_bytes();
+                    }
+                    assert_eq!(
+                        got_bf16, exp_bf16,
+                        "single-seq FP8->BF16 LUT dequant mismatch (layer={layer}, page={p})"
+                    );
+                }
+            }
+
+            // Fault in cold blocks 0, 5, 11, 17 and verify bit-exact K/V + F32 scales.
+            let bt = pool
+                .ensure_blocks_resident_and_build_table(layer, &[0, 5, 11, 17], 18)
+                .unwrap();
+            bt.eval();
+            let slots = bt.to_int32().unwrap();
+            let mut got_rec = [0u8; SSD_KV_RECORD_BYTES];
+            for &b in &[0u32, 5, 11, 17] {
+                let slot = slots[b as usize] as u32;
+                // SAFETY: Single-threaded test, no GPU work in flight.
+                unsafe {
+                    pool.planes_for_test()
+                        .read_kv_slot(layer, slot, &mut got_rec)
+                        .unwrap();
+                }
+                let off = (b as usize) * SSD_KV_RECORD_BYTES;
+                assert_eq!(
+                    got_rec.as_slice(),
+                    &expected_kv[layer][off..off + SSD_KV_RECORD_BYTES],
+                    "KV/scale mismatch (target={target_dtype:?}, layer={layer}, block={b})"
+                );
+            }
+        }
+    }
+
+    // 2. Multi-seq `extract_from_paged_multi` -> `from_staging_multi` AND `install_staged_multi`
+    //    for both `Fp8E4M3` (lossless) and `BFloat16` (LUT dequant).
+    let sources = [SsdKvPagedSeqSource {
+        seq_id: 77,
+        salt: 9,
+        tokens: &tokens,
+        page_ids: &page_ids,
+    }];
+    for target_dtype in [MetalDtype::Fp8E4M3, MetalDtype::BFloat16] {
+        // 2a. `from_staging_multi`
+        // SAFETY: Single-threaded test with exclusive ownership of `source`.
+        let staging =
+            unsafe { SsdKvStaging::extract_from_paged_multi(&source, &sources, 4096, || Ok(())) }
+                .unwrap();
+        assert_eq!(staging.staged_index_dtype(), MetalDtype::Fp8E4M3);
+        let pool = SsdKvPool::from_staging_multi(staging, 16, target_dtype).unwrap();
+        assert_eq!(pool.index_dtype(), target_dtype);
+
+        // 2b. `install_staged_multi` into a live pool with an existing peer on slab 0.
+        let mut live_pool = SsdKvPool::new_multi(NUM_LAYERS, 16, 4096, target_dtype).unwrap();
+        live_pool.begin_seq(1, 0, &[1u32; 16]).unwrap();
+        // SAFETY: Single-threaded test with exclusive ownership of `source`.
+        let staging2 =
+            unsafe { SsdKvStaging::extract_from_paged_multi(&source, &sources, 4096, || Ok(())) }
+                .unwrap();
+        live_pool.install_staged_multi(staging2).unwrap();
+
+        for (label, p_ref, seq_id) in [
+            ("from_staging_multi", &pool, 77u32),
+            ("install_staged_multi", &live_pool, 77u32),
+        ] {
+            let base_block = p_ref.seq_global_block(seq_id, 0).unwrap();
+            let base_idx_page = base_block / (SSD_KV_INDEX_ROWS_PER_PAGE as u32);
+            for (layer, layer_exp_fp8) in expected_fp8_idx.iter().enumerate() {
+                for p in 0..NUM_PAGES {
+                    let gp = base_idx_page + p;
+                    if target_dtype == MetalDtype::Fp8E4M3 {
+                        let mut got = [0u8; SSD_KV_INDEX_PAGE_BYTES_FP8];
+                        // SAFETY: Single-threaded test, no GPU work in flight.
+                        unsafe {
+                            p_ref
+                                .planes_for_test()
+                                .read_index_page_bytes(layer, gp, &mut got)
+                                .unwrap();
+                        }
+                        assert_eq!(
+                            got, layer_exp_fp8[p as usize],
+                            "{label}: FP8->FP8 mismatch (layer={layer}, page={p})"
+                        );
+                    } else {
+                        let mut got = [0u8; SSD_KV_INDEX_PAGE_BYTES];
+                        // SAFETY: Single-threaded test, no GPU work in flight.
+                        unsafe {
+                            p_ref
+                                .planes_for_test()
+                                .read_index_page_bytes(layer, gp, &mut got)
+                                .unwrap();
+                        }
+                        let mut exp_bits = [0u16; SSD_KV_INDEX_ROWS_PER_PAGE * SSD_KV_INDEX_DIM];
+                        dequantize_fp8_index_bytes_to_bf16_bits(
+                            &layer_exp_fp8[p as usize],
+                            &mut exp_bits,
+                        );
+                        let mut exp_bf16 = [0u8; SSD_KV_INDEX_PAGE_BYTES];
+                        for (dst, &bits) in exp_bf16
+                            .as_chunks_mut::<2>()
+                            .0
+                            .iter_mut()
+                            .zip(exp_bits.iter())
+                        {
+                            *dst = bits.to_le_bytes();
+                        }
+                        assert_eq!(
+                            got, exp_bf16,
+                            "{label}: FP8->BF16 mismatch (layer={layer}, page={p})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Verify RAM `Int8 + Fp8E4M3` index readback (`PagedKVCacheAdapter::index_rows`),
+/// `gather_plane_blocks` FP8 dequantization (via `legacy_paged_indexer_select_and_score_old`),
+/// and end-to-end solo + multi-lane prefill / AR / verify parity against both
+/// `SsdKvPool(Fp8E4M3)` (bit-exact!) and RAM `Int8 + BFloat16` (finite close logits).
+#[cfg(target_os = "macos")]
+#[test]
+fn ram_int8_fp8_index_rows_gather_plane_blocks_and_solo_multilane_verify_parity() {
+    use mlx_paged_attn::metal::MetalDtype;
+    use mlx_paged_attn::ssd_kv_planes::{
+        bf16_to_f32, dequantize_fp8_index_bytes_to_bf16_bits, f32_to_bf16_rne, f32_to_fp8_e4m3_rne,
+    };
+
+    if !metal_ssd_kv_available()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+
+    let (dir, c) = metal_qsa_int8_fixture();
+
+    // Part A: `PagedKVCacheAdapter::index_rows` (0-block and non-zero) +
+    // `legacy_paged_indexer_select_and_score_old` (`gather_plane_blocks` FP8 dequant).
+    {
+        let _ram_fp8 = paged::scoped_ram_index_fp8_override(Some(true));
+        let mut adapter = paged::create_with_blocks(c, 4, 4).unwrap();
+        assert_eq!(adapter.layer_kv_pool().index_dtype(), MetalDtype::Fp8E4M3);
+        adapter.begin_request(1).unwrap();
+        adapter.record_tokens(&[0u32; 48]).unwrap(); // 12 index blocks across 2 physical 32-token pages
+
+        // 0-block readback returns `[0, 128]` BFloat16 cleanly.
+        let empty = adapter.index_rows(0, 0).unwrap();
+        assert_eq!(empty.shape().unwrap().as_ref(), &[0, 128]);
+        assert_eq!(empty.dtype().unwrap(), DType::BFloat16);
+
+        // Store 12 BF16 rows spanning positive and negative magnitudes into the FP8 plane.
+        let n_blocks = 12usize;
+        let mut bf16_in = Vec::with_capacity(n_blocks * 128);
+        let mut exp_fp8 = Vec::with_capacity(n_blocks * 128);
+        for row in 0..n_blocks {
+            for col in 0..128usize {
+                let signed = if (row + col) % 2 == 0 {
+                    1.0f32
+                } else {
+                    -1.0f32
+                };
+                let val = signed * (((row * 17 + col * 7) % 31) as f32 * 0.125 + 0.0625);
+                let b16 = f32_to_bf16_rne(val);
+                bf16_in.push(b16);
+                exp_fp8.push(f32_to_fp8_e4m3_rne(bf16_to_f32(b16)));
+            }
+        }
+        let mut exp_dequant_bf16 = vec![0u16; n_blocks * 128];
+        dequantize_fp8_index_bytes_to_bf16_bits(&exp_fp8, &mut exp_dequant_bf16);
+
+        let keys_bf16 = MxArray::from_bfloat16(&bf16_in, &[n_blocks as i64, 128]).unwrap();
+        let written = adapter.store_index_rows(0, &keys_bf16, 0).unwrap();
+        written.eval();
+        assert_eq!(written.dtype().unwrap(), DType::Uint8);
+
+        let got_rows = adapter.index_rows(0, n_blocks as u32).unwrap();
+        got_rows.eval();
+        assert_eq!(got_rows.shape().unwrap().as_ref(), &[n_blocks as i64, 128]);
+        assert_eq!(got_rows.dtype().unwrap(), DType::BFloat16);
+        assert_eq!(
+            got_rows.to_uint16_native().unwrap().as_slice(),
+            exp_dequant_bf16.as_slice(),
+            "PagedKVCacheAdapter::index_rows must dequantize FP8 plane to exact E4M3FN BF16 values"
+        );
+
+        // Exercise `gather_plane_blocks` on the FP8 `Uint8` plane via
+        // `legacy_paged_indexer_select_and_score_old`.
+        let t_q = 2usize;
+        let topk = 4usize;
+        let mut iq_bits = Vec::with_capacity(t_q * 4 * 128);
+        for i in 0..(t_q * 4 * 128) {
+            let sign = if i % 3 == 0 { -1.0f32 } else { 1.0f32 };
+            let v = sign * (((i * 11 + 5) % 19) as f32 * 0.0625 + 0.0625);
+            iq_bits.push(f32_to_bf16_rne(v));
+        }
+        let iq_rot_bf16 = MxArray::from_bfloat16(&iq_bits, &[t_q as i64, 4, 128]).unwrap();
+        let plane = adapter.index_pool_array(0).unwrap();
+        assert_eq!(plane.dtype().unwrap(), DType::Uint8);
+        let page_ids: Vec<i32> = adapter
+            .block_table_for(1)
+            .unwrap()
+            .block_ids()
+            .into_iter()
+            .map(|p| p as i32)
+            .collect();
+        let bt = MxArray::from_int32(&page_ids, &[1, page_ids.len() as i64]).unwrap();
+        let row_to_lane = MxArray::from_int32(&[0, 0], &[t_q as i64]).unwrap();
+        let pre_nb =
+            MxArray::from_int32(&[n_blocks as i32, n_blocks as i32], &[t_q as i64]).unwrap();
+        let idx_scale = (1.0f32 / 128.0f32.sqrt()) as f64;
+
+        let (sel, scores, iq_rot_f32) =
+            decoder::draft_cycle::tree_metal::legacy_paged_indexer_select_and_score_old(
+                &iq_rot_bf16,
+                &plane,
+                &bt,
+                &row_to_lane,
+                &pre_nb,
+                topk,
+                n_blocks,
+                idx_scale,
+            )
+            .unwrap()
+            .expect("legacy_paged_indexer_select_and_score_old must run on FP8 Uint8 plane");
+        sel.eval();
+        scores.eval();
+
+        // Compute reference scores from dequantized `got_rows` (`BFloat16` -> `Float32`)
+        // for the exact `sel` block IDs and assert close match (would diverge by >100x
+        // if `gather_plane_blocks` cast raw FP8 bytes 0..255 without `from_fp8`).
+        let all_scores = iq_rot_f32
+            .matmul(
+                &got_rows
+                    .astype(DType::Float32)
+                    .unwrap()
+                    .transpose(None)
+                    .unwrap(),
+            )
+            .unwrap()
+            .clip(Some(0.0), None)
+            .unwrap()
+            .sum(Some(&[1]), Some(false))
+            .unwrap()
+            .mul_scalar(idx_scale)
+            .unwrap();
+        let ref_scores = all_scores.take_along_axis(&sel, 1).unwrap();
+        ref_scores.eval();
+        let got_f32 = scores.to_float32().unwrap();
+        let ref_f32 = ref_scores.to_float32().unwrap();
+        assert_eq!(got_f32.len(), ref_f32.len());
+        let max_err = got_f32
+            .iter()
+            .zip(ref_f32.iter())
+            .map(|(&a, &b)| {
+                assert!(
+                    a.is_finite(),
+                    "gather_plane_blocks produced non-finite score"
+                );
+                (a - b).abs()
+            })
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 1e-4,
+            "gather_plane_blocks on FP8 Uint8 plane must match dequantized reference scores (max_err={max_err})"
+        );
+    }
+
+    // Part B: Solo prefill + AR + verify: RAM `Int8+Fp8E4M3` matches `SsdKvPool(Fp8E4M3)`
+    // bit-exact AND stays finite/coherent vs RAM `Int8+BFloat16`.
+    let prompt = varied_tokens(64, 0x3141_5926_5358_9793, c.vocab_size);
+    let ar_tokens = varied_tokens(3, 0x2718_2818_2845_9045, c.vocab_size);
+    let verify_tokens = varied_tokens(4, 0x1618_0339_8874_9894, c.vocab_size);
+
+    let (ram_fp8_prefill, ram_fp8_ar, ram_fp8_verify) = {
+        let _ram_fp8 = paged::scoped_ram_index_fp8_override(Some(true));
+        let mut dec = new_in_ram_decoder(dir, c, 16);
+        assert_eq!(
+            dec.paged.as_ref().unwrap().layer_kv_pool().index_dtype(),
+            MetalDtype::Fp8E4M3
+        );
+        let p = dec.prefill_chunk(&prompt, None, true).unwrap();
+        let ar: Vec<MxArray> = ar_tokens.iter().map(|&t| dec.step(t).unwrap()).collect();
+        let (v, _) = dec.verify_chunk(&verify_tokens).unwrap();
+        (p, ar, v)
+    };
+
+    let (ssd_fp8_prefill, ssd_fp8_ar, ssd_fp8_verify) = {
+        let _ssd_fp8 = scoped_ssd_kv_index_fp8_override(Some(true));
+        let mut dec = new_ssd_kv_decoder(dir, c, 32, 512);
+        dec.set_ssd_kv_prefetch_for_test(Some(false));
+        assert_eq!(
+            dec.ssd_kv.as_ref().unwrap().index_dtype(),
+            MetalDtype::Fp8E4M3
+        );
+        let p = dec.prefill_chunk(&prompt, None, true).unwrap();
+        let ar: Vec<MxArray> = ar_tokens.iter().map(|&t| dec.step(t).unwrap()).collect();
+        let (v, _) = dec.verify_chunk(&verify_tokens).unwrap();
+        (p, ar, v)
+    };
+
+    assert_logits_bit_exact(
+        &ram_fp8_prefill,
+        &ssd_fp8_prefill,
+        "RAM FP8 vs SSD FP8 prefill",
+    );
+    for (i, (a, b)) in ram_fp8_ar.iter().zip(ssd_fp8_ar.iter()).enumerate() {
+        assert_logits_bit_exact(a, b, &format!("RAM FP8 vs SSD FP8 AR step {i}"));
+    }
+    assert_logits_bit_exact(
+        &ram_fp8_verify,
+        &ssd_fp8_verify,
+        "RAM FP8 vs SSD FP8 verify_chunk",
+    );
+
+    let (ram_bf16_prefill, ram_bf16_ar, ram_bf16_verify) = {
+        let _ram_bf16 = paged::scoped_ram_index_fp8_override(Some(false));
+        let mut dec = new_in_ram_decoder(dir, c, 16);
+        assert_eq!(
+            dec.paged.as_ref().unwrap().layer_kv_pool().index_dtype(),
+            MetalDtype::BFloat16
+        );
+        let p = dec.prefill_chunk(&prompt, None, true).unwrap();
+        let ar: Vec<MxArray> = ar_tokens.iter().map(|&t| dec.step(t).unwrap()).collect();
+        let (v, _) = dec.verify_chunk(&verify_tokens).unwrap();
+        (p, ar, v)
+    };
+
+    let assert_close = |actual: &MxArray, expected: &MxArray, label: &str| {
+        let a = actual.astype(DType::Float32).unwrap().to_float32().unwrap();
+        let b = expected
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap();
+        assert_eq!(a.len(), b.len(), "{label}: len mismatch");
+        let max_diff = a
+            .iter()
+            .zip(b.iter())
+            .map(|(&x, &y)| {
+                assert!(x.is_finite(), "{label}: non-finite logit");
+                (x - y).abs()
+            })
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1.0, "{label}: max diff {max_diff} >= 1.0");
+    };
+    assert_close(
+        &ram_fp8_prefill,
+        &ram_bf16_prefill,
+        "RAM FP8 vs BF16 prefill",
+    );
+    for (i, (a, b)) in ram_fp8_ar.iter().zip(ram_bf16_ar.iter()).enumerate() {
+        assert_close(a, b, &format!("RAM FP8 vs BF16 AR step {i}"));
+    }
+    assert_close(&ram_fp8_verify, &ram_bf16_verify, "RAM FP8 vs BF16 verify");
+
+    // Part C: Multi-lane `verify_mtp` + `commit_mtp` (partial rollback) +
+    // `run_paged_decode_step_batched` (`lanes_step`) on RAM `Int8+Fp8E4M3`
+    // matches independent solo RAM `Int8+Fp8E4M3` runs bit-exact!
+    {
+        let _ram_fp8 = paged::scoped_ram_index_fp8_override(Some(true));
+        let prompts = [
+            varied_tokens(68, 0xAAAA_1111_2222_3333, c.vocab_size),
+            varied_tokens(84, 0xBBBB_4444_5555_6666, c.vocab_size),
+        ];
+        let seq_ids = [101u32, 102u32];
+        let mut solo_refs: Vec<Inner> = Vec::with_capacity(2);
+        let mut multi = build_inner(dir, c, 24, 24, 512, None, 1024);
+        assert_eq!(
+            multi
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .layer_kv_pool()
+                .index_dtype(),
+            MetalDtype::Fp8E4M3
+        );
+        for (idx, &seq) in seq_ids.iter().enumerate() {
+            let mut r = build_inner(dir, c, 16, 16, 512, None, 1024);
+            assert_eq!(
+                r.decoder
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .layer_kv_pool()
+                    .index_dtype(),
+                MetalDtype::Fp8E4M3
+            );
+            r.activate_paged_seq(seq).unwrap();
+            let _ = r.decoder.prefill_chunk(&prompts[idx], None, true).unwrap();
+            solo_refs.push(r);
+
+            multi.activate_paged_seq(seq).unwrap();
+            let _ = multi
+                .decoder
+                .prefill_chunk(&prompts[idx], None, true)
+                .unwrap();
+        }
+
+        let draft_0 = varied_tokens(4, 0x1111_2222, c.vocab_size);
+        let draft_1 = varied_tokens(3, 0x3333_4444, c.vocab_size);
+        let verify_rows = vec![
+            mlx_core::engine::hybrid_scheduler::ScheduledVerifyRow {
+                seq_id: seq_ids[0],
+                first_position: prompts[0].len() as u32,
+                tokens: draft_0.clone(),
+                speculative: true,
+            },
+            mlx_core::engine::hybrid_scheduler::ScheduledVerifyRow {
+                seq_id: seq_ids[1],
+                first_position: prompts[1].len() as u32,
+                tokens: draft_1.clone(),
+                speculative: true,
+            },
+        ];
+        let verify_logits = multi.verify_mtp(&verify_rows).unwrap();
+        assert_eq!(verify_logits.shape().unwrap()[0], 7);
+
+        let commits = vec![
+            mlx_core::engine::hybrid_scheduler::ScheduledVerifyCommit {
+                seq_id: seq_ids[0],
+                keep: 2,
+            },
+            mlx_core::engine::hybrid_scheduler::ScheduledVerifyCommit {
+                seq_id: seq_ids[1],
+                keep: 3,
+            },
+        ];
+        let commit_res = multi.commit_mtp(&commits).unwrap();
+        assert!(commit_res.iter().all(Result::is_ok));
+
+        for &t in &draft_0[..2] {
+            let _ = solo_refs[0].decoder.step(t).unwrap();
+        }
+        for &t in &draft_1[..3] {
+            let _ = solo_refs[1].decoder.step(t).unwrap();
+        }
+
+        for step in 0..2 {
+            let tok0 = varied_tokens(1, 0xEEEE_0001 + step, c.vocab_size)[0];
+            let tok1 = varied_tokens(1, 0xFFFF_0001 + step, c.vocab_size)[0];
+            let cand_step = multi
+                .run_paged_decode_step_batched(&[(seq_ids[0], tok0), (seq_ids[1], tok1)])
+                .unwrap();
+            let ref_l0 = solo_refs[0].decoder.step(tok0).unwrap();
+            let ref_l1 = solo_refs[1].decoder.step(tok1).unwrap();
+            assert_logits_bit_exact(
+                &cand_step.slice_axis(0, 0, 1).unwrap(),
+                &ref_l0,
+                &format!("RAM FP8 multi-lane post-verify step {step} lane 0"),
+            );
+            assert_logits_bit_exact(
+                &cand_step.slice_axis(0, 1, 2).unwrap(),
+                &ref_l1,
+                &format!("RAM FP8 multi-lane post-verify step {step} lane 1"),
+            );
+        }
+    }
 }

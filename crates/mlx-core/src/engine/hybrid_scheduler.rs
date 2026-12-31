@@ -13999,6 +13999,9 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<ModelCommand<B::FamilyCommand>>,
     ) -> LoopControl {
         let control = self.drive_pass(receiver);
+        if matches!(control, LoopControl::Break) {
+            crate::utils::host::set_thread_inference_activity(false);
+        }
         engine::pipeline_counter::warn_serving();
         control
     }
@@ -14013,11 +14016,13 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             && self.prepared_waiting.is_none()
             && self.held.is_empty()
         {
+            crate::utils::host::set_thread_inference_activity(false);
             match receiver.blocking_recv() {
                 Some(command) => woke |= self.receive(command),
                 None => return LoopControl::Break,
             }
         }
+        crate::utils::host::set_thread_inference_activity(true);
         while let Ok(command) = receiver.try_recv() {
             woke |= self.receive(command);
         }

@@ -1034,7 +1034,10 @@ impl<Cmd: Send + 'static> ModelThread<Cmd> {
         let handle = match std::thread::Builder::new()
             .name("mlx-model".into())
             .spawn(move || {
+                crate::utils::host::set_current_thread_qos_user_initiated();
+                let _activity_cleanup = crate::utils::host::ThreadInferenceActivityCleanup;
                 let init = catch_unwind(AssertUnwindSafe(|| {
+                    let _activity = crate::utils::host::InferenceActivityGuard::begin();
                     let _loading = crate::engine::pipeline_counter::loading_scope();
                     let _prerender_slot = PrerenderSlotGuard::enter(thread_prerenderer);
                     init_fn()
@@ -1160,7 +1163,9 @@ impl<Cmd: Send + 'static> ModelThread<Cmd> {
         let handle = match std::thread::Builder::new()
             .name("mlx-model".into())
             .spawn(move || {
+                crate::utils::host::set_current_thread_qos_user_initiated();
                 let init = catch_unwind(AssertUnwindSafe(|| {
+                    let _activity = crate::utils::host::InferenceActivityGuard::begin();
                     let _loading = crate::engine::pipeline_counter::loading_scope();
                     let _prerender_slot = PrerenderSlotGuard::enter(thread_prerenderer);
                     init_fn()
@@ -1196,6 +1201,7 @@ impl<Cmd: Send + 'static> ModelThread<Cmd> {
 
                 let mut panic_reason: Option<String> = None;
                 while let Some(cmd) = cmd_rx.blocking_recv() {
+                    let _activity = crate::utils::host::InferenceActivityGuard::begin();
                     thread_health.enter_handler();
                     if let Err(payload) =
                         catch_unwind(AssertUnwindSafe(|| handler(&mut state, cmd)))

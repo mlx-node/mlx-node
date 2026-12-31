@@ -477,6 +477,9 @@ pub struct KvLayout {
     /// `KV_PAGE_TOKENS / ATTENTION_BLOCK_TOKENS` = 8 for 4-token block indexers;
     /// token-level DSA indexers such as Mistral 5 / NemoChonk set 32).
     pub index_rows_per_page: u64,
+    /// Whether the index plane uses unscaled FP8 E4M3FN storage (`1` byte/elem)
+    /// when `format` is not already `KvFormat::Nvfp4`.
+    pub index_fp8: bool,
     /// Whether the index plane uses per-128 power-of-two FP8 (`E4M3FN` data +
     /// `index_dimension / 128` UE8M0 scale bytes per row).
     pub index_fp8_ue8m0: bool,
@@ -521,6 +524,7 @@ impl KvLayout {
             activation_bytes: dtype.byte_size() as u64,
             index_dimension: 0,
             index_rows_per_page: KV_PAGE_TOKENS / ATTENTION_BLOCK_TOKENS,
+            index_fp8: false,
             index_fp8_ue8m0: false,
         }
     }
@@ -570,6 +574,13 @@ impl KvLayout {
         }
     }
 
+    /// Enable or disable unscaled FP8 E4M3FN storage (`1` byte/elem) for the
+    /// index plane.
+    pub const fn with_fp8_index(mut self, enabled: bool) -> Self {
+        self.index_fp8 = enabled;
+        self
+    }
+
     /// Enable or disable per-128 UE8M0-scaled FP8 storage for the index plane.
     pub const fn with_fp8_ue8m0_index(mut self, enabled: bool) -> Self {
         self.index_fp8_ue8m0 = enabled;
@@ -581,9 +592,10 @@ impl KvLayout {
         if self.index_fp8_ue8m0 {
             self.index_rows_per_page * (self.index_dimension + self.index_dimension / 128)
         } else {
-            let elem_bytes = match self.format {
-                KvFormat::Nvfp4 => 1,
-                KvFormat::Int8 | KvFormat::Bf16 | KvFormat::Fp8 => 2,
+            let elem_bytes = if self.index_fp8 || matches!(self.format, KvFormat::Nvfp4) {
+                1
+            } else {
+                2
             };
             self.index_rows_per_page * self.index_dimension * elem_bytes
         }

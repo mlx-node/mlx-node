@@ -725,6 +725,122 @@ fn thermal_and_power_state() -> (Option<String>, Option<bool>) {
     (None, None)
 }
 
+/// Elevate the calling OS thread to macOS `QOS_CLASS_USER_INITIATED` so the
+/// kernel scheduler keeps hot inference / I/O worker threads on performance
+/// cores rather than demoting long-running headless daemon threads to
+/// efficiency cores. No-op off macOS.
+#[cfg(target_os = "macos")]
+pub(crate) fn set_current_thread_qos_user_initiated() {
+    // From <sys/qos.h>: QOS_CLASS_USER_INITIATED = 0x19.
+    const QOS_CLASS_USER_INITIATED: std::ffi::c_uint = 0x19;
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(
+            qos_class: std::ffi::c_uint,
+            relative_priority: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+    // SAFETY: `pthread_set_qos_class_self_np` adjusts only the calling thread's
+    // QoS class and accepts any valid `qos_class_t` with relative priority 0.
+    let _ = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0) };
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn set_current_thread_qos_user_initiated() {}
+
+/// Scoped macOS `NSProcessInfo` activity guard that prevents App Nap and
+/// background CPU throttling while model loading or inference is actively
+/// running, while still permitting idle display/system sleep once dropped.
+/// No-op off macOS.
+pub(crate) struct InferenceActivityGuard {
+    #[cfg(target_os = "macos")]
+    token: Option<
+        objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>,
+    >,
+}
+
+impl InferenceActivityGuard {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn begin() -> Self {
+        use objc2::rc::autoreleasepool;
+        use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};
+
+        let token = autoreleasepool(|_| {
+            let info = NSProcessInfo::processInfo();
+            let reason = NSString::from_str("mlx-node active inference");
+            info.beginActivityWithOptions_reason(
+                NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
+                &reason,
+            )
+        });
+        Self { token: Some(token) }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn begin() -> Self {
+        Self {}
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for InferenceActivityGuard {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            use objc2::rc::autoreleasepool;
+            use objc2_foundation::NSProcessInfo;
+
+            autoreleasepool(|_| {
+                let info = NSProcessInfo::processInfo();
+                // SAFETY: `token` was returned by `beginActivityWithOptions_reason`
+                // on this `NSProcessInfo` singleton and is ended at most once.
+                unsafe {
+                    info.endActivity(&token);
+                }
+                // Drop `token` inside the pool so any objects autoreleased
+                // during `_NSActivityAssertion -dealloc` drain on raw pthreads.
+                drop(token);
+            });
+        }
+    }
+}
+
+thread_local! {
+    static THREAD_INFERENCE_ACTIVITY: std::cell::RefCell<Option<InferenceActivityGuard>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Idempotently toggle the calling thread's scoped `NSProcessInfo` inference
+/// activity assertion so active continuous-batching loops stay exempt from
+/// macOS App Nap / background throttling without reallocating tokens per step,
+/// and release the assertion before parking idle in `blocking_recv()`.
+pub(crate) fn set_thread_inference_activity(active: bool) {
+    let old = THREAD_INFERENCE_ACTIVITY
+        .try_with(|slot| {
+            let mut guard = slot.borrow_mut();
+            match (active, guard.is_some()) {
+                (true, false) => {
+                    *guard = Some(InferenceActivityGuard::begin());
+                    None
+                }
+                (false, true) => guard.take(),
+                _ => None,
+            }
+        })
+        .ok()
+        .flatten();
+    // Drop outside the `RefCell` borrow so re-entrant TLS access cannot panic.
+    drop(old);
+}
+
+/// RAII cleanup guard ensuring any thread-local `InferenceActivityGuard` is
+/// released when the owning model thread exits or unwinds on panic.
+pub(crate) struct ThreadInferenceActivityCleanup;
+
+impl Drop for ThreadInferenceActivityCleanup {
+    fn drop(&mut self) {
+        set_thread_inference_activity(false);
+    }
+}
+
 /// Snapshot of the process's OS-reported memory footprint and host swap/wired
 /// limits. All byte values are returned as `f64` to avoid BigInt round-trips
 /// in JS (matching `MemoryStats`).
@@ -931,5 +1047,23 @@ mod tests {
                 assert!(stats.host_compressor_bytes.is_some());
             }
         }
+    }
+
+    #[test]
+    fn thread_qos_and_scoped_inference_activity_guard_toggle_cleanly() {
+        super::set_current_thread_qos_user_initiated();
+        {
+            let _guard = super::InferenceActivityGuard::begin();
+        }
+        {
+            let _cleanup = super::ThreadInferenceActivityCleanup;
+            super::set_thread_inference_activity(true);
+            super::set_thread_inference_activity(true);
+            super::set_thread_inference_activity(false);
+            super::set_thread_inference_activity(false);
+            super::set_thread_inference_activity(true);
+        }
+        // Cleanup guard must have cleared thread-local activity on drop.
+        super::THREAD_INFERENCE_ACTIVITY.with(|slot| assert!(slot.borrow().is_none()));
     }
 }

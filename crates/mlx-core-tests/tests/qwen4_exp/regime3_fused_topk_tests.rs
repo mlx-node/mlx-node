@@ -2,6 +2,7 @@ use mlx_core::array::{DType, MxArray};
 use mlx_core::kernels::qwen4::metal as km;
 use mlx_core::models::qwen4_exp::decoder::draft_cycle::tree_metal::{
     legacy_paged_indexer_select_and_score_old, merge_sparse_tree_topk,
+    round_trip_fp8_e4m3fn_like_pool,
 };
 
 fn det_f32(len: usize, seed: u64, scale: f32) -> Vec<f32> {
@@ -1274,6 +1275,243 @@ fn legacy_paged_indexer_select_fallback_preserves_earliest_wins_on_relu_tie() {
     }
 }
 
+/// Regression test for multi-K-tile `score_grid_y` reduction across `> 8`-row
+/// spans (`T = 12`, `T = 16`), ragged multi-lane inline spans (`[12, 5]`), and
+/// wide prefill grids (`T = 1280` with `grid_q = 80 >= 2 * cores`, `target_tiles = 8`),
+/// including non-32-aligned `nb` tails. Every NAX-scored row must match single-row
+/// SIMD (`T = 1`) selection bit-for-bit.
+#[test]
+fn paged_indexer_multi_k_tile_m16_and_prefill_parity() {
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+
+    let heads = 4usize;
+    let dim = 128usize;
+    let topk = 512usize;
+    let rows_per_page = 8usize;
+    let max_nb = 16_384usize;
+    let num_pages = max_nb / rows_per_page;
+
+    let plane = MxArray::from_float32(
+        &det_f32(num_pages * rows_per_page * dim, 0xA11C_E916, 0.5),
+        &[num_pages as i64, rows_per_page as i64, dim as i64],
+    )
+    .unwrap()
+    .astype(DType::BFloat16)
+    .unwrap();
+    let bt_lane0: Vec<i32> = (0..num_pages)
+        .map(|p| ((p * 173 + 29) % num_pages) as i32)
+        .collect();
+    let bt_lane1: Vec<i32> = (0..num_pages)
+        .map(|p| ((p * 131 + 7) % num_pages) as i32)
+        .collect();
+    let mut bt_2lane_vals = Vec::with_capacity(num_pages * 2);
+    bt_2lane_vals.extend_from_slice(&bt_lane0);
+    bt_2lane_vals.extend_from_slice(&bt_lane1);
+    let bt_1lane = MxArray::from_int32(&bt_lane0, &[1, num_pages as i64]).unwrap();
+    let bt_2lane = MxArray::from_int32(&bt_2lane_vals, &[2, num_pages as i64]).unwrap();
+
+    let check_rows_against_simd = |label: &str,
+                                   iq: &MxArray,
+                                   bt: &MxArray,
+                                   r2l_vals: &[i32],
+                                   nb_vals: &[i32],
+                                   got_ids: &[i32],
+                                   got_scores: Option<&[f32]>,
+                                   probe_rows: &[usize]| {
+        for &r in probe_rows {
+            let iq_r = iq.slice_axis(0, r as i64, (r + 1) as i64).unwrap();
+            let r2l_r = MxArray::from_int32(&[r2l_vals[r]], &[1]).unwrap();
+            let nb_r = nb_vals[r] as usize;
+            let nb_arr_r = MxArray::from_int32(&[nb_vals[r]], &[1]).unwrap();
+            let (ref_ids_arr, ref_sc_arr) = km::paged_indexer_select_with_scores(
+                &iq_r, &plane, bt, &r2l_r, &nb_arr_r, topk, nb_r,
+            )
+            .unwrap()
+            .expect("single-row SIMD reference");
+            let ref_ids = ref_ids_arr.to_int32().unwrap();
+            let got_row_ids = &got_ids[r * topk..(r + 1) * topk];
+            assert_eq!(
+                got_row_ids,
+                ref_ids.as_ref(),
+                "{label}: row {r} (nb={nb_r}) IDs diverged from T=1 SIMD reference"
+            );
+            if let Some(sc_all) = got_scores {
+                let ref_sc = ref_sc_arr.to_float32().unwrap();
+                let got_row_sc = &sc_all[r * topk..(r + 1) * topk];
+                for j in 0..topk {
+                    let d = (got_row_sc[j] - ref_sc[j]).abs();
+                    assert!(
+                        d <= 1e-3,
+                        "{label}: row {r} col {j} score mismatch got={} ref={}",
+                        got_row_sc[j],
+                        ref_sc[j]
+                    );
+                }
+            }
+        }
+    };
+
+    // 1. Solo 9..16-row decode spans (including non-32-aligned tail `nb = 8203`, `16381`).
+    for &(rows, nb) in &[(12usize, 8203usize), (16, 16_381)] {
+        let iq = MxArray::from_float32(
+            &det_f32(rows * heads * dim, 0xBEEF_0000 ^ (rows as u64), 0.5),
+            &[rows as i64, heads as i64, dim as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let r2l_vals = vec![0i32; rows];
+        let nb_vals: Vec<i32> = (0..rows).map(|r| (nb - (r % 5)) as i32).collect();
+        let r2l = MxArray::from_int32(&r2l_vals, &[rows as i64]).unwrap();
+        let nb_arr = MxArray::from_int32(&nb_vals, &[rows as i64]).unwrap();
+        let (ids_arr, sc_arr) =
+            km::paged_indexer_select_with_scores(&iq, &plane, &bt_1lane, &r2l, &nb_arr, topk, nb)
+                .unwrap()
+                .expect("solo m16 multi-k-tile");
+        let ids = ids_arr.to_int32().unwrap();
+        let sc = sc_arr.to_float32().unwrap();
+        check_rows_against_simd(
+            &format!("solo T={rows} nb={nb}"),
+            &iq,
+            &bt_1lane,
+            &r2l_vals,
+            &nb_vals,
+            ids.as_ref(),
+            Some(sc.as_ref()),
+            &[0, 7, 8, rows - 1],
+        );
+    }
+
+    // 2. Ragged multi-lane inline spans `[12, 5]` (triggers `max_span_len = 12 > 8`).
+    {
+        let rows = 17usize;
+        let nb = 16_379usize;
+        let iq = MxArray::from_float32(
+            &det_f32(rows * heads * dim, 0xCAFE_1205, 0.5),
+            &[rows as i64, heads as i64, dim as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let mut r2l_vals = vec![0i32; 12];
+        r2l_vals.extend(std::iter::repeat_n(1i32, 5));
+        let nb_vals: Vec<i32> = (0..rows)
+            .map(|r| if r < 12 { nb as i32 } else { 10_245i32 })
+            .collect();
+        let r2l = MxArray::from_int32(&r2l_vals, &[rows as i64]).unwrap();
+        let nb_arr = MxArray::from_int32(&nb_vals, &[rows as i64]).unwrap();
+        let ids_arr = km::paged_indexer_select(&iq, &plane, &bt_2lane, &r2l, &nb_arr, topk, nb)
+            .unwrap()
+            .expect("ragged inline [12, 5] multi-k-tile");
+        let ids = ids_arr.to_int32().unwrap();
+        check_rows_against_simd(
+            "ragged [12,5]",
+            &iq,
+            &bt_2lane,
+            &r2l_vals,
+            &nb_vals,
+            ids.as_ref(),
+            None,
+            &[0, 8, 11, 12, 16],
+        );
+    }
+
+    // 3. Wide prefill grid (`T = 1280`, `grid_q = 80 >= 2 * cores` -> `target_tiles = 8`).
+    {
+        let rows = 1280usize;
+        let nb = 16_381usize;
+        let iq = MxArray::from_float32(
+            &det_f32(rows * heads * dim, 0xF00D_1280, 0.5),
+            &[rows as i64, heads as i64, dim as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let r2l_vals = vec![0i32; rows];
+        let nb_vals: Vec<i32> = (0..rows)
+            .map(|r| (nb - (rows - 1 - r) / 4) as i32)
+            .collect();
+        let r2l = MxArray::from_int32(&r2l_vals, &[rows as i64]).unwrap();
+        let nb_arr = MxArray::from_int32(&nb_vals, &[rows as i64]).unwrap();
+        let ids_arr = km::paged_indexer_select(&iq, &plane, &bt_1lane, &r2l, &nb_arr, topk, nb)
+            .unwrap()
+            .expect("wide prefill T=1280 multi-k-tile");
+        let ids = ids_arr.to_int32().unwrap();
+        check_rows_against_simd(
+            "prefill T=1280 nb=16381",
+            &iq,
+            &bt_1lane,
+            &r2l_vals,
+            &nb_vals,
+            ids.as_ref(),
+            None,
+            &[0, 15, 16, 639, 1264, 1279],
+        );
+    }
+
+    // 4. ResidentOnly `T = 16` (`9..16` span) with multi-word zero gaps, partial
+    // words, and a non-32-aligned tail word (`nb = 16381`), verified bit-exact
+    // against single-row `T = 1` SIMD resident selection.
+    {
+        let rows = 16usize;
+        let nb = 16_381usize;
+        let res_words = nb.div_ceil(32);
+        let iq = MxArray::from_float32(
+            &det_f32(rows * heads * dim, 0x5EED_051D, 0.5),
+            &[rows as i64, heads as i64, dim as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let r2l_vals = vec![0i32; rows];
+        let nb_vals: Vec<i32> = (0..rows).map(|r| (nb - (r % 7)) as i32).collect();
+        let mut res_bits = vec![0u32; res_words];
+        for (w, slot) in res_bits.iter_mut().enumerate() {
+            // Mix multi-word zero gaps (`w % 5 == 1 || w % 5 == 2`), sparse words,
+            // dense words, and a populated tail word so `cur_tile`/`next_tile`
+            // skipping in `qwen4_paged_indexer_score_nax_resident` is stressed.
+            *slot = match w % 5 {
+                0 => 0xA55A_3C0Fu32,
+                1 | 2 => 0u32,
+                3 => 0xFFFF_FFFFu32,
+                _ => 0x0F01_8042u32,
+            };
+        }
+        res_bits[res_words - 1] = 0xFFFF_FFFFu32; // exercises tail masking (`rem < 32`)
+        let r2l = MxArray::from_int32(&r2l_vals, &[rows as i64]).unwrap();
+        let nb_arr = MxArray::from_int32(&nb_vals, &[rows as i64]).unwrap();
+        let res_arr = MxArray::from_uint32(&res_bits, &[res_words as i64]).unwrap();
+
+        let got_ids_arr = km::paged_indexer_select_resident_only(
+            &iq, &plane, &bt_1lane, &r2l, &nb_arr, &res_arr, topk, nb,
+        )
+        .unwrap()
+        .expect("resident-only T=16 multi-k-tile");
+        let got_ids = got_ids_arr.to_int32().unwrap();
+        for &r in &[0usize, 7, 8, 15] {
+            let iq_r = iq.slice_axis(0, r as i64, (r + 1) as i64).unwrap();
+            let r2l_r = MxArray::from_int32(&[0i32], &[1]).unwrap();
+            let nb_r = nb_vals[r] as usize;
+            let nb_arr_r = MxArray::from_int32(&[nb_vals[r]], &[1]).unwrap();
+            let ref_ids_arr = km::paged_indexer_select_resident_only(
+                &iq_r, &plane, &bt_1lane, &r2l_r, &nb_arr_r, &res_arr, topk, nb_r,
+            )
+            .unwrap()
+            .expect("single-row SIMD resident reference");
+            let ref_ids = ref_ids_arr.to_int32().unwrap();
+            assert_eq!(
+                &got_ids[r * topk..(r + 1) * topk],
+                ref_ids.as_ref(),
+                "resident-only T=16 nb={nb_r} row {r} diverged from T=1 SIMD reference"
+            );
+        }
+    }
+}
+
 /// Ignored microbenchmark for the QSA block-indexer score + radix-select path
 /// at tree-verify / speculative-verify shapes (`T = 7`, `topk = 512`).
 ///
@@ -1452,4 +1690,280 @@ fn paged_indexer_verify_microbench() {
             );
         }
     }
+}
+
+/// Regression for Regime 3 speculative FP8 index scoring vs sequential Metal AR:
+///
+/// When the RAM `LayerKVPool` index plane uses `MetalDtype::Fp8E4M3`, sequential
+/// AR stores each completed block through `mlx_paged_index_store` (E4M3FN) before
+/// scoring it, whereas Regime 3 tree verification scores newly completed blocks
+/// out-of-band before commit. A raw BF16 key of `1.0546875` strictly beats an
+/// older cutoff block of `1.0`, but rounds to `1.0` in E4M3FN so the earlier
+/// block wins the cutoff tie. Verifies:
+/// 1. `round_trip_fp8_e4m3fn_like_pool` matches `store_index_rows` + `index_rows`
+///    bit-for-bit across normal ties (`1.0546875 -> 1.0`), `NaN -> 0.0`,
+///    `±Inf / ±500.0 -> ±448.0`, and subnormals.
+/// 2. Both fused `merge_sparse_tree_topk_qk` and fallback `matmul` +
+///    `merge_sparse_tree_topk` match sequential Metal AR (`store_index_rows` +
+///    `paged_indexer_select`) on the exact `1.0` vs `1.0546875` cutoff tie.
+#[cfg(target_os = "macos")]
+#[test]
+fn fp8_regime3_cutoff_tie_matches_sequential_metal_ar() {
+    use mlx_core::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter;
+    use mlx_paged_attn::metal::MetalDtype;
+    use mlx_paged_attn::{BlockAllocator, LayerKVPool, PageLayout, PagedAttentionConfig};
+    use std::sync::{Arc, Mutex};
+
+    let dim = 128usize;
+    let heads = 4usize;
+    let topk = 4usize;
+    let pre_blocks = 8usize; // 1 full 32-token page (8 index blocks)
+    let page_size = 32u32;
+    let idx_scale = 1.0f32 / (dim as f32).sqrt();
+
+    let cfg = PagedAttentionConfig {
+        block_size: page_size,
+        gpu_memory_mb: mlx_paged_attn::MIN_GPU_MEMORY_MB,
+        head_size: 256,
+        num_kv_heads: 2,
+        num_layers: 1,
+        max_seq_len: Some(256),
+        max_batch_size: Some(4),
+    };
+    let layout = PageLayout {
+        values_token_major: true,
+        keys_token_major: false,
+        index_rows: 8,
+        index_dimension: dim as u32,
+    };
+    let allocator = Arc::new(Mutex::new(BlockAllocator::new(4, 4, page_size)));
+    let pool =
+        LayerKVPool::new_with_index_dtype(cfg, 4, 4, MetalDtype::Int8, layout, MetalDtype::Fp8E4M3)
+            .unwrap();
+    let mut adapter = PagedKVCacheAdapter::new(allocator, Arc::new(pool), page_size).unwrap();
+    adapter.reset_for_new_request(1).unwrap();
+    // Reserve 2 pages (64 tokens = 16 index blocks: 0..8 old, 8..16 new).
+    adapter.record_tokens(&vec![1u32; 64]).unwrap();
+
+    // 1. Edge-value round-trip parity: `round_trip_fp8_e4m3fn_like_pool` must
+    //    match `store_index_rows` (`qwen4_fp8_e4m3_encode`) + `index_rows`
+    //    bit-for-bit across ties, NaN, +/-Inf, overflow saturation, and subnormals.
+    let mut edge_row = vec![0.0f32; dim];
+    edge_row[0] = 1.0546875; // exact BF16, rounds to 1.0 in E4M3FN
+    edge_row[1] = 1.0;
+    edge_row[2] = f32::NAN;
+    edge_row[3] = f32::INFINITY;
+    edge_row[4] = f32::NEG_INFINITY;
+    edge_row[5] = 500.0;
+    edge_row[6] = -500.0;
+    edge_row[7] = 1.0 / 256.0; // subnormal in E4M3FN
+    edge_row[8] = -1.0 / 512.0;
+    let edge_bf16 = MxArray::from_float32(&edge_row, &[1, dim as i64])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+    let rt_bf16 = round_trip_fp8_e4m3fn_like_pool(&edge_bf16).unwrap();
+    adapter.store_index_rows(0, &edge_bf16, 0).unwrap();
+    let pool_rt = adapter.index_rows(0, 1).unwrap();
+    MxArray::eval_arrays(&[&rt_bf16, &pool_rt]).unwrap();
+    let rt_f32 = rt_bf16
+        .astype(DType::Float32)
+        .unwrap()
+        .to_float32()
+        .unwrap();
+    let pool_f32 = pool_rt
+        .astype(DType::Float32)
+        .unwrap()
+        .to_float32()
+        .unwrap();
+    assert_eq!(rt_f32[0], 1.0, "1.0546875 BF16 must round to 1.0 in E4M3FN");
+    assert_eq!(rt_f32[2], 0.0, "NaN must map to 0.0 matching pool writer");
+    assert_eq!(rt_f32[3], 448.0, "+Inf must saturate to +448.0");
+    assert_eq!(rt_f32[4], -448.0, "-Inf must saturate to -448.0");
+    for d in 0..dim {
+        assert_eq!(
+            rt_f32[d].to_bits(),
+            pool_f32[d].to_bits(),
+            "dim {d}: round_trip_fp8_e4m3fn_like_pool ({}) != pool writer ({})",
+            rt_f32[d],
+            pool_f32[d]
+        );
+    }
+
+    // 2. Cutoff-tie scenario:
+    //    Old blocks 0..3: component 0 = 2.0 (rank 1..3)
+    //    Old block  3:    component 0 = 1.0 (rank 4 cutoff)
+    //    Old blocks 4..8: component 0 = 0.25 (below cutoff)
+    //    New block  8:    raw BF16 component 0 = 1.0546875 -> rounds to 1.0 in E4M3FN
+    let mut old_keys_f32 = vec![0.0f32; pre_blocks * dim];
+    for b in 0..3 {
+        old_keys_f32[b * dim] = 2.0;
+    }
+    old_keys_f32[3 * dim] = 1.0;
+    for b in 4..pre_blocks {
+        old_keys_f32[b * dim] = 0.25;
+    }
+    let old_keys_bf16 = MxArray::from_float32(&old_keys_f32, &[pre_blocks as i64, dim as i64])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+    adapter.store_index_rows(0, &old_keys_bf16, 0).unwrap();
+
+    // Query isolates component 0 across all 4 indexer heads.
+    let mut iq_f32 = vec![0.0f32; heads * dim];
+    for h in 0..heads {
+        iq_f32[h * dim] = 1.0;
+    }
+    let iq_bf16 = MxArray::from_float32(&iq_f32, &[1, heads as i64, dim as i64])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+
+    let mut new_key_f32 = vec![0.0f32; dim];
+    new_key_f32[0] = 1.0546875;
+    let raw_new_bf16 = MxArray::from_float32(&new_key_f32, &[1, dim as i64])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+    let quant_new_bf16 = round_trip_fp8_e4m3fn_like_pool(&raw_new_bf16).unwrap();
+
+    let bt_ids: Vec<i32> = adapter
+        .block_table()
+        .unwrap()
+        .block_ids()
+        .iter()
+        .map(|&id| id as i32)
+        .collect();
+    let bt = MxArray::from_int32(&bt_ids, &[1, bt_ids.len() as i64]).unwrap();
+    let r2l = MxArray::from_int32(&[0], &[1]).unwrap();
+    let pre_nb = MxArray::from_int32(&[pre_blocks as i32], &[1]).unwrap();
+    let plane_before = adapter.index_pool_array(0).unwrap();
+    assert_eq!(plane_before.dtype().unwrap(), DType::Uint8);
+
+    let (sel_old, scores_old) = km::paged_indexer_select_with_scores(
+        &iq_bf16,
+        &plane_before,
+        &bt,
+        &r2l,
+        &pre_nb,
+        topk,
+        pre_blocks,
+    )
+    .unwrap()
+    .expect("paged_indexer_select_with_scores must succeed for FP8 plane");
+
+    let row_uid = MxArray::from_int32(&[0], &[1, 1]).unwrap();
+    let row_valid_i32 = MxArray::from_int32(&[1], &[1, 1]).unwrap();
+    let row_valid_bool = MxArray::from_bool(&[true], &[1, 1]).unwrap();
+    let init_anc = MxArray::from_uint32(&[0x1u32], &[1]).unwrap();
+    let bmasks_flat = MxArray::from_uint32(&[0x1u32], &[1, 1]).unwrap();
+    let bmasks_per_e = vec![MxArray::from_uint32(&[0x1u32], &[1]).unwrap()];
+
+    // Confirm the bug reproducer: WITHOUT E4M3FN round-trip, raw BF16 1.0546875
+    // beats block 3 (1.0) and evicts block 3.
+    let (raw_sel, raw_anc) = km::merge_sparse_tree_topk_qk(
+        &sel_old,
+        &scores_old,
+        &iq_bf16,
+        &raw_new_bf16,
+        &row_uid,
+        &row_valid_i32,
+        &init_anc,
+        &bmasks_flat,
+        idx_scale,
+        false,
+    )
+    .unwrap()
+    .expect("merge_sparse_tree_topk_qk");
+    assert_eq!(
+        raw_sel.to_int32().unwrap().as_ref(),
+        &[0, 1, 2, -1],
+        "unrounded BF16 1.0546875 should beat 1.0 (reproducing the bug before fix)"
+    );
+    assert_eq!(raw_anc.to_uint32().unwrap().as_ref(), &[0x1u32]);
+
+    // Sequential Metal AR reference: commit block 8 into the FP8 pool FIRST,
+    // then run `paged_indexer_select` over all 9 blocks (`0..9`).
+    adapter
+        .store_index_rows(0, &raw_new_bf16, pre_blocks as u32)
+        .unwrap();
+    let plane_after = adapter.index_pool_array(0).unwrap();
+    let ar_nb = MxArray::from_int32(&[(pre_blocks + 1) as i32], &[1]).unwrap();
+    let ar_sel = km::paged_indexer_select(
+        &iq_bf16,
+        &plane_after,
+        &bt,
+        &r2l,
+        &ar_nb,
+        topk,
+        pre_blocks + 1,
+    )
+    .unwrap()
+    .expect("sequential AR paged_indexer_select");
+    assert_eq!(
+        ar_sel.to_int32().unwrap().as_ref(),
+        &[0, 1, 2, 3],
+        "sequential Metal AR must keep earlier cutoff block 3 on E4M3FN tie"
+    );
+
+    // Fixed Regime 3 (fused `merge_sparse_tree_topk_qk`): must match sequential AR!
+    let (fused_sel, fused_anc) = km::merge_sparse_tree_topk_qk(
+        &sel_old,
+        &scores_old,
+        &iq_bf16,
+        &quant_new_bf16,
+        &row_uid,
+        &row_valid_i32,
+        &init_anc,
+        &bmasks_flat,
+        idx_scale,
+        false,
+    )
+    .unwrap()
+    .expect("fixed merge_sparse_tree_topk_qk");
+    assert_eq!(
+        fused_sel.to_int32().unwrap().as_ref(),
+        &[0, 1, 2, 3],
+        "fused Regime 3 merge with FP8 round-trip must match sequential Metal AR"
+    );
+    assert_eq!(
+        fused_anc.to_uint32().unwrap().as_ref(),
+        &[0u32],
+        "rejected tied new block 8 must be masked out of eff_ancestors"
+    );
+
+    // Fixed Regime 3 (fallback `matmul` + `merge_sparse_tree_topk`): must match too!
+    let iq_f32_arr = iq_bf16.astype(DType::Float32).unwrap();
+    let quant_t = quant_new_bf16
+        .astype(DType::Float32)
+        .unwrap()
+        .transpose(None)
+        .unwrap();
+    let all_new_scores = iq_f32_arr
+        .matmul(&quant_t)
+        .unwrap()
+        .clip(Some(0.0), None)
+        .unwrap()
+        .sum(Some(&[1]), Some(false))
+        .unwrap()
+        .mul_scalar(idx_scale as f64)
+        .unwrap();
+    let (fb_sel, fb_anc) = merge_sparse_tree_topk(
+        &sel_old,
+        &scores_old,
+        &all_new_scores,
+        &row_valid_bool,
+        &init_anc,
+        &bmasks_per_e,
+        1,
+        topk,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        fb_sel.to_int32().unwrap().as_ref(),
+        &[0, 1, 2, 3],
+        "fallback Regime 3 merge with FP8 round-trip must match sequential Metal AR"
+    );
+    assert_eq!(fb_anc.to_uint32().unwrap().as_ref(), &[0u32]);
 }

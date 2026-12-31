@@ -25,9 +25,10 @@ use crate::models::qwen3_5::dflash2::{DFlash2Config, dflash2_resident_bytes, rea
 use crate::models::qwen3_5::dflash2_state::store::lineage_bytes;
 
 /// The Flash Next KV page (Splash `QwenHybridLayout::kvLayout`): K/V of the
-/// attention layers in the load's format and the indexer's bf16 block keys
-/// beside them.
+/// attention layers in the load's format and the indexer's block keys beside
+/// them (FP8 E4M3FN on macOS Metal `Int8` and CUDA `Nvfp4`, BF16 otherwise).
 pub fn flash_next_layout(c: &Config) -> KvLayout {
+    let index_dtype = super::paged::default_ram_index_dtype(c.kv_format);
     KvLayout::of(
         full_attention_layers(c),
         c.num_key_value_heads as i32,
@@ -36,6 +37,7 @@ pub fn flash_next_layout(c: &Config) -> KvLayout {
         c.kv_format,
     )
     .with_index(c.indexer_head_dim as u64)
+    .with_fp8_index(index_dtype == mlx_paged_attn::metal::MetalDtype::Fp8E4M3)
 }
 
 /// The page format of a load: explicit `requested` (`kvFormat`), else
@@ -1255,21 +1257,13 @@ pub fn projected_initial_pool_resident_bytes(
     if layers == 0 || c.indexer_compress_ratio == 0 {
         return 0;
     }
-    let (dtype, index_dtype) = match c.kv_format {
-        KvFormat::Int8 => (
-            mlx_paged_attn::metal::MetalDtype::Int8,
-            mlx_paged_attn::metal::MetalDtype::BFloat16,
-        ),
-        KvFormat::Bf16 => (
-            mlx_paged_attn::metal::MetalDtype::BFloat16,
-            mlx_paged_attn::metal::MetalDtype::BFloat16,
-        ),
-        KvFormat::Nvfp4 => (
-            mlx_paged_attn::metal::MetalDtype::Nvfp4,
-            mlx_paged_attn::metal::MetalDtype::Fp8E4M3,
-        ),
+    let dtype = match c.kv_format {
+        KvFormat::Int8 => mlx_paged_attn::metal::MetalDtype::Int8,
+        KvFormat::Bf16 => mlx_paged_attn::metal::MetalDtype::BFloat16,
+        KvFormat::Nvfp4 => mlx_paged_attn::metal::MetalDtype::Nvfp4,
         KvFormat::Fp8 => return 0,
     };
+    let index_dtype = super::paged::default_ram_index_dtype(c.kv_format);
     let layout = mlx_paged_attn::PageLayout {
         values_token_major: true,
         index_rows: (32 / c.indexer_compress_ratio.max(1)) as u32,

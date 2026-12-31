@@ -1763,7 +1763,7 @@ impl Decoder {
         slice_start: usize,
         slice_end: usize,
     ) -> Result<ResumablePrefillOutcome> {
-        self.last_resumable_prefill_synced_gpu_streams = false;
+        self.last_resumable_prefill_synced_active_stream = false;
         self.last_prefill_ple_wait_ns = 0;
         if self.verification.is_some() {
             self.clear_prefill_ckpt();
@@ -1869,6 +1869,23 @@ impl Decoder {
             defer_final: false,
             metal_paced: false,
         };
+        let budgeted = budget_ms > 0.0 && budget_ms.is_finite();
+        let metal_paced = crate::accelerator::supports_async_overlap()
+            && !super::super::cuda_qwen4_fast_enabled()
+            && crate::engine::persistence::compiled_forward_backend_available()
+            && budgeted;
+        let seed_window_layers = Self::resumable_prefill_window_layers(
+            metal_paced,
+            budget_ms,
+            layers,
+            total,
+            base + total,
+        );
+        let seeded_last_window_ms = if budgeted {
+            self.estimate_prefill_window_ms(total, seed_window_layers)
+        } else {
+            None
+        };
         let run = ResumablePrefill {
             slice_start,
             slice_end,
@@ -1885,7 +1902,7 @@ impl Decoder {
             started: std::time::Instant::now(),
             running_taps,
             prefill_ckpt,
-            last_window_ms: None,
+            last_window_ms: seeded_last_window_ms,
         };
         self.step_resumable_prefill_pass(run, budget_ms)
     }
@@ -1969,7 +1986,7 @@ impl Decoder {
         mut run: ResumablePrefill,
         budget_ms: f64,
     ) -> Result<ResumablePrefillOutcome> {
-        self.last_resumable_prefill_synced_gpu_streams = false;
+        self.last_resumable_prefill_synced_active_stream = false;
         self.last_prefill_ple_wait_ns = 0;
         if self.verification.is_some() {
             return Err(Error::from_reason(
@@ -2115,9 +2132,12 @@ impl Decoder {
             let mut prev_barrier: Option<Vec<MxArray>> = None;
             let mut prev_window_started: Option<std::time::Instant> = None;
             let mut prev_window_ple_start_ns: Option<u64> = None;
+            let mut prev_window_layers: Option<usize> = None;
             let mut window_build_started = pass_started;
             let mut window_ple_start_ns = decoder.last_prefill_ple_wait_ns;
             let mut completed_windows: usize = 0;
+            let mut measured_window_this_pass: Option<(f64, usize)> = None;
+            let pass_start_layer = run.next_layer;
             for i in run.next_layer..layers {
                 decoder.check_cancelled()?;
                 let at_yield_boundary = (i + 1).is_multiple_of(window_layers) && i + 1 < layers;
@@ -2196,8 +2216,11 @@ impl Decoder {
                 }
 
                 if at_yield_boundary && budget_ms > 0.0 {
+                    let window_start = i.saturating_sub(window_layers - 1).max(pass_start_layer);
+                    let curr_window_layers = (i + 1).saturating_sub(window_start).max(1);
                     let mut extra_pause_arrays: Vec<MxArray> = Vec::new();
                     let mut pause_timing: Option<PauseTiming> = None;
+                    let mut pause_timing_layers: usize = curr_window_layers;
                     let should_pause = if gpu_paced {
                         let elapsed_before = gpu_elapsed_ms(
                             std::time::Instant::now(),
@@ -2223,6 +2246,7 @@ impl Decoder {
                                 started: window_build_started,
                                 ple_start_ns: window_ple_start_ns,
                             });
+                            pause_timing_layers = curr_window_layers;
                             true
                         } else if prev_barrier.is_some() && elapsed_before >= pre_threshold {
                             // Budget already expired before launching `curr`; drain
@@ -2230,6 +2254,8 @@ impl Decoder {
                             if let Some(prev) = prev_barrier.take() {
                                 extra_pause_arrays = prev;
                             }
+                            let prev_layers = prev_window_layers.take().unwrap_or(window_layers);
+                            pause_timing_layers = prev_layers + curr_window_layers;
                             pause_timing = prev_window_started.take().map(|started| {
                                 let ple_start_ns = prev_window_ple_start_ns
                                     .take()
@@ -2241,8 +2267,6 @@ impl Decoder {
                             });
                             true
                         } else {
-                            let window_start =
-                                i.saturating_sub(window_layers - 1).max(run.next_layer);
                             let mut curr: Vec<MxArray> = Vec::new();
                             curr.extend(run.streams.iter().cloned());
                             if let Some(ref carried) = run.prefill_normed {
@@ -2325,7 +2349,13 @@ impl Decoder {
                                     |t0| after_prev.duration_since(t0).as_secs_f64() * 1000.0,
                                 );
                                 let prev_ms = (raw_prev_ms - prev_ple_ms).max(0.0);
+                                let prev_layers =
+                                    prev_window_layers.take().unwrap_or(window_layers);
                                 run.last_window_ms = Some(prev_ms);
+                                // Defer publishing to `decoder.last_prefill_window`
+                                // until the checked pause or completion sync succeeds
+                                // so a failed GPU window can never pollute the estimate.
+                                measured_window_this_pass = Some((prev_ms, prev_layers));
                                 completed_windows += 1;
                                 // Apply the 0.75 early-pause threshold and predictive
                                 // overshoot check so pausing here drains the already
@@ -2345,12 +2375,14 @@ impl Decoder {
                                         started: after_prev,
                                         prev_ms,
                                     });
+                                    pause_timing_layers = prev_layers;
                                     true
                                 } else {
                                     prev_barrier = Some(curr);
                                     prev_window_started = Some(after_prev);
                                     prev_window_ple_start_ns =
                                         Some(decoder.last_prefill_ple_wait_ns);
+                                    prev_window_layers = Some(curr_window_layers);
                                     window_build_started = after_prev;
                                     window_ple_start_ns = decoder.last_prefill_ple_wait_ns;
                                     false
@@ -2361,6 +2393,7 @@ impl Decoder {
                                 prev_barrier = Some(curr);
                                 prev_window_started = Some(submitted_at);
                                 prev_window_ple_start_ns = Some(decoder.last_prefill_ple_wait_ns);
+                                prev_window_layers = Some(curr_window_layers);
                                 window_build_started = submitted_at;
                                 window_ple_start_ns = decoder.last_prefill_ple_wait_ns;
                                 false
@@ -2429,9 +2462,10 @@ impl Decoder {
                             return Err(err);
                         }
                         if (metal_paced || direct_identity)
-                            && let Err(err) = crate::array::memory::synchronize_checked(
-                                "qwen4::prefill::pause::sync",
-                            )
+                            && let Err(err) =
+                                crate::transformer::paged_kv_cache_adapter::synchronize_active_gpu_stream_checked(
+                                    "qwen4::prefill::pause::sync",
+                                )
                         {
                             if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
                                 ssd_kv.latch_gpu_fault(&err);
@@ -2449,11 +2483,32 @@ impl Decoder {
                                     .saturating_sub(ple_start_ns)
                                     as f64
                                     / 1_000_000.0;
-                                run.last_window_ms = Some((raw_ms - window_ple_wait_ms).max(0.0));
+                                let ms = (raw_ms - window_ple_wait_ms).max(0.0);
+                                run.last_window_ms = Some(ms);
+                                if metal_paced || direct_identity {
+                                    decoder.record_prefill_window_ms(
+                                        ms,
+                                        run.tokens.len(),
+                                        pause_timing_layers,
+                                    );
+                                }
                             }
                             Some(PauseTiming::AfterPrev { started, prev_ms }) => {
-                                run.last_window_ms =
-                                    Some(prev_ms.max(started.elapsed().as_secs_f64() * 1000.0));
+                                let drain_ms = started.elapsed().as_secs_f64() * 1000.0;
+                                let ms = prev_ms.max(drain_ms);
+                                run.last_window_ms = Some(ms);
+                                if metal_paced || direct_identity {
+                                    let recorded_layers = if prev_ms >= drain_ms {
+                                        pause_timing_layers
+                                    } else {
+                                        curr_window_layers
+                                    };
+                                    decoder.record_prefill_window_ms(
+                                        ms,
+                                        run.tokens.len(),
+                                        recorded_layers,
+                                    );
+                                }
                             }
                             Some(PauseTiming::CombinedTwoWindows {
                                 started,
@@ -2465,8 +2520,15 @@ impl Decoder {
                                     .saturating_sub(ple_start_ns)
                                     as f64
                                     / 1_000_000.0;
-                                run.last_window_ms =
-                                    Some((raw_ms - window_ple_wait_ms).max(0.0) * 0.5);
+                                let total_ms = (raw_ms - window_ple_wait_ms).max(0.0);
+                                run.last_window_ms = Some(total_ms * 0.5);
+                                if metal_paced || direct_identity {
+                                    decoder.record_prefill_window_ms(
+                                        total_ms,
+                                        run.tokens.len(),
+                                        pause_timing_layers,
+                                    );
+                                }
                             }
                             None => {}
                         }
@@ -2475,6 +2537,9 @@ impl Decoder {
                         }
                         if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
                             ssd_kv.mark_pending_gpu_writes_submitted();
+                            if metal_paced || direct_identity {
+                                ssd_kv.note_active_gpu_stream_synced_checked();
+                            }
                         }
                         run.running_taps = paused_taps;
                         run.prefill_ckpt = paused_ckpt;
@@ -2576,8 +2641,14 @@ impl Decoder {
                 return Err(err);
             }
             if metal_paced || direct_identity {
+                // `step_resumable_prefill_pass` executes entirely on the active
+                // GPU stream (`StreamContext::new(stream)` for scheduled passes,
+                // or default GPU stream for direct calls); prior peer tree
+                // commits on `default(Gpu)` were already drained at entry. Sync
+                // only the active GPU stream instead of also emitting an empty
+                // CB on the idle secondary stream.
                 if let Err(err) =
-                    crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                    crate::transformer::paged_kv_cache_adapter::synchronize_active_gpu_stream_checked(
                         "qwen4::decoder::logits::sync",
                     )
                 {
@@ -2586,7 +2657,7 @@ impl Decoder {
                     }
                     return Err(err);
                 }
-                decoder.last_resumable_prefill_synced_gpu_streams = true;
+                decoder.last_resumable_prefill_synced_active_stream = true;
             }
             if bundle_deferred
                 && let Some(adapter) = decoder.paged.as_mut()
@@ -2596,7 +2667,21 @@ impl Decoder {
             if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
                 ssd_kv.mark_pending_gpu_writes_submitted();
                 if metal_paced || direct_identity {
-                    ssd_kv.note_gpu_streams_synced_checked();
+                    ssd_kv.note_active_gpu_stream_synced_checked();
+                }
+            }
+            if gpu_paced && (metal_paced || direct_identity) {
+                if let Some((ms, measured_layers)) = measured_window_this_pass {
+                    decoder.record_prefill_window_ms(ms, run.tokens.len(), measured_layers);
+                } else if !run.project_logits {
+                    let raw_ms = pass_started.elapsed().as_secs_f64() * 1000.0;
+                    let ple_ms = decoder.last_prefill_ple_wait_ns as f64 / 1_000_000.0;
+                    let layers_run = layers.saturating_sub(pass_start_layer).max(1);
+                    decoder.record_prefill_window_ms(
+                        (raw_ms - ple_ms).max(0.0),
+                        run.tokens.len(),
+                        layers_run,
+                    );
                 }
             }
             decoder.history.extend_from_slice(&run.tokens);
