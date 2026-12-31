@@ -2102,7 +2102,7 @@ __metadata:
     happy-dom: "npm:21.0.4"
     lucide-react: "npm:^1.70.0"
     markstream-react: "npm:2.0.45"
-    motion: "npm:15.0.4"
+    motion: "npm:15.1.0"
     oxc-parser: "npm:^0.165.0"
     pdfjs-dist: "npm:^6.5.438"
     playwright-core: "npm:1.66.1"
@@ -8629,11 +8629,11 @@ __metadata:
   languageName: node
   linkType: hard
 
-"framer-motion@npm:15.0.4":
-  version: 15.0.4
-  resolution: "framer-motion@npm:15.0.4"
+"framer-motion@npm:15.1.0":
+  version: 15.1.0
+  resolution: "framer-motion@npm:15.1.0"
   dependencies:
-    motion-dom: "npm:15.0.4"
+    motion-dom: "npm:15.1.0"
     motion-utils: "npm:15.0.4"
   peerDependencies:
     react: ^18.0.0 || ^19.0.0
@@ -8646,7 +8646,7 @@ __metadata:
       optional: true
     remix:
       optional: true
-  checksum: 10c0/1278629412e85e0dd30589e76a9707c206bf4688787504603598e9b603f24ab07045cea436cfd8b6dc110eaa7ff9eb6e140dca570adca8d444516c1584443151
+  checksum: 10c0/2d2eb64f4b99ead8f8b225930ada2e30ca0e111c298efc44bced6c72e2a3212d12d50b749d0ad4e69fa464986a3c7ff0aa6f349d8e4418b39357601d4be6b85d
   languageName: node
   linkType: hard
 
@@ -10066,7 +10066,7 @@ __metadata:
     "@void/md": "npm:1.22.0"
     "@void/react": "npm:1.22.0"
     lucide-react: "npm:1.98.0"
-    motion: "npm:15.0.4"
+    motion: "npm:15.1.0"
     react: "npm:19.3.1"
     react-dom: "npm:19.3.1"
     satori: "npm:0.67.2"
@@ -10107,12 +10107,12 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"motion-dom@npm:15.0.4":
-  version: 15.0.4
-  resolution: "motion-dom@npm:15.0.4"
+"motion-dom@npm:15.1.0":
+  version: 15.1.0
+  resolution: "motion-dom@npm:15.1.0"
   dependencies:
     motion-utils: "npm:15.0.4"
-  checksum: 10c0/2980fd57ed280ff124883f1f997a22f2a7443b679ba0cb23daada011c83bede11914987a48c7fb94e04f1a7ec15ec41e0a2cef5a90b424843eaae194120c6b23
+  checksum: 10c0/773c54d3245c0691f177438b827d5a035dedd358aaf90dca9953025731099ff6cb1ea1099c613eab2661e50bc00beda3abea277f267cf32468fa317fb0b01cd2
   languageName: node
   linkType: hard
 
@@ -10123,11 +10123,11 @@ __metadata:
   languageName: node
   linkType: hard
 
-"motion@npm:15.0.4":
-  version: 15.0.4
-  resolution: "motion@npm:15.0.4"
+"motion@npm:15.1.0":
+  version: 15.1.0
+  resolution: "motion@npm:15.1.0"
   dependencies:
-    framer-motion: "npm:15.0.4"
+    framer-motion: "npm:15.1.0"
   peerDependencies:
     react: ^18.0.0 || ^19.0.0
     react-dom: ^18.0.0 || ^19.0.0
@@ -10139,7 +10139,7 @@ __metadata:
       optional: true
     remix:
       optional: true
-  checksum: 10c0/73a09858b90fdb96cf3381361f491fcd37ea284b8e972aba86fc000fa066825ea5e71cc72ed3c8b82ec6b3fcdb7abbe7f7ab7704b64fcba66ba7f660de2d020e
+  checksum: 10c0/7b6f007877a8089c25fbebb6b564b33ce13857145d9ed95baa98c39281770f1f832d050f42d7a7ce6fb6655ff053f6a57714d2c3a6a8f4c91cd2a35408ae0aa5
   languageName: node
   linkType: hard
 
