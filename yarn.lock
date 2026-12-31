@@ -9653,7 +9653,20 @@ __metadata:
   languageName: node
   linkType: hard
 
-"lucide-react@npm:1.97.0, lucide-react@npm:^1.70.0":
+"lucide-react@npm:1.98.0":
+  version: 1.98.0
+  resolution: "lucide-react@npm:1.98.0"
+  peerDependencies:
+    "@types/react": "*"
+    react: ^16.5.1 || ^17.0.0 || ^18.0.0 || ^19.0.0
+  peerDependenciesMeta:
+    "@types/react":
+      optional: true
+  checksum: 10c0/1f4af1e37202d7f9be79c62df8e94fc73c9abe6e9ce821e989f7230739eb9cdf3fc7e12ccf397c764c11507133cbe421e654a9bf949eee0c84991b3706a93163
+  languageName: node
+  linkType: hard
+
+"lucide-react@npm:^1.70.0":
   version: 1.97.0
   resolution: "lucide-react@npm:1.97.0"
   peerDependencies:
@@ -10052,7 +10065,7 @@ __metadata:
     "@types/react-dom": "npm:19.3.0"
     "@void/md": "npm:1.22.0"
     "@void/react": "npm:1.22.0"
-    lucide-react: "npm:1.97.0"
+    lucide-react: "npm:1.98.0"
     motion: "npm:15.0.4"
     react: "npm:19.3.1"
     react-dom: "npm:19.3.1"
