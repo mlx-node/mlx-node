@@ -38,7 +38,7 @@
     "@oxc-node/core": "^1.0.1",
     "@types/node": "^26.6.6",
     "octokit": "^5.0.5",
-    "openai": "7.82.1",
+    "openai": "7.83.0",
     "oxc-parser": "^0.165.0",
     "typescript": "^7.0.2",
     "vite": "catalog:",
