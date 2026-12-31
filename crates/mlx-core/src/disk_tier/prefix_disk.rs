@@ -1710,6 +1710,11 @@ pub struct PrefixDisk<C: PrefixCodec> {
     owed: Vec<Owed>,
     last_judged_writer_seq: u64,
     work_queued_since_plan: bool,
+    /// Set by [`Self::drain_seq_now`] when blocks were captured ahead of a
+    /// pending state point (for example while `read_waiters > 0` deferred
+    /// [`Self::due_points`]), so [`Self::poll_landings`] dispatches the point
+    /// once readers clear without disturbing open-turn deferral.
+    drained_points_pending: bool,
     closing_by: Option<Instant>,
     /// Memoized positive [`Self::chain_ssd_intact`] verdicts keyed by
     /// `(state_key, row, draft_window)` and stamped with the
@@ -1830,6 +1835,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             owed: Vec::new(),
             last_judged_writer_seq: 0,
             work_queued_since_plan: false,
+            drained_points_pending: false,
             closing_by: None,
             intact_cache: RefCell::new((0, HashSet::new())),
             negative_intact_cache: RefCell::new(HashMap::new()),
@@ -3383,6 +3389,9 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             self.remove_cursor(seq);
         }
         if copied > 0 {
+            if !self.points.is_empty() {
+                self.drained_points_pending = true;
+            }
             self.store_plan();
         }
         copied
@@ -4039,7 +4048,8 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         let writer_progressed = !self.owed.is_empty()
             && self.manager.block_writer_completed_seq() != self.last_judged_writer_seq;
         let periodic_owed = !self.owed.is_empty() && now >= self.step_after;
-        let due_point_ready = !self.has_read_waiters()
+        let due_point_ready = self.drained_points_pending
+            && !self.has_read_waiters()
             && (self.persistent || self.copying())
             && self.lane.staging.is_some()
             && now >= self.step_after
@@ -4552,6 +4562,9 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                 }
                 Written::Busy => break,
             }
+        }
+        if self.points.front().is_none_or(|point| point.due > now) {
+            self.drained_points_pending = false;
         }
     }
 

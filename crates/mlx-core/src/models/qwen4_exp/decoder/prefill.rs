@@ -2173,7 +2173,11 @@ impl Decoder {
                 decoder.caches[i] = cache;
                 if !run.next_tokens.is_empty() && i == prefetch_next_after {
                     let mut ple_armed = false;
-                    if can_async_ple {
+                    if can_async_ple
+                        && (!budgeted
+                            || decoder.gguf()
+                            || super::super::cuda_qwen4_fast_enabled())
+                    {
                         match decoder.arm_next_chunk_ple(&run.tokens, &run.next_tokens) {
                             Ok(armed) => ple_armed = armed,
                             Err(err) => {
