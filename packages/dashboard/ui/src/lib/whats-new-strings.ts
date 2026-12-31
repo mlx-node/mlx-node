@@ -56,7 +56,7 @@ export const WHATS_NEW = {
     watchAsk: 'Tell me when tickets for the spring concert are on sale',
     watchTitle: 'Spring concert tickets',
     watchWhen: 'Every hour',
-    watchTarget: 'https://tickets.example/spring',
+    watchTarget: 'tickets.example/spring',
     watchTells: 'when tickets are on sale',
     /** A view in an answer: a slider and what follows from it. */
     viewAsk: 'How long do I save for a $1,200 bike?',
