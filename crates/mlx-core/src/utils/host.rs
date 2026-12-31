@@ -758,20 +758,53 @@ pub(crate) struct InferenceActivityGuard {
     >,
 }
 
+/// Minimal RAII ObjC autorelease pool calling the Apple runtime directly
+/// without touching `objc2`'s debug-mode `thread_local!` pool stack, so
+/// [`InferenceActivityGuard::drop`] remains safe when invoked from a Rust TLS
+/// destructor at thread exit.
+#[cfg(target_os = "macos")]
+struct RawAutoreleasePool {
+    ctx: *mut std::ffi::c_void,
+}
+
+#[cfg(target_os = "macos")]
+impl RawAutoreleasePool {
+    #[inline]
+    fn push() -> Self {
+        // SAFETY: `objc_autoreleasePoolPush` returns an opaque pool token
+        // paired with a matching `objc_autoreleasePoolPop` on the same thread,
+        // and `objc2::ffi` binds it with the proper `C-unwind` ABI without
+        // touching `objc2::rc::autorelease`'s debug-mode `POOLS` TLS.
+        Self {
+            ctx: unsafe { objc2::ffi::objc_autoreleasePoolPush() },
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for RawAutoreleasePool {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: `self.ctx` was returned by `objc_autoreleasePoolPush` on the
+        // current thread and is popped exactly once in LIFO order.
+        unsafe {
+            objc2::ffi::objc_autoreleasePoolPop(self.ctx);
+        }
+    }
+}
+
 impl InferenceActivityGuard {
     #[cfg(target_os = "macos")]
     pub(crate) fn begin() -> Self {
-        use objc2::rc::autoreleasepool;
         use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};
 
-        let token = autoreleasepool(|_| {
-            let info = NSProcessInfo::processInfo();
-            let reason = NSString::from_str("mlx-node active inference");
-            info.beginActivityWithOptions_reason(
-                NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
-                &reason,
-            )
-        });
+        let _pool = RawAutoreleasePool::push();
+        let info = NSProcessInfo::processInfo();
+        let reason = NSString::from_str("mlx-node active inference");
+        let token = info.beginActivityWithOptions_reason(
+            NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
+            &reason,
+        );
         Self { token: Some(token) }
     }
 
@@ -785,20 +818,18 @@ impl InferenceActivityGuard {
 impl Drop for InferenceActivityGuard {
     fn drop(&mut self) {
         if let Some(token) = self.token.take() {
-            use objc2::rc::autoreleasepool;
             use objc2_foundation::NSProcessInfo;
 
-            autoreleasepool(|_| {
-                let info = NSProcessInfo::processInfo();
-                // SAFETY: `token` was returned by `beginActivityWithOptions_reason`
-                // on this `NSProcessInfo` singleton and is ended at most once.
-                unsafe {
-                    info.endActivity(&token);
-                }
-                // Drop `token` inside the pool so any objects autoreleased
-                // during `_NSActivityAssertion -dealloc` drain on raw pthreads.
-                drop(token);
-            });
+            let _pool = RawAutoreleasePool::push();
+            let info = NSProcessInfo::processInfo();
+            // SAFETY: `token` was returned by `beginActivityWithOptions_reason`
+            // on this `NSProcessInfo` singleton and is ended at most once.
+            unsafe {
+                info.endActivity(&token);
+            }
+            // Drop `token` while `_pool` is active so any objects autoreleased
+            // during `_NSActivityAssertion -dealloc` drain on raw pthreads.
+            drop(token);
         }
     }
 }
@@ -975,6 +1006,20 @@ pub mod test_hooks {
     pub fn read_cgroup_v2_mounts(mounts: &[(PathBuf, PathBuf)]) -> Option<LinuxCgroupMemory> {
         super::read_cgroup_v2_mounts(mounts)
     }
+
+    pub fn exercise_thread_exit_inference_activity_cleanup() -> std::thread::Result<()> {
+        std::thread::spawn(|| {
+            super::set_current_thread_qos_user_initiated();
+            super::set_thread_inference_activity(true);
+            // Initialize `objc2`'s debug `POOLS` TLS *after* `THREAD_INFERENCE_ACTIVITY`
+            // so LIFO TLS teardown destroys `POOLS` before `InferenceActivityGuard::drop`.
+            #[cfg(target_os = "macos")]
+            objc2::rc::autoreleasepool(|_| {});
+            // Deliberately exit without clearing TLS so `InferenceActivityGuard::drop`
+            // runs inside Rust's thread-local destructor chain.
+        })
+        .join()
+    }
 }
 
 #[cfg(test)]
@@ -1065,5 +1110,20 @@ mod tests {
         }
         // Cleanup guard must have cleared thread-local activity on drop.
         super::THREAD_INFERENCE_ACTIVITY.with(|slot| assert!(slot.borrow().is_none()));
+
+        // Thread exit with an active TLS guard must NOT panic when Rust runs
+        // TLS destructors (regression for debug-mode `objc2::rc::autorelease`
+        // `POOLS` TLS teardown ordering).
+        std::thread::spawn(|| {
+            super::set_thread_inference_activity(true);
+            // Initialize `objc2`'s debug `POOLS` TLS *after* `THREAD_INFERENCE_ACTIVITY`
+            // so LIFO TLS teardown destroys `POOLS` before `InferenceActivityGuard::drop`.
+            #[cfg(target_os = "macos")]
+            objc2::rc::autoreleasepool(|_| {});
+            // Deliberately exit without clearing TLS so `InferenceActivityGuard::drop`
+            // runs inside Rust's thread-local destructor chain.
+        })
+        .join()
+        .expect("thread exiting with active InferenceActivityGuard TLS must not panic");
     }
 }

@@ -746,3 +746,9 @@ fn host_runtime_stats_reports_host_vm_and_thermal_state() {
         }
     }
 }
+
+#[test]
+fn thread_exit_with_active_inference_activity_tls_does_not_panic() {
+    mlx_core::utils::host::test_hooks::exercise_thread_exit_inference_activity_cleanup()
+        .expect("thread exiting with active InferenceActivityGuard TLS must not panic");
+}
