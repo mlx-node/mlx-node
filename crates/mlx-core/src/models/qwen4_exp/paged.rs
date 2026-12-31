@@ -258,6 +258,32 @@ fn geometric_max_step_blocks(extent: u32, max_blocks: u32, bytes_per_block: u64)
     extent.saturating_mul(mult)
 }
 
+/// Compute the effective geometric VMM growth `max_step` in blocks.
+///
+/// On Windows (`is_windows == true`), caps `max_step` to at most `512 MiB`
+/// worth of blocks (floored at `extent_blocks`) instead of `16 * extent_blocks`,
+/// so any rare mid-run VMM grow stays small and avoids multi-second WDDM
+/// `D3DKMTMakeResident` stalls.
+#[inline]
+pub fn effective_vmm_growth_max_step_blocks(
+    extent_blocks: u32,
+    max_blocks: u32,
+    bytes_per_block: u64,
+    zero_copy_resizable: bool,
+    is_windows: bool,
+) -> u32 {
+    let mut max_step = geometric_max_step_blocks(extent_blocks, max_blocks, bytes_per_block);
+    if is_windows {
+        const WINDOWS_MAX_GROW_BYTES: u64 = 512u64 << 20;
+        let bpb = bytes_per_block.max(1);
+        let cap_blocks = (WINDOWS_MAX_GROW_BYTES / bpb).min(u64::from(u32::MAX)) as u32;
+        max_step = max_step.min(cap_blocks).max(extent_blocks);
+    } else if max_blocks >= 4096 && zero_copy_resizable {
+        max_step = max_step.max(extent_blocks.saturating_mul(16));
+    }
+    max_step.min(max_blocks.max(1)).max(1)
+}
+
 /// The pool of the memory plan: it starts at the planned initial blocks
 /// (at least `runway_blocks`, at most `max_blocks`), shrinks under pressure
 /// down to `runway_blocks`, and grows by extents to `max_blocks`, each growth
@@ -276,10 +302,13 @@ pub fn create(
     if plan.runway_blocks < plan.max_blocks {
         let bpb = adapter.bytes_per_block().map_err(Error::from_reason)?;
         let extent = crate::models::qwen3_5::dflash2_decode::runway_pool_extent_blocks(bpb);
-        let mut max_step = geometric_max_step_blocks(extent, plan.max_blocks, bpb);
-        if plan.max_blocks >= 4096 && adapter.layer_kv_pool().is_zero_copy_resizable() {
-            max_step = max_step.max(extent.saturating_mul(16));
-        }
+        let max_step = effective_vmm_growth_max_step_blocks(
+            extent,
+            plan.max_blocks,
+            bpb,
+            adapter.layer_kv_pool().is_zero_copy_resizable(),
+            cfg!(target_os = "windows"),
+        );
         adapter.set_extent_growth_geometric(extent, max_step);
         adapter.set_extent_runway_blocks(plan.runway_blocks);
     }
@@ -1331,7 +1360,12 @@ impl PagedBackend for Inner {
                 })
             })
             .flatten();
-        self.close_prefix_turn_with_final(seq, final_id);
+        self.close_prefix_turn_with_final_opts(
+            seq,
+            final_id,
+            false,
+            !keep_reuse && !invalidate_seq && !capture_failed,
+        );
         if let Some(adapter) = &mut self.decoder.paged {
             let result = if keep_reuse {
                 adapter.finalize_turn_keep_live_no_prefix()
@@ -4945,9 +4979,19 @@ impl Inner {
                 }
             }
         }
+        let victim_tree_ok = self.decoder.check_tree_commit_failed(victim).is_ok();
         if let Some(adapter) = &mut self.decoder.paged
             && had_table
         {
+            if victim_tree_ok
+                && !adapter.is_gpu_sync_faulted()
+                && let Some(disk) = self.disk.as_mut()
+            {
+                disk.close(victim);
+                if disk.owes_seq(victim) {
+                    let _ = disk.drain_seq_now(victim, adapter);
+                }
+            }
             drain_paged_writes_before_release(adapter);
             if let Err(err) = adapter.release_request_for(victim) {
                 tracing::warn!(
@@ -5922,6 +5966,68 @@ impl Inner {
         self.decoder.reset();
     }
 }
+/// Policy for draining SSD write-behind when closing a prefix turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClosePrefixStepMode {
+    /// Run a full synchronous `PrefixDisk::step_now` pass (Metal, shutdown
+    /// flush, non-fast CUDA, and unit tests).
+    StepNow,
+    /// Run `PrefixDisk::step_closed_bounded(max_blocks)` on live CUDA fast mode
+    /// (`32` blocks when sibling turns remain active, `256` when idle) so a
+    /// closing turn never stalls active peers with an unbounded D2H drain.
+    StepClosedBounded(usize),
+    /// Defer closed-cursor D2H capture while sibling turns are active AND peer
+    /// SSD reads hold `has_read_waiters()`, draining completed landings only.
+    DeferPollLandings,
+}
+
+#[inline]
+pub(super) fn select_close_prefix_step_mode(
+    live_cuda_fast: bool,
+    closing: bool,
+    siblings_active: bool,
+    has_read_waiters: bool,
+) -> ClosePrefixStepMode {
+    if !live_cuda_fast || closing {
+        return ClosePrefixStepMode::StepNow;
+    }
+    if siblings_active {
+        if has_read_waiters {
+            ClosePrefixStepMode::DeferPollLandings
+        } else {
+            ClosePrefixStepMode::StepClosedBounded(32)
+        }
+    } else {
+        ClosePrefixStepMode::StepClosedBounded(256)
+    }
+}
+
+/// Policy for active-turn SSD ticks on live CUDA fast mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ActiveCudaDiskTickMode {
+    /// Advance closed owing cursors by at most `max_blocks` blocks (while also
+    /// draining completed landings and running `judge_owed` / `due_points`),
+    /// leaving open active sibling cursors untouched.
+    StepClosedBounded(usize),
+    /// Non-blocking landing poll only (used for `Tick::Poll`, between
+    /// closed-cursor cadence windows, or while peer SSD reads hold
+    /// `has_read_waiters()`).
+    PollLandings,
+}
+
+#[inline]
+pub(super) fn select_active_cuda_disk_tick_mode(
+    full_tick: bool,
+    closed_step_due: bool,
+    has_read_waiters: bool,
+) -> ActiveCudaDiskTickMode {
+    if full_tick && closed_step_due && !has_read_waiters {
+        ActiveCudaDiskTickMode::StepClosedBounded(32)
+    } else {
+        ActiveCudaDiskTickMode::PollLandings
+    }
+}
+
 impl Inner {
     /// Opens `seq`'s turn of `tokens`: its pass ends, and when it may publish,
     /// its points past `resume`, with the block of the state it resumed from in
@@ -6124,7 +6230,7 @@ impl Inner {
     /// mode so concurrent turns never starve `DFlash2State` persistence behind
     /// `DELAY = 10s`.
     fn close_prefix_turn_with_final(&mut self, seq: SeqId, final_id: Option<EntryId>) {
-        self.close_prefix_turn_with_final_opts(seq, final_id, false);
+        self.close_prefix_turn_with_final_opts(seq, final_id, false, false);
     }
 
     fn close_prefix_turn_with_final_opts(
@@ -6132,6 +6238,7 @@ impl Inner {
         seq: SeqId,
         final_id: Option<EntryId>,
         force_expedite: bool,
+        drain_seq_before_release: bool,
     ) {
         let persistent_disk_open = self
             .disk
@@ -6150,6 +6257,7 @@ impl Inner {
             .disk
             .as_ref()
             .is_some_and(|disk| disk.has_open_cursor(seq));
+        let mut owed_seq = false;
         if let Some(disk) = self.disk.as_mut() {
             disk.drops(memory_drops(&self.prefix_states.counters));
             if let Some(id) = expedite {
@@ -6157,6 +6265,7 @@ impl Inner {
                 self.prefix_states.mark_entry_draft_window_expedited(id);
             }
             disk.close(seq);
+            owed_seq = disk.owes_seq(seq);
         }
         self.prefix_states.end_turn(seq);
         let closing = self.disk.as_ref().is_some_and(|disk| {
@@ -6165,21 +6274,67 @@ impl Inner {
                 .load(std::sync::atomic::Ordering::Acquire)
         });
         let allow_gpu_sync = self.resolve_disk_draft_window_sync_ready(closing);
+        if drain_seq_before_release
+            && owed_seq
+            && allow_gpu_sync
+            && let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut())
+            && adapter.block_table_for(seq).is_some()
+        {
+            // When `seq`'s hot KV blocks are about to be released (preemption
+            // or cache release), capture all remaining owed blocks and draft
+            // segments for `seq` into the bounded host parker queue BEFORE
+            // `release_request_for(seq)` frees them for immediate reuse — even
+            // while sibling turns remain open or peer SSD reads hold
+            // `has_read_waiters()` — without touching open sibling cursors.
+            let _ = disk.drain_seq_now(seq, adapter);
+        }
         if (had_turn || had_open_cursor || expedite.is_some())
             && let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut())
             && (allow_gpu_sync
                 || closing
                 || !self.prefix_states.has_unpacked_disk_device_draft_windows())
         {
-            // Run `step_now` when an active prefix turn/cursor actually closed
-            // (or a final state was expedited) so closed cursors, blocks beyond
-            // `MAX_PINNED_BLOCKS`, and due state points never strand under
-            // exclusive or overlapping Metal turns, while skipping redundant
-            // synchronous passes on fresh turn admission (`prime_prefix_state_inner`)
-            // and already-closed finalize/evict calls.
-            disk.with_draft_windows(&mut self.prefix_states, allow_gpu_sync, |disk, store| {
-                disk.step_now(store, adapter);
-            });
+            let live_cuda_fast = !cfg!(any(test, feature = "test-hooks"))
+                && !crate::accelerator::host_has_metal()
+                && crate::accelerator::cuda_ops_available()
+                && super::cuda_qwen4_fast_enabled();
+            let step_mode = select_close_prefix_step_mode(
+                live_cuda_fast,
+                closing,
+                !self.open_turns.is_empty(),
+                disk.has_read_waiters(),
+            );
+            // Run `step_now` (Metal / shutdown / tests) or bounded/deferred
+            // closed-cursor drain (live CUDA fast mode) when an active prefix
+            // turn/cursor actually closed (or a final state was expedited) so
+            // closed cursors, blocks beyond `MAX_PINNED_BLOCKS`, and due state
+            // points never strand while avoiding unbounded mid-wave D2H stalls
+            // across active CUDA peers.
+            match step_mode {
+                ClosePrefixStepMode::DeferPollLandings => {
+                    disk.with_draft_windows(&mut self.prefix_states, false, |disk, store| {
+                        let _ = disk.poll_landings(store, adapter);
+                    });
+                }
+                ClosePrefixStepMode::StepClosedBounded(max_blocks) => {
+                    disk.with_draft_windows(
+                        &mut self.prefix_states,
+                        allow_gpu_sync,
+                        |disk, store| {
+                            let _ = disk.step_closed_bounded(store, adapter, max_blocks);
+                        },
+                    );
+                }
+                ClosePrefixStepMode::StepNow => {
+                    disk.with_draft_windows(
+                        &mut self.prefix_states,
+                        allow_gpu_sync,
+                        |disk, store| {
+                            disk.step_now(store, adapter);
+                        },
+                    );
+                }
+            }
         }
         self.telemetry.sync(&self.prefix_states);
     }
@@ -6215,6 +6370,52 @@ impl Inner {
         let out =
             disk.with_draft_windows(&mut self.prefix_states, allow_gpu_sync, |disk, store| {
                 disk.poll_landings(store, adapter)
+            });
+        self.prefix_states.draft_window_pack_min_age = prev_min_age;
+        out
+    }
+
+    /// Active-turn SSD tick used on live CUDA fast mode during `Tick::Full`:
+    /// polls completed landings without touching open cursors, and on the
+    /// `STEP_TOP_UP` closed-cursor cadence when no peer SSD readers are
+    /// waiting (`closed_step_due() && !has_read_waiters()`), advances closed
+    /// cursors by a bounded 32-block batch (`step_closed_bounded`) so closed
+    /// prefixes truncated by the 32-block close cap or deferred during a read
+    /// waiter keep draining to SSD while sibling turns remain open.
+    pub fn tick_disk_active(&mut self) -> bool {
+        let Some(closing) = self.disk.as_ref().map(|disk| {
+            disk.closer
+                .closing
+                .load(std::sync::atomic::Ordering::Acquire)
+        }) else {
+            return false;
+        };
+        let allow_gpu_sync = self.resolve_disk_draft_window_sync_ready(closing);
+        let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut()) else {
+            return false;
+        };
+        if !allow_gpu_sync
+            && !closing
+            && self.prefix_states.has_unpacked_disk_device_draft_windows()
+        {
+            return false;
+        }
+        disk.drops(memory_drops(&self.prefix_states.counters));
+        let prev_min_age = self.prefix_states.draft_window_pack_min_age;
+        self.prefix_states.draft_window_pack_min_age = (!closing).then_some(disk.delay);
+        let mode = select_active_cuda_disk_tick_mode(
+            true,
+            disk.closed_step_due(),
+            disk.has_read_waiters(),
+        );
+        let out =
+            disk.with_draft_windows(&mut self.prefix_states, allow_gpu_sync, |disk, store| {
+                match mode {
+                    ActiveCudaDiskTickMode::StepClosedBounded(max_blocks) => {
+                        disk.step_closed_bounded(store, adapter, max_blocks)
+                    }
+                    ActiveCudaDiskTickMode::PollLandings => disk.poll_landings(store, adapter),
+                }
             });
         self.prefix_states.draft_window_pack_min_age = prev_min_age;
         out
@@ -7527,16 +7728,19 @@ impl Inner {
             disk.drops(memory_drops(&states.counters));
             let replay = (!point.checkpoint).then_some(id);
             disk.published(&states.store, seq, row, draft, replay, point.head);
-            // On live macOS Metal (`StorageModeShared`), defer `top_up_shared`
-            // until turn close (`close_prefix_turn_with_final`) / idle `step`
-            // so mid-prefill checkpoints never trigger `PoolBlocks::begin`
-            // synchronous GPU stream drains while prefill chunks are in flight.
-            // `seq`'s KV blocks stay pinned in its active block table until
-            // `close_prefix_turn_with_final` runs `disk.step_now`.
-            let defer_metal_mid_prefill_top_up = !cfg!(any(test, feature = "test-hooks"))
-                && crate::accelerator::host_has_metal()
-                && adapter.layer_kv_pool().is_all_shared();
-            if !defer_metal_mid_prefill_top_up {
+            // On live macOS Metal (`StorageModeShared`) and live CUDA fast mode,
+            // defer mid-prefill `top_up` until turn close
+            // (`close_prefix_turn_with_final`) / idle `step` so mid-prefill
+            // checkpoints never trigger `PoolBlocks::begin` synchronous GPU
+            // stream drains while prefill chunks are in flight. `seq`'s KV
+            // blocks stay pinned in its active block table until turn close.
+            let defer_mid_prefill_top_up = !cfg!(any(test, feature = "test-hooks"))
+                && ((crate::accelerator::host_has_metal()
+                    && adapter.layer_kv_pool().is_all_shared())
+                    || (!crate::accelerator::host_has_metal()
+                        && crate::accelerator::cuda_ops_available()
+                        && super::cuda_qwen4_fast_enabled()));
+            if !defer_mid_prefill_top_up {
                 if adapter.layer_kv_pool().is_all_shared() {
                     // On macOS `StorageModeShared`, pin `Arc<PhysicalBlock>` descriptors
                     // and offload `read_block_all_layers_into` onto `qwen4-prefix-parker`.
@@ -12066,12 +12270,14 @@ impl HybridSchedulerBackend for Inner {
         self.abort_scheduled_solo_verify_tree_metal(seq);
         self.abort_scheduled_multi_lane_verify_tree_impl(&[seq]);
         self.abort_scheduled_multi_lane_verify_tree_metal(&[seq]);
+        let mut seq_gpu_failed = self.decoder.check_tree_commit_failed(seq).is_err();
         if self.decoder.pending_tree_commit_only_owner(seq) {
             if self
                 .decoder
                 .flush_pending_tree_commit("qwen4::decoder::release_cache")
                 .is_err()
             {
+                seq_gpu_failed = true;
                 crate::array::synchronize();
                 self.discard_unverified_device_draft_windows_after_gpu_failure(None);
             }
@@ -12096,6 +12302,9 @@ impl HybridSchedulerBackend for Inner {
                     error = %err,
                     "live owner's pending Metal tree commit failed during peer cache release; quarantining surviving owners and releasing peer"
                 );
+                if owners.is_empty() || owners.contains(&seq) {
+                    seq_gpu_failed = true;
+                }
                 crate::array::synchronize();
                 self.discard_unverified_device_draft_windows_after_gpu_failure(None);
                 self.decoder.discard_pending_tree_commit();
@@ -12107,10 +12316,19 @@ impl HybridSchedulerBackend for Inner {
                 }
             }
         }
+        if self.decoder.check_tree_commit_failed(seq).is_err()
+            || self
+                .decoder
+                .paged
+                .as_ref()
+                .is_some_and(PagedKVCacheAdapter::is_gpu_sync_faulted)
+        {
+            seq_gpu_failed = true;
+        }
         self.decoder.clear_tree_commit_failed(seq);
         self.prefix_states.clear_row_idle(seq);
         self.discard_bf16_decode_checkpoint(seq);
-        self.close_prefix_turn(seq);
+        self.close_prefix_turn_with_final_opts(seq, None, false, !seq_gpu_failed);
         if self.ssd_kv_owner.is_some_and(|(s, _)| s == seq) {
             self.decoder.clear_gather_block_cache();
             self.deactivate_ssd_kv_and_restore_paged()?;
@@ -12433,7 +12651,7 @@ impl HybridSchedulerBackend for Inner {
         self.discard_bf16_decode_checkpoint(seq);
         let _ = self.decoder.pause_taps();
         self.decoder.clear_rotary_tables();
-        self.close_prefix_turn_with_final_opts(seq, expedite_id, true);
+        self.close_prefix_turn_with_final_opts(seq, expedite_id, true, !victim_gpu_failed);
         self.reset_draft_lane(seq);
         if self.decoder.ssd_kv.is_some() {
             self.decoder.abort_ssd_kv_prefetch();
@@ -12599,15 +12817,22 @@ impl HybridSchedulerBackend for Inner {
         }
         Ok(logits)
     }
-    fn tick_state_disk(
-        &mut self,
-        _tick: crate::models::qwen3_5::dflash2_state::disk::Tick,
-    ) -> bool {
+    fn tick_state_disk(&mut self, tick: crate::models::qwen3_5::dflash2_state::disk::Tick) -> bool {
         if !cfg!(any(test, feature = "test-hooks"))
             && (crate::accelerator::host_has_metal() || super::cuda_qwen4_fast_enabled())
             && (!self.open_turns.is_empty() || self.exclusive_turn)
         {
-            let landed = self.poll_disk_landings();
+            let landed = if !crate::accelerator::host_has_metal()
+                && crate::accelerator::cuda_ops_available()
+                && super::cuda_qwen4_fast_enabled()
+                && matches!(
+                    tick,
+                    crate::models::qwen3_5::dflash2_state::disk::Tick::Full { .. }
+                ) {
+                self.tick_disk_active()
+            } else {
+                self.poll_disk_landings()
+            };
             if !self.exclusive_turn && !self.open_turns.is_empty() {
                 self.maybe_demote_idle_owners_while_active();
             }
@@ -13711,9 +13936,19 @@ impl BarrierKvReclaimer<'_> {
                             "qwen4::decoder::barrier_evict",
                         )?;
                     }
+                    let victim_tree_ok = decoder.check_tree_commit_failed(victim).is_ok();
                     if let Some(adapter) = decoder.paged.as_mut()
                         && had_table
                     {
+                        if victim_tree_ok
+                            && !adapter.is_gpu_sync_faulted()
+                            && let Some(disk) = self.disk.as_mut()
+                        {
+                            disk.close(victim);
+                            if disk.owes_seq(victim) {
+                                let _ = disk.drain_seq_now(victim, adapter);
+                            }
+                        }
                         drain_paged_writes_before_release(adapter);
                         if let Err(err) = adapter.release_request_for(victim) {
                             tracing::warn!(

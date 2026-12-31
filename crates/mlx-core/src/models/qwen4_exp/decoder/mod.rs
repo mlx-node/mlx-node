@@ -926,6 +926,9 @@ pub struct Decoder {
     /// Cached FP32 `(scale, dt)` per GDN layer so `gdn_mix`/`gdn_batch` never
     /// repeat `dense().astype(F32)` on every token/verify cycle.
     cuda_gdn_scale_dt: std::collections::HashMap<usize, (MxArray, MxArray)>,
+    /// Decoder-lifetime cached zero placeholder tensors for multi-lane CUDA
+    /// tree GDN (`dummy_conv`, `dummy_state`, `dummy_prev`).
+    cuda_tree_gdn_dummies: cuda_deferred::CudaTreeGdnDummyCache,
     /// Precomputed per-layer PLE constants, safetensors shard ranges, and
     /// formatted weight keys (populated once in `Decoder::new`).
     ple_meta: Vec<Option<ple::PleLayerMeta>>,
@@ -1288,6 +1291,7 @@ impl Decoder {
             prefill_ckpt: None,
             last_layer_prefill_ssd_cells: Vec::new(),
             cuda_gdn_scale_dt: Default::default(),
+            cuda_tree_gdn_dummies: Default::default(),
             ple_meta: Vec::new(),
             layer_keys,
             output_hc_keys,

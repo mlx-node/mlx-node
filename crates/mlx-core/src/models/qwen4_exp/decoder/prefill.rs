@@ -822,8 +822,11 @@ impl Decoder {
     }
 
     /// Runs one prefill pass and adds what it moved of the fill, miss, read
-    /// and replay counters to their prefill shares.
+    /// and replay counters to their prefill shares. Also marks a prefill active
+    /// on [`Store`] so the background safetensors PLE pre-warmer yields and
+    /// avoids cold-start I/O contention.
     fn count_prefill<T>(&mut self, pass: impl FnOnce(&mut Self) -> T) -> T {
+        let _ple_warm_pause = self.weights.enter_active_prefill();
         let read = |live: &super::super::live::Live| {
             live.prefill_shares()
                 .map(|(total, _)| total.load(Ordering::Relaxed))
@@ -2170,7 +2173,7 @@ impl Decoder {
                 decoder.caches[i] = cache;
                 if !run.next_tokens.is_empty() && i == prefetch_next_after {
                     let mut ple_armed = false;
-                    if can_async_ple && (!budgeted || decoder.gguf()) {
+                    if can_async_ple {
                         match decoder.arm_next_chunk_ple(&run.tokens, &run.next_tokens) {
                             Ok(armed) => ple_armed = armed,
                             Err(err) => {

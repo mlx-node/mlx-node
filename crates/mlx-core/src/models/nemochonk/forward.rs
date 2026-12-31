@@ -63,12 +63,42 @@ pub(crate) fn from_i32_cuda_pooled_guard(
     MxArray::from_int32(data, shape)
 }
 
-/// Reusable device-side `[B, max_blocks]` Int32 block-table cache keyed on each
-/// lane's `(metadata_identity, physical_revision, num_blocks)` (plus active
-/// backend). Avoids rebuilding and re-uploading `bt_vec` via `MxArray::from_int32`
-/// on every decode/verify step (which crosses CUDA's 16 KiB synchronous H2D cliff
-/// at long context: e.g. 4 lanes × 4096 blocks = 64 KiB at 128K context with
-/// 32-token pages) and keeps the device pointer stable for CUDA Graph capture.
+/// Bucket paged block-table width `max_blocks` to coarse power-of-2 / 256-block
+/// increments so crossing a 32-token page boundary during batched decode/verify
+/// preserves tensor shape `[B, padded_max_blocks]` and avoids invalidating MLX
+/// CUDA Graphs:
+/// - `1..=64`   -> `64`
+/// - `65..=128` -> `128`
+/// - `> 128`    -> next multiple of `256` (`div_ceil(256) * 256`)
+///
+/// Every paged DSA kernel (CUDA, Metal, and CPU fallback) bounds reads by each
+/// query's `q_pos` + `max_seq_len_hint` and safely ignores `-1` padded block IDs.
+#[inline]
+pub(crate) fn bucket_block_table_width(max_blocks: usize) -> usize {
+    let nb = max_blocks.max(1);
+    if nb <= 64 {
+        64
+    } else if nb <= 128 {
+        128
+    } else {
+        nb.div_ceil(256).saturating_mul(256)
+    }
+}
+
+/// Test-only export of [`bucket_block_table_width`].
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn bucket_block_table_width_for_test(max_blocks: usize) -> usize {
+    bucket_block_table_width(max_blocks)
+}
+
+/// Reusable device-side `[B, padded_max_blocks]` Int32 block-table cache keyed on
+/// each lane's `(metadata_identity, physical_revision, num_blocks)` (plus active
+/// backend and bucketed width). Avoids rebuilding and re-uploading `bt_vec` via
+/// `MxArray::from_int32` on every decode/verify step (which crosses CUDA's 16 KiB
+/// synchronous H2D cliff at long context: e.g. 4 lanes × 4096 blocks = 64 KiB at
+/// 128K context with 32-token pages) and keeps both the tensor shape and device
+/// pointer stable for CUDA Graph capture.
 ///
 /// Any block allocation, rollback, eviction, lane reorder, or sequence replacement
 /// bumps `physical_revision`, changes `num_blocks`, or changes `metadata_identity`,
@@ -81,12 +111,12 @@ pub(crate) struct NemoChonkBlockTableCache {
 struct CachedBlockTableEntry {
     backend: crate::accelerator::ActiveBackend,
     lane_keys: Vec<(u64, u64, usize)>,
-    max_blocks: usize,
+    padded_max_blocks: usize,
     blocks_2d: MxArray,
 }
 
 impl NemoChonkBlockTableCache {
-    const MAX_ENTRIES: usize = 4;
+    const MAX_ENTRIES: usize = 8;
 
     pub(crate) fn get_or_build(
         &mut self,
@@ -109,12 +139,11 @@ impl NemoChonkBlockTableCache {
         if max_blocks == 0 {
             return Err(Error::from_reason(format!("{err_ctx}: empty block tables")));
         }
+        let padded_max_blocks = bucket_block_table_width(max_blocks);
 
-        if let Some(pos) = self
-            .entries
-            .iter()
-            .position(|e| e.backend == backend && e.max_blocks == max_blocks && e.lane_keys == keys)
-        {
+        if let Some(pos) = self.entries.iter().position(|e| {
+            e.backend == backend && e.padded_max_blocks == padded_max_blocks && e.lane_keys == keys
+        }) {
             let last = self.entries.len() - 1;
             if pos != last {
                 let entry = self.entries.remove(pos);
@@ -123,16 +152,16 @@ impl NemoChonkBlockTableCache {
             return Ok(self.entries[last].blocks_2d.clone());
         }
 
-        let mut bt_vec = vec![-1i32; b * max_blocks];
+        let mut bt_vec = vec![-1i32; b * padded_max_blocks];
         for (lane, &sid) in seq_ids.iter().enumerate() {
             let table = adapter.block_table_for(sid).ok_or_else(|| {
                 Error::from_reason(format!("{err_ctx}: missing block table for seq_id {sid}"))
             })?;
             for (bi, bid) in table.block_ids().into_iter().enumerate() {
-                bt_vec[lane * max_blocks + bi] = bid as i32;
+                bt_vec[lane * padded_max_blocks + bi] = bid as i32;
             }
         }
-        let shape = [b as i64, max_blocks as i64];
+        let shape = [b as i64, padded_max_blocks as i64];
         let blocks_2d =
             from_i32_cuda_pooled_guard(&bt_vec, &shape, "nemochonk::block_table_cuda_pooled")?;
         if self.entries.len() >= Self::MAX_ENTRIES {
@@ -141,7 +170,7 @@ impl NemoChonkBlockTableCache {
         self.entries.push(CachedBlockTableEntry {
             backend,
             lane_keys: keys,
-            max_blocks,
+            padded_max_blocks,
             blocks_2d: blocks_2d.clone(),
         });
         Ok(blocks_2d)
@@ -3711,4 +3740,27 @@ pub fn forward_ssd_kv_decode_step_for_test(
     decode_step: u64,
 ) -> Result<NemoChonkSsdDecodeOutputs> {
     forward_ssd_kv_decode_step(weights, ssd_kv, gdp_state, token, pos, decode_step)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NemoChonkBlockTableCache, bucket_block_table_width};
+
+    #[test]
+    fn block_table_width_buckets_into_coarse_cuda_graph_stable_increments() {
+        assert_eq!(bucket_block_table_width(0), 64);
+        assert_eq!(bucket_block_table_width(1), 64);
+        assert_eq!(bucket_block_table_width(32), 64);
+        assert_eq!(bucket_block_table_width(64), 64);
+        assert_eq!(bucket_block_table_width(65), 128);
+        assert_eq!(bucket_block_table_width(128), 128);
+        assert_eq!(bucket_block_table_width(129), 256);
+        assert_eq!(bucket_block_table_width(256), 256);
+        assert_eq!(bucket_block_table_width(257), 512);
+        assert_eq!(bucket_block_table_width(512), 512);
+        assert_eq!(bucket_block_table_width(513), 768);
+        assert_eq!(bucket_block_table_width(1024), 1024);
+        assert_eq!(bucket_block_table_width(1025), 1280);
+        assert_eq!(NemoChonkBlockTableCache::MAX_ENTRIES, 8);
+    }
 }

@@ -1764,7 +1764,8 @@ void ink2_paged_prefill_tc_cuda(
     const i32_t* __restrict__ cu_seqlens_q,
     i32_t max_blocks_per_seq,
     i32_t q_blocks_per_seq,
-    i32_t min_q_span) {
+    i32_t min_q_span,
+    const u32_t* __restrict__ tree_rows) {
   constexpr i32_t GQA = 3;
   constexpr i32_t BQ_PAIRS = 128;
   constexpr i32_t BK = 64;
@@ -1813,6 +1814,7 @@ void ink2_paged_prefill_tc_cuda(
   const i32_t group_id = lane >> 2;
   const i32_t tid_in_grp = lane & 3;
 
+  const bool has_tree = (tree_rows != nullptr);
   const i32_t cta_pair_start = q_block * BQ_PAIRS;
   const i32_t cta_pair_last =
       (cta_pair_start + BQ_PAIRS - 1 < total_pairs - 1)
@@ -1820,7 +1822,8 @@ void ink2_paged_prefill_tc_cuda(
           : (total_pairs - 1);
   const i32_t cta_first_tok = cta_pair_start / GQA;
   const i32_t cta_last_tok = cta_pair_last / GQA;
-  const i32_t cta_min_q_pos = seq_committed + cta_first_tok;
+  const i32_t cta_min_q_pos =
+      has_tree ? seq_committed : (seq_committed + cta_first_tok);
   const i32_t cta_max_q_pos = seq_committed + cta_last_tok;
   const i32_t tile_visible_tokens = cta_max_q_pos + 1;
 
@@ -1830,7 +1833,8 @@ void ink2_paged_prefill_tc_cuda(
       (w0 + 15 < total_pairs - 1) ? (w0 + 15) : (total_pairs - 1);
   const i32_t w_first_tok = warp_active ? (w0 / GQA) : 0;
   const i32_t w_last_tok = warp_active ? (w_last_pair / GQA) : 0;
-  const i32_t w_min_q_pos = seq_committed + w_first_tok;
+  const i32_t w_min_q_pos =
+      has_tree ? seq_committed : (seq_committed + w_first_tok);
   const i32_t w_max_q_pos = seq_committed + w_last_tok;
   const i32_t w_idx_base = cta_last_tok - w_last_tok;
 
@@ -1844,8 +1848,30 @@ void ink2_paged_prefill_tc_cuda(
   const i32_t g_row1 = q_row_base + row1;
   const i32_t q_head0 = ok0 ? (kv_head * GQA + (pair0 - row0 * GQA)) : (kv_head * GQA);
   const i32_t q_head1 = ok1 ? (kv_head * GQA + (pair1 - row1 * GQA)) : (kv_head * GQA);
-  const i32_t q_pos0 = seq_committed + row0;
-  const i32_t q_pos1 = seq_committed + row1;
+  u32_t anc0 = 0u, depth0 = 0u;
+  u32_t anc1 = 0u, depth1 = 0u;
+  if (has_tree) {
+    if (ok0) {
+      anc0 = tree_rows[static_cast<i64_t>(g_row0) * 2 + 0];
+      depth0 = tree_rows[static_cast<i64_t>(g_row0) * 2 + 1] >> 16u;
+    }
+    if (ok1) {
+      anc1 = tree_rows[static_cast<i64_t>(g_row1) * 2 + 0];
+      depth1 = tree_rows[static_cast<i64_t>(g_row1) * 2 + 1] >> 16u;
+    }
+  }
+  const i32_t q_pos0 = has_tree
+      ? (seq_committed + static_cast<i32_t>(depth0))
+      : (seq_committed + row0);
+  const i32_t q_pos1 = has_tree
+      ? (seq_committed + static_cast<i32_t>(depth1))
+      : (seq_committed + row1);
+  const i32_t causal_end0 = seq_committed + row0 + 1;
+  const i32_t causal_end1 = seq_committed + row1 + 1;
+  const i32_t row_lower0 =
+      (LOCAL && (q_pos0 + 1) > sliding_window) ? (q_pos0 + 1 - sliding_window) : 0;
+  const i32_t row_lower1 =
+      (LOCAL && (q_pos1 + 1) > sliding_window) ? (q_pos1 + 1 - sliding_window) : 0;
 
   i32_t first_blk = 0;
   if constexpr (LOCAL) {
@@ -1941,23 +1967,32 @@ R"cuda(
   (void)shifts_packed;
   (void)w_idx_base;
 
+  const float* r_ptr0 = nullptr;
+  const float* r_ptr1 = nullptr;
   if constexpr (HAS_REL_W) {
     const float* R_base = reinterpret_cast<const float*>(rel_bias_raw);
-    if (ok0) {
-      const float* rp0 = R_base + (static_cast<i64_t>(g_row0) * num_q_heads + q_head0) * 16;
-      const float2 r0a = __ldg(reinterpret_cast<const float2*>(rp0 + 2 * tid_in_grp));
-      const float2 r0b = __ldg(reinterpret_cast<const float2*>(rp0 + 8 + 2 * tid_in_grp));
-      a_r[0] = ink2_tc_pack_bf16x2(r0a.x, r0a.y);
-      a_r[2] = ink2_tc_pack_bf16x2(r0b.x, r0b.y);
-    }
-    if (ok1) {
-      const float* rp1 = R_base + (static_cast<i64_t>(g_row1) * num_q_heads + q_head1) * 16;
-      const float2 r1a = __ldg(reinterpret_cast<const float2*>(rp1 + 2 * tid_in_grp));
-      const float2 r1b = __ldg(reinterpret_cast<const float2*>(rp1 + 8 + 2 * tid_in_grp));
-      a_r[1] = ink2_tc_pack_bf16x2(r1a.x, r1a.y);
-      a_r[3] = ink2_tc_pack_bf16x2(r1b.x, r1b.y);
+    if (has_tree) {
+      r_ptr0 = R_base + (static_cast<i64_t>(g_row0) * num_q_heads + q_head0) * 16;
+      r_ptr1 = R_base + (static_cast<i64_t>(g_row1) * num_q_heads + q_head1) * 16;
+    } else {
+      if (ok0) {
+        const float* rp0 = R_base + (static_cast<i64_t>(g_row0) * num_q_heads + q_head0) * 16;
+        const float2 r0a = __ldg(reinterpret_cast<const float2*>(rp0 + 2 * tid_in_grp));
+        const float2 r0b = __ldg(reinterpret_cast<const float2*>(rp0 + 8 + 2 * tid_in_grp));
+        a_r[0] = ink2_tc_pack_bf16x2(r0a.x, r0a.y);
+        a_r[2] = ink2_tc_pack_bf16x2(r0b.x, r0b.y);
+      }
+      if (ok1) {
+        const float* rp1 = R_base + (static_cast<i64_t>(g_row1) * num_q_heads + q_head1) * 16;
+        const float2 r1a = __ldg(reinterpret_cast<const float2*>(rp1 + 2 * tid_in_grp));
+        const float2 r1b = __ldg(reinterpret_cast<const float2*>(rp1 + 8 + 2 * tid_in_grp));
+        a_r[1] = ink2_tc_pack_bf16x2(r1a.x, r1a.y);
+        a_r[3] = ink2_tc_pack_bf16x2(r1b.x, r1b.y);
+      }
     }
   }
+  (void)r_ptr0;
+  (void)r_ptr1;
 
   const u16_t* q_ptr0 = ok0
       ? (q + (static_cast<i64_t>(g_row0) * num_q_heads + q_head0) * D)
@@ -2037,10 +2072,12 @@ R"cuda(
         sK_bf, k_pool_u4, bh0, blk_tokens0, has_b1, bh1, blk_tokens1, tid);
   }
   if constexpr (HAS_REL_W) {
-    const i32_t k_start0 = blk_begin << 5;
-    const i32_t tile_last0 = k_start0 + blk_tokens0 + blk_tokens1 - 1;
-    if (rel_extent > 0 && (cta_min_q_pos - tile_last0) < rel_extent) {
-      ink2_tc_load_wrel_bf16(sW_rel, w4_base, cta_max_q_pos - k_start0, rel_extent, tid);
+    if (!has_tree) {
+      const i32_t k_start0 = blk_begin << 5;
+      const i32_t tile_last0 = k_start0 + blk_tokens0 + blk_tokens1 - 1;
+      if (rel_extent > 0 && (cta_min_q_pos - tile_last0) < rel_extent) {
+        ink2_tc_load_wrel_bf16(sW_rel, w4_base, cta_max_q_pos - k_start0, rel_extent, tid);
+      }
     }
   }
 )cuda"
@@ -2063,10 +2100,12 @@ R"cuda(
     }
 
     const i32_t tile_last_k = k_start + tile_tokens - 1;
+    const bool tile_has_tree = has_tree && (tile_last_k >= seq_committed);
     const bool warp_tile_active = warp_active &&
         (k_start <= w_max_q_pos) &&
         (!LOCAL || (w_min_q_pos - tile_last_k < sliding_window));
-    const bool warp_is_full = (tile_tokens == BK) &&
+    const bool warp_is_full = !tile_has_tree &&
+        (tile_tokens == BK) &&
         (w_min_q_pos >= k_start + (BK - 1)) &&
         (!LOCAL || (w_max_q_pos - k_start < sliding_window));
 
@@ -2120,6 +2159,106 @@ R"cuda(
           local_max0 = fmaxf(local_max0, fmaxf(s_acc[nt][0], s_acc[nt][1]));
           local_max1 = fmaxf(local_max1, fmaxf(s_acc[nt][2], s_acc[nt][3]));
         }
+      } else if (has_tree) {
+)cuda"
+R"cuda(
+        #pragma unroll
+        for (i32_t nt = 0; nt < 8; ++nt) {
+          const i32_t col0 = nt * 8 + 2 * tid_in_grp;
+          const i32_t col1 = col0 + 1;
+          const float sc0 = IS_INT8 ? sKScale[col0] : scale_log2;
+          const float sc1 = IS_INT8 ? sKScale[col1] : scale_log2;
+          const i32_t k0 = k_start + col0;
+          const i32_t k1 = k_start + col1;
+          float v00 = ink2_neg_inf();
+          if (col0 < tile_tokens && k0 >= row_lower0 && k0 < causal_end0 &&
+              ink2_tree_visible<true>(k0, seq_committed, anc0)) {
+            v00 = s_acc[nt][0] * sc0;
+            if (warp_needs_rel) {
+              const i32_t dist =
+                  ink2_tree_dist<true>(k0, seq_committed, q_pos0, anc0, depth0);
+              if (static_cast<u32_t>(dist) < static_cast<u32_t>(rel_extent)) {
+                if constexpr (HAS_REL_W) {
+                  v00 += ink2_rel_dot16(
+                             r_ptr0, rel_bias_w + static_cast<i64_t>(dist) * 16) *
+                      kInk2Log2E;
+                } else {
+                  v00 += ink2_read_bf16_or_f32(
+                             rel_bias_raw, rb_base0 + dist, extra.rel_bias_is_f32) *
+                      kInk2Log2E;
+                }
+              }
+            }
+          }
+          float v01 = ink2_neg_inf();
+          if (col1 < tile_tokens && k1 >= row_lower0 && k1 < causal_end0 &&
+              ink2_tree_visible<true>(k1, seq_committed, anc0)) {
+            v01 = s_acc[nt][1] * sc1;
+            if (warp_needs_rel) {
+              const i32_t dist =
+                  ink2_tree_dist<true>(k1, seq_committed, q_pos0, anc0, depth0);
+              if (static_cast<u32_t>(dist) < static_cast<u32_t>(rel_extent)) {
+                if constexpr (HAS_REL_W) {
+                  v01 += ink2_rel_dot16(
+                             r_ptr0, rel_bias_w + static_cast<i64_t>(dist) * 16) *
+                      kInk2Log2E;
+                } else {
+                  v01 += ink2_read_bf16_or_f32(
+                             rel_bias_raw, rb_base0 + dist, extra.rel_bias_is_f32) *
+                      kInk2Log2E;
+                }
+              }
+            }
+          }
+          float v10 = ink2_neg_inf();
+          if (col0 < tile_tokens && k0 >= row_lower1 && k0 < causal_end1 &&
+              ink2_tree_visible<true>(k0, seq_committed, anc1)) {
+            v10 = s_acc[nt][2] * sc0;
+            if (warp_needs_rel) {
+              const i32_t dist =
+                  ink2_tree_dist<true>(k0, seq_committed, q_pos1, anc1, depth1);
+              if (static_cast<u32_t>(dist) < static_cast<u32_t>(rel_extent)) {
+                if constexpr (HAS_REL_W) {
+                  v10 += ink2_rel_dot16(
+                             r_ptr1, rel_bias_w + static_cast<i64_t>(dist) * 16) *
+                      kInk2Log2E;
+                } else {
+                  v10 += ink2_read_bf16_or_f32(
+                             rel_bias_raw, rb_base1 + dist, extra.rel_bias_is_f32) *
+                      kInk2Log2E;
+                }
+              }
+            }
+          }
+          float v11 = ink2_neg_inf();
+          if (col1 < tile_tokens && k1 >= row_lower1 && k1 < causal_end1 &&
+              ink2_tree_visible<true>(k1, seq_committed, anc1)) {
+            v11 = s_acc[nt][3] * sc1;
+            if (warp_needs_rel) {
+              const i32_t dist =
+                  ink2_tree_dist<true>(k1, seq_committed, q_pos1, anc1, depth1);
+              if (static_cast<u32_t>(dist) < static_cast<u32_t>(rel_extent)) {
+                if constexpr (HAS_REL_W) {
+                  v11 += ink2_rel_dot16(
+                             r_ptr1, rel_bias_w + static_cast<i64_t>(dist) * 16) *
+                      kInk2Log2E;
+                } else {
+                  v11 += ink2_read_bf16_or_f32(
+                             rel_bias_raw, rb_base1 + dist, extra.rel_bias_is_f32) *
+                      kInk2Log2E;
+                }
+              }
+            }
+          }
+          s_acc[nt][0] = v00;
+          s_acc[nt][1] = v01;
+          s_acc[nt][2] = v10;
+          s_acc[nt][3] = v11;
+          local_max0 = fmaxf(local_max0, fmaxf(v00, v01));
+          local_max1 = fmaxf(local_max1, fmaxf(v10, v11));
+        }
+)cuda"
+R"cuda(
       } else if constexpr (HAS_REL_W) {
         if (warp_needs_rel) {
           const i32_t shift0 = shifts_packed & 15;
@@ -2422,6 +2561,7 @@ R"cuda(
       }
       const bool cta_has_masked = (tile_tokens < BK) ||
           (k_start + (BK - 1) > cta_min_q_pos) ||
+          tile_has_tree ||
           (LOCAL && (cta_max_q_pos - k_start >= sliding_window));
       if (cta_has_masked) {
         const u32_t* sV_u32 = reinterpret_cast<const u32_t*>(sV_bf);
@@ -2463,11 +2603,13 @@ R"cuda(
             sK_bf, k_pool_u4, next_bh0, next_bt0, next_has_b1, next_bh1, next_bt1, tid);
       }
       if constexpr (HAS_REL_W) {
-        const i32_t next_k_start = nlb << 5;
-        const i32_t next_tile_last = next_k_start + next_bt0 + next_bt1 - 1;
-        if (rel_extent > 0 && (cta_min_q_pos - next_tile_last) < rel_extent) {
-          next_has_wrel = true;
-          ink2_tc_fetch_wrel(w_pref0, w_pref1, w4_base, cta_max_q_pos - next_k_start, rel_extent, tid);
+        if (!has_tree) {
+          const i32_t next_k_start = nlb << 5;
+          const i32_t next_tile_last = next_k_start + next_bt0 + next_bt1 - 1;
+          if (rel_extent > 0 && (cta_min_q_pos - next_tile_last) < rel_extent) {
+            next_has_wrel = true;
+            ink2_tc_fetch_wrel(w_pref0, w_pref1, w4_base, cta_max_q_pos - next_k_start, rel_extent, tid);
+          }
         }
       }
     }

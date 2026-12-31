@@ -369,19 +369,23 @@ impl Blocks for EagerPoolBlocks<'_> {
 
 /// Thin wrapper around [`PrefixDisk<NemoChonkPrefixCodec>`] exposing NemoChonk's
 /// SSD prefix cache operations.
-pub struct NemoChonkDisk(PrefixDisk<NemoChonkPrefixCodec>);
+pub struct NemoChonkDisk {
+    inner: PrefixDisk<NemoChonkPrefixCodec>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub closed_bounded_runs: usize,
+}
 
 impl Deref for NemoChonkDisk {
     type Target = PrefixDisk<NemoChonkPrefixCodec>;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.inner
     }
 }
 
 impl DerefMut for NemoChonkDisk {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        &mut self.inner
     }
 }
 
@@ -431,15 +435,19 @@ impl NemoChonkDisk {
         let per_state_bytes = NemoChonkRecurrentState::byte_size(&weights.config) as u64;
         let _adopted = disk.adopt(store, |_| per_state_bytes);
 
-        Ok(Some(Self(disk)))
+        Ok(Some(Self {
+            inner: disk,
+            #[cfg(any(test, feature = "test-hooks"))]
+            closed_bounded_runs: 0,
+        }))
     }
 
     pub fn closer(&self) -> Weak<Closer> {
-        self.0.closer()
+        self.inner.closer()
     }
 
     pub fn tier_handle(&self) -> TierHandle {
-        self.0.tier_handle()
+        self.inner.tier_handle()
     }
 
     /// Register `seq`'s lineage with the disk cursor for `tokens[..row]`.
@@ -455,7 +463,7 @@ impl NemoChonkDisk {
             &empty_keys,
             salt,
         );
-        self.0
+        self.inner
             .start(seq, &tokens[..row], &empty_keys, &hot, salt, BLOCK_ROWS);
     }
 
@@ -475,13 +483,13 @@ impl NemoChonkDisk {
         defer_top_up: bool,
         adapter: &mut PagedKVCacheAdapter,
     ) {
-        self.0
+        self.inner
             .published_with_head(store, seq, row, None, Some(id), is_head);
         if expedite {
-            self.0.expedite_point(id);
+            self.inner.expedite_point(id);
         }
         if !defer_top_up {
-            self.0.top_up(seq, &mut PoolBlocks(adapter));
+            self.inner.top_up(seq, &mut PoolBlocks(adapter));
         }
     }
 
@@ -494,7 +502,7 @@ impl NemoChonkDisk {
         row: usize,
         cached: &dyn Fn(u64) -> bool,
     ) -> bool {
-        self.0
+        self.inner
             .chain_whole(tokens, &[], salt, row, true, cached, None)
             .is_some()
     }
@@ -506,12 +514,12 @@ impl NemoChonkDisk {
         key: ColdCacheKey,
         row: usize,
     ) -> DiskRead<NemoChonkPrefixState> {
-        self.0.read_state(store, key, row, &[], &[], 0, 0)
+        self.inner.read_state(store, key, row, &[], &[], 0, 0)
     }
 
     /// Discard an incomplete or corrupt disk state entry and its backing object.
     pub fn discard_entry(&mut self, store: &mut NemoChonkStateStore, id: EntryId) {
-        self.0.discard(store, id);
+        self.inner.discard(store, id);
     }
 
     /// Verify a disk entry's state object and full KV chain remain indexed on SSD.
@@ -522,7 +530,8 @@ impl NemoChonkDisk {
         salt: u64,
         row: usize,
     ) -> bool {
-        self.0.chain_ssd_intact(key, tokens, &[], salt, row, None)
+        self.inner
+            .chain_ssd_intact(key, tokens, &[], salt, row, None)
     }
 
     /// Poll landings and drive queued block/state transfers.
@@ -533,9 +542,9 @@ impl NemoChonkDisk {
         lightweight: bool,
     ) -> bool {
         if lightweight {
-            self.0.poll_landings(store, &mut PoolBlocks(adapter))
+            self.inner.poll_landings(store, &mut PoolBlocks(adapter))
         } else {
-            self.0.step(store, &mut PoolBlocks(adapter))
+            self.inner.step(store, &mut PoolBlocks(adapter))
         }
     }
 
@@ -543,7 +552,27 @@ impl NemoChonkDisk {
     /// throttle) so closed cursors and expedited states flush without stranding
     /// once all active peer turns finish.
     pub fn step_now(&mut self, store: &mut NemoChonkStateStore, adapter: &mut PagedKVCacheAdapter) {
-        self.0.step_now(store, &mut PoolBlocks(adapter));
+        self.inner.step_now(store, &mut PoolBlocks(adapter));
+    }
+
+    /// Bounded writeback pass for **closed** cursors while peer turns remain
+    /// active: drains completed landings and copies at most `max_blocks`
+    /// combined KV blocks + segments total across closed owing cursors,
+    /// leaving open active peer cursors untouched so long >30s bursts never
+    /// stall peer decode lanes with unbounded D2H across open cursors.
+    pub fn step_closed_bounded(
+        &mut self,
+        store: &mut NemoChonkStateStore,
+        adapter: &mut PagedKVCacheAdapter,
+        max_blocks: usize,
+    ) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            self.inner.step_runs += 1;
+            self.closed_bounded_runs += 1;
+        }
+        self.inner
+            .step_closed_bounded(store, &mut PoolBlocks(adapter), max_blocks)
     }
 
     /// Like [`Self::step_now`], but materializes captured KV+index blocks
@@ -556,7 +585,7 @@ impl NemoChonkDisk {
         store: &mut NemoChonkStateStore,
         adapter: &mut PagedKVCacheAdapter,
     ) {
-        self.0
+        self.inner
             .step_now(store, &mut EagerPoolBlocks(PoolBlocks(adapter)));
     }
 
@@ -566,7 +595,7 @@ impl NemoChonkDisk {
         store: &mut NemoChonkStateStore,
         adapter: &mut PagedKVCacheAdapter,
     ) {
-        self.0.dispose(store, &mut PoolBlocks(adapter));
+        self.inner.dispose(store, &mut PoolBlocks(adapter));
     }
 }
 

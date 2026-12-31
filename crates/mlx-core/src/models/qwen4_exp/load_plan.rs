@@ -1345,9 +1345,13 @@ pub fn validate_initial_pool_vmm_budget(label: &str, c: &Config, plan: &MemoryPl
 /// Resolve the upfront [`crate::engine::memory_plan::PoolPlan`] to allocate for
 /// `plan`:
 /// - On live CUDA hosts with zero-copy CUDA VMM (`cuMemMap` in-place growth),
-///   clamps `initial_blocks` down to `runway_blocks` instead of pre-committing
-///   Metal's scaled upfront runway (which wastes ~1.52 GiB on 8,192-block BF16
-///   pools even though VMM expands with zero copy overhead).
+///   sizes `initial_blocks` generously from dynamic headroom
+///   (`>= 16 GiB -> 4 GiB`, `>= 8 GiB -> 2 GiB`, `>= 4 GiB -> 1 GiB`,
+///   `< 4 GiB -> runway_blocks`, capped at `dynamic_budget_bytes / 4` and
+///   `max_blocks`) to avoid multi-second mid-run Windows WDDM
+///   `D3DKMTMakeResident` `poolGrow` freezes, falling back cleanly to
+///   `runway_blocks` if its projected resident footprint exceeds
+///   [`check_initial_pool_resident_budget`].
 /// - Otherwise keeps scaled `initial_blocks` when its projected resident
 ///   footprint fits [`check_initial_pool_resident_budget`], or steps back
 ///   cleanly to `runway_blocks` (which [`validate_initial_pool_vmm_budget`]
@@ -1366,8 +1370,9 @@ pub fn fit_initial_pool_plan(
 }
 
 /// Pure helper behind [`fit_initial_pool_plan`] taking `zero_copy_vmm`
-/// explicitly so unit tests can verify both the zero-copy CUDA VMM clamp and
-/// the Metal/non-VMM scaled-initial-runway path deterministically on any host.
+/// explicitly so unit tests can verify both the headroom-scaled zero-copy CUDA
+/// VMM initial sizing and the Metal/non-VMM scaled-initial-runway path
+/// deterministically on any host.
 pub fn fit_initial_pool_plan_with_zero_copy_vmm(
     label: &str,
     c: &Config,
@@ -1375,14 +1380,42 @@ pub fn fit_initial_pool_plan_with_zero_copy_vmm(
     zero_copy_vmm: bool,
 ) -> Option<crate::engine::memory_plan::PoolPlan> {
     let pool = plan.pool?;
-    if pool.initial_blocks <= pool.runway_blocks {
-        return Some(pool);
-    }
     if zero_copy_vmm {
+        const GIB: u64 = 1u64 << 30;
+        let headroom = plan.dynamic_budget_bytes;
+        let target_bytes = if headroom >= 16 * GIB {
+            4 * GIB
+        } else if headroom >= 8 * GIB {
+            2 * GIB
+        } else if headroom >= 4 * GIB {
+            GIB
+        } else {
+            0
+        };
+        let bpb = pool.bytes_per_block.max(1);
+        let capped_bytes = target_bytes.min(headroom / 4);
+        let target_blocks = (capped_bytes / bpb).min(u64::from(u32::MAX)) as u32;
+        let initial_blocks = target_blocks
+            .max(pool.runway_blocks)
+            .min(pool.max_blocks)
+            .max(1);
+        if initial_blocks > pool.runway_blocks {
+            let projected =
+                projected_initial_pool_resident_bytes(c, initial_blocks, pool.max_blocks);
+            if check_initial_pool_resident_budget(label, c, plan, projected).is_ok() {
+                return Some(crate::engine::memory_plan::PoolPlan {
+                    initial_blocks,
+                    ..pool
+                });
+            }
+        }
         return Some(crate::engine::memory_plan::PoolPlan {
-            initial_blocks: pool.runway_blocks,
+            initial_blocks: pool.runway_blocks.min(pool.max_blocks).max(1),
             ..pool
         });
+    }
+    if pool.initial_blocks <= pool.runway_blocks {
+        return Some(pool);
     }
     let projected = projected_initial_pool_resident_bytes(c, pool.initial_blocks, pool.max_blocks);
     if check_initial_pool_resident_budget(label, c, plan, projected).is_ok() {

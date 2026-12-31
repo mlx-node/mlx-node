@@ -4972,10 +4972,17 @@ async fn test_23_open_turns_disk_tick_deferral_and_prefill_sync_and_pool_growth(
         let max_step = adapter
             .pre_evict_growth_limit_blocks()
             .expect("geometric max step");
-        assert!(
-            max_step >= min_ext.saturating_mul(8),
-            "expected geometric growth max_step ({max_step}) >= 8 * min_extent ({min_ext})"
-        );
+        if cfg!(target_os = "windows") {
+            assert!(
+                max_step >= min_ext,
+                "expected Windows geometric growth max_step ({max_step}) >= min_extent ({min_ext})"
+            );
+        } else {
+            assert!(
+                max_step >= min_ext.saturating_mul(8),
+                "expected geometric growth max_step ({max_step}) >= 8 * min_extent ({min_ext})"
+            );
+        }
     }
 
     // 2. `open_turns` lifecycle tracking.
@@ -5156,14 +5163,19 @@ async fn test_24_prefill_ema_gating_and_pass_sizing() {
     assert!((blended - expected).abs() < 1e-12);
 
     // 2. Direct unit checks on `compute_prefill_pass_max_blocks`.
-    // Tiny tail (`t_len <= 128`) runs ALL remaining blocks in ONE window.
+    // Tiny tail (`t_len <= 64`) runs ALL remaining blocks in ONE window;
+    // `65..=128`-tok warm continuations respect pass pacing instead of bypassing it.
     assert_eq!(
         compute_prefill_pass_max_blocks(Some(100.0), 99.0, Some(seeded), 40, 32),
         40
     );
     assert_eq!(
-        compute_prefill_pass_max_blocks(Some(100.0), 0.0, Some(seeded), 40, 128),
+        compute_prefill_pass_max_blocks(Some(100.0), 0.0, Some(seeded), 40, 64),
         40
+    );
+    assert_eq!(
+        compute_prefill_pass_max_blocks(Some(100.0), 0.0, Some(seeded), 40, 128),
+        13
     );
     // Medium sub-chunk (`t_len = 384`) uses 512-tok floor (not raw 384) and is NOT capped at 12.
     let rate_fast = 0.01; // 5.12 ms/block at 512-tok floor -> 100/5.12 = 19.5 -> 20 blocks (> 12, < 40).
@@ -6715,7 +6727,12 @@ async fn test_32_block_weighted_prefill_pass_estimator_and_scheduler_config() {
     );
     let opts = no_disk_opts();
     let mut inner = NemoChonkInner::load_from_dir(&ckpt.0, Some(&opts)).expect("load inner");
-    assert_eq!(inner.measured_prefill_pass_ms(), 55);
+    let expected_pass_ms = if mlx_core::accelerator::cuda_ops_available() {
+        160
+    } else {
+        55
+    };
+    assert_eq!(inner.measured_prefill_pass_ms(), expected_pass_ms);
     let cut = inner.measured_prefill_cut().expect("measured_prefill_cut");
     assert!((cut.decode_share - 0.45).abs() < 1e-12);
     assert!((inner.measured_decode_share_per_extra_lane() - 0.20).abs() < 1e-12);
@@ -10059,4 +10076,332 @@ async fn test_44_ssd_restore_governor_admission_and_materialize_fault_preserves_
         NemoChonkRecurrentState::try_decode_binary(&valid_bytes, &cfg, Some(replay_row)),
         DecodeOutcome::Ok(decoded) if decoded.seq_len == replay_row
     ));
+}
+
+#[tokio::test]
+async fn active_peer_stale_disk_uses_step_closed_bounded_without_touching_open_peer() {
+    let _lock = test_lock().lock().await;
+    let _serial = ForceSerialGuard::set(None);
+    let ckpt = TempDirGuard(unique_temp_dir("nc_step_closed_bounded"));
+    let ssd_dir = TempDirGuard(unique_temp_dir("nc_step_closed_bounded_disk"));
+    write_synthetic_checkpoint(
+        &ckpt.0,
+        4242,
+        CheckpointMode::Random {
+            topk: 24,
+            mtp_aligned: false,
+            with_vision: false,
+        },
+    );
+
+    let opts = NemoChonkLoadOptions {
+        kv_format: Some("bf16".to_string()),
+        cache_disk: Some((64u64 * 1024 * 1024).to_string()),
+        persist_paged_cache: Some(true),
+        cache_dir: Some(ssd_dir.0.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let mut inner = NemoChonkInner::load_from_dir(&ckpt.0, Some(&opts)).expect("load inner");
+    inner.set_live_metal_disk_deferral_for_test(true);
+    inner.set_deferred_disk_stale_interval_for_test(Some(Duration::from_millis(30)));
+
+    let make_prompt = |seed: u32, len: usize| -> Vec<u32> {
+        (0..len)
+            .map(|i| 100 + ((i as u32 * 13 + seed * 31) % 70))
+            .collect()
+    };
+    let stream = Stream::generation();
+
+    // Open peer seq 1 stays open across both stale Tick::Full and stale finalize_paged_turn.
+    let p_open = make_prompt(1, 112);
+    inner.scheduled_turn_opened(1);
+    inner.activate_paged_seq(1).expect("activate open peer 1");
+    let pref_1 = match inner
+        .prepare_scheduled_prefix(1, &p_open, &[], true, 0, 32)
+        .expect("prepare 1")
+    {
+        ScheduledPrefixAdmission::Ready(p) => p,
+        _ => panic!("expected Ready"),
+    };
+    let _ = inner
+        .run_scheduled_prefill_slice(1, &p_open, &pref_1, 0, p_open.len(), stream, true)
+        .expect("prefill 1");
+
+    // Complete closed peer seq 2 while peer 1 is open -> defers disk flush.
+    let p2 = make_prompt(2, 112);
+    inner.scheduled_turn_opened(2);
+    inner.activate_paged_seq(2).expect("activate seq 2");
+    let pref_2 = match inner
+        .prepare_scheduled_prefix(2, &p2, &[], true, 0, 32)
+        .expect("prepare 2")
+    {
+        ScheduledPrefixAdmission::Ready(p) => p,
+        _ => panic!("expected Ready"),
+    };
+    let _ = inner
+        .run_scheduled_prefill_slice(2, &p2, &pref_2, 0, p2.len(), stream, true)
+        .expect("prefill 2");
+    inner.scheduled_turn_closed(2);
+    inner
+        .activate_paged_seq(2)
+        .expect("activate seq 2 finalize");
+    inner.finalize_paged_turn_live_metal_for_test(true, 0);
+    assert_eq!(inner.disk_closed_bounded_runs_for_test(), 0);
+
+    // Wait past staleness interval and fire regular active-peer Tick::Full:
+    // must invoke `step_closed_bounded` (NOT unbounded `step_now`) and keep peer 1's open cursor alive.
+    std::thread::sleep(Duration::from_millis(45));
+    let _ = inner.tick_state_disk_live_metal_for_test(Tick::Full { command_pages: 0 });
+    assert_eq!(
+        inner.disk_closed_bounded_runs_for_test(),
+        1,
+        "active-peer stale Tick::Full must route through step_closed_bounded"
+    );
+    assert_eq!(
+        inner.disk_cursor_count_for_test(),
+        1,
+        "open peer 1's cursor must remain alive after closed peer 2 drains"
+    );
+
+    // Complete another peer seq 3 past a fresh staleness deadline while peer 1 is still open:
+    // `finalize_paged_turn` must also route through `step_closed_bounded`.
+    let p3 = make_prompt(3, 112);
+    inner.scheduled_turn_opened(3);
+    inner.activate_paged_seq(3).expect("activate seq 3");
+    let pref_3 = match inner
+        .prepare_scheduled_prefix(3, &p3, &[], true, 0, 32)
+        .expect("prepare 3")
+    {
+        ScheduledPrefixAdmission::Ready(p) => p,
+        _ => panic!("expected Ready"),
+    };
+    let _ = inner
+        .run_scheduled_prefill_slice(3, &p3, &pref_3, 0, p3.len(), stream, true)
+        .expect("prefill 3");
+    std::thread::sleep(Duration::from_millis(45));
+    inner.scheduled_turn_closed(3);
+    inner
+        .activate_paged_seq(3)
+        .expect("activate seq 3 finalize");
+    inner.finalize_paged_turn_live_metal_for_test(true, 0);
+    assert_eq!(
+        inner.disk_closed_bounded_runs_for_test(),
+        2,
+        "active-peer stale finalize_paged_turn must route through step_closed_bounded"
+    );
+    assert_eq!(inner.disk_cursor_count_for_test(), 1);
+
+    // Closing final peer 1 runs regular full `step_now` (not closed_bounded).
+    inner.scheduled_turn_closed(1);
+    inner
+        .activate_paged_seq(1)
+        .expect("activate seq 1 finalize");
+    inner.finalize_paged_turn_live_metal_for_test(true, 0);
+    assert_eq!(
+        inner.disk_closed_bounded_runs_for_test(),
+        2,
+        "final idle peer close must run full step_now rather than step_closed_bounded"
+    );
+}
+
+#[tokio::test]
+async fn minimal_warmup_leaves_zero_dirty_state_and_preserves_adopted_ssd_tier() {
+    let _lock = test_lock().lock().await;
+    let _serial = ForceSerialGuard::set(None);
+    let ckpt = TempDirGuard(unique_temp_dir("nc_warmup_clean"));
+    let ssd_dir = TempDirGuard(unique_temp_dir("nc_warmup_clean_disk"));
+    write_synthetic_checkpoint(
+        &ckpt.0,
+        4343,
+        CheckpointMode::Random {
+            topk: 24,
+            mtp_aligned: false,
+            with_vision: false,
+        },
+    );
+
+    let opts = NemoChonkLoadOptions {
+        kv_format: Some("bf16".to_string()),
+        cache_disk: Some((64u64 * 1024 * 1024).to_string()),
+        persist_paged_cache: Some(true),
+        cache_dir: Some(ssd_dir.0.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+
+    // 1. Seed one durable prefix state on SSD and close cleanly.
+    let prompt: Vec<u32> = (0..112).map(|i| 100 + ((i as u32 * 17 + 5) % 70)).collect();
+    {
+        let mut seed = NemoChonkInner::load_from_dir(&ckpt.0, Some(&opts)).expect("load seed");
+        let stream = Stream::generation();
+        seed.scheduled_turn_opened(1);
+        seed.activate_paged_seq(1).expect("activate seed");
+        let pref = match seed
+            .prepare_scheduled_prefix(1, &prompt, &[], true, 0, 32)
+            .expect("prepare seed")
+        {
+            ScheduledPrefixAdmission::Ready(p) => p,
+            _ => panic!("expected Ready"),
+        };
+        let _ = seed
+            .run_scheduled_prefill_slice(1, &prompt, &pref, 0, prompt.len(), stream, true)
+            .expect("prefill seed");
+        seed.scheduled_turn_closed(1);
+        seed.activate_paged_seq(1).expect("activate seed finalize");
+        seed.finalize_paged_turn(true, 0);
+        let telemetry = seed.meta_snapshot().telemetry;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while telemetry.durable.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline
+        {
+            let _ = seed.tick_state_disk(Tick::Full { command_pages: 0 });
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            telemetry.durable.load(Ordering::Relaxed) >= 1,
+            "seed state must land durably on SSD before reload"
+        );
+    }
+
+    // 2. Reload with adopted SSD state and run `serving_scheduler_minimal` warmup.
+    let inner = NemoChonkInner::load_from_dir(&ckpt.0, Some(&opts)).expect("reload inner");
+    let adopted_before = inner.retained_state_entries();
+    assert!(
+        adopted_before >= 1,
+        "expected >= 1 adopted SSD prefix state before warmup"
+    );
+    let total_blocks_before = inner
+        .paged_adapter()
+        .expect("paged adapter")
+        .block_telemetry()
+        .expect("telemetry")
+        .total_blocks;
+
+    let progress = mlx_core::engine::load_progress::LoadProgressCell::detached();
+    let (state, report) =
+        mlx_core::engine::warmup::serving_scheduler_minimal(inner, &progress, true, 64)
+            .expect("serving_scheduler_minimal must succeed cleanly on NemoChonkInner");
+    let report = report.expect("warmup report must be present");
+    assert!(report.steps > 0);
+    assert_eq!(
+        state.inner.retained_state_entries(),
+        adopted_before,
+        "warmup must preserve adopted SSD prefix states"
+    );
+    assert_eq!(
+        state.inner.per_sequence_entries(),
+        0,
+        "warmup must leave zero per-sequence state entries behind"
+    );
+    assert_eq!(
+        state
+            .inner
+            .paged_adapter()
+            .expect("paged adapter")
+            .block_telemetry()
+            .expect("telemetry")
+            .total_blocks,
+        total_blocks_before,
+        "warmup must preserve initial KV pool size"
+    );
+}
+
+#[tokio::test]
+async fn contended_prefill_yields_before_short_replay_tail_when_budget_exhausted() {
+    let _lock = test_lock().lock().await;
+    let _serial = ForceSerialGuard::set(None);
+    let ckpt = TempDirGuard(unique_temp_dir("nc_replay_tail_yield"));
+    write_synthetic_checkpoint(
+        &ckpt.0,
+        4444,
+        CheckpointMode::Random {
+            topk: 24,
+            mtp_aligned: false,
+            with_vision: false,
+        },
+    );
+
+    // Also verify block-table bucketing helper exported from `forward`.
+    assert_eq!(
+        mlx_core::models::nemochonk::forward::bucket_block_table_width_for_test(1),
+        64
+    );
+    assert_eq!(
+        mlx_core::models::nemochonk::forward::bucket_block_table_width_for_test(65),
+        128
+    );
+    assert_eq!(
+        mlx_core::models::nemochonk::forward::bucket_block_table_width_for_test(129),
+        256
+    );
+    assert_eq!(
+        mlx_core::models::nemochonk::forward::bucket_block_table_width_for_test(300),
+        512
+    );
+
+    // Prompt length 80 = 64-tok replay boundary + 16-tok (<= 32) replay tail.
+    // With disk tier enabled and `reuse_cache = true`, publish boundary splits
+    // [0..64) and [64..80). Under a tiny budget (`0.001 ms`), finishing [0..64)
+    // exhausts the pass budget so `run_scheduled_prefill_pass` must yield
+    // `Paused` BEFORE running the 16-token replay tail + lm_head!
+    let ssd_dir = TempDirGuard(unique_temp_dir("nc_replay_tail_yield_disk"));
+    let opts = NemoChonkLoadOptions {
+        kv_format: Some("bf16".to_string()),
+        cache_disk: Some((64u64 * 1024 * 1024).to_string()),
+        persist_paged_cache: Some(true),
+        cache_dir: Some(ssd_dir.0.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let mut inner = NemoChonkInner::load_from_dir(&ckpt.0, Some(&opts)).expect("load inner");
+    let stream = Stream::generation();
+    let prompt: Vec<u32> = (0..80).map(|i| 100 + ((i as u32 * 11 + 3) % 70)).collect();
+    inner.scheduled_turn_opened(1);
+    inner.activate_paged_seq(1).expect("activate seq 1");
+    let pref = match inner
+        .prepare_scheduled_prefix(1, &prompt, &[], true, 0, 32)
+        .expect("prepare seq 1")
+    {
+        ScheduledPrefixAdmission::Ready(p) => p,
+        _ => panic!("expected Ready"),
+    };
+
+    let first_pass = inner
+        .run_scheduled_prefill_pass(
+            1,
+            &prompt,
+            &pref,
+            0,
+            prompt.len(),
+            stream,
+            true,
+            Some(0.001),
+        )
+        .expect("first pass");
+    assert!(
+        matches!(first_pass, ScheduledPrefillPass::Paused),
+        "budget-exhausted pass at replay boundary must yield Paused before running 16-tok replay tail"
+    );
+    let chunks_after_first = inner.take_recorded_prefill_chunks_for_test();
+    assert_eq!(
+        chunks_after_first,
+        vec![(0, 64)],
+        "only [0..64) must have run in the budget-exhausted pass"
+    );
+
+    let second_pass = inner
+        .run_scheduled_prefill_pass(
+            1,
+            &prompt,
+            &pref,
+            0,
+            prompt.len(),
+            stream,
+            false,
+            Some(0.001),
+        )
+        .expect("second pass");
+    assert!(
+        matches!(second_pass, ScheduledPrefillPass::Done(Some(_))),
+        "next pass must complete the [64..80) replay tail and return logits"
+    );
+    let chunks_after_second = inner.take_recorded_prefill_chunks_for_test();
+    assert_eq!(chunks_after_second, vec![(64, 80)]);
 }

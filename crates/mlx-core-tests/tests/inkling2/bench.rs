@@ -4816,6 +4816,7 @@ fn run_single_dflash2(
         cache_salt: 0,
         live_continuation: false,
         reuse_cache: true,
+        match_source: "none",
     };
     let first_logits = inner
         .paged_prefill_dflash2_with_taps(seq_id, prompt_ids, None, &bench_prefix, &mut draft_ctx)
@@ -5194,6 +5195,7 @@ fn profile_dflash2_propose(
         cache_salt: 0,
         live_continuation: false,
         reuse_cache: true,
+        match_source: "none",
     };
     let first_logits = inner
         .paged_prefill_dflash2_with_taps(seq_id, ctx_prompt, None, &bench_prefix, &mut draft_ctx)

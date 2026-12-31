@@ -4039,14 +4039,19 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         let writer_progressed = !self.owed.is_empty()
             && self.manager.block_writer_completed_seq() != self.last_judged_writer_seq;
         let periodic_owed = !self.owed.is_empty() && now >= self.step_after;
-        if landed || cursor_progressed || writer_progressed || periodic_owed {
+        let due_point_ready = !self.has_read_waiters()
+            && (self.persistent || self.copying())
+            && self.lane.staging.is_some()
+            && now >= self.step_after
+            && self.points.front().is_some_and(|point| point.due <= now);
+        if landed || cursor_progressed || writer_progressed || periodic_owed || due_point_ready {
             self.judge_owed(store, now);
             if self.lane.staging.is_some()
                 && self.points.front().is_some_and(|point| point.due <= now)
             {
                 self.due_points(store, now);
             }
-            if cursor_progressed || periodic_owed {
+            if cursor_progressed || periodic_owed || due_point_ready {
                 self.step_after = now + STEP_TOP_UP;
             }
             self.store_plan();

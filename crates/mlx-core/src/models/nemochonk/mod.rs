@@ -150,6 +150,22 @@ pub struct NemoChonkModel {
     live_pool: Arc<LivePoolSnapshot>,
 }
 
+/// Multi-block CUDA load warmup slice (`2 * NEMOCHONK_PAGE_TOKENS = 64` tokens):
+/// compiles cold MLX/CUDA graphs & kernels for paged prefill, batched decode
+/// widths, and scheduled MTP verify at load time so the first serving turn
+/// avoids the ~8.4 s cold JIT cliff.
+const NEMOCHONK_CUDA_WARMUP_SLICE_ROWS: u32 = NEMOCHONK_PAGE_TOKENS * 2;
+
+#[inline]
+fn skip_warmup_env_set() -> bool {
+    std::env::var("MLX_SKIP_WARMUP").ok().is_some_and(|raw| {
+        matches!(
+            raw.trim(),
+            "1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON"
+        )
+    })
+}
+
 #[napi]
 impl NemoChonkModel {
     /// Load a NemoChonk model from a checkpoint directory (`params.json` or
@@ -167,7 +183,19 @@ impl NemoChonkModel {
                 let meta = inner.meta_snapshot();
                 let use_paged_scheduler = meta.paged_active && !force_serial;
                 let (engine, live_pool) = if use_paged_scheduler {
-                    let state = HybridSchedulerState::new(inner)?;
+                    let run_cuda_warmup = !cfg!(test)
+                        && !crate::accelerator::host_has_metal()
+                        && crate::accelerator::cuda_ops_available()
+                        && !skip_warmup_env_set();
+                    let warmup_rows =
+                        NEMOCHONK_CUDA_WARMUP_SLICE_ROWS.min(inner.physical_window_tokens.max(1));
+                    let progress = crate::engine::load_progress::LoadProgressCell::detached();
+                    let (state, _warmup) = crate::engine::warmup::serving_scheduler_minimal(
+                        inner,
+                        &progress,
+                        run_cuda_warmup,
+                        warmup_rows,
+                    )?;
                     let live_pool = state.live_pool_snapshot();
                     (NemoChonkEngine::Paged(Box::new(state)), live_pool)
                 } else {

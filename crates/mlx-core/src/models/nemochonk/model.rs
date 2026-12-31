@@ -56,7 +56,7 @@ use crate::cache_limit::{CacheLimitGuard, PoolCacheLimitGuard};
 use crate::decode_profiler::DecodeProfiler;
 use crate::disk_tier::TierHandle;
 use crate::disk_tier::prefix_disk::{Closer, DiskRead, DiskTelemetry};
-use crate::disk_tier::state_disk::Tick;
+use crate::disk_tier::state_disk::{HeldTier, Tick};
 use crate::disk_tier::store::{EntryId, Lineage, StateClass};
 use crate::engine::backend::{
     ChatBackend, DecodeStep, DsparkProposal, FinalizeArgs, MtpBackend, MtpStepper, MtpTurnSetup,
@@ -123,7 +123,7 @@ use crate::tokenizer::{ChatMessage, Qwen3Tokenizer};
 use crate::tools::mistral::{MistralStreamEmitter, parse_mistral_output, parse_mistral_tokens};
 use crate::transformer::KvFormat;
 use crate::transformer::paged_kv_cache_adapter::{
-    PagedKVCacheAdapter, PagedTurnPlan, PendingPoolWritesSnapshot, SeqId,
+    ColdTierContext, PagedKVCacheAdapter, PagedTurnPlan, PendingPoolWritesSnapshot, SeqId,
     synchronize_stream_checked,
 };
 
@@ -138,9 +138,14 @@ pub const MAX_MTP_DEPTH: usize = 3;
 /// Maximum duration deferred SSD flushes may wait during continuous multi-agent
 /// bursts (`open_turns.len() > 1`) or alongside a long-running decoder before a
 /// turn completion or regular scheduler disk tick (`Tick::Full`) runs one
-/// bounded non-blocking `DiskFlushMode::StepNow` (provided no contended prefill
-/// run is currently in flight).
+/// bounded `step_closed_bounded` pass (provided no contended prefill run is
+/// currently in flight).
 const DEFERRED_DISK_STALE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Maximum combined KV blocks + segments drained per active-peer stale disk
+/// pass (`PrefixDisk::step_closed_bounded`) so long >30s bursts never stall
+/// active peer decode lanes with unbounded D2H across open cursors.
+const STALE_CLOSED_STEP_MAX_BLOCKS: usize = 32;
 
 /// Per-sequence scheduled MTP drafting state.
 #[derive(Clone)]
@@ -250,6 +255,8 @@ pub struct NemoChonkInner {
     saved_pool_init: Option<SavedPagedPoolConfig>,
     turn_explicit_max_new_tokens: Option<usize>,
     block_table_cache: NemoChonkBlockTableCache,
+    prefill_block_table_cache: NemoChonkBlockTableCache,
+    warmup_active: bool,
     pub(crate) _cache_limit_guard: CacheLimitGuard,
     pub(crate) _pool_cache_limit_guard: Option<PoolCacheLimitGuard>,
     pub(crate) wired_residency: Option<Arc<WiredResidency>>,
@@ -344,14 +351,27 @@ pub struct NemoChonkInner {
     prefill_error_stream_drains: usize,
 }
 
+/// Held SSD tier + state store set aside by [`HybridSchedulerBackend::hold_state_tier`]
+/// during load-time warmup so scratch turns never touch or evict persisted state.
+struct HeldNemoChonkTier {
+    disk: Option<NemoChonkDisk>,
+    cold: Option<ColdTierContext>,
+    states: NemoChonkStateStore,
+    counters: NemoChonkStateCounters,
+    prefill_rate: Option<f64>,
+}
+
 /// How [`NemoChonkInner::flush_turn_boundary_state_with_mode`] drives
 /// [`NemoChonkDisk`] after closing a sequence's cursor.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DiskFlushMode {
     /// Defer synchronous `disk.step_now` (and its `PoolBlocks::begin` GPU sync)
-    /// while another peer lane is still open on live Metal; run non-blocking
+    /// while another peer lane is still open on live Metal/CUDA; run non-blocking
     /// `poll_landings` and record `disk_flush_deferred = true`.
     Defer,
+    /// Bounded active-peer stale writeback via `disk.step_closed_bounded(..., 32)`:
+    /// drains closed owing cursors without touching open active peer cursors.
+    StepClosedBounded,
     /// Flush immediately via `disk.step_now` (zero-copy `StorageModeShared`
     /// block pinning when available) on final-peer completion.
     StepNow,
@@ -450,25 +470,74 @@ pub(crate) fn mtp_bytes_per_token_for(config: &NemoChonkConfig, fp8_index: bool)
     mtp_bytes_per_token_for_dims(config.head_dim, index_dim, fp8_index)
 }
 
-/// Clamp the upfront paged KV pool `initial_blocks` down to `runway_blocks`
-/// when zero-copy CUDA VMM (`cuMemMap` in-place growth) is active.
+/// Size upfront paged KV pool `initial_blocks` when zero-copy CUDA VMM
+/// (`cuMemMap` in-place growth) is active.
 ///
 /// On Metal (or non-VMM pools), preserves scaled `initial_blocks` to avoid
-/// copy-on-grow stalls; on CUDA VMM, growing in-place is zero-copy so
-/// pre-committing thousands of idle blocks upfront wastes ~1.30 GiB of VRAM
-/// while keeping `max_blocks` untouched for full 1M-context growth.
+/// copy-on-grow stalls. On CUDA VMM, mid-run Windows WDDM `D3DKMTMakeResident`
+/// page-commit stalls can freeze decode waves for 1.5–4.5 s when the pool
+/// starts at tiny `runway_blocks` (~101 MiB) and grows mid-burst.
+/// When dynamic VRAM headroom after weights (`available_headroom_bytes`) is
+/// abundant, pre-size `initial_blocks` generously while keeping tighter hosts
+/// lean and strictly respecting `max_blocks` and `available_headroom_bytes`:
+/// - `>= 16 GiB` headroom -> target up to `4 GiB` upfront
+/// - `>= 8 GiB` headroom  -> target up to `2 GiB` upfront
+/// - `>= 4 GiB` headroom  -> target up to `1 GiB` upfront
+/// - `< 4 GiB` headroom   -> stay lean at `runway_blocks`
 #[inline]
 pub(crate) fn clamp_initial_blocks_for_zero_copy_cuda_vmm(
     initial_blocks: u32,
     runway_blocks: u32,
     max_blocks: u32,
+    bytes_per_block: u64,
+    available_headroom_bytes: u64,
     zero_copy_cuda_vmm: bool,
 ) -> u32 {
-    if zero_copy_cuda_vmm {
-        runway_blocks.min(max_blocks).max(1)
-    } else {
-        initial_blocks.max(runway_blocks).min(max_blocks).max(1)
+    if !zero_copy_cuda_vmm {
+        return initial_blocks.max(runway_blocks).min(max_blocks).max(1);
     }
+    const GIB: u64 = 1u64 << 30;
+    let target_bytes = if available_headroom_bytes >= 16 * GIB {
+        4 * GIB
+    } else if available_headroom_bytes >= 8 * GIB {
+        2 * GIB
+    } else if available_headroom_bytes >= 4 * GIB {
+        GIB
+    } else {
+        0
+    };
+    let bpb = bytes_per_block.max(1);
+    let capped_bytes = target_bytes.min(available_headroom_bytes / 4);
+    // Align down to 256-block multiples so VMM planes start cleanly on 2 MiB
+    // physical granularity boundaries without wasted trailing slack.
+    let target_blocks = ((capped_bytes / bpb).min(u64::from(u32::MAX)) as u32) & !255u32;
+    target_blocks.max(runway_blocks).min(max_blocks).max(1)
+}
+
+/// Compute the effective geometric VMM growth `max_step` in blocks.
+///
+/// On Windows (`is_windows == true`), caps `max_step` to at most `512 MiB`
+/// worth of blocks (floored at `extent_blocks`) instead of `16 * extent_blocks`
+/// (`+2.13 GiB`), so any rare mid-run VMM grow stays small and avoids
+/// multi-second WDDM `D3DKMTMakeResident` stalls.
+#[inline]
+pub(crate) fn effective_vmm_growth_max_step_blocks(
+    extent_blocks: u32,
+    max_blocks: u32,
+    bytes_per_block: u64,
+    zero_copy_resizable: bool,
+    is_windows: bool,
+) -> u32 {
+    let mut max_step = geometric_max_step_blocks(extent_blocks, max_blocks, bytes_per_block);
+    if is_windows {
+        const WINDOWS_MAX_GROW_BYTES: u64 = 512u64 << 20;
+        let bpb = bytes_per_block.max(1);
+        let cap_blocks = (WINDOWS_MAX_GROW_BYTES / bpb).min(u64::from(u32::MAX)) as u32;
+        max_step = max_step.min(cap_blocks).max(extent_blocks);
+    } else if max_blocks >= 4096 && zero_copy_resizable {
+        max_step = max_step.max(extent_blocks.saturating_mul(16));
+    }
+    max_step.min(max_blocks.max(1)).max(1)
 }
 
 /// Synchronize the generation stream and default GPU stream when a GPU backend
@@ -896,6 +965,8 @@ impl NemoChonkInner {
                     pool_plan.initial_blocks,
                     pool_plan.runway_blocks,
                     max_blocks,
+                    bytes_per_block,
+                    plan.dynamic_budget_bytes,
                     zero_copy_cuda_vmm,
                 );
 
@@ -952,11 +1023,13 @@ impl NemoChonkInner {
                             actual_bpb,
                         )
                         .clamp(16.min(max_blocks.max(1)), 4096.min(max_blocks.max(1)));
-                    let mut max_step =
-                        geometric_max_step_blocks(extent_blocks, max_blocks, actual_bpb);
-                    if max_blocks >= 4096 && adapter.layer_kv_pool().is_zero_copy_resizable() {
-                        max_step = max_step.max(extent_blocks.saturating_mul(16));
-                    }
+                    let max_step = effective_vmm_growth_max_step_blocks(
+                        extent_blocks,
+                        max_blocks,
+                        actual_bpb,
+                        adapter.layer_kv_pool().is_zero_copy_resizable(),
+                        cfg!(target_os = "windows"),
+                    );
                     adapter.set_extent_growth_geometric(extent_blocks, max_step);
                     adapter.set_extent_runway_blocks(pool_plan.runway_blocks.min(initial_blocks));
                 }
@@ -1065,6 +1138,8 @@ impl NemoChonkInner {
             saved_pool_init,
             turn_explicit_max_new_tokens: None,
             block_table_cache: NemoChonkBlockTableCache::default(),
+            prefill_block_table_cache: NemoChonkBlockTableCache::default(),
+            warmup_active: false,
             _cache_limit_guard: cache_limit_guard,
             _pool_cache_limit_guard: pool_guard,
             wired_residency,
@@ -1200,6 +1275,12 @@ impl NemoChonkInner {
     #[doc(hidden)]
     pub fn disk_step_runs_for_test(&self) -> usize {
         self.disk.as_ref().map_or(0, |d| d.step_runs)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn disk_closed_bounded_runs_for_test(&self) -> usize {
+        self.disk.as_ref().map_or(0, |d| d.closed_bounded_runs)
     }
 
     #[cfg(feature = "test-hooks")]
@@ -1545,7 +1626,8 @@ impl NemoChonkInner {
     /// When VRAM is plentiful, this is a zero-cost no-op (warm VMM pools and
     /// `BufferCache` remain resident with zero remap/WDDM overhead).
     pub(crate) fn maybe_trim_cuda_on_idle(&mut self) {
-        if !self.open_turns.is_empty()
+        if self.warmup_active
+            || !self.open_turns.is_empty()
             || !self.active_scheduled_seqs.is_empty()
             || !self.pending_verify.is_empty()
             || !self.prefill_runs.is_empty()
@@ -1582,8 +1664,18 @@ impl NemoChonkInner {
                     return false;
                 };
                 let durable_before = self.telemetry.durable.load(Ordering::Relaxed);
-                disk.step_now(&mut self.states, adapter);
-                let landed = self.telemetry.durable.load(Ordering::Relaxed) != durable_before;
+                let step_landed = if stale_full_tick {
+                    disk.step_closed_bounded(
+                        &mut self.states,
+                        adapter,
+                        STALE_CLOSED_STEP_MAX_BLOCKS,
+                    )
+                } else {
+                    disk.step_now(&mut self.states, adapter);
+                    false
+                };
+                let landed =
+                    step_landed || self.telemetry.durable.load(Ordering::Relaxed) != durable_before;
                 let still_deferred = stale_full_tick && disk.is_open() && !disk.quiescent();
                 (landed, still_deferred)
             };
@@ -1940,6 +2032,7 @@ impl NemoChonkInner {
         self.seq_boundary_candidate.clear();
         self.pending_prefill_publishes.clear();
         self.block_table_cache = NemoChonkBlockTableCache::default();
+        self.prefill_block_table_cache = NemoChonkBlockTableCache::default();
         self.clear_disk_flush_deferred();
 
         // Check if `seq` has a live, aligned prefix eligible for live migration.
@@ -2275,6 +2368,7 @@ impl NemoChonkInner {
         self.seq_boundary_candidate.clear();
         self.pending_prefill_publishes.clear();
         self.block_table_cache = NemoChonkBlockTableCache::default();
+        self.prefill_block_table_cache = NemoChonkBlockTableCache::default();
 
         {
             let _growth_guard = crate::cache_limit::pool_growth_lock()
@@ -2313,12 +2407,13 @@ impl NemoChonkInner {
                             16.min(saved.max_blocks.max(1)),
                             4096.min(saved.max_blocks.max(1)),
                         );
-                    let mut max_step =
-                        geometric_max_step_blocks(extent_blocks, saved.max_blocks, actual_bpb);
-                    if saved.max_blocks >= 4096 && adapter.layer_kv_pool().is_zero_copy_resizable()
-                    {
-                        max_step = max_step.max(extent_blocks.saturating_mul(16));
-                    }
+                    let max_step = effective_vmm_growth_max_step_blocks(
+                        extent_blocks,
+                        saved.max_blocks,
+                        actual_bpb,
+                        adapter.layer_kv_pool().is_zero_copy_resizable(),
+                        cfg!(target_os = "windows"),
+                    );
                     adapter.set_extent_growth_geometric(extent_blocks, max_step);
                     adapter.set_extent_runway_blocks(saved.runway_blocks.min(restore_blocks));
                 }
@@ -3089,6 +3184,19 @@ impl NemoChonkInner {
                         landed = disk.tick(&mut self.states, adapter, true);
                     }
                 }
+                DiskFlushMode::StepClosedBounded => {
+                    self.clear_disk_flush_deferred();
+                    if let (Some(disk), Some(adapter)) =
+                        (self.disk.as_mut(), self.paged_adapter.as_mut())
+                    {
+                        disk.close(seq_id);
+                        landed = disk.step_closed_bounded(
+                            &mut self.states,
+                            adapter,
+                            STALE_CLOSED_STEP_MAX_BLOCKS,
+                        );
+                    }
+                }
                 DiskFlushMode::StepNow => {
                     self.clear_disk_flush_deferred();
                     if let (Some(disk), Some(adapter)) =
@@ -3118,13 +3226,17 @@ impl NemoChonkInner {
     }
 
     fn flush_turn_boundary_state(&mut self, seq_id: SeqId) {
-        let mode = if self.should_defer_disk_for_seq(
+        let defer_for_peer = self.should_defer_disk_for_seq(
             seq_id,
             self.effective_host_has_metal(),
             self.effective_is_test_build(),
-        ) && !self.deferred_disk_flush_is_stale()
-        {
-            DiskFlushMode::Defer
+        );
+        let mode = if defer_for_peer {
+            if self.deferred_disk_flush_is_stale() {
+                DiskFlushMode::StepClosedBounded
+            } else {
+                DiskFlushMode::Defer
+            }
         } else {
             DiskFlushMode::StepNow
         };
@@ -3158,10 +3270,13 @@ impl NemoChonkInner {
             return;
         }
         self.end_seq_used_state(seq);
-        let mode = if self.should_defer_disk_for_seq(seq, host_has_metal, is_test_build)
-            && !self.deferred_disk_flush_is_stale()
-        {
-            DiskFlushMode::Defer
+        let defer_for_peer = self.should_defer_disk_for_seq(seq, host_has_metal, is_test_build);
+        let mode = if defer_for_peer {
+            if self.deferred_disk_flush_is_stale() {
+                DiskFlushMode::StepClosedBounded
+            } else {
+                DiskFlushMode::Defer
+            }
         } else {
             DiskFlushMode::StepNow
         };
@@ -3996,7 +4111,7 @@ impl NemoChonkInner {
                         weights,
                         paged_adapter,
                         seq_recurrent,
-                        block_table_cache,
+                        prefill_block_table_cache,
                         ..
                     } = self;
                     let adapter = paged_adapter.as_mut().ok_or_else(|| {
@@ -4016,7 +4131,7 @@ impl NemoChonkInner {
                         adapter,
                         gdp_state,
                         compute_logits,
-                        Some(block_table_cache),
+                        Some(prefill_block_table_cache),
                     )?
                 };
                 let (chunk_hidden, chunk_logits) = chunk_out;
@@ -4393,7 +4508,7 @@ impl NemoChonkInner {
                             adapter,
                             gdp_state,
                             compute_logits,
-                            Some(&mut self.block_table_cache),
+                            Some(&mut self.prefill_block_table_cache),
                         )?
                     };
                     run.active_chunk = Some(pass_state);
@@ -4470,9 +4585,9 @@ impl NemoChonkInner {
                                 .map_or(1.0, |spec| prefill_block_weight(spec, ctx_tokens));
                             let est_next_ms = ms_per_unit * next_weight;
                             let rem_ms = budget - elapsed_ms;
-                            // Keep each pass to 1 clean GPU submission unless window 1
-                            // used < 40% of budget (e.g. cold 2-block calibration).
-                            if elapsed_ms >= budget * 0.4 || rem_ms < est_next_ms * 0.8 {
+                            // Yield once 75% of the pass budget is consumed (matching
+                            // Qwen4) or the estimated next block would overshoot.
+                            if elapsed_ms >= budget * 0.75 || rem_ms < est_next_ms * 0.8 {
                                 return Ok(ScheduledPrefillPass::Paused);
                             }
                         }
@@ -4519,10 +4634,6 @@ impl NemoChonkInner {
                         run.recorded_in_chunk = 0;
                         run.next_subchunk_start = sub_end;
 
-                        let is_dynamic_break = self
-                            .seq_dynamic_breaks
-                            .get(&seq_id)
-                            .is_some_and(|v| v.binary_search(&sub_end).is_ok());
                         // Recompute publish boundaries at sub-chunk completion so any
                         // dynamic coalescing break targeting `sub_end` registered while
                         // this sub-chunk was paused is immediately captured and published.
@@ -4673,9 +4784,10 @@ impl NemoChonkInner {
 
                         if let Some(budget) = effective_budget {
                             let elapsed_ms = pass_started.elapsed().as_secs_f64() * 1000.0;
-                            if elapsed_ms >= budget * 0.4
-                                && (end.saturating_sub(sub_end) > 32 || is_dynamic_break)
-                            {
+                            // Always yield before starting any remaining sub-chunk
+                            // (including a 1..=32-tok replay tail + lm_head + publish)
+                            // once >= 75% of the pass budget has been spent.
+                            if elapsed_ms >= budget * 0.75 {
                                 self.materialize_between_subchunks(seq_id, generation_stream)?;
                                 prev_subchunk_frontier.clear();
                                 saved_mtp_pre_subchunk = None;
@@ -7410,6 +7522,7 @@ impl ChatBackend for NemoChonkInner {
                 self.deactivate_ssd_kv_and_restore_paged()?;
             }
             self.block_table_cache = NemoChonkBlockTableCache::default();
+            self.prefill_block_table_cache = NemoChonkBlockTableCache::default();
             self.pending_verify_pool_snapshot = None;
             self.pending_mtp_seed = None;
             self.prefill_runs.clear();
@@ -7432,6 +7545,10 @@ impl ChatBackend for NemoChonkInner {
             self.last_prefill_slice_synced = false;
             #[cfg(any(test, feature = "test-hooks"))]
             self.recorded_prefill_chunk_ranges.clear();
+            if self.warmup_active {
+                self.state_counters = NemoChonkStateCounters::default();
+                self.prefill_ms_per_block_tok = None;
+            }
             if let Some(disk) = self.disk.as_mut() {
                 disk.reset();
             }
@@ -7440,9 +7557,14 @@ impl ChatBackend for NemoChonkInner {
             if let Some(adapter) = self.paged_adapter.as_mut() {
                 let _ = adapter.release_request_and_purge_prefix_cache();
             }
-            self.release_idle_vmm_pool_extents();
+            if !self.warmup_active {
+                self.release_idle_vmm_pool_extents();
+            }
             self.publish_disk_progress_to_governor(false);
-            if !crate::accelerator::host_has_metal() && crate::accelerator::cuda_ops_available() {
+            if !self.warmup_active
+                && !crate::accelerator::host_has_metal()
+                && crate::accelerator::cuda_ops_available()
+            {
                 unsafe {
                     mlx_sys::mlx_cuda_release_static_workspaces();
                 }
@@ -8258,6 +8380,85 @@ impl HybridSchedulerBackend for NemoChonkInner {
         self.nemochonk_state_status()
     }
 
+    fn hold_state_tier(&mut self) -> Option<HeldTier> {
+        self.paged_adapter.as_ref()?;
+        self.warmup_active = true;
+        let mut stand_in = NemoChonkStateStore::new(self.paged_block_size);
+        if let Some(saved) = self.saved_pool_init.as_ref() {
+            stand_in.share_recency(Arc::clone(&saved.recency));
+        }
+        let disk = self.disk.take();
+        let cold = self
+            .paged_adapter
+            .as_mut()
+            .and_then(PagedKVCacheAdapter::take_cold_tier);
+        let states = std::mem::replace(&mut self.states, stand_in);
+        let counters = std::mem::take(&mut self.state_counters);
+        let prefill_rate = self.prefill_ms_per_block_tok.take();
+        self.sync_state_marks_impl();
+        Some(HeldTier::new(HeldNemoChonkTier {
+            disk,
+            cold,
+            states,
+            counters,
+            prefill_rate,
+        }))
+    }
+
+    fn release_state_tier(&mut self, held: HeldTier) {
+        self.warmup_active = false;
+        let Some(HeldNemoChonkTier {
+            disk,
+            cold,
+            states,
+            counters,
+            prefill_rate,
+        }) = held.downcast::<HeldNemoChonkTier>()
+        else {
+            return;
+        };
+        self.disk = disk;
+        self.states = states;
+        self.state_counters = counters;
+        self.prefill_ms_per_block_tok = prefill_rate;
+        if let (Some(cold), Some(adapter)) = (cold, self.paged_adapter.as_mut()) {
+            adapter.set_cold_tier(cold);
+        }
+        self.sync_state_marks_impl();
+    }
+
+    fn token_vocab_size(&self) -> u32 {
+        let model_vocab = self.weights.config.vocab_size.min(u32::MAX as usize) as u32;
+        let tok_vocab = self.tokenizer.vocab_size();
+        model_vocab.min(tok_vocab).max(1)
+    }
+
+    fn retained_state_entries(&self) -> usize {
+        self.states.entries().count()
+    }
+
+    fn per_sequence_entries(&self) -> usize {
+        self.paged_adapter
+            .as_ref()
+            .map_or(0, PagedKVCacheAdapter::per_sequence_entries)
+            + self.seq_recurrent.len()
+            + self.seq_mtp.len()
+            + self.pending_verify.len()
+            + self.prefill_runs.len()
+            + self.open_turns.len()
+            + self.active_scheduled_seqs.len()
+            + self.seq_published_rows.len()
+            + self.seq_cache_salts.len()
+            + self.seq_reuse_cache.len()
+            + self.seq_prompt_lens.len()
+            + self.seq_static_breaks.len()
+            + self.seq_dynamic_breaks.len()
+            + self.seq_prefill_anchor.len()
+            + self.seq_boundary_candidate.len()
+            + self.pending_prefill_publishes.len()
+            + self.seq_used_state_block.len()
+    }
+
     fn claim_step_rows(state: &mut HybridSchedulerState<Self>, plan: &StepPlan) -> StepClaims {
         for row in &plan.rows {
             state.inner.active_scheduled_seqs.insert(row.seq_id);
@@ -8322,7 +8523,11 @@ impl HybridSchedulerBackend for NemoChonkInner {
     }
 
     fn measured_prefill_pass_ms(&self) -> u32 {
-        55
+        if crate::accelerator::cuda_ops_available() {
+            160
+        } else {
+            55
+        }
     }
 
     fn measured_decode_share_per_extra_lane(&self) -> f64 {
@@ -9365,9 +9570,9 @@ pub fn update_prefill_rate_ema(
 /// prefill window by accumulating per-block relative cost weights
 /// ([`prefill_block_weight`]) against the remaining pass time budget.
 ///
-/// - Tiny tail sub-chunks (`t_len <= 128`) run all remaining blocks in ONE window.
-/// - Medium sub-chunks (`128 < t_len < 1024`) apply a `512`-token weight-read
-///   bandwidth floor when estimating per-unit time.
+/// - Tiny tail sub-chunks (`t_len <= 64`) run all remaining blocks in ONE window.
+/// - Medium sub-chunks (`64 < t_len < 1024`) respect pass pacing with a `512`-token
+///   weight-read bandwidth floor when estimating per-unit time.
 /// - Full chunks (`t_len >= 1024`) clamp to `1..=16` blocks per pass so `~90 ms`
 ///   interleaved decode slices stay smooth while light `M` runs pack more blocks
 ///   and heavy `*E` runs pack fewer blocks.
@@ -9425,7 +9630,7 @@ fn compute_prefill_pass_max_blocks_weighted_impl(
     let Some(budget) = effective_budget else {
         return rem_blocks;
     };
-    if t_len <= 128 {
+    if t_len <= 64 {
         return rem_blocks;
     }
     let rem_ms = (budget - elapsed_ms).max(0.0);
@@ -9515,7 +9720,7 @@ fn compute_prefill_pass_max_blocks_impl(
     let Some(budget) = effective_budget else {
         return rem_blocks;
     };
-    if t_len <= 128 {
+    if t_len <= 64 {
         return rem_blocks;
     }
     let rem_ms = (budget - elapsed_ms).max(0.0);

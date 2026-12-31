@@ -925,6 +925,32 @@ impl Disk {
         self.0.poll_landings(store, &mut PoolBlocks(adapter))
     }
 
+    pub(super) fn closed_step_due(&self) -> bool {
+        self.0.closed_step_due()
+    }
+
+    pub(super) fn step_closed_bounded(
+        &mut self,
+        store: &mut Store,
+        adapter: &mut PagedKVCacheAdapter,
+        max_blocks: usize,
+    ) -> bool {
+        self.0
+            .step_closed_bounded(store, &mut PoolBlocks(adapter), max_blocks)
+    }
+
+    /// Captures all remaining owed KV blocks and draft segments of `seq` into
+    /// the bounded host parker queue (`QUEUE_BYTES`) even while sibling turns
+    /// remain open or peer SSD reads hold `has_read_waiters()`, right before
+    /// `seq`'s hot block table is released.
+    pub(super) fn drain_seq_now(&mut self, seq: SeqId, adapter: &mut PagedKVCacheAdapter) -> usize {
+        self.0.drain_seq_now(seq, &mut PoolBlocks(adapter))
+    }
+
+    pub(super) fn has_read_waiters(&self) -> bool {
+        self.0.has_read_waiters()
+    }
+
     pub(super) fn step_now(&mut self, store: &mut Store, adapter: &mut PagedKVCacheAdapter) {
         self.0.step_now(store, &mut PoolBlocks(adapter));
     }
@@ -1689,5 +1715,632 @@ mod tests {
             assert!(decoded_dw.is_none());
             assert!(tier.close(Instant::now() + Duration::from_secs(5)));
         }
+    }
+
+    #[test]
+    fn close_prefix_step_mode_bounds_or_defers_on_live_cuda_fast() {
+        use super::super::paged::{ClosePrefixStepMode, select_close_prefix_step_mode};
+
+        // Non-CUDA / Metal / tests / shutdown flushes always run full `step_now`.
+        assert_eq!(
+            select_close_prefix_step_mode(false, false, true, false),
+            ClosePrefixStepMode::StepNow
+        );
+        assert_eq!(
+            select_close_prefix_step_mode(false, false, false, false),
+            ClosePrefixStepMode::StepNow
+        );
+        assert_eq!(
+            select_close_prefix_step_mode(true, true, true, true),
+            ClosePrefixStepMode::StepNow
+        );
+        assert_eq!(
+            select_close_prefix_step_mode(true, true, false, false),
+            ClosePrefixStepMode::StepNow
+        );
+
+        // Live CUDA fast mode with active sibling turns: cap to 32 blocks, or
+        // defer to non-blocking `poll_landings` when peer SSD readers are waiting.
+        assert_eq!(
+            select_close_prefix_step_mode(true, false, true, false),
+            ClosePrefixStepMode::StepClosedBounded(32)
+        );
+        assert_eq!(
+            select_close_prefix_step_mode(true, false, true, true),
+            ClosePrefixStepMode::DeferPollLandings
+        );
+
+        // Live CUDA fast mode when idle (`open_turns.is_empty()`): cap to 256 blocks.
+        assert_eq!(
+            select_close_prefix_step_mode(true, false, false, false),
+            ClosePrefixStepMode::StepClosedBounded(256)
+        );
+        assert_eq!(
+            select_close_prefix_step_mode(true, false, false, true),
+            ClosePrefixStepMode::StepClosedBounded(256)
+        );
+    }
+
+    #[test]
+    fn disk_step_closed_bounded_method_wiring() {
+        // Compile-time + runtime check that `Disk::closed_step_due`,
+        // `Disk::step_closed_bounded`, `Disk::drain_seq_now`, and
+        // `Disk::has_read_waiters` are wired onto `qwen4_exp::prefix_disk::Disk`.
+        let _due_fn: fn(&Disk) -> bool = Disk::closed_step_due;
+        let _step_fn: fn(&mut Disk, &mut Store, &mut PagedKVCacheAdapter, usize) -> bool =
+            Disk::step_closed_bounded;
+        let _drain_fn: fn(&mut Disk, SeqId, &mut PagedKVCacheAdapter) -> usize =
+            Disk::drain_seq_now;
+        let _waiters_fn: fn(&Disk) -> bool = Disk::has_read_waiters;
+    }
+
+    #[test]
+    fn active_cuda_disk_tick_mode_bounds_closed_drain_and_defers_for_read_waiters() {
+        use super::super::paged::{ActiveCudaDiskTickMode, select_active_cuda_disk_tick_mode};
+
+        // Full tick + closed cursor due + no read waiters -> bounded 32-block drain.
+        assert_eq!(
+            select_active_cuda_disk_tick_mode(true, true, false),
+            ActiveCudaDiskTickMode::StepClosedBounded(32)
+        );
+        // Poll ticks never trigger synchronous closed-cursor D2H copies.
+        assert_eq!(
+            select_active_cuda_disk_tick_mode(false, true, false),
+            ActiveCudaDiskTickMode::PollLandings
+        );
+        // Between cadence ticks (or when no closed cursor owes blocks) -> poll only.
+        assert_eq!(
+            select_active_cuda_disk_tick_mode(true, false, false),
+            ActiveCudaDiskTickMode::PollLandings
+        );
+        // Active peer SSD read waiters defer closed-cursor D2H capture to poll only.
+        assert_eq!(
+            select_active_cuda_disk_tick_mode(true, true, true),
+            ActiveCudaDiskTickMode::PollLandings
+        );
+    }
+
+    #[test]
+    fn closed_prefix_drains_via_bounded_active_ticks_without_touching_open_sibling() {
+        use super::super::paged::{
+            ActiveCudaDiskTickMode, ClosePrefixStepMode, select_active_cuda_disk_tick_mode,
+            select_close_prefix_step_mode,
+        };
+        use crate::disk_tier::prefix_disk::Blocks;
+        use crate::disk_tier::store::{Lineage, StateClass};
+        use mlx_paged_attn::{ColdCacheLayout, ColdLayerBlock};
+
+        struct MockCudaBlocks {
+            bytes_per_block: usize,
+            begin_calls: usize,
+            batch_calls: Vec<Vec<(usize, u64)>>,
+            single_calls: Vec<(usize, u64)>,
+        }
+
+        impl MockCudaBlocks {
+            fn make_block(&self, i: usize) -> Vec<ColdLayerBlock> {
+                vec![ColdLayerBlock {
+                    keys: vec![(i as u8).wrapping_add(1); self.bytes_per_block],
+                    values: Vec::new(),
+                }]
+            }
+        }
+
+        impl Blocks for MockCudaBlocks {
+            fn begin(&mut self, _: &[u32]) -> bool {
+                self.begin_calls += 1;
+                true
+            }
+
+            fn block(&mut self, i: usize, hot: u64) -> Option<Vec<ColdLayerBlock>> {
+                self.single_calls.push((i, hot));
+                Some(self.make_block(i))
+            }
+
+            fn blocks_batch(&mut self, items: &[(usize, u64)]) -> Vec<Vec<ColdLayerBlock>> {
+                self.batch_calls.push(items.to_vec());
+                items.iter().map(|&(i, _)| self.make_block(i)).collect()
+            }
+
+            fn block_bytes_hint(&self) -> Option<u64> {
+                Some(self.bytes_per_block as u64)
+            }
+
+            fn layout(&self, layers: &[ColdLayerBlock]) -> Option<ColdCacheLayout> {
+                let first = layers.first()?;
+                Some(ColdCacheLayout {
+                    block_size: BLOCK_ROWS as u32,
+                    num_layers: layers.len() as u32,
+                    num_kv_heads: 1,
+                    head_size: 4,
+                    cache_dtype: "Float16".to_string(),
+                    key_bytes_per_layer: first.keys.len(),
+                    value_bytes_per_layer: first.values.len(),
+                })
+            }
+        }
+
+        let cache_root = TempDirGuard::new("qwen4-closed-drain-cache");
+        let temp_root = TempDirGuard::new("qwen4-closed-drain-tmp");
+        let opts = DiskTierOptions {
+            temp_root: Some(temp_root.0.clone()),
+            ..DiskTierOptions::from_load(
+                Some("67108864"),
+                true,
+                Some(cache_root.0.to_string_lossy().into_owned()),
+            )
+            .unwrap()
+        };
+
+        let cell = make_test_cell();
+        let span = (encoded_len(&cell) + 256) as u64;
+        let fp = ColdCacheFingerprint::from_components([b"qwen4-closed-active-drain".as_slice()]);
+        let ns = fp.to_hex()[..32].to_owned();
+
+        crate::disk_tier::TEST_WRITER.with(|w| w.set(Some((64, 0))));
+        let tier = open_disk_tier(
+            &opts,
+            || {
+                Some(PersistentIdentity {
+                    namespace: ns.clone(),
+                    state: fp,
+                    kv: fp,
+                })
+            },
+            span,
+        )
+        .expect("open persistent disk tier");
+        crate::disk_tier::TEST_WRITER.with(|w| w.set(None));
+        assert!(tier.persistent);
+
+        let shape = LaneShape {
+            span,
+            layers: 1,
+            grid: 64,
+            has_mtp: false,
+        };
+        let mut disk = Disk::open(Arc::clone(&tier), Arc::new(Telemetry::default()), &shape)
+            .expect("open Disk");
+        let mut store = Store::new(BLOCK_ROWS as u32);
+
+        // Seq 1 (closed): 68 blocks (2,176 tokens >= MINIMUM_ROWS, > 32 close budget).
+        // Seq 2 (open sibling): 64 blocks (2,048 tokens >= MINIMUM_ROWS), stays open.
+        let closed_blocks = 68usize;
+        let open_blocks = 64usize;
+        let closed_tokens: Vec<u32> = (1..=closed_blocks * BLOCK_ROWS).map(|i| i as u32).collect();
+        let open_tokens: Vec<u32> = (100_000..100_000 + open_blocks * BLOCK_ROWS)
+            .map(|i| i as u32)
+            .collect();
+        let closed_extra: Vec<Vec<u64>> = vec![Vec::new(); closed_blocks];
+        let open_extra: Vec<Vec<u64>> = vec![Vec::new(); open_blocks];
+        let closed_hot: Vec<u64> = (1..=closed_blocks as u64).collect();
+        let open_hot: Vec<u64> = (1001..=1000 + open_blocks as u64).collect();
+
+        let entry_closed = store
+            .insert(
+                Lineage {
+                    tokens: &closed_tokens,
+                    extra_keys: &closed_extra,
+                    salt: 0,
+                },
+                make_test_cell(),
+                StateClass::Ordinary,
+            )
+            .expect("insert closed state")
+            .id;
+        disk.start(1, &closed_tokens, &closed_extra, &closed_hot, 0, BLOCK_ROWS);
+        disk.published(
+            &store,
+            1,
+            closed_tokens.len(),
+            None,
+            Some(entry_closed),
+            false,
+        );
+        disk.expedite_point(entry_closed);
+
+        let entry_open = store
+            .insert(
+                Lineage {
+                    tokens: &open_tokens,
+                    extra_keys: &open_extra,
+                    salt: 0,
+                },
+                make_test_cell(),
+                StateClass::Ordinary,
+            )
+            .expect("insert open sibling state")
+            .id;
+        disk.start(2, &open_tokens, &open_extra, &open_hot, 0, BLOCK_ROWS);
+        disk.published(&store, 2, open_tokens.len(), None, Some(entry_open), false);
+
+        // Close seq 1 while sibling seq 2 remains open AND a peer SSD read waiter is active:
+        // close policy defers to `poll_landings`, and active ticks also stay on `PollLandings`.
+        let read_guard = disk.acquire_read_wait();
+        disk.close(1);
+        let mut blocks = MockCudaBlocks {
+            bytes_per_block: 32,
+            begin_calls: 0,
+            batch_calls: Vec::new(),
+            single_calls: Vec::new(),
+        };
+        assert_eq!(
+            select_close_prefix_step_mode(true, false, true, disk.has_read_waiters()),
+            ClosePrefixStepMode::DeferPollLandings
+        );
+        let _ = disk.0.poll_landings(&mut store, &mut blocks);
+        assert!(
+            blocks.batch_calls.is_empty() && blocks.single_calls.is_empty(),
+            "deferred close while read_waiters > 0 must not copy blocks"
+        );
+        assert_eq!(
+            select_active_cuda_disk_tick_mode(
+                true,
+                disk.closed_step_due(),
+                disk.has_read_waiters(),
+            ),
+            ActiveCudaDiskTickMode::PollLandings
+        );
+
+        // Once peer SSD read completes, bounded active `Tick::Full` ticks drain
+        // seq 1 in 32-block slices (32 + 32 + 4 = 68) without touching open seq 2.
+        drop(read_guard);
+        assert!(!disk.has_read_waiters());
+
+        let expected_batches = [32usize, 32, 4];
+        for (tick_idx, expected_len) in expected_batches.iter().enumerate() {
+            if tick_idx > 0 {
+                // Immediately after the previous bounded step, cadence gates active ticks.
+                assert!(!disk.closed_step_due());
+                assert_eq!(
+                    select_active_cuda_disk_tick_mode(
+                        true,
+                        disk.closed_step_due(),
+                        disk.has_read_waiters(),
+                    ),
+                    ActiveCudaDiskTickMode::PollLandings
+                );
+                std::thread::sleep(Duration::from_millis(260));
+            }
+            assert!(
+                disk.closed_step_due(),
+                "closed_step_due must fire on cadence for tick {tick_idx}"
+            );
+            let mode = select_active_cuda_disk_tick_mode(
+                true,
+                disk.closed_step_due(),
+                disk.has_read_waiters(),
+            );
+            let ActiveCudaDiskTickMode::StepClosedBounded(max_blocks) = mode else {
+                panic!("expected StepClosedBounded(32) on tick {tick_idx}, got {mode:?}");
+            };
+            assert_eq!(max_blocks, 32);
+            let _ = disk
+                .0
+                .step_closed_bounded(&mut store, &mut blocks, max_blocks);
+            assert_eq!(blocks.batch_calls.len(), tick_idx + 1);
+            assert_eq!(blocks.batch_calls[tick_idx].len(), *expected_len);
+        }
+
+        assert_eq!(blocks.begin_calls, 3);
+        assert!(blocks.single_calls.is_empty());
+        let copied_hots: Vec<u64> = blocks
+            .batch_calls
+            .iter()
+            .flat_map(|batch| batch.iter().map(|&(_, hot)| hot))
+            .collect();
+        assert_eq!(copied_hots, closed_hot);
+        assert!(
+            copied_hots.iter().all(|hot| !open_hot.contains(hot)),
+            "bounded active ticks must never copy open sibling seq 2's blocks"
+        );
+
+        // Drain writer + poll landings until closed seq 1's state and full 68-block
+        // KV chain are intact on SSD while open sibling seq 2 stays off SSD.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let _ = disk.drain_writer(Duration::from_millis(200));
+            let _ = disk.0.poll_landings(&mut store, &mut blocks);
+            if store
+                .get(entry_closed)
+                .is_some_and(|entry| disk.entry_ssd_intact(entry))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert!(
+            disk.entry_ssd_intact(store.get(entry_closed).expect("closed entry")),
+            "closed prefix larger than 32 blocks must advance to full SSD durability via bounded active ticks"
+        );
+        assert!(
+            !disk.entry_ssd_intact(store.get(entry_open).expect("open sibling entry")),
+            "open sibling must remain untouched by bounded active closed-cursor ticks"
+        );
+
+        drop(disk);
+        assert!(tier.close(Instant::now() + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn preempt_drain_seq_now_preserves_victim_past_close_cap_and_read_waiter() {
+        use super::super::paged::{
+            ActiveCudaDiskTickMode, ClosePrefixStepMode, select_active_cuda_disk_tick_mode,
+            select_close_prefix_step_mode,
+        };
+        use crate::disk_tier::prefix_disk::Blocks;
+        use crate::disk_tier::store::{Lineage, StateClass};
+        use mlx_paged_attn::{ColdCacheLayout, ColdLayerBlock};
+        use std::collections::HashSet;
+
+        struct EvictableCudaBlocks {
+            bytes_per_block: usize,
+            evicted: HashSet<u64>,
+            evicted_lookups: usize,
+            begin_calls: usize,
+            batch_calls: Vec<Vec<(usize, u64)>>,
+            single_calls: Vec<(usize, u64)>,
+        }
+
+        impl EvictableCudaBlocks {
+            fn make_block(&self, i: usize) -> Vec<ColdLayerBlock> {
+                vec![ColdLayerBlock {
+                    keys: vec![(i as u8).wrapping_add(7); self.bytes_per_block],
+                    values: Vec::new(),
+                }]
+            }
+
+            fn evict(&mut self, hots: &[u64]) {
+                self.evicted.extend(hots.iter().copied());
+            }
+
+            fn copied_hots(&self) -> Vec<u64> {
+                self.batch_calls
+                    .iter()
+                    .flat_map(|batch| batch.iter().map(|&(_, hot)| hot))
+                    .chain(self.single_calls.iter().map(|&(_, hot)| hot))
+                    .collect()
+            }
+        }
+
+        impl Blocks for EvictableCudaBlocks {
+            fn begin(&mut self, _: &[u32]) -> bool {
+                self.begin_calls += 1;
+                true
+            }
+
+            fn block(&mut self, i: usize, hot: u64) -> Option<Vec<ColdLayerBlock>> {
+                if self.evicted.contains(&hot) {
+                    self.evicted_lookups += 1;
+                    return None;
+                }
+                self.single_calls.push((i, hot));
+                Some(self.make_block(i))
+            }
+
+            fn blocks_batch(&mut self, items: &[(usize, u64)]) -> Vec<Vec<ColdLayerBlock>> {
+                let mut out = Vec::with_capacity(items.len());
+                let mut recorded = Vec::with_capacity(items.len());
+                for &(i, hot) in items {
+                    if self.evicted.contains(&hot) {
+                        self.evicted_lookups += 1;
+                        break;
+                    }
+                    recorded.push((i, hot));
+                    out.push(self.make_block(i));
+                }
+                if !recorded.is_empty() {
+                    self.batch_calls.push(recorded);
+                }
+                out
+            }
+
+            fn block_bytes_hint(&self) -> Option<u64> {
+                Some(self.bytes_per_block as u64)
+            }
+
+            fn layout(&self, layers: &[ColdLayerBlock]) -> Option<ColdCacheLayout> {
+                let first = layers.first()?;
+                Some(ColdCacheLayout {
+                    block_size: BLOCK_ROWS as u32,
+                    num_layers: layers.len() as u32,
+                    num_kv_heads: 1,
+                    head_size: 4,
+                    cache_dtype: "Float16".to_string(),
+                    key_bytes_per_layer: first.keys.len(),
+                    value_bytes_per_layer: first.values.len(),
+                })
+            }
+        }
+
+        let cache_root = TempDirGuard::new("qwen4-preempt-drain-cache");
+        let temp_root = TempDirGuard::new("qwen4-preempt-drain-tmp");
+        let opts = DiskTierOptions {
+            temp_root: Some(temp_root.0.clone()),
+            ..DiskTierOptions::from_load(
+                Some("67108864"),
+                true,
+                Some(cache_root.0.to_string_lossy().into_owned()),
+            )
+            .unwrap()
+        };
+
+        let cell = make_test_cell();
+        let span = (encoded_len(&cell) + 256) as u64;
+        let fp = ColdCacheFingerprint::from_components([b"qwen4-preempt-drain-seq".as_slice()]);
+        let ns = fp.to_hex()[..32].to_owned();
+
+        crate::disk_tier::TEST_WRITER.with(|w| w.set(Some((64, 0))));
+        let tier = open_disk_tier(
+            &opts,
+            || {
+                Some(PersistentIdentity {
+                    namespace: ns.clone(),
+                    state: fp,
+                    kv: fp,
+                })
+            },
+            span,
+        )
+        .expect("open persistent disk tier");
+        crate::disk_tier::TEST_WRITER.with(|w| w.set(None));
+        assert!(tier.persistent);
+
+        let shape = LaneShape {
+            span,
+            layers: 1,
+            grid: 64,
+            has_mtp: false,
+        };
+        let mut disk = Disk::open(Arc::clone(&tier), Arc::new(Telemetry::default()), &shape)
+            .expect("open Disk");
+        let mut store = Store::new(BLOCK_ROWS as u32);
+
+        // Seq 1 (preemption victim): 64 uncopied blocks (2,048 tokens == MINIMUM_ROWS, > 32 cap).
+        // Seq 2 (active sibling peer): 64 blocks, stays open throughout.
+        let victim_blocks = 64usize;
+        let open_blocks = 64usize;
+        let victim_tokens: Vec<u32> = (1..=victim_blocks * BLOCK_ROWS).map(|i| i as u32).collect();
+        let open_tokens: Vec<u32> = (200_000..200_000 + open_blocks * BLOCK_ROWS)
+            .map(|i| i as u32)
+            .collect();
+        let victim_extra: Vec<Vec<u64>> = vec![Vec::new(); victim_blocks];
+        let open_extra: Vec<Vec<u64>> = vec![Vec::new(); open_blocks];
+        let victim_hot: Vec<u64> = (1..=victim_blocks as u64).collect();
+        let open_hot: Vec<u64> = (2001..=2000 + open_blocks as u64).collect();
+
+        let entry_victim = store
+            .insert(
+                Lineage {
+                    tokens: &victim_tokens,
+                    extra_keys: &victim_extra,
+                    salt: 0,
+                },
+                make_test_cell(),
+                StateClass::Ordinary,
+            )
+            .expect("insert victim checkpoint")
+            .id;
+        disk.start(1, &victim_tokens, &victim_extra, &victim_hot, 0, BLOCK_ROWS);
+        disk.published(
+            &store,
+            1,
+            victim_tokens.len(),
+            None,
+            Some(entry_victim),
+            false,
+        );
+        disk.expedite_point(entry_victim);
+
+        let entry_open = store
+            .insert(
+                Lineage {
+                    tokens: &open_tokens,
+                    extra_keys: &open_extra,
+                    salt: 0,
+                },
+                make_test_cell(),
+                StateClass::Ordinary,
+            )
+            .expect("insert open sibling state")
+            .id;
+        disk.start(2, &open_tokens, &open_extra, &open_hot, 0, BLOCK_ROWS);
+        disk.published(&store, 2, open_tokens.len(), None, Some(entry_open), false);
+
+        // Hold an active SSD read waiter while sibling seq 2 remains open.
+        let read_guard = disk.acquire_read_wait();
+        assert!(disk.has_read_waiters());
+        assert_eq!(
+            select_close_prefix_step_mode(true, false, true, disk.has_read_waiters()),
+            ClosePrefixStepMode::DeferPollLandings
+        );
+
+        let mut blocks = EvictableCudaBlocks {
+            bytes_per_block: 32,
+            evicted: HashSet::new(),
+            evicted_lookups: 0,
+            begin_calls: 0,
+            batch_calls: Vec::new(),
+            single_calls: Vec::new(),
+        };
+
+        // Preempt seq 1: close, drain all 64 victim blocks via `drain_seq_now`
+        // BEFORE releasing/reclaiming its hot block table, then run the
+        // deferred close step.
+        disk.close(1);
+        assert!(disk.owes_seq(1));
+        let drained = disk.0.drain_seq_now(1, &mut blocks);
+        assert_eq!(
+            drained, victim_blocks,
+            "drain_seq_now must capture all 64 victim blocks despite > 32 cap and active read_waiters"
+        );
+        assert!(!disk.owes_seq(1));
+        assert_eq!(blocks.begin_calls, 1);
+        assert_eq!(blocks.copied_hots(), victim_hot);
+        assert!(
+            blocks
+                .copied_hots()
+                .iter()
+                .all(|hot| !open_hot.contains(hot)),
+            "preempt drain_seq_now must never copy open sibling seq 2's blocks"
+        );
+        let _ = disk.0.poll_landings(&mut store, &mut blocks);
+
+        // Immediately reclaim/evict all of victim seq 1's hot blocks right after
+        // `drain_seq_now` (simulating `release_request_for(1)` + triggering alloc).
+        blocks.evict(&victim_hot);
+        assert!(
+            !disk.entry_ssd_intact(store.get(entry_victim).expect("victim entry")),
+            "SSD writes must stay paused while read_guard is held"
+        );
+
+        // Peer SSD read finishes while sibling seq 2 stays open; drive ONLY
+        // active-turn ticks until the preempted checkpoint lands durably on SSD.
+        drop(read_guard);
+        assert!(!disk.has_read_waiters());
+        assert!(!disk.closed_step_due());
+        assert_eq!(
+            select_active_cuda_disk_tick_mode(
+                true,
+                disk.closed_step_due(),
+                disk.has_read_waiters(),
+            ),
+            ActiveCudaDiskTickMode::PollLandings
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let _ = disk.drain_writer(Duration::from_millis(200));
+            let _ = disk.0.poll_landings(&mut store, &mut blocks);
+            if store
+                .get(entry_victim)
+                .is_some_and(|entry| disk.entry_ssd_intact(entry))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert!(
+            disk.entry_ssd_intact(store.get(entry_victim).expect("victim entry")),
+            "preempted victim checkpoint must land durably on SSD after hot blocks are reclaimed"
+        );
+        assert!(
+            !disk.entry_ssd_intact(store.get(entry_open).expect("open sibling entry")),
+            "open sibling must remain untouched on SSD"
+        );
+        assert!(
+            disk.has_open_cursor(2),
+            "open sibling cursor 2 must remain open and untouched"
+        );
+        assert_eq!(
+            blocks.evicted_lookups, 0,
+            "victim hot blocks must never be accessed again after eviction"
+        );
+        assert_eq!(blocks.copied_hots(), victim_hot);
+
+        drop(disk);
+        assert!(tier.close(Instant::now() + Duration::from_secs(5)));
     }
 }

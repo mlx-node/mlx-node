@@ -299,12 +299,21 @@ struct Qwen4QsaPagedWorkspace {
       new_row_is_dense.emplace(alloc_persistent({new_cap_q}, int32, encoder));
     }
     if (alloc_sdec) {
-      new_cap_sdec = bucket_elems(need_scores_dec, 65536, 65536);
+      // Pre-size generously (2M float32 = 8 MiB floor, 1M growth step) so
+      // 26K->128K context growth across up to 64 decode/tree rows (or 256K x 32
+      // rows) never reallocates `scores_dec` mid-decode and changes device
+      // pointers (which otherwise forces recurring 600-720 ms CUDA Graph
+      // re-captures). Stays well below `kMaxResidentDecodeBytes` (32 MiB).
+      new_cap_sdec = bucket_elems(need_scores_dec, 2 * 1024 * 1024, 1024 * 1024);
       new_scores_dec.emplace(
           alloc_persistent({static_cast<int>(new_cap_sdec)}, float32, encoder));
     }
     if (alloc_tkc) {
-      new_cap_tkc = bucket_elems(need_topk_cand, 131072, 131072);
+      // Pre-size generously (512K elements = 4 MiB combined for scores+ids,
+      // 256K growth step) to keep decode top-k candidate pointers stable across
+      // long-context decode/tree-verify growth without exceeding the 32 MiB
+      // resident decode cap.
+      new_cap_tkc = bucket_elems(need_topk_cand, 512 * 1024, 256 * 1024);
       new_topk_cand_scores.emplace(
           alloc_persistent({static_cast<int>(new_cap_tkc)}, float32, encoder));
       new_topk_cand_ids.emplace(

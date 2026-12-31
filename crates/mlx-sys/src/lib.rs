@@ -2106,6 +2106,81 @@ unsafe extern "C-unwind" {
     /// True when the G=3, D=128 Inkling2 MPP paged prefill pipelines build on this GPU.
     pub fn mlx_inkling2_paged_prefill_mpp_supported() -> bool;
 
+    /// Internal Inkling-2-Mini varlen paged attention entry allowing trusted scheduler
+    /// callers to pass `block_table_validated = true` after host-side bounds checking
+    /// against `k_pool.shape(0)` (avoids CUDA D2H syncs on `>= 16 KiB` block tables while
+    /// preserving default bounds checks on public `mlx_inkling2_paged_attention_forward`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_inkling2_paged_attention_forward_validated(
+        q: *mut mlx_array,
+        k_pool: *mut mlx_array,
+        v_pool: *mut mlx_array,
+        block_table: *mut mlx_array,
+        seq_lens: *mut mlx_array,
+        cu_seqlens_q: *mut mlx_array,
+        k_scale: *mut mlx_array,
+        v_scale: *mut mlx_array,
+        rel_bias: *mut mlx_array,
+        rel_bias_w: *mut mlx_array,
+        gate: *mut mlx_array,
+        sink: *mut mlx_array,
+        scale: f32,
+        sliding_window: i32,
+        rel_extent: i32,
+        block_size: i32,
+        num_q_heads: i32,
+        num_kv_heads: i32,
+        head_size: i32,
+        kv_dtype: u8,
+        score_scales: *mut mlx_array,
+        tree_rows: *mut mlx_array,
+        live_blocks: i32,
+        block_table_validated: bool,
+        out_attention: *mut *mut mlx_array,
+        out_lse: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Internal Inkling-2-Mini paged prefill/verify entry allowing trusted scheduler
+    /// callers to pass `block_table_validated = true` after host-side bounds checking
+    /// against `k_pool.shape(0)` (avoids CUDA D2H syncs on `>= 16 KiB` block tables while
+    /// preserving default bounds checks on public `mlx_inkling2_paged_prefill_attention_forward`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_inkling2_paged_prefill_attention_forward_validated(
+        q: *mut mlx_array,
+        k_pool: *mut mlx_array,
+        v_pool: *mut mlx_array,
+        k_scale: *mut mlx_array,
+        v_scale: *mut mlx_array,
+        block_table: *mut mlx_array,
+        workspace: *mut mlx_array,
+        rel_bias: *mut mlx_array,
+        rel_bias_w: *mut mlx_array,
+        gate: *mut mlx_array,
+        sink: *mut mlx_array,
+        committed_tokens: i32,
+        splits: i32,
+        max_splits: i32,
+        block_size: i32,
+        num_q_heads: i32,
+        num_kv_heads: i32,
+        head_size: i32,
+        sliding_window: i32,
+        rel_extent: i32,
+        kv_dtype: u8,
+        int8_queries: bool,
+        scale: f32,
+        tree_rows: *mut mlx_array,
+        live_blocks: i32,
+        block_table_validated: bool,
+        out_attention: *mut *mut mlx_array,
+        out_lse: *mut *mut mlx_array,
+        out_workspace: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Pre-compile long-context (`splits > 1` TC + reduce, V2 `seq_len > 512` scalar + reduce)
+    /// Inkling-2-Mini CUDA attention NVRTC modules at load time (no-op on non-CUDA builds).
+    pub fn mlx_inkling2_cuda_precompile_long_ctx(use_int8_kv: bool);
+
     /// Fused Inkling2 gate + sink epilogue: `Y = O * sigmoid(gate) * sigmoid(lse - sink)`.
     pub fn mlx_inkling2_gate_sink(
         o: *mut mlx_array,

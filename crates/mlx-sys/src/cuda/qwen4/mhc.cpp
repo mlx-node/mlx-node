@@ -1468,61 +1468,6 @@ class Qwen4FusedHcPrefillCuda final : public Primitive {
   float weight_offset_;
 };
 
-// ============================================================================
-// 9. Async H2D Upload for u16 (BFloat16 / Float16) Payloads (Zero Stream Sync)
-// ============================================================================
-// Replaces `array::init` -> `move_to_device_memory` -> `encoder.synchronize()`
-// on Windows CUDA (`concurrentManagedAccess == 0`) for PLE tables > 8 KiB:
-// stages caller bytes into a pooled MLX pinned host buffer (`allocator::malloc`)
-// and copies asynchronously to GPU memory on the default CUDA stream while
-// keeping the staging buffer alive via `encoder.add_temporary(staging_)`.
-class HostU16UploadCuda final : public UnaryPrimitive {
- public:
-  HostU16UploadCuda(Stream stream, array staging)
-      : UnaryPrimitive(stream), staging_(std::move(staging)) {}
-
-  void eval_cpu(const std::vector<array>&, array& out) override {
-    const size_t nbytes = out.nbytes();
-    out.set_data(allocator::malloc(nbytes));
-    if (nbytes > 0) {
-      std::memcpy(out.data<void>(), staging_.data<void>(), nbytes);
-    }
-  }
-
-  void eval_gpu(const std::vector<array>&, array& out) override {
-    auto& encoder = cu::get_command_encoder(stream());
-    const size_t nbytes = out.nbytes();
-    out.set_data(cu::malloc_async(nbytes, encoder));
-    if (nbytes == 0) {
-      return;
-    }
-    encoder.add_temporary(staging_);
-    const void* src_ptr = gpu_ptr<void>(staging_);
-    void* dst_ptr = gpu_ptr<void>(out);
-    if (cu::get_use_cuda_graphs()) {
-      auto capture = encoder.capture_context();
-      CHECK_CUDA_ERROR(cudaMemcpyAsync(
-          dst_ptr, src_ptr, nbytes, cudaMemcpyDefault, encoder.stream()));
-      encoder.set_output_array(out);
-    } else {
-      CHECK_CUDA_ERROR(cudaMemcpyAsync(
-          dst_ptr, src_ptr, nbytes, cudaMemcpyDefault, encoder.stream()));
-    }
-  }
-
-  DEFINE_NAME(HostU16UploadCuda)
-  bool is_equivalent(const Primitive& other) const override {
-    const auto* rhs = dynamic_cast<const HostU16UploadCuda*>(&other);
-    return rhs && rhs->staging_.id() == staging_.id();
-  }
-  std::vector<Shape> output_shapes(const std::vector<array>&) override {
-    return {staging_.shape()};
-  }
-
- private:
-  array staging_;
-};
-
 }  // namespace
 }  // namespace mlx::core::qwen4_ops
 
@@ -2111,6 +2056,14 @@ extern "C" bool mlx_qwen4_fused_hc_prefill_cuda(
   }
 }
 
+extern "C" mlx_array* mlx_array_from_host_bytes_cuda_pooled(
+    const void* data,
+    size_t nbytes,
+    const int64_t* shape,
+    size_t ndim,
+    int32_t dtype_code,
+    bool sync_after_copy);
+
 extern "C" mlx_array* mlx_array_from_u16_cuda_async(
     const uint16_t* data,
     const int64_t* shape,
@@ -2118,15 +2071,12 @@ extern "C" mlx_array* mlx_array_from_u16_cuda_async(
     bool is_f16) {
   try {
     using namespace mlx::core;
-    using namespace mlx::core::qwen4_ops;
-    if (default_device() != Device::gpu || cu::get_use_cuda_graphs()) {
+    if (default_device() != Device::gpu) {
       return nullptr;
     }
     if (ndim > 0 && !shape) {
       return nullptr;
     }
-    Shape target_shape;
-    target_shape.reserve(ndim);
     size_t elems = 1;
     for (size_t i = 0; i < ndim; ++i) {
       if (shape[i] < 0 || shape[i] > INT32_MAX) {
@@ -2137,30 +2087,28 @@ extern "C" mlx_array* mlx_array_from_u16_cuda_async(
         return nullptr;
       }
       elems *= dim;
-      target_shape.push_back(static_cast<ShapeElem>(shape[i]));
     }
     const size_t nbytes = elems * sizeof(uint16_t);
     if (nbytes == 0 || !data) {
       return nullptr;
     }
-    const Dtype dt = is_f16 ? float16 : bfloat16;
-    // Allocate a pooled pinned host (Windows) or managed (Linux) staging
-    // buffer directly via allocator::malloc so array::init -> move_to_device_memory
-    // -> encoder.synchronize() is completely bypassed.
-    allocator::Data staging_data = allocator::malloc(nbytes);
-    void* host_ptr = staging_data.buffer().raw_ptr();
-    if (!host_ptr) {
-      return nullptr;
-    }
-    std::memcpy(host_ptr, data, nbytes);
-    array staging(std::move(staging_data), target_shape, dt);
-    auto result = array(
-        std::move(target_shape),
-        dt,
-        std::make_shared<HostU16UploadCuda>(
-            default_stream(Device::gpu), std::move(staging)),
-        {});
-    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+    // Route ALL CUDA u16 uploads (both prefill and decode/tree-verify) through
+    // the persistent 4-slot pinned staging ring on `cuda_alloc_stream()` with
+    // `sync_after_copy = false` (GPU-stream-ordered via `cudaStreamWaitEvent`):
+    // - Eliminates per-chunk 16-64 MiB `allocator::malloc` (`cudaMallocHost`)
+    //   buffers that previously polluted `host_buffer_cache_` until hitting
+    //   the 4 GiB cache limit and triggering ~670ms WDDM `cudaFreeHost` stalls.
+    // - Avoids CPU `cudaEventSynchronize` stalls when `malloc_async` pops a
+    //   recycled device buffer with an in-flight compute-stream `alloc_event`.
+    // - Returns a pure GPU device-resident leaf array (`device >= 0`) safe for
+    //   both CUDA Graph capture (decode) and direct execution (prefill).
+    return mlx_array_from_host_bytes_cuda_pooled(
+        data,
+        nbytes,
+        shape,
+        ndim,
+        is_f16 ? FLOAT16 : BFLOAT16,
+        /*sync_after_copy=*/false);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "mlx_array_from_u16_cuda_async: %s\n", e.what());
     return nullptr;

@@ -1474,24 +1474,89 @@ impl Decoder {
         Ok((!entries.is_empty()).then_some(PendingPleBatch { entries }))
     }
 
-    /// Start async parallel `pread` + NEON PLE decoding ONCE before Layer 0 for
-    /// a verify tree `(tokens, parent)` so I/O + decoding overlaps with Layer 0
-    /// GPU execution and joins at Layer 1 via [`Self::finish_async_ple`].
+    /// Start async parallel PLE decoding ONCE before Layer 0 for a verify tree
+    /// `(tokens, parent)` (GGUF `PlePool` or safetensors `SafePlePool` at
+    /// `SafePlePriority::High`) so I/O + decoding overlaps with Layer 0 GPU
+    /// execution and joins at Layer 1 via [`Self::finish_async_ple`].
     pub(super) fn begin_async_ple_tree(
         &mut self,
         tokens: &[u32],
         parent: &[i32],
     ) -> Result<Option<PendingPleBatch>> {
-        if self.config.ple_layer_ids.is_empty()
-            || tokens.is_empty()
-            || !self.gguf()
-            || !self.weights.can_direct_inline(GGUF_PLE_KEY)
-        {
+        if self.config.ple_layer_ids.is_empty() || tokens.is_empty() {
             return Ok(None);
         }
         let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
         let total = tokens.len().saturating_mul(per_tok);
-        if total == 0 || self.weights.is_pinned_ple_sync_decode(GGUF_PLE_KEY, total) {
+        if total == 0 {
+            return Ok(None);
+        }
+        if !self.gguf() {
+            if !self.can_async_safe_ple() {
+                return Ok(None);
+            }
+            let ple_layers = self.config.ple_layer_ids.len();
+            let mut entries = Vec::with_capacity(ple_layers);
+            for idx in 0..ple_layers {
+                let Some(layer) = self.config.ple_layer_ids[idx].checked_sub(1) else {
+                    continue;
+                };
+                let Some(meta) = self.ple_meta_for(layer) else {
+                    continue;
+                };
+                if meta.shards.as_deref().is_none_or(<[_]>::is_empty) {
+                    continue;
+                }
+                let mut plan: Vec<(u16, u32)> = Vec::with_capacity(total);
+                let mut out_of_vocab = false;
+                let mut plan_overflow = false;
+                self.emit_ple_hash_ids_tree(layer, &self.history, tokens, parent, |id| {
+                    if out_of_vocab || plan_overflow {
+                        return;
+                    }
+                    if let Some((shard_idx, local)) = meta.resolve_shard(id) {
+                        if let (Ok(s), Ok(r)) = (u16::try_from(shard_idx), u32::try_from(local)) {
+                            plan.push((s, r));
+                        } else {
+                            plan_overflow = true;
+                        }
+                    } else {
+                        out_of_vocab = true;
+                    }
+                })?;
+                if out_of_vocab {
+                    return Err(Error::from_reason("PLE row outside checkpoint vocabulary"));
+                }
+                if plan_overflow || plan.is_empty() {
+                    continue;
+                }
+                let Some(shards) = self
+                    .ple_meta
+                    .get(layer)
+                    .and_then(Option::as_ref)
+                    .and_then(|m| m.shards.as_deref())
+                else {
+                    continue;
+                };
+                let shard_names: Vec<&str> = shards.iter().map(|(name, _)| name.as_str()).collect();
+                if let Some(handle) = self.weights.begin_async_safe_ple_plan_with_priority(
+                    &shard_names,
+                    plan,
+                    super::super::weights::lookup::SafePlePriority::High,
+                )? {
+                    entries.push(PendingPleEntry {
+                        layer,
+                        window: 0,
+                        total_tokens: tokens.len(),
+                        handle,
+                    });
+                }
+            }
+            return Ok((!entries.is_empty()).then_some(PendingPleBatch { entries }));
+        }
+        if !self.weights.can_direct_inline(GGUF_PLE_KEY)
+            || self.weights.is_pinned_ple_sync_decode(GGUF_PLE_KEY, total)
+        {
             return Ok(None);
         }
         let ple_layers = self.config.ple_layer_ids.len();
@@ -1550,19 +1615,16 @@ impl Decoder {
         Ok((!entries.is_empty()).then_some(PendingPleBatch { entries }))
     }
 
-    /// Start async parallel `pread` + NEON PLE decoding ONCE before Layer 0 for
-    /// multiple `(history, tokens, parent)` verify-tree lanes so I/O + decoding
+    /// Start async parallel PLE decoding ONCE before Layer 0 for multiple
+    /// `(history, tokens, parent)` verify-tree lanes (GGUF `PlePool` or
+    /// safetensors `SafePlePool` at `SafePlePriority::High`) so I/O + decoding
     /// overlaps with Layer 0 GPU execution and joins at Layer 1 via
     /// [`Self::finish_async_ple`].
     pub(super) fn begin_async_ple_tree_lanes(
         &mut self,
         lanes: &[(&[u32], &[u32], &[i32])],
     ) -> Result<Option<PendingPleBatch>> {
-        if self.config.ple_layer_ids.is_empty()
-            || lanes.is_empty()
-            || !self.gguf()
-            || !self.weights.can_direct_inline(GGUF_PLE_KEY)
-        {
+        if self.config.ple_layer_ids.is_empty() || lanes.is_empty() {
             return Ok(None);
         }
         let total_tokens: usize = lanes.iter().map(|(_, toks, _)| toks.len()).sum();
@@ -1571,7 +1633,81 @@ impl Decoder {
         }
         let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
         let total = total_tokens.saturating_mul(per_tok);
-        if total == 0 || self.weights.is_pinned_ple_sync_decode(GGUF_PLE_KEY, total) {
+        if total == 0 {
+            return Ok(None);
+        }
+        if !self.gguf() {
+            if !self.can_async_safe_ple() {
+                return Ok(None);
+            }
+            let ple_layers = self.config.ple_layer_ids.len();
+            let mut entries = Vec::with_capacity(ple_layers);
+            for idx in 0..ple_layers {
+                let Some(layer) = self.config.ple_layer_ids[idx].checked_sub(1) else {
+                    continue;
+                };
+                let Some(meta) = self.ple_meta_for(layer) else {
+                    continue;
+                };
+                if meta.shards.as_deref().is_none_or(<[_]>::is_empty) {
+                    continue;
+                }
+                let mut plan: Vec<(u16, u32)> = Vec::with_capacity(total);
+                let mut out_of_vocab = false;
+                let mut plan_overflow = false;
+                for &(history, tokens, parent) in lanes {
+                    self.emit_ple_hash_ids_tree(layer, history, tokens, parent, |id| {
+                        if out_of_vocab || plan_overflow {
+                            return;
+                        }
+                        if let Some((shard_idx, local)) = meta.resolve_shard(id) {
+                            if let (Ok(s), Ok(r)) = (u16::try_from(shard_idx), u32::try_from(local))
+                            {
+                                plan.push((s, r));
+                            } else {
+                                plan_overflow = true;
+                            }
+                        } else {
+                            out_of_vocab = true;
+                        }
+                    })?;
+                    if out_of_vocab {
+                        return Err(Error::from_reason("PLE row outside checkpoint vocabulary"));
+                    }
+                    if plan_overflow {
+                        break;
+                    }
+                }
+                if plan_overflow || plan.is_empty() {
+                    continue;
+                }
+                let Some(shards) = self
+                    .ple_meta
+                    .get(layer)
+                    .and_then(Option::as_ref)
+                    .and_then(|m| m.shards.as_deref())
+                else {
+                    continue;
+                };
+                let shard_names: Vec<&str> = shards.iter().map(|(name, _)| name.as_str()).collect();
+                if let Some(handle) = self.weights.begin_async_safe_ple_plan_with_priority(
+                    &shard_names,
+                    plan,
+                    super::super::weights::lookup::SafePlePriority::High,
+                )? {
+                    entries.push(PendingPleEntry {
+                        layer,
+                        window: 0,
+                        total_tokens,
+                        handle,
+                    });
+                }
+            }
+            return Ok((!entries.is_empty()).then_some(PendingPleBatch { entries }));
+        }
+        if !self.weights.can_direct_inline(GGUF_PLE_KEY)
+            || self.weights.is_pinned_ple_sync_decode(GGUF_PLE_KEY, total)
+        {
             return Ok(None);
         }
         let ple_layers = self.config.ple_layer_ids.len();

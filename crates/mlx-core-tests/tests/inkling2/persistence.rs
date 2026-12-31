@@ -5481,8 +5481,8 @@ mod tests {
         );
 
         // High-headroom hosts (e.g. 128 GB RTX Spark with ~103 GiB free, 256 GB Mac)
-        // scale up to the 96-anchor ceiling.
-        assert_eq!(planned_ram_state_cap(4, 103 * gib, state_bytes), 96);
-        assert_eq!(planned_ram_state_cap(8, 220 * gib, state_bytes), 96);
+        // scale up to `dynamic_budget_bytes / 10` (capped at the 128-anchor ceiling).
+        assert_eq!(planned_ram_state_cap(4, 103 * gib, state_bytes), 121);
+        assert_eq!(planned_ram_state_cap(8, 220 * gib, state_bytes), 128);
     }
 }

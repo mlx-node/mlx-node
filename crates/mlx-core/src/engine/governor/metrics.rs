@@ -316,6 +316,13 @@ impl GapClock {
     /// Splash `Engine::decodeGap`: a token event at `now`. The gap since the
     /// lane's last one, past the target with the first cause that held in
     /// it, in Splash's order.
+    ///
+    /// A gap is attributed to [`GapCause::PrefillUnit`] only when prefill
+    /// accounted for a meaningful share of the gap (at least half the gap, or
+    /// at least a quarter of the gap when subtracting prefill brings the rest
+    /// within the `DECODE_GAP_MS` target). This prevents a tiny incidental
+    /// prefill (e.g. 36 ms) from absorbing an unrelated GPU/WDDM/graph-capture
+    /// stall.
     pub fn token(&mut self, now: f64, pool_releases: u64, replans: u64) -> Option<Gap> {
         let since = *self;
         *self = Self {
@@ -326,7 +333,12 @@ impl GapClock {
         };
         let last = since.last_token?;
         let seconds = (now - last).max(0.0);
-        let first = if since.prefill_seconds > 0.0 {
+        let target_s = DECODE_GAP_MS / 1000.0;
+        let prefill_caused = since.prefill_seconds > 0.0
+            && (since.prefill_seconds >= seconds * 0.5
+                || (since.prefill_seconds >= seconds * 0.25
+                    && seconds - since.prefill_seconds <= target_s));
+        let first = if prefill_caused {
             GapCause::PrefillUnit
         } else if since.claim_waited {
             GapCause::ClaimWait
@@ -481,5 +493,54 @@ pub fn whole_turn_token(governor: &Governor) {
     });
     if let Some(gap) = gap {
         governor.decode_gap(&gap);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gap_clock_does_not_misattribute_tiny_prefill_inside_large_stall() {
+        let mut clock = GapClock::default();
+        assert_eq!(clock.token(10.0, 0, 0), None);
+
+        // 36 ms prefill inside a 1,500 ms stall must report `Other`, not `PrefillUnit`.
+        clock.worked(0.036, false);
+        let stall = clock.token(11.5, 0, 0).expect("a 1500 ms gap");
+        assert_eq!(stall.cause, Some(GapCause::Other), "{stall:?}");
+        assert_eq!(stall.prefill_seconds, 0.0);
+
+        // 36 ms prefill inside a 720 ms CUDA-graph re-capture stall also reports `Other`.
+        clock.worked(0.036, false);
+        let recapture = clock.token(12.22, 0, 0).expect("a 720 ms gap");
+        assert_eq!(recapture.cause, Some(GapCause::Other), "{recapture:?}");
+        assert_eq!(recapture.prefill_seconds, 0.0);
+
+        // When another real cause happened alongside a tiny prefill, fall through in Splash's order.
+        clock.worked(0.036, false);
+        let replan = clock.token(13.72, 0, 1).expect("a 1500 ms replan gap");
+        assert_eq!(replan.cause, Some(GapCause::Replan), "{replan:?}");
+        assert_eq!(replan.prefill_seconds, 0.0);
+
+        // 600 ms prefill inside an 800 ms gap reports `PrefillUnit` with its prefill wall.
+        clock.worked(0.600, false);
+        let prefill_dom = clock.token(14.52, 0, 1).expect("an 800 ms gap");
+        assert_eq!(
+            prefill_dom.cause,
+            Some(GapCause::PrefillUnit),
+            "{prefill_dom:?}"
+        );
+        assert!((prefill_dom.prefill_seconds - 0.600).abs() < 1e-12);
+
+        // 200 ms prefill pushing a 600 ms gap past the 500 ms target still reports `PrefillUnit`.
+        clock.worked(0.200, false);
+        let pushed_over = clock.token(15.12, 0, 2).expect("a 600 ms gap");
+        assert_eq!(
+            pushed_over.cause,
+            Some(GapCause::PrefillUnit),
+            "{pushed_over:?}"
+        );
+        assert!((pushed_over.prefill_seconds - 0.200).abs() < 1e-12);
     }
 }

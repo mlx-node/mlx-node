@@ -5399,12 +5399,12 @@ fn ple_pin_active_memory_jump_between_validation_and_settle_unpins_before_cap_re
 }
 
 #[test]
-fn fit_initial_pool_plan_clamps_to_runway_blocks_when_zero_copy_cuda_vmm_active() {
+fn fit_initial_pool_plan_scales_by_headroom_when_zero_copy_cuda_vmm_active() {
     use mlx_core::models::qwen4_exp::load_plan::fit_initial_pool_plan_with_zero_copy_vmm;
 
     let cfn = int8_config();
     let live_128_fn = LiveMemory {
-        working_set_bytes: 96 * GIB,
+        working_set_bytes: 112 * GIB,
         active_bytes: 65 * GIB,
         registered_pool_bytes: 0,
     };
@@ -5427,17 +5427,95 @@ fn fit_initial_pool_plan_clamps_to_runway_blocks_when_zero_copy_cuda_vmm_active(
         pool.initial_blocks,
         pool.runway_blocks
     );
+    assert!(
+        plan.dynamic_budget_bytes >= 16 * GIB,
+        "128 GiB plan should have >= 16 GiB dynamic headroom (got {})",
+        plan.dynamic_budget_bytes
+    );
 
     // Non-VMM (Metal / legacy CUDA) keeps scaled `initial_blocks`.
     let non_vmm =
         fit_initial_pool_plan_with_zero_copy_vmm("Qwen4Exp", &cfn, &plan, false).expect("pool");
     assert_eq!(non_vmm.initial_blocks, pool.initial_blocks);
 
-    // Zero-copy CUDA VMM clamps `initial_blocks` down to `runway_blocks` even
-    // under abundant dynamic budget, preserving `max_blocks` for on-demand growth.
+    // Zero-copy CUDA VMM with >= 16 GiB headroom pre-sizes upfront to 4 GiB
+    // (capped at dynamic_budget_bytes / 4 and max_blocks) to avoid Windows WDDM
+    // mid-run poolGrow freezes.
     let vmm =
         fit_initial_pool_plan_with_zero_copy_vmm("Qwen4Exp", &cfn, &plan, true).expect("pool");
-    assert_eq!(vmm.initial_blocks, pool.runway_blocks);
+    let bpb = pool.bytes_per_block.max(1);
+    let expected_4g = (((4 * GIB).min(plan.dynamic_budget_bytes / 4) / bpb) as u32)
+        .max(pool.runway_blocks)
+        .min(pool.max_blocks)
+        .max(1);
+    assert_eq!(vmm.initial_blocks, expected_4g);
     assert_eq!(vmm.runway_blocks, pool.runway_blocks);
     assert_eq!(vmm.max_blocks, pool.max_blocks);
+
+    // Mid headroom (10 GiB -> 2 GiB target, <= 10/4 = 2.5 GiB).
+    let mut plan_10g = plan.clone();
+    plan_10g.dynamic_budget_bytes = 10 * GIB;
+    plan_10g.pool.as_mut().unwrap().lane.minimum_bytes = GIB;
+    let vmm_10g =
+        fit_initial_pool_plan_with_zero_copy_vmm("Qwen4Exp", &cfn, &plan_10g, true).expect("pool");
+    let expected_2g = (((2 * GIB) / bpb) as u32)
+        .max(pool.runway_blocks)
+        .min(pool.max_blocks)
+        .max(1);
+    assert_eq!(vmm_10g.initial_blocks, expected_2g);
+
+    // Moderate headroom (6 GiB -> 1 GiB target, <= 6/4 = 1.5 GiB).
+    let mut plan_6g = plan.clone();
+    plan_6g.dynamic_budget_bytes = 6 * GIB;
+    plan_6g.pool.as_mut().unwrap().lane.minimum_bytes = GIB;
+    let vmm_6g =
+        fit_initial_pool_plan_with_zero_copy_vmm("Qwen4Exp", &cfn, &plan_6g, true).expect("pool");
+    let expected_1g = ((GIB / bpb) as u32)
+        .max(pool.runway_blocks)
+        .min(pool.max_blocks)
+        .max(1);
+    assert_eq!(vmm_6g.initial_blocks, expected_1g);
+
+    // Tight headroom (< 4 GiB): stays lean at `runway_blocks`.
+    let mut plan_tight = plan.clone();
+    plan_tight.dynamic_budget_bytes = 3 * GIB;
+    let vmm_tight = fit_initial_pool_plan_with_zero_copy_vmm("Qwen4Exp", &cfn, &plan_tight, true)
+        .expect("pool");
+    assert_eq!(vmm_tight.initial_blocks, pool.runway_blocks);
+
+    // When `projected_initial_pool_resident_bytes` exceeds remaining resident
+    // budget, steps back cleanly to `runway_blocks`.
+    let mut plan_over_budget = plan.clone();
+    plan_over_budget.dynamic_budget_bytes = 20 * GIB;
+    plan_over_budget.pool.as_mut().unwrap().lane.minimum_bytes = 19 * GIB;
+    let vmm_fallback =
+        fit_initial_pool_plan_with_zero_copy_vmm("Qwen4Exp", &cfn, &plan_over_budget, true)
+            .expect("pool");
+    assert_eq!(vmm_fallback.initial_blocks, pool.runway_blocks);
+}
+
+#[test]
+fn windows_vmm_growth_max_step_caps_at_512_mib_while_non_windows_keeps_16x() {
+    use mlx_core::models::qwen4_exp::paged::effective_vmm_growth_max_step_blocks;
+
+    const MIB: u64 = 1u64 << 20;
+    const BPB: u64 = 1_179_648; // ~1.125 MiB/block (Qwen4 35B Flash-Next page)
+    let extent_blocks: u32 = 114; // ~128 MiB extent
+    let max_blocks: u32 = 16_384; // ~18 GiB pool
+
+    let win_step = effective_vmm_growth_max_step_blocks(extent_blocks, max_blocks, BPB, true, true);
+    let expected_cap = ((512 * MIB) / BPB) as u32;
+    assert_eq!(win_step, expected_cap);
+    assert!(u64::from(win_step) * BPB <= 512 * MIB);
+    assert!(win_step >= extent_blocks);
+
+    // Even when extent_blocks itself exceeds 512 MiB, floor stays at extent_blocks.
+    let huge_extent = 1024u32;
+    let win_huge = effective_vmm_growth_max_step_blocks(huge_extent, max_blocks, BPB, true, true);
+    assert_eq!(win_huge, huge_extent);
+
+    // Non-Windows preserves the >= 16 * extent_blocks zero-copy boost.
+    let non_win_step =
+        effective_vmm_growth_max_step_blocks(extent_blocks, max_blocks, BPB, true, false);
+    assert!(non_win_step >= extent_blocks * 16);
 }
