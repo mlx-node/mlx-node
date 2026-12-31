@@ -1,12 +1,16 @@
 // The newest version's demos. Older versions' demos live on the website (website/src/portato/past-demos.tsx), built
 // from the parts this file exports.
+import type { UiNode } from '@mlx-node/genui/types';
 import { AudioLines, Check, Mic, Sparkles, X } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import { type ReactElement, type ReactNode } from 'react';
+import { useMemo, type ReactElement, type ReactNode } from 'react';
 
+import { AgentPlan } from '../components/arc-x/agent-plan/agent-plan';
 import { Composer } from '../components/arc-x/composer/composer';
+import { GenUiBlock, type UiAct } from '../components/arc-x/gen-ui/gen-ui-block';
 import { IconButton } from '../components/arc-x/icon-button/icon-button';
 import { LiveLabel } from '../components/arc-x/live-label/live-label';
+import { Message } from '../components/arc-x/message/message';
 import { ModelBadge } from '../components/arc-x/model-badge/model-badge';
 import { useStaticMotion } from '../components/arc-x/motion/use-static-motion';
 import { RECORDING_TICK, RecordingBar } from '../components/arc-x/recording-bar/recording-bar';
@@ -17,6 +21,7 @@ import { WorkRow } from '../components/tool-rows';
 import type { DemoKey } from '../lib/changelog';
 import { CHAT } from '../lib/chat-strings';
 import type { TranscriptEntry } from '../lib/types';
+import type { UiFenceState } from '../lib/ui-store';
 import { WHATS_NEW } from '../lib/whats-new-strings';
 import { workCallOf } from '../lib/work-tools';
 import styles from './whats-new-demos.module.css';
@@ -224,8 +229,134 @@ function VoiceInput({ time }: { time: number }): ReactElement {
   );
 }
 
+/** ms: the question moves up, the plan of the agent takes its place, and Turn on is pressed. */
+const WATCH_AT = { plan: 1600, press: 3900, on: 4060 } as const;
+
+/** A page to watch: the real plan card, turned on. */
+function PersonalWatch({ time }: { time: number }): ReactElement {
+  const still = useStaticMotion();
+  const at = WATCH_AT;
+  const isPlan = time >= at.plan;
+  return (
+    <div className={styles.fit}>
+      <div className={`${styles.stretch} ${styles.watch}`} inert>
+        <AnimatePresence initial={false}>
+          <motion.div
+            key={isPlan ? 'plan' : 'ask'}
+            className={styles.watchStep}
+            initial={still ? false : { opacity: 0, y: 24 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -24, transition: still ? INSTANT : { duration: motionTokens.duration.fast } }}
+            transition={still ? INSTANT : motionTokens.spring.smooth}
+          >
+            {isPlan ? (
+              <PressIn down={pressedAt(time, at.press)} className={styles.watchPlan}>
+                <AgentPlan
+                  kind="monitor"
+                  title={DEMO.watchTitle}
+                  task=""
+                  when={DEMO.watchWhen}
+                  next={[]}
+                  target={DEMO.watchTarget}
+                  reads="web"
+                  tellWhen={DEMO.watchTells}
+                  stopWhen=""
+                  state={time >= at.on ? 'on' : 'waiting'}
+                  onTurnOn={NOOP}
+                  onChange={NOOP}
+                  onNotNow={NOOP}
+                  onOpen={NOOP}
+                />
+              </PressIn>
+            ) : (
+              <Message role="user" variant="chat">
+                {DEMO.watchAsk}
+              </Message>
+            )}
+          </motion.div>
+        </AnimatePresence>
+      </div>
+    </div>
+  );
+}
+
+/** ms: the parts of the view come in, it settles, and the slider moves. */
+const VIEW_AT = { card: 700, stats: 1000, slider: 1300, settled: 1700, slide: 2500, slid: 4300 } as const;
+
+/** The slider's way, in dollars a month, and the price that the view counts to. */
+const VIEW = { from: 100, to: 300, step: 10, price: 1200, months: 6 } as const;
+
+const VIEW_ACT: UiAct = { send: NOOP, input: NOOP, pass: NOOP };
+const PLAIN = (text: string): ReactNode => text;
+
+/** The view as the engine holds it: `parts` of its card are there, and the formulas counted with `monthly`. */
+function savingsView(parts: number, settled: boolean, monthly: number): UiFenceState {
+  const kids = ['0/0', '0/1'].slice(0, parts);
+  const nodes: UiNode[] = [
+    { id: '0', tag: 'Card', props: { title: DEMO.viewTitle, tone: 'neutral' }, kids },
+    { id: '0/0', tag: 'Columns', props: {}, kids: ['0/0/0', '0/0/1'] },
+    {
+      id: '0/0/0',
+      tag: 'Stat',
+      props: { label: DEMO.viewReady, value: Math.ceil(VIEW.price / monthly), unit: DEMO.viewMonths, tone: 'neutral' },
+    },
+    {
+      id: '0/0/1',
+      tag: 'Stat',
+      props: {
+        label: DEMO.viewSaved,
+        value: `$${Math.min(VIEW.price, monthly * VIEW.months).toLocaleString('en-US')}`,
+        tone: 'neutral',
+      },
+    },
+    {
+      id: '0/1',
+      tag: 'Slider',
+      props: { bind: 'monthly', label: DEMO.viewEachMonth, min: 50, max: 400, step: VIEW.step, unit: '$' },
+    },
+  ];
+  return {
+    f: 0,
+    meta: {
+      kind: 'inline',
+      status: settled ? 'settled' : 'streaming',
+      head: '',
+      roots: ['0'],
+      errors: [],
+      ...(settled ? { key: 'demo', reads: ['monthly'] } : {}),
+    },
+    nodes: new Map(nodes.map((node) => [node.id, node])),
+    live: { values: { monthly }, sent: [] },
+  };
+}
+
+/** A view in an answer: its slider moves, and the numbers above it follow. */
+function AnswerView({ time }: { time: number }): ReactElement {
+  const at = VIEW_AT;
+  const way = part(time, at.slide, at.slid);
+  const eased = way * way * (3 - 2 * way);
+  const monthly = Math.round((VIEW.from + (VIEW.to - VIEW.from) * eased) / VIEW.step) * VIEW.step;
+  const parts = time < at.stats ? 0 : time < at.slider ? 1 : 2;
+  const settled = time >= at.settled;
+  const fence = useMemo(() => savingsView(parts, settled, monthly), [parts, settled, monthly]);
+  return (
+    <div className={styles.fit}>
+      <div className={`${styles.stretch} ${styles.view}`} inert>
+        <Message role="user" variant="chat">
+          {DEMO.viewAsk}
+        </Message>
+        {time >= at.card ? (
+          <GenUiBlock fence={fence} entry={1} act={VIEW_ACT} source="" panel={null} markdown={PLAIN} />
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
 /** The demo of a highlight, as a function of the loop time; a still icon when it has none. */
 export function demoFor(key: DemoKey | undefined): ReactNode | ((time: number) => ReactNode) {
+  if (key === 'personal-watch') return (time: number) => <PersonalWatch time={time} />;
+  if (key === 'answer-view') return (time: number) => <AnswerView time={time} />;
   if (key === 'voice-input') return (time: number) => <VoiceInput time={time} />;
   return (
     <div className={styles.iconTile}>
@@ -236,5 +367,7 @@ export function demoFor(key: DemoKey | undefined): ReactNode | ((time: number) =
 
 /** The still frame of each demo under reduced motion: the moment that shows the change. */
 export function posterFor(key: DemoKey | undefined): number | undefined {
+  if (key === 'personal-watch') return 3200;
+  if (key === 'answer-view') return 4800;
   return key === 'voice-input' ? 4600 : undefined;
 }

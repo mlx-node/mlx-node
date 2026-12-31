@@ -160,6 +160,33 @@
   background: var(--border-strong);
 }
 
+/* A question, then the plan the agent makes of it, each in the middle of the stage. */
+.watch {
+  --h: 282px;
+  --min-w: 460px;
+}
+
+.watchStep {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.watchPlan button:last-child {
+  scale: var(--press);
+}
+
+/* A question and the view under it. */
+.view {
+  --h: 256px;
+  --min-w: 460px;
+
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
 /* The message box at the bottom, and the panel over its microphone. */
 .voice {
   --h: 236px;
