@@ -12,12 +12,12 @@
   "scripts": {
     "build": "yarn build:native && yarn build:ts",
     "build:native": "yarn workspace @mlx-node/core build && yarn workspace @mlx-node/genui build",
-    "build:ts": "tsc -b",
+    "build:ts": "tsc -b tsconfig.packages.json && tsc -b",
     "clean": "rm -rf packages/*/dist",
     "lint": "vp lint",
     "format": "vp fmt",
     "test": "vp test",
-    "typecheck": "tsc -b",
+    "typecheck": "tsc -b tsconfig.packages.json && tsc -b",
     "mlx": "oxnode packages/cli/src/cli.ts"
   },
   "devDependencies": {

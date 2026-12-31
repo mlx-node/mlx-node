@@ -443,12 +443,6 @@ export function licenseSources(): LicenseSources {
         text: join(OVERRIDES, 'stream-markdown-parser.txt'),
         note: 'The package ships no license file. The text is the license of its repository at stream-markdown-parser@1.2.32.',
       },
-      {
-        name: 'react-remove-scroll-bar',
-        license: 'MIT',
-        text: join(OVERRIDES, 'react-remove-scroll-bar.txt'),
-        note: 'The package ships no license file. The text is the LICENSE its repository added after 2.3.8 for the same MIT grant.',
-      },
     ],
     grammarOverrides: [
       {

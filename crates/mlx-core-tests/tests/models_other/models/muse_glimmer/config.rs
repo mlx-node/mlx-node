@@ -9,6 +9,15 @@ mod tests {
         MuseGlimmerConfig::from_json_str(&config_json(text))
     }
 
+    /// The parser refused a float literal, so no guard of the config saw it.
+    fn assert_refused_at_parse(what: &str, err: &str) {
+        assert!(
+            err.contains("invalid config.json: number out of range")
+                && !err.contains("must be finite"),
+            "{what} must be refused by the parser, got: {err}"
+        );
+    }
+
     #[test]
     fn parses_the_real_checkpoint_shape() {
         let cfg = parse(&text_config_json(52)).unwrap();
@@ -580,17 +589,14 @@ mod tests {
     /// theta check partitions on zero-vs-nonzero and nothing else looks at a
     /// float at all.
     ///
-    /// Three bad values per field, and the third is the one that motivates
-    /// `is_finite`: `1e40` is valid JSON, fits the f64 serde reads it into, and
-    /// becomes `+inf` on the `as f32` narrowing with nothing raised. The
-    /// assertion pins the DISPLAYED value ("inf") rather than the literal, so it
-    /// also records that narrowing actually happens — see
-    /// `an_f32_overflowing_literal_arrives_as_infinity_instead_of_a_deserialize_error`.
+    /// Three bad values per field. The guard refuses `-1.0` and `0` by name. The
+    /// parser refuses `1e40`, which overflows an f32 — see
+    /// `an_f32_overflowing_literal_is_refused_by_the_parser`.
     ///
     /// Mutation caught: dropping any single row of the guard's table (each field
-    /// is asserted by name), and weakening `!is_finite() || <= 0.0` to either
-    /// half alone — dropping `is_finite` leaves `1e40` green, dropping `<= 0.0`
-    /// leaves `-1.0` and `0` green.
+    /// is asserted by name), dropping `<= 0.0` from it, and turning off
+    /// serde_json's `float_roundtrip` (`1e40` then reaches the guard as `+inf`).
+    /// Dropping `is_finite` is NOT caught: no literal reaches it here.
     #[test]
     fn rejects_a_non_finite_or_non_positive_float_in_the_text_config() {
         for (field, real) in [
@@ -600,8 +606,8 @@ mod tests {
             ("output_multiplier", "0.19611613513818404"),
             ("final_logit_softcapping", "20.0"),
         ] {
-            // (JSON literal, how f32's Display renders what it becomes)
-            for (literal, shown) in [("-1.0", "-1"), ("0", "0"), ("1e40", "inf")] {
+            // (JSON literal, how the guard prints it; None: the parser refuses it)
+            for (literal, shown) in [("-1.0", Some("-1")), ("0", Some("0")), ("1e40", None)] {
                 let good = text_config_json(52);
                 let needle = format!("\"{field}\": {real}");
                 assert!(
@@ -616,6 +622,10 @@ mod tests {
                         panic!("{field} = {literal} must fail closed at config load")
                     })
                     .to_string();
+                let Some(shown) = shown else {
+                    assert_refused_at_parse(&format!("{field} = {literal}"), &err);
+                    continue;
+                };
                 assert!(
                     err.contains(&format!(
                         "{field} must be finite and strictly positive, got {shown};"
@@ -627,44 +637,41 @@ mod tests {
         }
     }
 
-    /// Why the guard above tests `is_finite` and not only `> 0.0`.
+    /// Who refuses a literal that overflows an f32, and why the guards test
+    /// `is_finite` all the same.
     ///
-    /// Serde's number handling has a seam exactly one order of magnitude wide in
-    /// the exponent: `1e400` is out of range for the f64 it parses into and is
-    /// refused before any guard runs, while `1e40` is a perfectly ordinary f64
-    /// that only overflows on the `as f32` narrowing into the field — silently,
-    /// as `+inf`. So an out-of-range literal is serde's problem and an
-    /// out-of-f32-range literal is OURS, and the second one has no other reader.
+    /// serde_json's `float_roundtrip` parses straight into the f32, so `1e40` is
+    /// out of range for the field just as `1e400` is out of range for an f64. The
+    /// parser is stricter only on that path: through a `serde_json::Value` the
+    /// same literal is an ordinary f64 that becomes `+inf` when it is narrowed,
+    /// silently, with the feature or without it.
     ///
     /// Measured harm of a `+inf` RoPE base: 16/1024 lanes zeroed on Metal, all
     /// NaN on CPU. For the epsilons it drives the normalized activation to zero.
     ///
-    /// Mutation caught: dropping `!value.is_finite()` from the float guard —
-    /// `1e40` then parses `Ok` and the first assertion goes red. Recorded as its
-    /// own test because the pair of literals is the evidence, and a reader who
-    /// sees only `1e400` rejected would conclude serde already handles this.
+    /// Mutation caught: turning off `float_roundtrip` — `1e40` then reaches the
+    /// guard and the message is the guard's. The last assertion is the evidence
+    /// for keeping `is_finite`: if it goes red, the parser covers both paths.
     #[test]
-    fn an_f32_overflowing_literal_arrives_as_infinity_instead_of_a_deserialize_error() {
-        let overflows_f32 =
-            text_config_json(52).replace("\"rms_norm_eps\": 1e-5", "\"rms_norm_eps\": 1e40");
-        let err = parse(&overflows_f32)
-            .expect_err("1e40 reaches the f32 field as +inf and only our guard sees it")
-            .to_string();
-        assert!(
-            err.contains("rms_norm_eps must be finite and strictly positive, got inf"),
-            "1e40 is valid JSON and in range for the f64 serde reads it into; the `as f32` \
-             narrowing is what makes it +inf, got: {err}"
-        );
+    fn an_f32_overflowing_literal_is_refused_by_the_parser() {
+        for literal in ["1e40", "1e400"] {
+            let bad = text_config_json(52).replace(
+                "\"rms_norm_eps\": 1e-5",
+                &format!("\"rms_norm_eps\": {literal}"),
+            );
+            assert!(bad.contains(literal), "the fixture must hold {literal}");
+            let err = parse(&bad)
+                .err()
+                .unwrap_or_else(|| panic!("{literal} must fail closed at config load"))
+                .to_string();
+            assert_refused_at_parse(&format!("rms_norm_eps = {literal}"), &err);
+        }
 
-        let overflows_f64 =
-            text_config_json(52).replace("\"rms_norm_eps\": 1e-5", "\"rms_norm_eps\": 1e400");
-        let err = parse(&overflows_f64)
-            .expect_err("1e400 is out of range for the f64 too")
-            .to_string();
-        assert!(
-            err.contains("invalid config.json") && !err.contains("must be finite"),
-            "the neighbouring literal is refused by serde BEFORE any guard runs; if this \
-             ever became our guard's message instead, the boundary moved, got: {err}"
+        let value: serde_json::Value = serde_json::from_str("1e40").unwrap();
+        assert_eq!(
+            serde_json::from_value::<f32>(value).unwrap(),
+            f32::INFINITY,
+            "a Value still narrows an overflowing literal to +inf in silence"
         );
     }
 
@@ -681,8 +688,10 @@ mod tests {
     /// correct output; max|bad - causal_mean_of_V| = 1.19e-07). Finite,
     /// plausible, no error. MLX itself validates only `dims`, never the base.
     ///
-    /// Mutation caught: deleting the clause (both literals parse `Ok`), and
-    /// dropping `is_finite` from it (the `1e40` case parses `Ok`). Pinned to this
+    /// The parser refuses `1e40` before this clause sees it — see
+    /// `an_f32_overflowing_literal_is_refused_by_the_parser`.
+    ///
+    /// Mutation caught: deleting the clause (`-500000.0` parses `Ok`). Pinned to this
     /// clause's own "must be finite and strictly positive" wording rather than to
     /// the token `layer_rope_theta`, which the two arity messages and both
     /// biconditional messages also contain.
@@ -690,7 +699,7 @@ mod tests {
     fn rejects_a_rope_theta_that_is_negative_or_infinite_on_a_rotated_layer() {
         // Layer 0 is sliding_attention, so it is a ROTATED layer and the
         // biconditional cannot fire on it — this clause is the only refusal.
-        for (literal, shown) in [("-500000.0", "-500000"), ("1e40", "inf")] {
+        for (literal, shown) in [("-500000.0", Some("-500000")), ("1e40", None)] {
             let bad = text_config_json(52).replacen("500000.0", literal, 1);
             assert!(
                 bad.contains(&format!("[{literal},500000.0")),
@@ -701,6 +710,10 @@ mod tests {
                 .err()
                 .unwrap_or_else(|| panic!("a theta of {literal} must fail closed"))
                 .to_string();
+            let Some(shown) = shown else {
+                assert_refused_at_parse(&format!("a theta of {literal}"), &err);
+                continue;
+            };
             assert!(
                 err.contains(&format!("layer 0 has layer_rope_theta {shown};"))
                     && err.contains("must be finite and strictly positive"),
@@ -757,11 +770,21 @@ mod tests {
     /// exists — the type's fields are all `pub` with no private constructor, so
     /// the tower can re-check a config it did not parse.
     ///
-    /// Mutation caught: deleting the clause from `validate`. Pinned to
-    /// `vision_config.layer_norm_eps`, so the text-side guard cannot satisfy it.
+    /// The parser refuses `1e40`, so the `+inf` case calls `validate` on a config
+    /// that was not parsed, as the tower can.
+    ///
+    /// Mutation caught: deleting the clause from `validate`, or either half of it.
+    /// Pinned to `vision_config.layer_norm_eps`, so the text-side guard cannot
+    /// satisfy it.
     #[test]
     fn rejects_a_non_finite_or_non_positive_vision_layer_norm_eps() {
-        for (literal, shown) in [("-1.0", "-1"), ("0", "0"), ("1e40", "inf")] {
+        let refusal = |shown: &str| {
+            format!(
+                "vision_config.layer_norm_eps must be finite and strictly positive, \
+                 got {shown};"
+            )
+        };
+        for (literal, shown) in [("-1.0", Some("-1")), ("0", Some("0")), ("1e40", None)] {
             let good = config_json(&text_config_json(52));
             assert!(
                 good.contains("\"layer_norm_eps\":1e-5"),
@@ -775,14 +798,26 @@ mod tests {
                 .err()
                 .unwrap_or_else(|| panic!("a layer_norm_eps of {literal} must fail closed"))
                 .to_string();
+            let Some(shown) = shown else {
+                assert_refused_at_parse(&format!("a layer_norm_eps of {literal}"), &err);
+                continue;
+            };
             assert!(
-                err.contains(&format!(
-                    "vision_config.layer_norm_eps must be finite and strictly positive, \
-                     got {shown};"
-                )),
+                err.contains(&refusal(shown)),
                 "the tower's epsilon must be refused by name and value, got: {err}"
             );
         }
+
+        let mut vision = parse(&text_config_json(52)).unwrap().vision_config;
+        vision.layer_norm_eps = f32::INFINITY;
+        let err = vision
+            .validate()
+            .expect_err("an infinite layer_norm_eps must fail closed")
+            .to_string();
+        assert!(
+            err.contains(&refusal("inf")),
+            "the tower's epsilon must be refused by name and value, got: {err}"
+        );
     }
 
     /// The acceptance half of every guard above. A validator that refuses more

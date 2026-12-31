@@ -93,7 +93,6 @@ export default defineConfig({
         `by the MIT license. THIRD_PARTY_NOTICES lists them: ${NOTICES}`,
       // These packages ship no license file; the app's build keeps their texts in the same folder.
       {
-        'react-remove-scroll-bar': at('../packages/dashboard/ui/license-overrides/react-remove-scroll-bar.txt'),
         'markstream-react': at('../packages/dashboard/ui/license-overrides/markstream-react.txt'),
         'markstream-core': at('../packages/dashboard/ui/license-overrides/markstream-core.txt'),
         'stream-markdown-parser': at('../packages/dashboard/ui/license-overrides/stream-markdown-parser.txt'),

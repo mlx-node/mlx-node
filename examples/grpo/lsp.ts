@@ -84,26 +84,17 @@ export interface LspService {
 // ============================================================================
 
 /**
- * Find the node_modules directory by searching upward from the current file.
+ * Find a package's folder the way Node does: the nearest `node_modules` upward from `from` that holds it.
  */
-function findNodeModules(): string {
-  let dir = __dirname;
-  while (dir !== path.dirname(dir)) {
-    const nodeModules = path.join(dir, 'node_modules');
-    if (fs.existsSync(nodeModules)) {
-      return nodeModules;
-    }
-    dir = path.dirname(dir);
+function findPackage(packageName: string, from: string): string {
+  let dir = from;
+  while (true) {
+    const packageDir = path.join(dir, 'node_modules', packageName);
+    if (fs.existsSync(path.join(packageDir, 'package.json'))) return packageDir;
+    const parent = path.dirname(dir);
+    if (parent === dir) throw new Error(`Could not find ${packageName} from ${from}`);
+    dir = parent;
   }
-  throw new Error('Could not find node_modules directory');
-}
-
-/**
- * Resolve a path within a package.
- */
-function resolvePackagePath(packageName: string, internalPath: string): string {
-  const nodeModules = findNodeModules();
-  return path.join(nodeModules, packageName, internalPath);
 }
 
 // ============================================================================
@@ -194,15 +185,14 @@ interface Program extends BaseNode {
  * Initialize the LSP service by loading and parsing Octokit type files.
  */
 export async function initLspService(): Promise<LspService> {
-  const methodTypesPath = resolvePackagePath(
-    '@octokit/plugin-rest-endpoint-methods',
-    'dist-types/generated/method-types.d.ts',
-  );
-  const paramTypesPath = resolvePackagePath(
-    '@octokit/plugin-rest-endpoint-methods',
-    'dist-types/generated/parameters-and-response-types.d.ts',
-  );
-  const openApiTypesPath = resolvePackagePath('@octokit/openapi-types', 'types.d.ts');
+  // Follow octokit's own dependencies: other versions of these packages can sit higher in node_modules.
+  const octokitDir = findPackage('octokit', __dirname);
+  const methodsDir = findPackage('@octokit/plugin-rest-endpoint-methods', octokitDir);
+  const typesDir = findPackage('@octokit/types', methodsDir);
+  const openApiDir = findPackage('@octokit/openapi-types', typesDir);
+  const methodTypesPath = path.join(methodsDir, 'dist-types/generated/method-types.d.ts');
+  const paramTypesPath = path.join(methodsDir, 'dist-types/generated/parameters-and-response-types.d.ts');
+  const openApiTypesPath = path.join(openApiDir, 'types.d.ts');
 
   // Read files
   const methodTypesContent = fs.readFileSync(methodTypesPath, 'utf-8');

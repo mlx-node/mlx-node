@@ -115,6 +115,18 @@ The `resolveId`-with-`enforce: 'pre'` shape is also the direction Vite itself po
   deliberately _not_ adopted — it would move type-checking onto `src` for every project, which in the
   composite packages (`rootDir: src`) risks pulling files outside `rootDir`, and it would stop
   exercising the published `.d.ts` surface at all. Revisit only together with a published-types gate.
+- **The packages build before the projects that only read them.** The tests, the scripts and
+  `packages/dashboard/ui` read the `dist` types of the packages but declare no `references` to them.
+  TypeScript 7.1 starts such a project at once, before the `dist` it reads exists, and its failed
+  lookups then also fail the packages built after it (`TS2307` on nearly every `@mlx-node/*` import;
+  TypeScript 7.0 built in the listed order, so it passed). So `yarn build:ts` and `yarn typecheck` run
+  `tsc -b tsconfig.packages.json` first, then `tsc -b`. A bare `tsc -b` is safe only while `dist` is
+  complete and current. A new package that emits `dist` goes in `tsconfig.packages.json`, any other
+  project in the root `tsconfig.json`.
+- **Do not replace that order with `references` from a `Bundler` project to a `NodeNext` package.** It
+  orders the build, but `tsc` then resolves the package's own imports in CommonJS mode. A dependency
+  that ships both formats, such as `drizzle-orm`, loads as `.d.cts` next to the test's `.d.ts`, and the
+  two copies of each type do not match.
 - **`import.meta.resolve` in-process is not a Vite oracle.** The runner carries
   `--experimental-import-meta-resolve`, so that call reports Node's resolution (`dist`), not the
   plugin's. To observe what the test runtime actually loads, import the module and check a
