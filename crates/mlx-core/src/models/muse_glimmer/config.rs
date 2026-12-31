@@ -570,12 +570,12 @@ impl MuseGlimmerConfig {
             //     error: the same fail-open shape as the negative `sliding_window`
             //     documented below.
             //
-            // `is_finite` is not redundant with `> 0.0` here, and the reason is
-            // the `as f32` narrowing serde does on the way in: `1e400` is refused
-            // at parse ("number out of range"), but `1e40` is valid JSON, fits
-            // the f64 serde reads it into, and lands in this f32 field as `+inf`
-            // with nothing raised. A `+inf` base zeroes 16/1024 lanes on Metal and
-            // NaNs on CPU.
+            // `is_finite` is not redundant with `> 0.0` here. With serde_json's
+            // `float_roundtrip` (set in the workspace Cargo.toml) `1e40` is
+            // refused at parse ("number out of range"), as `1e400` always is.
+            // Without it, or through a `serde_json::Value` or `#[serde(flatten)]`,
+            // `1e40` is read as an f64 and lands in an f32 as `+inf` with nothing
+            // raised. A `+inf` base zeroes 16/1024 lanes on Metal and NaNs on CPU.
             //
             // Only the rotated entries are checked, and that is deliberate:
             // `-0.0 == 0.0` in IEEE 754, so a `-0.0` never reaches this clause —
@@ -682,10 +682,10 @@ impl MuseGlimmerConfig {
         // them is caught anywhere downstream.
         //
         // One rule for all five: FINITE and STRICTLY POSITIVE. `is_finite` is not
-        // redundant with `> 0.0`, for the same `as f32` reason as the RoPE base
-        // above: `1e400` is refused at parse, `1e40` is valid JSON and arrives
-        // here as `+inf`. Bare `NaN` / `Infinity` literals are not valid JSON at
-        // all, so serde covers those.
+        // redundant with `> 0.0`, for the same reason as the RoPE base above: only
+        // `float_roundtrip` makes the parser refuse `1e40` before it arrives here
+        // as `+inf`. Bare `NaN` / `Infinity` literals are not valid JSON at all,
+        // so serde covers those.
         //
         // Strictly positive is a FLOOR, not a sanity check: `1e-30` passes every
         // clause here and is still not a usable epsilon or a usable multiplier.
