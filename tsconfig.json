@@ -12,8 +12,10 @@
     { "path": "./packages/dashboard/__test__" },
     { "path": "./packages/desktop/__test__" },
     { "path": "./packages/desktop/scripts" },
+    { "path": "./packages/image/__test__" },
     { "path": "./packages/internal-tools" },
-    { "path": "./packages/privacy/__test__" }
+    { "path": "./packages/privacy/__test__" },
+    { "path": "./packages/tts/__test__" }
   ],
   "compilerOptions": {
     "strict": true,
