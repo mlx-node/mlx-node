@@ -245,8 +245,10 @@ impl Decoder {
         self.verification = Some(Vec::new());
         let pass = std::mem::replace(&mut self.decode_pass, true);
         let result = (|| {
-            // Prefetch token embeddings and tree-aware PLE rows across 32 reader
-            // threads BEFORE Layer 0 runs so SSD I/O overlaps with GPU compute.
+            // Launch async parallel PLE gather/decode (or fall back to row
+            // prefetch) and prefetch token embeddings BEFORE Layer 0 runs so
+            // SSD/mmap I/O + LUT decode overlaps with Layer 0 GPU compute.
+            let mut pending_ple = self.begin_async_ple_tree(&tree.tokens, &tree.parent)?;
             let emb_key = self.key("embed_tokens.weight", "token_embd.weight");
             let emb_prefetch: Vec<(String, usize)> = tree
                 .tokens
@@ -254,7 +256,9 @@ impl Decoder {
                 .map(|&tok| (emb_key.clone(), tok as usize))
                 .collect();
             self.weights.prefetch_rows(&emb_prefetch)?;
-            self.prefetch_tree_ple_rows(&tree.tokens, &tree.parent)?;
+            if pending_ple.is_none() {
+                self.prefetch_tree_ple_rows(&tree.tokens, &tree.parent)?;
+            }
             let ple_taps_i32 = if self.config.ple_layer_ids.is_empty() {
                 None
             } else {
@@ -291,7 +295,12 @@ impl Decoder {
                 self.check_cancelled()?;
                 let has_ple = self.config.ple_layer_ids.contains(&(i + 1));
                 if has_ple {
-                    let ple_emb = self.ple_embeddings_tree(&tree.tokens, &tree.parent, i, dtype)?;
+                    let ple_started = std::time::Instant::now();
+                    let ple_emb = match self.finish_async_ple(&mut pending_ple, i, dtype)? {
+                        Some(emb) => emb,
+                        None => self.ple_embeddings_tree(&tree.tokens, &tree.parent, i, dtype)?,
+                    };
+                    self.weights.live.record_tree_ple(ple_started.elapsed());
                     let (pk, pv) = self.ple_projections(&ple_emb, i)?;
                     let pre_ple_conv = self.caches[i].ple_conv.clone();
                     let taps = ple_taps_i32.as_ref().ok_or_else(|| {

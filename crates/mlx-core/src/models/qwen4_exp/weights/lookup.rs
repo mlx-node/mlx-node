@@ -27,12 +27,14 @@ const ROW_READERS: usize = 32;
 const MAX_CONCAT_FANIN: usize = 32;
 
 /// Upload a contiguous `u16` (`BFloat16` or `Float16`) PLE buffer into an
-/// [`MxArray`]. On CUDA prefill (`> 8 KiB`, where `CudaAllocator`'s
+/// [`MxArray`]. On CUDA payloads `> 8 KiB` (where `CudaAllocator`'s
 /// `next_power_of_2` rounding reaches `>= 16 KiB` and `MxArray::from_bfloat16`
 /// / `from_float16` would trigger `move_to_device_memory` ->
-/// `encoder.synchronize()`), copies synchronously into a pooled pinned staging
-/// buffer and enqueues an async H2D transfer on the GPU stream so `data` can
-/// be recycled immediately with zero mid-prefill stream synchronization.
+/// `encoder.synchronize()`), routes all prefill and decode/verify calls through
+/// `mlx_array_from_u16_cuda_async`, which uploads on `cuda_alloc_stream()` via
+/// the persistent 4-slot pinned ring with GPU-stream ordering
+/// (`cudaStreamWaitEvent`), returning a pure GPU device-resident leaf array
+/// without polluting `host_buffer_cache_` or stalling the CPU.
 fn upload_ple_u16(data: &[u16], shape: &[i64], is_f16: bool) -> Result<MxArray> {
     if crate::accelerator::cuda_ops_available()
         && data.len().saturating_mul(std::mem::size_of::<u16>()) > 8192
@@ -485,7 +487,7 @@ impl Drop for SafeChunkDoneGuard<'_> {
 /// Minimum row count in a [`SafePleJob`] before issuing batched Windows
 /// `PrefetchVirtualMemory` hints (avoids syscall overhead on tiny batches).
 #[cfg(windows)]
-const SAFE_PLE_WINDOWS_PREFETCH_MIN_ROWS: usize = 256;
+const SAFE_PLE_WINDOWS_PREFETCH_MIN_ROWS: usize = 32;
 
 /// Sort `(offset, len)` byte ranges ascending and merge overlapping,
 /// byte-adjacent, or same/adjacent-4KiB-page ranges into minimal
@@ -574,11 +576,18 @@ fn prefetch_safe_ple_job_windows(job: &SafePleJob) {
 }
 
 #[cfg(any(unix, windows))]
-fn run_safe_ple_job(job: &SafePleJob) {
+fn run_safe_ple_job_yieldable(job: &SafePleJob, high_queue_len: Option<&AtomicUsize>) {
     let width = job.width;
     let total_rows = job.plan.len();
     loop {
         if job.aborted.load(Ordering::Acquire) {
+            break;
+        }
+        if let Some(high) = high_queue_len
+            && high.load(Ordering::Acquire) > 0
+        {
+            // Yield between chunks of a normal-priority prefill job as soon as
+            // a high-priority decode/verify job enters the pool.
             break;
         }
         let chunk_idx = job.next_chunk.fetch_add(1, Ordering::Relaxed);
@@ -628,6 +637,11 @@ fn run_safe_ple_job(job: &SafePleJob) {
 }
 
 #[cfg(any(unix, windows))]
+fn run_safe_ple_job(job: &SafePleJob) {
+    run_safe_ple_job_yieldable(job, None);
+}
+
+#[cfg(any(unix, windows))]
 struct SafePleDecodeHandle {
     job: Option<Arc<SafePleJob>>,
 }
@@ -673,15 +687,36 @@ impl Drop for SafePleDecodeHandle {
     }
 }
 
+/// Scheduling priority for [`SafePlePool`] jobs.
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) enum SafePlePriority {
+    /// Latency-critical decode/verify PLE lookup: jumps ahead of queued
+    /// prefill jobs and preempts workers between prefill chunks.
+    High,
+    /// Prefill / cross-chunk prefetch PLE lookup: yields between chunks when a
+    /// [`Self::High`] decode job arrives.
+    Normal,
+}
+
+/// Row-count threshold below which synchronous `lookup_sharded_rows_host`
+/// calls are treated as decode/verify waves (`<= 2048` rows covers up to
+/// 4 lanes × 16 tree nodes × 16 rows/tok = 1024 rows) and given
+/// [`SafePlePriority::High`] priority.
+#[cfg(any(unix, windows))]
+const SAFE_PLE_HIGH_PRIORITY_MAX_ROWS: usize = 2048;
+
 #[cfg(any(unix, windows))]
 struct SafePoolState {
     stop: bool,
-    queue: VecDeque<Weak<SafePleJob>>,
+    high_queue: VecDeque<Weak<SafePleJob>>,
+    normal_queue: VecDeque<Weak<SafePleJob>>,
 }
 
 #[cfg(any(unix, windows))]
 struct SafePoolShared {
     state: Mutex<SafePoolState>,
+    high_queue_len: AtomicUsize,
     cv: Condvar,
 }
 
@@ -715,11 +750,17 @@ impl SafePlePool {
             .map(|n| n.get())
             .unwrap_or(4)
             .clamp(4, 16);
+        Self::with_workers(worker_count)
+    }
+
+    fn with_workers(worker_count: usize) -> Self {
         let shared = Arc::new(SafePoolShared {
             state: Mutex::new(SafePoolState {
                 stop: false,
-                queue: VecDeque::new(),
+                high_queue: VecDeque::new(),
+                normal_queue: VecDeque::new(),
             }),
+            high_queue_len: AtomicUsize::new(0),
             cv: Condvar::new(),
         });
         let mut pool = Self {
@@ -783,11 +824,21 @@ impl SafePlePool {
         recycled.retain(|buf| buf.capacity() <= SAFE_PLE_IDLE_KEEP_ELEMS);
     }
 
-    fn submit(&self, job: Arc<SafePleJob>) -> SafePleDecodeHandle {
+    fn submit(&self, job: Arc<SafePleJob>, priority: SafePlePriority) -> SafePleDecodeHandle {
         if !self.workers.is_empty() {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             if !state.stop {
-                state.queue.push_back(Arc::downgrade(&job));
+                match priority {
+                    SafePlePriority::High => {
+                        state.high_queue.push_back(Arc::downgrade(&job));
+                        self.shared
+                            .high_queue_len
+                            .store(state.high_queue.len(), Ordering::Release);
+                    }
+                    SafePlePriority::Normal => {
+                        state.normal_queue.push_back(Arc::downgrade(&job));
+                    }
+                }
                 drop(state);
                 self.shared.cv.notify_all();
             }
@@ -802,7 +853,9 @@ impl Drop for SafePlePool {
         {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             state.stop = true;
-            state.queue.clear();
+            state.high_queue.clear();
+            state.normal_queue.clear();
+            self.shared.high_queue_len.store(0, Ordering::Release);
         }
         self.shared.cv.notify_all();
         for handle in self.workers.drain(..) {
@@ -812,31 +865,41 @@ impl Drop for SafePlePool {
 }
 
 #[cfg(any(unix, windows))]
+fn pop_live_safe_ple_job(queue: &mut VecDeque<Weak<SafePleJob>>) -> Option<Arc<SafePleJob>> {
+    while let Some(front) = queue.front() {
+        let Some(job) = front.upgrade() else {
+            queue.pop_front();
+            continue;
+        };
+        if job.aborted.load(Ordering::Acquire)
+            || job.next_chunk.load(Ordering::Relaxed) >= job.total_chunks
+        {
+            queue.pop_front();
+        } else {
+            return Some(job);
+        }
+    }
+    None
+}
+
+#[cfg(any(unix, windows))]
 fn safe_ple_worker_loop(shared: Arc<SafePoolShared>) {
     loop {
-        let job = {
+        let (job, priority) = {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if state.stop {
                     return;
                 }
-                let mut next = None;
-                while let Some(front) = state.queue.front() {
-                    let Some(job) = front.upgrade() else {
-                        state.queue.pop_front();
-                        continue;
-                    };
-                    if job.aborted.load(Ordering::Acquire)
-                        || job.next_chunk.load(Ordering::Relaxed) >= job.total_chunks
-                    {
-                        state.queue.pop_front();
-                    } else {
-                        next = Some(job);
-                        break;
-                    }
+                let high_next = pop_live_safe_ple_job(&mut state.high_queue);
+                shared
+                    .high_queue_len
+                    .store(state.high_queue.len(), Ordering::Release);
+                if let Some(job) = high_next {
+                    break (job, SafePlePriority::High);
                 }
-                if let Some(job) = next {
-                    break job;
+                if let Some(job) = pop_live_safe_ple_job(&mut state.normal_queue) {
+                    break (job, SafePlePriority::Normal);
                 }
                 state = shared.cv.wait(state).unwrap_or_else(|e| e.into_inner());
             }
@@ -847,7 +910,12 @@ fn safe_ple_worker_loop(shared: Arc<SafePoolShared>) {
         {
             prefetch_safe_ple_job_windows(&job);
         }
-        run_safe_ple_job(&job);
+        match priority {
+            SafePlePriority::High => run_safe_ple_job_yieldable(&job, None),
+            SafePlePriority::Normal => {
+                run_safe_ple_job_yieldable(&job, Some(&shared.high_queue_len))
+            }
+        }
     }
 }
 
@@ -1296,6 +1364,7 @@ impl Store {
         shard_plans: Vec<SafeShardPlan>,
         plan: Vec<(u16, u32)>,
         width: usize,
+        priority: SafePlePriority,
     ) -> Result<(Arc<SafePlePool>, SafePleDecodeHandle)> {
         let total_rows = plan.len();
         let total_elems = total_rows
@@ -1303,13 +1372,14 @@ impl Store {
             .ok_or_else(|| err("Sharded PLE lookup output size overflow"))?;
 
         let pool = self.safe_ple_pool();
+        let min_chunk = if total_rows <= 512 { 16 } else { 64 };
         let workers = pool
             .worker_count()
             .max(1)
-            .min(total_rows.div_ceil(64))
+            .min(total_rows.div_ceil(min_chunk))
             .max(1);
-        let chunk_rows = (total_rows / (workers * 8))
-            .clamp(64, 512)
+        let chunk_rows = (total_rows / (workers * 4))
+            .clamp(min_chunk, 512)
             .min(total_rows)
             .max(1);
         let total_chunks = total_rows.div_ceil(chunk_rows);
@@ -1336,7 +1406,7 @@ impl Store {
             done_cv: Condvar::new(),
         });
 
-        let handle = pool.submit(job);
+        let handle = pool.submit(job, priority);
         Ok((pool, handle))
     }
 
@@ -1346,6 +1416,7 @@ impl Store {
         &mut self,
         shards: &[(&str, &[(usize, usize)])],
         total_rows: usize,
+        priority: SafePlePriority,
     ) -> Result<Option<(Arc<SafePlePool>, SafePleDecodeHandle, u64, usize, bool)>> {
         if total_rows == 0
             || shards.is_empty()
@@ -1462,7 +1533,7 @@ impl Store {
             return Ok(None);
         }
 
-        let (pool, handle) = self.submit_safe_ple_plan(shard_plans, plan, width)?;
+        let (pool, handle) = self.submit_safe_ple_plan(shard_plans, plan, width, priority)?;
         Ok(Some((pool, handle, total_bytes, width, out_is_f16)))
     }
 
@@ -1473,6 +1544,18 @@ impl Store {
         &mut self,
         shard_names: &[&str],
         plan: Vec<(u16, u32)>,
+    ) -> Result<Option<AsyncPleLookup>> {
+        self.begin_async_safe_ple_plan_with_priority(shard_names, plan, SafePlePriority::Normal)
+    }
+
+    /// Priority-aware variant of [`Self::begin_async_safe_ple_plan`]: prefill
+    /// uses [`SafePlePriority::Normal`], while latency-critical decode/verify
+    /// trees submit at [`SafePlePriority::High`].
+    pub(in super::super) fn begin_async_safe_ple_plan_with_priority(
+        &mut self,
+        shard_names: &[&str],
+        plan: Vec<(u16, u32)>,
+        priority: SafePlePriority,
     ) -> Result<Option<AsyncPleLookup>> {
         #[cfg(any(unix, windows))]
         {
@@ -1577,7 +1660,7 @@ impl Store {
             }
 
             let total_bytes = (total_rows as u64).saturating_mul(row_bytes as u64);
-            let (_pool, handle) = self.submit_safe_ple_plan(shard_plans, plan, width)?;
+            let (_pool, handle) = self.submit_safe_ple_plan(shard_plans, plan, width, priority)?;
             Ok(Some(AsyncPleLookup {
                 inner: AsyncPleLookupInner::SafeMmap(handle),
                 rows: total_rows,
@@ -1588,7 +1671,7 @@ impl Store {
         }
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = (shard_names, plan);
+            let _ = (shard_names, plan, priority);
             Ok(None)
         }
     }
@@ -1608,8 +1691,13 @@ impl Store {
     ) -> Result<Option<AsyncPleLookup>> {
         #[cfg(any(unix, windows))]
         {
+            let priority = if total_rows <= SAFE_PLE_HIGH_PRIORITY_MAX_ROWS {
+                SafePlePriority::High
+            } else {
+                SafePlePriority::Normal
+            };
             let Some((_pool, handle, total_bytes, width, out_is_f16)) =
-                self.begin_safe_mmap_ple_pairs(shards, total_rows)?
+                self.begin_safe_mmap_ple_pairs(shards, total_rows, priority)?
             else {
                 return Ok(None);
             };
@@ -1667,14 +1755,22 @@ impl Store {
             return Ok(None);
         }
 
-        // Large prefill batches (`total_rows > 256`, e.g. T=4096 -> 65,536 rows
-        // across 128 FP8 shards): when every shard is `mmap`-backed and `out_idx`
-        // forms a disjoint bijection over `0..total_rows`, decode in parallel on
-        // the persistent `SafePlePool` with work-stealing chunks and buffer reuse.
+        // Decode/verify and prefill batches (`total_rows >= 32`): when every
+        // shard is `mmap`-backed and `out_idx` forms a disjoint bijection over
+        // `0..total_rows`, decode in parallel on the persistent `SafePlePool`
+        // with work-stealing chunks and buffer reuse.
         #[cfg(any(unix, windows))]
-        if total_rows > 256
-            && let Some((pool, handle, total_bytes, width, out_is_f16)) =
-                self.begin_safe_mmap_ple_pairs(shards, total_rows)?
+        if total_rows >= 32
+            && let Some((pool, handle, total_bytes, width, out_is_f16)) = self
+                .begin_safe_mmap_ple_pairs(
+                    shards,
+                    total_rows,
+                    if total_rows <= SAFE_PLE_HIGH_PRIORITY_MAX_ROWS {
+                        SafePlePriority::High
+                    } else {
+                        SafePlePriority::Normal
+                    },
+                )?
         {
             let out = handle.join();
             self.lookup
@@ -4047,5 +4143,146 @@ mod q6k_embed_tests {
         let ref_f32 = reference_q6k_lookup(&same_ids, &w_rm, &s_rm, &b_rm, DType::Float32);
         assert_bit_exact(&out_bf16, &ref_bf16, DType::BFloat16, "same_inputs_bf16");
         assert_bit_exact(&out_f32, &ref_f32, DType::Float32, "same_inputs_f32");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn safe_ple_pool_prioritizes_high_over_normal_and_preempts_between_chunks() {
+        use std::io::Write;
+        use std::time::Instant;
+
+        let dir = std::env::temp_dir().join(format!(
+            "qwen4_safe_ple_prio_{}_{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ple_bf16.bin");
+        let width = 8usize;
+        let num_rows = 256usize;
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            let mut bytes = Vec::with_capacity(num_rows * width * 2);
+            for r in 0..num_rows {
+                for c in 0..width {
+                    let val = ((r as u16) << 4) | (c as u16);
+                    bytes.extend_from_slice(&val.to_le_bytes());
+                }
+            }
+            f.write_all(&bytes).unwrap();
+        }
+        let mapped = Arc::new(
+            super::super::MappedFile::open(&path)
+                .unwrap()
+                .expect("non-empty temp shard should mmap"),
+        );
+
+        let make_job = |rows: usize, chunk_rows: usize, offset_row: usize| -> Arc<SafePleJob> {
+            let plan: Vec<(u16, u32)> = (0..rows)
+                .map(|r| (0u16, ((r + offset_row) % num_rows) as u32))
+                .collect();
+            let total_chunks = rows.div_ceil(chunk_rows);
+            let mut out_vec = ManuallyDrop::new(vec![0u16; rows * width]);
+            let (out_ptr, out_len, out_cap) =
+                (out_vec.as_mut_ptr(), out_vec.len(), out_vec.capacity());
+            Arc::new(SafePleJob {
+                shards: vec![SafeShardPlan {
+                    mapped: Arc::clone(&mapped),
+                    offset: 0,
+                    row_bytes: width * 2,
+                    decode: SafeRowDecode::Bf16,
+                }],
+                plan,
+                #[cfg(windows)]
+                prefetch_claimed: AtomicBool::new(false),
+                width,
+                chunk_rows,
+                total_chunks,
+                out_ptr,
+                out_len,
+                out_cap,
+                out_taken: AtomicBool::new(false),
+                next_chunk: AtomicUsize::new(0),
+                remaining_chunks: AtomicUsize::new(total_chunks),
+                aborted: AtomicBool::new(false),
+                done_mu: Mutex::new(false),
+                done_cv: Condvar::new(),
+            })
+        };
+
+        // 1. Direct queue-order test on a 1-worker pool: hold the queue mutex
+        //    so both Normal and High are queued simultaneously, then verify
+        //    the single worker drains High before touching Normal.
+        let pool = SafePlePool::with_workers(1);
+        let normal_job = make_job(128, 32, 0);
+        let high_job = make_job(64, 32, 100);
+        let (normal_handle, high_handle) = {
+            let mut state = pool.shared.state.lock().unwrap();
+            state.normal_queue.push_back(Arc::downgrade(&normal_job));
+            state.high_queue.push_back(Arc::downgrade(&high_job));
+            pool.shared
+                .high_queue_len
+                .store(state.high_queue.len(), Ordering::Release);
+            drop(state);
+            pool.shared.cv.notify_all();
+            (
+                SafePleDecodeHandle {
+                    job: Some(Arc::clone(&normal_job)),
+                },
+                SafePleDecodeHandle {
+                    job: Some(Arc::clone(&high_job)),
+                },
+            )
+        };
+
+        // Wait for the worker to complete the High job without caller stealing,
+        // and verify it completed before Normal finished.
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !high_handle.is_done() {
+            assert!(Instant::now() < deadline, "high-priority job timed out");
+            std::thread::yield_now();
+        }
+        let high_out = high_handle.join();
+        assert_eq!(high_out.len(), 64 * width);
+        for r in 0..64 {
+            let src_row = (r + 100) % num_rows;
+            for c in 0..width {
+                assert_eq!(
+                    high_out[r * width + c],
+                    ((src_row as u16) << 4) | (c as u16)
+                );
+            }
+        }
+
+        let normal_out = normal_handle.join();
+        assert_eq!(normal_out.len(), 128 * width);
+        for r in 0..128 {
+            for c in 0..width {
+                assert_eq!(normal_out[r * width + c], ((r as u16) << 4) | (c as u16));
+            }
+        }
+
+        // 2. Yield test: verify `run_safe_ple_job_yieldable` stops cleanly
+        //    between chunks when `high_queue_len > 0` without aborting.
+        let yield_job = make_job(128, 32, 0);
+        let yield_handle = SafePleDecodeHandle {
+            job: Some(Arc::clone(&yield_job)),
+        };
+        let high_flag = AtomicUsize::new(1);
+        run_safe_ple_job_yieldable(&yield_job, Some(&high_flag));
+        assert_eq!(
+            yield_job.next_chunk.load(Ordering::Acquire),
+            0,
+            "normal job must yield immediately when high_queue_len > 0"
+        );
+        assert!(!yield_job.aborted.load(Ordering::Acquire));
+        let yielded_out = yield_handle.join();
+        assert_eq!(yielded_out.len(), 128 * width);
+        assert_eq!(yielded_out[0], 0);
+        assert_eq!(yielded_out[127 * width + 7], ((127u16) << 4) | 7);
+
+        drop(pool);
+        drop(mapped);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

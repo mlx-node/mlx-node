@@ -2886,12 +2886,19 @@ bool mlx_cuda_kv_copy_h2d_batch_no_compute_sync(mlx_array* const* dsts,
 // `cuda_alloc_stream()`, avoiding per-tensor `cudaMallocHost`/`cudaFreeHost`
 // and MLX's 16 KiB `move_to_device_memory` `encoder.synchronize()` cliff.
 //
-// - When `sync_after_copy == true`, drains only `cuda_alloc_stream()` (never
-//   MLX's default compute stream or active CUDA Graph!) before returning so
-//   the array is immediately readable on `default_stream(Device::gpu)`.
-// - When `sync_after_copy == false`, leaves the H2D DMA overlapped on
-//   `cuda_alloc_stream()`; caller MUST call `mlx_cuda_flush_upload_stream()`
-//   before any GPU kernel on `default_stream(Device::gpu)` reads the array.
+// - When `sync_after_copy == true`, drains only `cuda_alloc_stream()` on CPU
+//   (`cudaEventSynchronize(last_done_event)`) before returning so the device
+//   buffer is immediately visible to any host or cross-stream consumer.
+// - When `sync_after_copy == false`, orders `default_stream(Device::gpu)` on
+//   the GPU to wait for `last_done_event` via `cudaStreamWaitEvent` (avoiding
+//   CPU stalls when `malloc_async` reuses a buffer with an in-flight
+//   `alloc_event`), and updates `dst_cbuf->alloc_event` to a post-copy event
+//   on `cuda_alloc_stream()` so MLX's allocator (`malloc_async` reuse,
+//   `free_streams_` async free, and `move_to_unified_memory`) can never race
+//   with the in-flight H2D DMA even if the returned array is dropped early.
+//   Falls back to `cudaEventSynchronize(last_done_event)` if
+//   `default_stream(Device::gpu)` is actively capturing a CUDA Graph, has no
+//   command encoder on this thread, or CUDA memory pools are unavailable.
 //
 // Returns nullptr on non-CUDA builds, CPU default device, `nbytes <= 8`,
 // invalid shape/dtype, or allocation failure (caller falls back cleanly).
@@ -3005,21 +3012,92 @@ mlx_array* mlx_array_from_host_bytes_cuda_pooled(const void* data,
       off += chunk;
     }
 
-    if (sync_after_copy && last_done_event != nullptr) {
-      // Wait only for this upload's completion event on the isolated copy
-      // stream (not MLX's compute stream), ensuring the device buffer is
-      // visible to any subsequent compute kernel without cross-thread
-      // `cudaStreamWaitEvent` during CUDA Graph capture.
-      cudaError_t err = cudaEventSynchronize(last_done_event);
-      if (err != cudaSuccess) {
-        std::fprintf(
-            stderr,
-            "[MLX] mlx_array_from_host_bytes_cuda_pooled: cudaEventSynchronize failed: %s\n",
-            cudaGetErrorString(err));
-        return nullptr;
+    if (last_done_event != nullptr) {
+      bool ordered_on_gpu = false;
+      if (!sync_after_copy && mlx::core::cu::device(dev_idx).memory_pools()) {
+        // Order `default_stream(Device::gpu)` on the GPU to wait for
+        // `last_done_event` without stalling the CPU. Guard with
+        // `cudaStreamIsCapturing` so we never inject an external stream wait
+        // while a CUDA Graph capture is active on `default_cuda_stream`.
+        cudaStream_t default_cuda_stream = nullptr;
+        try {
+          const auto gpu_stream =
+              mlx::core::default_stream(mlx::core::Device::gpu);
+          default_cuda_stream =
+              mlx::core::cu::get_command_encoder(gpu_stream).stream();
+        } catch (...) {
+          default_cuda_stream = nullptr;
+        }
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        if (default_cuda_stream != nullptr &&
+            cudaStreamIsCapturing(default_cuda_stream, &cap_status) ==
+                cudaSuccess &&
+            cap_status == cudaStreamCaptureStatusNone) {
+          // Attach a post-H2D completion event on `cuda_alloc_stream()` to
+          // `dst_cbuf->alloc_event` so MLX's allocator (`malloc_async` cache
+          // reuse, `try_release_cuda_buffer` async free on `free_streams_`,
+          // and `move_to_unified_memory` CPU readback) can never recycle,
+          // free, or read `dst_cbuf->data` before the H2D DMA finishes — even
+          // if the returned `array` is dropped before any compute kernel runs.
+          cudaEvent_t old_ev = dst_cbuf->alloc_event;
+          cudaEvent_t copy_ev = nullptr;
+          const bool reuse_old =
+              (old_ev != nullptr && cudaEventQuery(old_ev) == cudaSuccess);
+          if (reuse_old) {
+            copy_ev = old_ev;
+          } else {
+            if (old_ev != nullptr) {
+              cudaGetLastError();  // clear cudaErrorNotReady
+            }
+            if (cudaEventCreateWithFlags(&copy_ev, cudaEventDisableTiming) !=
+                cudaSuccess) {
+              cudaGetLastError();
+              copy_ev = nullptr;
+            }
+          }
+          if (copy_ev != nullptr &&
+              cudaEventRecord(copy_ev, stream) == cudaSuccess) {
+            if (!reuse_old) {
+              if (old_ev != nullptr) {
+                // `malloc_async` already enqueued `cudaStreamWaitEvent(stream,
+                // old_ev, 0)`. CUDA defers event destruction until pending
+                // waits complete.
+                cudaEventDestroy(old_ev);
+              }
+              dst_cbuf->alloc_event = copy_ev;
+            }
+            if (cudaStreamWaitEvent(default_cuda_stream, last_done_event, 0) ==
+                cudaSuccess) {
+              ordered_on_gpu = true;
+            } else {
+              cudaGetLastError();
+            }
+          } else {
+            cudaGetLastError();
+            if (!reuse_old && copy_ev != nullptr) {
+              cudaEventDestroy(copy_ev);
+            }
+          }
+        } else {
+          cudaGetLastError();
+        }
       }
-      s.clear_upload_in_flight_locked();
-      s.kv_alloc_pending = false;
+
+      if (!ordered_on_gpu) {
+        // Wait only for this upload's completion event on the isolated copy
+        // stream (not MLX's compute stream), ensuring the device buffer is
+        // visible to any subsequent compute kernel or host/cross-stream reader.
+        cudaError_t err = cudaEventSynchronize(last_done_event);
+        if (err != cudaSuccess) {
+          std::fprintf(
+              stderr,
+              "[MLX] mlx_array_from_host_bytes_cuda_pooled: cudaEventSynchronize failed: %s\n",
+              cudaGetErrorString(err));
+          return nullptr;
+        }
+        s.clear_upload_in_flight_locked();
+        s.kv_alloc_pending = false;
+      }
     }
 
     try {

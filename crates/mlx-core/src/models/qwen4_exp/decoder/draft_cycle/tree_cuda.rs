@@ -434,8 +434,10 @@ impl DraftStepper<'_> {
         let (logits, ticket) = self
             .decoder
             .verify_tree_deferred(&sampled_tree.tree, &views)?;
+        let verify_forward_ms = t_verify.elapsed().as_secs_f64() * 1e3;
         let tree_nodes = sampled_tree.tree.len();
 
+        let mut verify_eval_ms = 0.0;
         let drawn_tokens: Vec<i32> = match (|| -> Result<Vec<i32>> {
             let masked_logits = if let Some(open_id) = ctx.suppressed_open_token {
                 mask_suppressed_token(&logits, open_id)?
@@ -444,7 +446,9 @@ impl DraftStepper<'_> {
             };
             let drawn_arr =
                 submit_sampled_tree_rows(&masked_logits, &sampled_tree, ctx.sampling, &mut rng)?;
+            let eval_started = std::time::Instant::now();
             MxArray::eval_arrays_with_context(&[&drawn_arr], "qwen4::tree_sampled_accept")?;
+            verify_eval_ms = eval_started.elapsed().as_secs_f64() * 1e3;
             let raw = drawn_arr.to_int32()?;
             if raw.len() != tree_nodes {
                 return Err(Error::from_reason(format!(
@@ -461,6 +465,13 @@ impl DraftStepper<'_> {
             }
         };
         let verify_us = t_verify.elapsed().as_micros() as u64;
+        self.decoder.weights.live.record_solo_tree(
+            tree_nodes,
+            propose_us as f64 / 1000.0,
+            verify_us as f64 / 1000.0,
+            verify_forward_ms,
+            verify_eval_ms,
+        );
         self.wave_cost_model.observe_cuda_tree_verify(
             1,
             tree_nodes,
@@ -745,6 +756,8 @@ impl DraftStepper<'_> {
         let (out, ticket) =
             self.decoder
                 .verify_tree_deferred_head(&tree, &views, use_fused_greedy)?;
+        let verify_forward_ms = t_verify.elapsed().as_secs_f64() * 1e3;
+        let mut verify_eval_ms = 0.0;
         let target_argmax: Vec<u32> = match (|| -> Result<Vec<u32>> {
             let argmax = if use_fused_greedy {
                 if out.dtype()? == crate::array::DType::Int32 {
@@ -762,7 +775,9 @@ impl DraftStepper<'_> {
                     .argmax(-1, None)?
                     .astype(crate::array::DType::Int32)?
             };
+            let eval_started = std::time::Instant::now();
             MxArray::eval_arrays_with_context(&[&argmax], "qwen4::tree_greedy_accept")?;
+            verify_eval_ms = eval_started.elapsed().as_secs_f64() * 1e3;
             let raw = argmax.to_int32()?;
             if raw.len() != tree.len() {
                 return Err(Error::from_reason(format!(
@@ -780,6 +795,13 @@ impl DraftStepper<'_> {
             }
         };
         let verify_us = t_verify.elapsed().as_micros() as u64;
+        self.decoder.weights.live.record_solo_tree(
+            tree.len(),
+            propose_us as f64 / 1000.0,
+            verify_us as f64 / 1000.0,
+            verify_forward_ms,
+            verify_eval_ms,
+        );
         self.wave_cost_model.observe_cuda_tree_verify(
             1,
             tree.len(),
@@ -834,6 +856,7 @@ impl DraftStepper<'_> {
         accepted_nodes: &[usize],
         is_contiguous_prefix: bool,
     ) -> Result<()> {
+        let commit_started = std::time::Instant::now();
         let verified = self
             .verified
             .take()
@@ -946,6 +969,10 @@ impl DraftStepper<'_> {
         // Leave commit + context append lazy on CUDA: `eval_boundary` flushes
         // caches + context + boundary token asynchronously via `cuda_async_eval`,
         // overlapping commit with the next cycle's draft proposal.
+        self.decoder
+            .weights
+            .live
+            .record_solo_tree_commit(commit_started.elapsed().as_secs_f64() * 1e3);
         Ok(())
     }
 }
@@ -1227,6 +1254,8 @@ impl super::super::super::Inner {
                 let (out, ticket) = inner
                     .decoder
                     .verify_tree_deferred_head(&tree, &views, use_fused_greedy)?;
+                let verify_forward_ms = verify_started.elapsed().as_secs_f64() * 1e3;
+                let mut verify_eval_ms = 0.0;
                 let target_argmax: Vec<u32> = match (|| -> Result<Vec<u32>> {
                     let argmax = if use_fused_greedy {
                         if out.dtype()? == crate::array::DType::Int32 {
@@ -1244,10 +1273,12 @@ impl super::super::super::Inner {
                             .argmax(-1, None)?
                             .astype(crate::array::DType::Int32)?
                     };
+                    let eval_started = std::time::Instant::now();
                     MxArray::eval_arrays_with_context(
                         &[&argmax],
                         "qwen4::scheduled_solo_tree_greedy",
                     )?;
+                    verify_eval_ms = eval_started.elapsed().as_secs_f64() * 1e3;
                     let raw = argmax.to_int32()?;
                     if raw.len() != tree.len() {
                         return Err(Error::from_reason(format!(
@@ -1268,6 +1299,14 @@ impl super::super::super::Inner {
                 let is_chain = tree.is_chain();
                 let tree_nodes = tree.len();
                 let draft_count = tree.depth.iter().copied().max().unwrap_or(0).max(0) as usize;
+                let verify_ms = verify_started.elapsed().as_secs_f64() * 1e3;
+                inner.decoder.weights.live.record_solo_tree(
+                    tree_nodes,
+                    propose_ms,
+                    verify_ms,
+                    verify_forward_ms,
+                    verify_eval_ms,
+                );
                 let (walk, _lookup_acc) = {
                     let slot = inner.draft.as_mut().ok_or_else(|| {
                         Error::from_reason("Qwen4 scheduled solo tree missing draft slot")
@@ -1280,7 +1319,6 @@ impl super::super::super::Inner {
                         &mut slot.verify_budget,
                         &mut slot.lookup_acceptance,
                     );
-                    let verify_ms = verify_started.elapsed().as_secs_f64() * 1e3;
                     slot.cost_model
                         .observe_cuda_tree_verify(1, tree_nodes, verify_ms, position);
                     slot.tree_cost_model = slot
@@ -1391,6 +1429,8 @@ impl super::super::super::Inner {
                 let (logits, ticket) = inner
                     .decoder
                     .verify_tree_deferred(&sampled_tree.tree, &views)?;
+                let verify_forward_ms = verify_started.elapsed().as_secs_f64() * 1e3;
+                let mut verify_eval_ms = 0.0;
                 let drawn_tokens: Vec<i32> = match (|| -> Result<Vec<i32>> {
                     let masked_logits = if let Some(open_id) = suppressed_open_token {
                         mask_suppressed_token(&logits, open_id)?
@@ -1399,10 +1439,12 @@ impl super::super::super::Inner {
                     };
                     let drawn_arr =
                         submit_sampled_tree_rows(&masked_logits, &sampled_tree, sampling_cfg, rng)?;
+                    let eval_started = std::time::Instant::now();
                     MxArray::eval_arrays_with_context(
                         &[&drawn_arr],
                         "qwen4::scheduled_solo_tree_sampled",
                     )?;
+                    verify_eval_ms = eval_started.elapsed().as_secs_f64() * 1e3;
                     let raw = drawn_arr.to_int32()?;
                     if raw.len() != tree_nodes {
                         return Err(Error::from_reason(format!(
@@ -1452,8 +1494,15 @@ impl super::super::super::Inner {
                     .unwrap_or(0)
                     .max(0) as usize;
                 let accepted_draft_count = walk.accepted_nodes.len().saturating_sub(1);
+                let verify_ms = verify_started.elapsed().as_secs_f64() * 1e3;
+                inner.decoder.weights.live.record_solo_tree(
+                    tree_nodes,
+                    propose_ms,
+                    verify_ms,
+                    verify_forward_ms,
+                    verify_eval_ms,
+                );
                 if let Some(slot) = inner.draft.as_mut() {
-                    let verify_ms = verify_started.elapsed().as_secs_f64() * 1e3;
                     slot.cost_model
                         .observe_cuda_tree_verify(1, tree_nodes, verify_ms, position);
                     slot.tree_cost_model = slot
@@ -1636,8 +1685,13 @@ impl super::super::super::Inner {
             } else {
                 inner.maybe_capture_bf16_decode_checkpoint(seq_id);
             }
+            let commit_ms = commit_started.elapsed().as_secs_f64() * 1e3;
+            inner
+                .decoder
+                .weights
+                .live
+                .record_solo_tree_commit(commit_ms);
             if let Some(slot) = inner.draft.as_mut() {
-                let commit_ms = commit_started.elapsed().as_secs_f64() * 1e3;
                 slot.solo_tree_stats
                     .record_commit(keep, !is_contiguous_prefix, commit_ms);
             }
@@ -2601,6 +2655,7 @@ impl super::super::super::Inner {
                 capture_taps,
                 use_fused_greedy,
             );
+            let forward_ms = verify_started.elapsed().as_secs_f64() * 1e3;
             let out = match forward_res {
                 Ok(out) => out,
                 Err(err) => {
@@ -2661,10 +2716,16 @@ impl super::super::super::Inner {
                         out.argmax(-1, None)?
                             .astype(crate::array::DType::Int32)?
                     };
+                    let eval_started = std::time::Instant::now();
                     MxArray::eval_arrays_with_context(
                         &[&argmax],
                         "qwen4::scheduled_multi_lane_tree_greedy",
                     )?;
+                    inner
+                        .decoder
+                        .weights
+                        .live
+                        .record_multi_tree_verify_eval(eval_started.elapsed());
                     let raw = argmax.to_int32()?;
                     if raw.len() != total_rows {
                         return Err(Error::from_reason(format!(
@@ -2780,10 +2841,16 @@ impl super::super::super::Inner {
                     };
 
                     if let Some(drawn) = batched_drawn {
+                        let eval_started = std::time::Instant::now();
                         MxArray::eval_arrays_with_context(
                             &[&drawn],
                             "qwen4::scheduled_multi_lane_tree_accept",
                         )?;
+                        inner
+                            .decoder
+                            .weights
+                            .live
+                            .record_multi_tree_verify_eval(eval_started.elapsed());
                         let raw = drawn.to_int32()?;
                         if raw.len() != total_rows {
                             return Err(Error::from_reason(format!(
@@ -2872,10 +2939,16 @@ impl super::super::super::Inner {
                         if !lazy_per_lane.is_empty() {
                             let eval_refs: Vec<&MxArray> =
                                 lazy_per_lane.iter().map(|(_, arr)| arr).collect();
+                            let eval_started = std::time::Instant::now();
                             MxArray::eval_arrays_with_context(
                                 &eval_refs,
                                 "qwen4::scheduled_multi_lane_tree_accept",
                             )?;
+                            inner
+                                .decoder
+                                .weights
+                                .live
+                                .record_multi_tree_verify_eval(eval_started.elapsed());
                             for (idx, arr) in lazy_per_lane {
                                 let t_l = final_trees[idx].len();
                                 let draw_res = (|| -> Result<Vec<i32>> {
@@ -2933,6 +3006,17 @@ impl super::super::super::Inner {
                     calibrated_cost,
                 );
             }
+            inner.decoder.weights.live.record_multi_tree_verify(
+                num_lanes,
+                total_rows,
+                propose_ms,
+                verify_ms,
+            );
+            inner
+                .decoder
+                .weights
+                .live
+                .record_multi_tree_verify_forward(forward_ms);
 
             // 8. Walk each lane's tree on CPU and record pending commits.
             //    Per-lane submission or walk errors (e.g. `submit_sampled_tree_rows`
@@ -3085,6 +3169,7 @@ impl super::super::super::Inner {
         let mut tap_flush_by_seq: Vec<(SeqId, Vec<MxArray>)> = Vec::with_capacity(commits.len());
         let mut any_war_eval = false;
         let mut committed_keep_sum = 0usize;
+        let mut committed_draft_accepted_sum = 0usize;
         let mut committed_lane_count = 0usize;
         let mut noncontig_count = 0usize;
 
@@ -3232,6 +3317,7 @@ impl super::super::super::Inner {
                     }
                     committed_seqs.push(seq_id);
                     committed_keep_sum += keep;
+                    committed_draft_accepted_sum += keep.saturating_sub(1);
                     committed_lane_count += 1;
                     if !commit.is_contiguous_prefix {
                         noncontig_count += 1;
@@ -3308,8 +3394,9 @@ impl super::super::super::Inner {
                     .partition(|(seq_id, _)| eager_ready.iter().any(|(s, _)| s == seq_id));
 
                 // 1. Submit committed target state (KV writes, caches, pending
-                //    GDN, and non-eager taps) FIRST so a later draft-only
-                //    submission failure can never fail already-committed turns.
+                //    GDN, and non-eager taps) FIRST as an independent async eval
+                //    batch so target progress is committed before any eager
+                //    draft append work runs.
                 let target_flush_res = (|| -> Result<()> {
                     let pool_writes = inner
                         .decoder
@@ -3489,16 +3576,27 @@ impl super::super::super::Inner {
             }
             if committed_lane_count > 0
                 && let Some(lanes) = wave_lanes
-                && let Some(slot) = inner.draft.as_mut()
             {
                 let commit_ms = commit_started.elapsed().as_secs_f64() * 1e3;
-                slot.multi_tree_stats.record_commit(
-                    lanes,
-                    committed_keep_sum,
-                    committed_lane_count,
-                    noncontig_count,
-                    commit_ms,
-                );
+                if let Some(slot) = inner.draft.as_mut() {
+                    slot.multi_tree_stats.record_commit(
+                        lanes,
+                        committed_keep_sum,
+                        committed_lane_count,
+                        noncontig_count,
+                        commit_ms,
+                    );
+                }
+                inner
+                    .decoder
+                    .weights
+                    .live
+                    .record_multi_tree_commit(commit_ms);
+                inner
+                    .decoder
+                    .weights
+                    .live
+                    .record_multi_tree_accepted(lanes, committed_draft_accepted_sum);
             }
             Ok(results)
         })

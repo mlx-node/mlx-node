@@ -53,26 +53,29 @@ The exact file lists are in the package READMEs: [linux-arm64-gnu](../packages/c
 
 mlx-node has its own CUDA kernels. They live in `crates/mlx-sys/src/cuda/` and cover K-quant GGUF weights, paged attention, the Qwen3.5 GDN layers, DFlash2 drafts, Hy4.1-flash, Inkling-2 and Qwen3.8-Flash-Next.
 
-| Feature                                                   | Windows ARM64 (RTX Spark)                    | Linux arm64 (DGX Spark)                       |
-| --------------------------------------------------------- | -------------------------------------------- | --------------------------------------------- |
-| Inference from SafeTensors and GGUF                       | Yes                                          | Yes                                           |
-| K-quant GGUF kernels (`q2k` to `q6k`, `iq4nl`, `iq4xs`)   | Yes                                          | Yes                                           |
-| Paged KV cache                                            | Enabled. One recorded device run (see below) | Compiled in. **Not verified on a device**     |
-| Many chats on one model (continuous batching)             | Enabled. Same run                            | Follows the paged cache. **Not verified**     |
-| Disk prefix cache that survives a restart                 | Enabled. Same run                            | **Not verified**                              |
-| Memory budget from the device                             | Enabled. Same run                            | **Not verified**                              |
-| Speculative decoding: dense Qwen3.5-family DFlash2 drafts | Enabled in code                              | Enabled in code. **Not verified on a device** |
-| Speculative decoding: Hy4-flash MTP, Inkling-2 drafts     | Developed and measured on an RTX Spark       | Same code. **No recorded device run**         |
+| Feature                                                   | Windows ARM64 (RTX Spark)                                | Linux arm64 (DGX Spark)                       |
+| --------------------------------------------------------- | -------------------------------------------------------- | --------------------------------------------- |
+| Inference from SafeTensors and GGUF                       | Yes                                                      | Yes                                           |
+| K-quant GGUF kernels (`q2k` to `q6k`, `iq4nl`, `iq4xs`)   | Yes                                                      | Yes                                           |
+| Paged KV cache                                            | Enabled. Verified on device (see below)                  | Compiled in. **Not verified on a device**     |
+| Many chats on one model (continuous batching)             | Enabled. Verified up to `c=4` multi-subagent runs        | Follows the paged cache. **Not verified**     |
+| Disk prefix cache that survives a restart                 | Enabled. Verified on device                              | **Not verified**                              |
+| Memory budget from the device                             | Enabled. Verified on device                              | **Not verified**                              |
+| Speculative decoding: dense Qwen3.5-family DFlash2 drafts | Enabled in code                                          | Enabled in code. **Not verified on a device** |
+| Speculative decoding: Hy4-flash MTP, Inkling-2 drafts     | Developed and verified on an RTX Spark (including `c=4`) | Same code. **No recorded device run**         |
 
 The paged KV cache, batching, the memory budget and the disk prefix cache on CUDA are enabled for these families: Qwen3, LFM2, Nemotron 3.5 Lightning, Gemma 4, Muse-Glimmer, Qwen3.5 and Inkling-2-Mini. Whether the Qwen3.5 MoE models use the paged cache on CUDA is not verified.
 
-The recorded device run is from [pull request #434](https://github.com/mlx-node/mlx-node/pull/434): Inkling-2-Mini UD-Q4_K_XL on a Windows RTX Spark machine. The model loaded with the paged cache and 4 lanes. A test with 2 chats at once over HTTP streaming ran both in one batch for 5 of its 67 decode steps. After a fresh reload, 2,784 of 2,803 prompt tokens came back from the SSD and the first token took 682 ms. No run with more than 2 chats at once is recorded, and no other family has a recorded device run in the repo for these features.
+Recorded device runs on Windows ARM64 RTX Spark (`sm_121a`, CUDA 13.4):
+
+- [Pull request #434](https://github.com/mlx-node/mlx-node/pull/434): Inkling-2-Mini UD-Q4_K_XL with the paged cache and 4 lanes (2 concurrent HTTP streams batched for 5 of 67 decode steps; SSD reload restored 2,784 of 2,803 prompt tokens with 682 ms TTFT).
+- `c=4` multi-subagent paged + speculative runs verified on RTX Spark (`sm_121a`, CUDA 13.4) for Hy4.1-flash (`SPARK-4Bit-Fast`), Qwen4 35B-A3B (`NVFP4-MXFP8` + DFlash2), NemoChonk Nano 95B-A7B (inline MTP), and Inkling-2-Mini (`Original` + DFlash2). None of these `c=4` runs has been re-verified on Linux arm64 (DGX Spark).
 
 ## What does not work yet
 
 - **Training.** It has not been tested on CUDA. Whether it fails or only lacks testing is not verified.
 - **DFlash2 drafts for Qwen3.5 MoE.** Metal only.
-- **The paged KV cache for Qwen3.8-Flash-Next and Hy4.1-flash on CUDA.** Deferred in pull request #434. These two run on their own CUDA paths.
+- **The shared paged KV cache for Qwen3.8-Flash-Next on CUDA.** Deferred in pull request #434; it runs on its own CUDA path (Hy4.1-flash runs its own CUDA paged path).
 - **Lower-bit IQ grid GGUF formats.** They need the CPU or Metal. The CUDA K-quant kernels refuse them.
 - **A CPU-only build.** It has no paged cache, no fused GDN and no DFlash2.
 
@@ -80,9 +83,14 @@ The recorded device run is from [pull request #434](https://github.com/mlx-node/
 
 Tested on DGX Spark (`sm_121`, CUDA 13.0): Qwen3.6 27B dense and Qwen3.6 35B-A3B MoE. That test predates the custom kernels.
 
-Models with CUDA work recorded in pull requests, on an RTX Spark: Inkling-2-Mini ([#410](https://github.com/mlx-node/mlx-node/pull/410), [#434](https://github.com/mlx-node/mlx-node/pull/434)) and Hy4-flash ([#414](https://github.com/mlx-node/mlx-node/pull/414)).
+Models with CUDA runs verified on Windows ARM64 RTX Spark (`sm_121a`, CUDA 13.4):
 
-> Not verified: a full list of the models that are tested on CUDA today. The code enables the families above, but device runs are recorded only for the models named in this section.
+- Inkling-2-Mini ([#410](https://github.com/mlx-node/mlx-node/pull/410), [#434](https://github.com/mlx-node/mlx-node/pull/434); `c=4` multi-subagent paged + DFlash2 verified on `Original`).
+- Hy4.1-flash ([#414](https://github.com/mlx-node/mlx-node/pull/414); `c=4` multi-subagent paged + MTP verified on `SPARK-4Bit-Fast`).
+- Qwen4 35B-A3B (`c=4` multi-subagent paged + DFlash2 verified on `NVFP4-MXFP8`).
+- NemoChonk Nano 95B-A7B (`c=4` multi-subagent paged + inline MTP verified).
+
+> Not verified: re-running those `c=4` workloads on Linux arm64 (DGX Spark), or a full matrix of every other family enabled in code. Device runs are recorded only for the models named in this section.
 
 The first-run model picker (`mlx agent`) offers the same models as on a Mac, with these differences:
 
@@ -166,6 +174,14 @@ yarn workspace @mlx-node/desktop start
 <!-- Maintainers: the earlier README said the cuDNN attention path can crash at process shutdown on this Windows setup. The flag is set in every Windows path in the repo, but the crash was not reproduced, so the reason is not stated here. -->
 
 The Windows build targets RTX Spark (`sm_121a`) by default. Qwen3-0.6B in BF16 SafeTensors is a small smoke test for a new build.
+
+### Local iterative development and Rust tests on Windows ARM64
+
+- Set `MLX_PREBUILT=0` when your local Visual Studio BuildTools MSVC version differs from the CI-prebuilt `mlx.lib` (avoids `LNK2019` symbol mismatches).
+- Set `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` for faster incremental release linking.
+- Run `git checkout -- packages/core/index.cjs` after local `@mlx-node/core` builds if the generated binding file shows a diff.
+- Prefer `cargo test --release --target aarch64-pc-windows-msvc` when running Rust tests locally so Cargo reuses the cached release `mlx-cmake` build.
+- Add `packages/core/npm/win32-arm64-msvc` (for `openblas.dll`) plus the CUDA and cuDNN `bin` directories to `PATH` before invoking Rust test binaries directly.
 
 <!-- Maintainers: the earlier README said K-quant large-prefill and DFlash2 verify projections use temporary dense weights that are released at turn cleanup. Not checked against the current code, so it is not stated here. -->
 

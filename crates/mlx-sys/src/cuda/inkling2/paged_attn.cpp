@@ -4,6 +4,16 @@
 // Compiles cleanly as an empty translation unit when `MLX_NODE_CUDA_ENABLED` is
 // not defined (e.g. macOS Metal and CPU-only builds).
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #include "mlx_common.h"
 
 #ifdef MLX_NODE_CUDA_ENABLED
@@ -12,6 +22,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -509,6 +520,28 @@ class VerifiedI32BlockBoundsCache {
   Entry entries_[kCapacity]{};
 };
 
+bool ink2_verify_bt_d2h_enabled() {
+  static const bool enabled = []() {
+#ifdef _WIN32
+    char buf[16] = {};
+    const DWORD n = GetEnvironmentVariableA(
+        "MLX_INKLING2_VERIFY_BT", buf, static_cast<DWORD>(sizeof(buf)));
+    if (n == 0) return false;
+    if (n >= sizeof(buf)) {
+      std::vector<char> big(n);
+      const DWORD n2 =
+          GetEnvironmentVariableA("MLX_INKLING2_VERIFY_BT", big.data(), n);
+      return n2 > 0 && big[0] != '\0' && big[0] != '0';
+    }
+    return buf[0] != '\0' && buf[0] != '0';
+#else
+    const char* v = std::getenv("MLX_INKLING2_VERIFY_BT");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+#endif
+  }();
+  return enabled;
+}
+
 void verify_block_table_bounds_1d(
     const array& block_table,
     int64_t used,
@@ -814,6 +847,20 @@ const char* ink2_tc_entry_name(
   };
   return kEntries[is_int8 ? 1 : 0][is_local ? 1 : 0][use_rel_w ? 1 : 0]
                  [gate_sink ? 1 : 0][want_lse ? 1 : 0][is_varlen ? 1 : 0];
+}
+
+const char* ink2_stage1_entry_name(bool is_int8, bool is_v2, bool has_tree) {
+  static constexpr const char* kStage1Entries[2][2][2] = {
+      {{"ink2_paged_attention_cuda<false,false,false>",
+        "ink2_paged_attention_cuda<false,false,true>"},
+       {"ink2_paged_attention_cuda<false,true,false>",
+        "ink2_paged_attention_cuda<false,true,true>"}},
+      {{"ink2_paged_attention_cuda<true,false,false>",
+        "ink2_paged_attention_cuda<true,false,true>"},
+       {"ink2_paged_attention_cuda<true,true,false>",
+        "ink2_paged_attention_cuda<true,true,true>"}},
+  };
+  return kStage1Entries[is_int8 ? 1 : 0][is_v2 ? 1 : 0][has_tree ? 1 : 0];
 }
 
 [[noreturn]] void ink2_reject(const char* op_name, const char* detail) {
@@ -1270,7 +1317,8 @@ class Inkling2PagedAttentionCuda final : public Primitive {
       bool write_lse,
       bool has_score_scales,
       bool has_tree,
-      int live_blocks_override)
+      int live_blocks_override,
+      bool block_table_validated = false)
       : Primitive(stream),
         scale_(scale),
         block_size_(block_size),
@@ -1286,7 +1334,8 @@ class Inkling2PagedAttentionCuda final : public Primitive {
         write_lse_(write_lse),
         has_score_scales_(has_score_scales),
         has_tree_(has_tree),
-        live_blocks_override_(live_blocks_override) {}
+        live_blocks_override_(live_blocks_override),
+        block_table_validated_(block_table_validated) {}
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("Inkling2PagedAttentionCuda requires CUDA");
@@ -1356,9 +1405,11 @@ class Inkling2PagedAttentionCuda final : public Primitive {
         max_context_len = s;
       }
     }
-    verify_block_table_bounds_2d(
-        block_table, host_seq_lens, block_size_, max_blocks_per_seq, num_blocks,
-        encoder);
+    if (!block_table_validated_ || ink2_verify_bt_d2h_enabled()) {
+      verify_block_table_bounds_2d(
+          block_table, host_seq_lens, block_size_, max_blocks_per_seq,
+          num_blocks, encoder);
+    }
     if (host_cu[0] != 0 ||
         host_cu[static_cast<size_t>(num_seqs)] != total_queries) {
       throw std::invalid_argument(
@@ -1371,7 +1422,6 @@ class Inkling2PagedAttentionCuda final : public Primitive {
         (head_size_ == 128) &&
         (block_size_ == 32) &&
         (group == 3) &&
-        !has_tree_ &&
         (score_scales == nullptr);
     constexpr int32_t kTcMinQSpan = 4;
 
@@ -1541,6 +1591,7 @@ class Inkling2PagedAttentionCuda final : public Primitive {
       encoder.set_input_array(cu_seqlens_q);
       if (tc_rel_bias != nullptr) encoder.set_input_array(*tc_rel_bias);
       if (tc_rel_bias_w != nullptr) encoder.set_input_array(*tc_rel_bias_w);
+      if (tree_rows != nullptr) encoder.set_input_array(*tree_rows);
       if (splits == 1) {
         if (gate != nullptr) encoder.set_input_array(*gate);
         if (sink != nullptr) encoder.set_input_array(*sink);
@@ -1587,6 +1638,8 @@ class Inkling2PagedAttentionCuda final : public Primitive {
       tc_args.append<int32_t>(max_blocks_per_seq);
       tc_args.append<int32_t>(q_blocks_per_seq);
       tc_args.append<int32_t>(tc_min_q_span);
+      if (tree_rows != nullptr) tc_args.append(*tree_rows);
+      else tc_args.append<CUdeviceptr>(0);
 
       encoder.add_kernel_node_raw(
           tc_kernel,
@@ -1634,16 +1687,6 @@ class Inkling2PagedAttentionCuda final : public Primitive {
     }
 
     const bool use_v1 = (scalar_max_active_len <= kInk2PartitionSize);
-    static constexpr const char* kStage1Entries[2][2][2] = {
-        {{"ink2_paged_attention_cuda<false,false,false>",
-          "ink2_paged_attention_cuda<false,false,true>"},
-         {"ink2_paged_attention_cuda<false,true,false>",
-          "ink2_paged_attention_cuda<false,true,true>"}},
-        {{"ink2_paged_attention_cuda<true,false,false>",
-          "ink2_paged_attention_cuda<true,false,true>"},
-         {"ink2_paged_attention_cuda<true,true,false>",
-          "ink2_paged_attention_cuda<true,true,true>"}},
-    };
 
     if (use_v1) {
       encoder.set_input_array(q);
@@ -1665,7 +1708,7 @@ class Inkling2PagedAttentionCuda final : public Primitive {
 
       auto kernel = cu::jit_kernel(
           encoder.device(), kInk2PagedAttnCudaSrc,
-          kStage1Entries[is_int8_ktm ? 1 : 0][0][has_tree_ ? 1 : 0]);
+          ink2_stage1_entry_name(is_int8_ktm, /*is_v2=*/false, has_tree_));
       cu::KernelArgs args;
       args.append<CUdeviceptr>(0);
       args.append<CUdeviceptr>(0);
@@ -1777,7 +1820,7 @@ class Inkling2PagedAttentionCuda final : public Primitive {
 
     auto stage1_kernel = cu::jit_kernel(
         encoder.device(), kInk2PagedAttnCudaSrc,
-        kStage1Entries[is_int8_ktm ? 1 : 0][1][has_tree_ ? 1 : 0]);
+        ink2_stage1_entry_name(is_int8_ktm, /*is_v2=*/true, has_tree_));
     auto stage2_kernel = cu::jit_kernel(
         encoder.device(), kInk2PagedAttnCudaSrc,
         "ink2_paged_attention_v2_reduce_cuda");
@@ -1966,7 +2009,8 @@ class Inkling2PagedAttentionCuda final : public Primitive {
         write_lse_ == rhs->write_lse_ &&
         has_score_scales_ == rhs->has_score_scales_ &&
         has_tree_ == rhs->has_tree_ &&
-        live_blocks_override_ == rhs->live_blocks_override_;
+        live_blocks_override_ == rhs->live_blocks_override_ &&
+        block_table_validated_ == rhs->block_table_validated_;
   }
 
   DEFINE_NAME(Inkling2PagedAttentionCuda);
@@ -1987,6 +2031,7 @@ class Inkling2PagedAttentionCuda final : public Primitive {
   bool has_score_scales_;
   bool has_tree_;
   int live_blocks_override_;
+  bool block_table_validated_;
 };
 
 // =============================================================================
@@ -2014,7 +2059,8 @@ class Inkling2PagedPrefillAttentionCuda final : public Primitive {
       bool has_gate_sink,
       bool write_lse,
       bool has_tree,
-      int live_blocks_override)
+      int live_blocks_override,
+      bool block_table_validated = false)
       : Primitive(stream),
         committed_tokens_(committed_tokens),
         rows_(rows),
@@ -2034,7 +2080,8 @@ class Inkling2PagedPrefillAttentionCuda final : public Primitive {
         has_gate_sink_(has_gate_sink),
         write_lse_(write_lse),
         has_tree_(has_tree),
-        live_blocks_override_(live_blocks_override) {}
+        live_blocks_override_(live_blocks_override),
+        block_table_validated_(block_table_validated) {}
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("Inkling2PagedPrefillAttentionCuda requires CUDA");
@@ -2083,7 +2130,9 @@ class Inkling2PagedPrefillAttentionCuda final : public Primitive {
     const int64_t used =
         (static_cast<int64_t>(committed_tokens_) + rows_ + block_size_ - 1) /
         block_size_;
-    verify_block_table_bounds_1d(block_table, used, num_blocks, encoder);
+    if (!block_table_validated_ || ink2_verify_bt_d2h_enabled()) {
+      verify_block_table_bounds_1d(block_table, used, num_blocks, encoder);
+    }
 
     array& out_attn = outputs[0];
     out_attn.set_data(cu::malloc_async(out_attn.nbytes(), encoder));
@@ -2122,7 +2171,6 @@ class Inkling2PagedPrefillAttentionCuda final : public Primitive {
         (head_size_ == 128) &&
         (block_size_ == 32) &&
         (group == 3) &&
-        !has_tree_ &&
         !int8_queries_;
 
     mlx_node::inkling2_cuda::record_kv_pool_read(
@@ -2160,6 +2208,7 @@ class Inkling2PagedPrefillAttentionCuda final : public Primitive {
       encoder.set_input_array(block_table);
       if (tc_rel_bias != nullptr) encoder.set_input_array(*tc_rel_bias);
       if (tc_rel_bias_w != nullptr) encoder.set_input_array(*tc_rel_bias_w);
+      if (tree_rows != nullptr) encoder.set_input_array(*tree_rows);
       if (splits_ == 1) {
         if (gate != nullptr) encoder.set_input_array(*gate);
         if (sink != nullptr) encoder.set_input_array(*sink);
@@ -2208,6 +2257,8 @@ class Inkling2PagedPrefillAttentionCuda final : public Primitive {
       tc_args.append<int32_t>(0);
       tc_args.append<int32_t>(num_q_blocks);
       tc_args.append<int32_t>(1);
+      if (tree_rows != nullptr) tc_args.append(*tree_rows);
+      else tc_args.append<CUdeviceptr>(0);
 
       encoder.add_kernel_node_raw(
           tc_kernel, dim3(num_q_blocks, num_kv_heads_, splits_),
@@ -2363,7 +2414,8 @@ class Inkling2PagedPrefillAttentionCuda final : public Primitive {
         has_rel_bias_w_ == rhs->has_rel_bias_w_ &&
         has_gate_sink_ == rhs->has_gate_sink_ &&
         write_lse_ == rhs->write_lse_ && has_tree_ == rhs->has_tree_ &&
-        live_blocks_override_ == rhs->live_blocks_override_;
+        live_blocks_override_ == rhs->live_blocks_override_ &&
+        block_table_validated_ == rhs->block_table_validated_;
   }
 
   DEFINE_NAME(Inkling2PagedPrefillAttentionCuda);
@@ -2388,6 +2440,7 @@ class Inkling2PagedPrefillAttentionCuda final : public Primitive {
   bool write_lse_;
   bool has_tree_;
   int live_blocks_override_;
+  bool block_table_validated_;
 };
 
 std::vector<array> inkling2_paged_attention_cuda_impl(
@@ -2415,7 +2468,8 @@ std::vector<array> inkling2_paged_attention_cuda_impl(
     const std::optional<array>& sink,
     bool write_lse,
     const std::optional<array>& tree_rows,
-    int live_blocks_override) {
+    int live_blocks_override,
+    bool block_table_validated = false) {
   const int rows = q.shape(0);
   std::optional<array> gate_prep = gate
       ? std::optional<array>(
@@ -2459,7 +2513,8 @@ std::vector<array> inkling2_paged_attention_cuda_impl(
       s, scale, block_size, num_q_heads, num_kv_heads, head_size,
       sliding_window, rel_extent, kv_dtype, rel_bias.has_value(),
       rel_bias_w.has_value(), has_gate_sink, write_lse,
-      score_scales.has_value(), tree_prep.has_value(), live_blocks_override);
+      score_scales.has_value(), tree_prep.has_value(), live_blocks_override,
+      block_table_validated);
   std::vector<Shape> out_shapes = {Shape{rows, num_q_heads, head_size}};
   std::vector<Dtype> out_dtypes = {bfloat16};
   if (write_lse) {
@@ -2498,7 +2553,8 @@ std::vector<array> inkling2_paged_prefill_attention_cuda_impl(
     const std::optional<array>& sink,
     bool write_lse,
     const std::optional<array>& tree_rows,
-    int live_blocks_override) {
+    int live_blocks_override,
+    bool block_table_validated = false) {
   const char* op_name = "inkling2_paged_prefill_attention_cuda";
   if (q.ndim() != 3 || q.shape(1) != num_q_heads || q.shape(2) != head_size) {
     ink2_reject(op_name, "q must be [rows, num_q_heads, head_size]");
@@ -2532,7 +2588,8 @@ std::vector<array> inkling2_paged_prefill_attention_cuda_impl(
         q_bf16, k_pool, v_pool, bt_2d, seq_lens_arr, cu_arr, k_scale, v_scale,
         rel_bias, scale, sliding_window, rel_extent, block_size, num_q_heads,
         num_kv_heads, head_size, kv_dtype, s, std::nullopt, rel_bias_w, gate,
-        sink, write_lse, tree_rows, live_blocks_override);
+        sink, write_lse, tree_rows, live_blocks_override,
+        block_table_validated);
     out_vec.push_back(workspace);
     return out_vec;
   }
@@ -2582,7 +2639,8 @@ std::vector<array> inkling2_paged_prefill_attention_cuda_impl(
       s, committed_tokens, rows, splits, max_splits, block_size, num_q_heads,
       num_kv_heads, head_size, sliding_window, rel_extent, kv_dtype,
       int8_queries, scale, rel_bias.has_value(), rel_bias_w.has_value(),
-      has_gate_sink, write_lse, tree_prep.has_value(), live_blocks_override);
+      has_gate_sink, write_lse, tree_prep.has_value(), live_blocks_override,
+      block_table_validated);
   std::vector<Shape> out_shapes = {Shape{rows, num_q_heads, head_size}};
   std::vector<Dtype> out_dtypes = {bfloat16};
   if (write_lse) {
@@ -2596,14 +2654,7 @@ std::vector<array> inkling2_paged_prefill_attention_cuda_impl(
       std::move(inputs));
 }
 
-} // namespace
-
-// =============================================================================
-// C ABI exports (3 symbols replacing the non-Metal stubs on CUDA builds)
-// =============================================================================
-extern "C" {
-
-bool mlx_inkling2_paged_attention_forward(
+bool inkling2_paged_attention_forward_cuda_entry(
     mlx_array* q_ptr,
     mlx_array* k_pool_ptr,
     mlx_array* v_pool_ptr,
@@ -2627,6 +2678,7 @@ bool mlx_inkling2_paged_attention_forward(
     mlx_array* score_scales_ptr,
     mlx_array* tree_rows_ptr,
     int live_blocks,
+    bool block_table_validated,
     mlx_array** out_attention,
     mlx_array** out_lse) {
   if (out_attention) *out_attention = nullptr;
@@ -2716,7 +2768,8 @@ bool mlx_inkling2_paged_attention_forward(
         sink,
         write_lse,
         tree_rows,
-        live_blocks);
+        live_blocks,
+        block_table_validated);
     *out_attention =
         reinterpret_cast<mlx_array*>(new array(std::move(results[0])));
     if (write_lse) {
@@ -2733,7 +2786,7 @@ bool mlx_inkling2_paged_attention_forward(
   }
 }
 
-bool mlx_inkling2_paged_prefill_attention_forward(
+bool inkling2_paged_prefill_attention_forward_cuda_entry(
     mlx_array* q_ptr,
     mlx_array* k_pool_ptr,
     mlx_array* v_pool_ptr,
@@ -2759,6 +2812,7 @@ bool mlx_inkling2_paged_prefill_attention_forward(
     float scale,
     mlx_array* tree_rows_ptr,
     int live_blocks,
+    bool block_table_validated,
     mlx_array** out_attention,
     mlx_array** out_lse,
     mlx_array** out_workspace) {
@@ -2837,7 +2891,8 @@ bool mlx_inkling2_paged_prefill_attention_forward(
         sink,
         write_lse,
         tree_rows,
-        live_blocks);
+        live_blocks,
+        block_table_validated);
     *out_attention =
         reinterpret_cast<mlx_array*>(new array(std::move(results[0])));
     if (write_lse) {
@@ -2857,6 +2912,161 @@ bool mlx_inkling2_paged_prefill_attention_forward(
         "inkling2_paged_prefill_attention_forward", "unknown exception");
     return false;
   }
+}
+
+} // namespace
+
+// =============================================================================
+// C ABI exports (replacing the non-Metal stubs on CUDA builds + validated/precompile)
+// =============================================================================
+extern "C" {
+
+bool mlx_inkling2_paged_attention_forward(
+    mlx_array* q_ptr,
+    mlx_array* k_pool_ptr,
+    mlx_array* v_pool_ptr,
+    mlx_array* block_table_ptr,
+    mlx_array* seq_lens_ptr,
+    mlx_array* cu_seqlens_q_ptr,
+    mlx_array* k_scale_ptr,
+    mlx_array* v_scale_ptr,
+    mlx_array* rel_bias_ptr,
+    mlx_array* rel_bias_w_ptr,
+    mlx_array* gate_ptr,
+    mlx_array* sink_ptr,
+    float scale,
+    int sliding_window,
+    int rel_extent,
+    int block_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_size,
+    uint8_t kv_dtype_raw,
+    mlx_array* score_scales_ptr,
+    mlx_array* tree_rows_ptr,
+    int live_blocks,
+    mlx_array** out_attention,
+    mlx_array** out_lse) {
+  return inkling2_paged_attention_forward_cuda_entry(
+      q_ptr, k_pool_ptr, v_pool_ptr, block_table_ptr, seq_lens_ptr,
+      cu_seqlens_q_ptr, k_scale_ptr, v_scale_ptr, rel_bias_ptr, rel_bias_w_ptr,
+      gate_ptr, sink_ptr, scale, sliding_window, rel_extent, block_size,
+      num_q_heads, num_kv_heads, head_size, kv_dtype_raw, score_scales_ptr,
+      tree_rows_ptr, live_blocks, /*block_table_validated=*/false,
+      out_attention, out_lse);
+}
+
+bool mlx_inkling2_paged_attention_forward_validated(
+    mlx_array* q_ptr,
+    mlx_array* k_pool_ptr,
+    mlx_array* v_pool_ptr,
+    mlx_array* block_table_ptr,
+    mlx_array* seq_lens_ptr,
+    mlx_array* cu_seqlens_q_ptr,
+    mlx_array* k_scale_ptr,
+    mlx_array* v_scale_ptr,
+    mlx_array* rel_bias_ptr,
+    mlx_array* rel_bias_w_ptr,
+    mlx_array* gate_ptr,
+    mlx_array* sink_ptr,
+    float scale,
+    int sliding_window,
+    int rel_extent,
+    int block_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_size,
+    uint8_t kv_dtype_raw,
+    mlx_array* score_scales_ptr,
+    mlx_array* tree_rows_ptr,
+    int live_blocks,
+    bool block_table_validated,
+    mlx_array** out_attention,
+    mlx_array** out_lse) {
+  return inkling2_paged_attention_forward_cuda_entry(
+      q_ptr, k_pool_ptr, v_pool_ptr, block_table_ptr, seq_lens_ptr,
+      cu_seqlens_q_ptr, k_scale_ptr, v_scale_ptr, rel_bias_ptr, rel_bias_w_ptr,
+      gate_ptr, sink_ptr, scale, sliding_window, rel_extent, block_size,
+      num_q_heads, num_kv_heads, head_size, kv_dtype_raw, score_scales_ptr,
+      tree_rows_ptr, live_blocks, block_table_validated, out_attention,
+      out_lse);
+}
+
+bool mlx_inkling2_paged_prefill_attention_forward(
+    mlx_array* q_ptr,
+    mlx_array* k_pool_ptr,
+    mlx_array* v_pool_ptr,
+    mlx_array* k_scale_ptr,
+    mlx_array* v_scale_ptr,
+    mlx_array* block_table_ptr,
+    mlx_array* workspace_ptr,
+    mlx_array* rel_bias_ptr,
+    mlx_array* rel_bias_w_ptr,
+    mlx_array* gate_ptr,
+    mlx_array* sink_ptr,
+    int committed_tokens,
+    int splits,
+    int max_splits,
+    int block_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_size,
+    int sliding_window,
+    int rel_extent,
+    uint8_t kv_dtype_raw,
+    bool int8_queries,
+    float scale,
+    mlx_array* tree_rows_ptr,
+    int live_blocks,
+    mlx_array** out_attention,
+    mlx_array** out_lse,
+    mlx_array** out_workspace) {
+  return inkling2_paged_prefill_attention_forward_cuda_entry(
+      q_ptr, k_pool_ptr, v_pool_ptr, k_scale_ptr, v_scale_ptr, block_table_ptr,
+      workspace_ptr, rel_bias_ptr, rel_bias_w_ptr, gate_ptr, sink_ptr,
+      committed_tokens, splits, max_splits, block_size, num_q_heads,
+      num_kv_heads, head_size, sliding_window, rel_extent, kv_dtype_raw,
+      int8_queries, scale, tree_rows_ptr, live_blocks,
+      /*block_table_validated=*/false, out_attention, out_lse, out_workspace);
+}
+
+bool mlx_inkling2_paged_prefill_attention_forward_validated(
+    mlx_array* q_ptr,
+    mlx_array* k_pool_ptr,
+    mlx_array* v_pool_ptr,
+    mlx_array* k_scale_ptr,
+    mlx_array* v_scale_ptr,
+    mlx_array* block_table_ptr,
+    mlx_array* workspace_ptr,
+    mlx_array* rel_bias_ptr,
+    mlx_array* rel_bias_w_ptr,
+    mlx_array* gate_ptr,
+    mlx_array* sink_ptr,
+    int committed_tokens,
+    int splits,
+    int max_splits,
+    int block_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_size,
+    int sliding_window,
+    int rel_extent,
+    uint8_t kv_dtype_raw,
+    bool int8_queries,
+    float scale,
+    mlx_array* tree_rows_ptr,
+    int live_blocks,
+    bool block_table_validated,
+    mlx_array** out_attention,
+    mlx_array** out_lse,
+    mlx_array** out_workspace) {
+  return inkling2_paged_prefill_attention_forward_cuda_entry(
+      q_ptr, k_pool_ptr, v_pool_ptr, k_scale_ptr, v_scale_ptr, block_table_ptr,
+      workspace_ptr, rel_bias_ptr, rel_bias_w_ptr, gate_ptr, sink_ptr,
+      committed_tokens, splits, max_splits, block_size, num_q_heads,
+      num_kv_heads, head_size, sliding_window, rel_extent, kv_dtype_raw,
+      int8_queries, scale, tree_rows_ptr, live_blocks, block_table_validated,
+      out_attention, out_lse, out_workspace);
 }
 
 bool mlx_inkling2_paged_prefill_mpp_supported() {
@@ -2891,12 +3101,146 @@ int mlx_inkling2_cuda_sm_count() {
   }
 }
 
+void mlx_inkling2_cuda_precompile_long_ctx(bool use_int8_kv) {
+  try {
+    using namespace mlx::core;
+    if (!cu::is_available() || default_device() != Device::gpu) {
+      return;
+    }
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) {
+      cudaGetLastError();
+      return;
+    }
+    auto& dev = cu::device(Device::gpu);
+    dev.make_current();
+
+    std::vector<const char*> entries;
+    entries.reserve(12);
+    if (dev.compute_capability_major() >= 8) {
+      for (int is_varlen = 0; is_varlen < 2; ++is_varlen) {
+        for (int is_local = 0; is_local < 2; ++is_local) {
+          for (int use_rel_w = 0; use_rel_w < 2; ++use_rel_w) {
+            entries.push_back(ink2_tc_entry_name(
+                use_int8_kv,
+                is_local != 0,
+                use_rel_w != 0,
+                /*gate_sink=*/false,
+                /*want_lse=*/false,
+                is_varlen != 0));
+          }
+        }
+      }
+    }
+    entries.push_back("ink2_paged_prefill_reduce_cuda");
+    entries.push_back(
+        ink2_stage1_entry_name(use_int8_kv, /*is_v2=*/true, /*has_tree=*/false));
+    entries.push_back(
+        ink2_stage1_entry_name(use_int8_kv, /*is_v2=*/true, /*has_tree=*/true));
+    entries.push_back("ink2_paged_attention_v2_reduce_cuda");
+
+    for (const char* entry : entries) {
+      try {
+        (void)cu::jit_kernel(dev, kInk2PagedAttnCudaSrc, entry);
+      } catch (const std::exception& e) {
+        mlx_trace_native_error("inkling2_cuda_precompile_long_ctx", e.what());
+      } catch (...) {
+        mlx_trace_native_error(
+            "inkling2_cuda_precompile_long_ctx", "unknown exception");
+      }
+    }
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("inkling2_cuda_precompile_long_ctx", e.what());
+  } catch (...) {
+  }
+}
+
 } // extern "C"
 
 #else
 
-extern "C" int mlx_inkling2_cuda_sm_count() {
+#include "mlx_paged_ops.h"
+
+extern "C" {
+
+bool mlx_inkling2_paged_attention_forward_validated(
+    mlx_array* q,
+    mlx_array* k_pool,
+    mlx_array* v_pool,
+    mlx_array* block_table,
+    mlx_array* seq_lens,
+    mlx_array* cu_seqlens_q,
+    mlx_array* k_scale,
+    mlx_array* v_scale,
+    mlx_array* rel_bias,
+    mlx_array* rel_bias_w,
+    mlx_array* gate,
+    mlx_array* sink,
+    float scale,
+    int sliding_window,
+    int rel_extent,
+    int block_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_size,
+    uint8_t kv_dtype,
+    mlx_array* score_scales,
+    mlx_array* tree_rows,
+    int live_blocks,
+    bool /*block_table_validated*/,
+    mlx_array** out_attention,
+    mlx_array** out_lse) {
+  return mlx_inkling2_paged_attention_forward(
+      q, k_pool, v_pool, block_table, seq_lens, cu_seqlens_q, k_scale, v_scale,
+      rel_bias, rel_bias_w, gate, sink, scale, sliding_window, rel_extent,
+      block_size, num_q_heads, num_kv_heads, head_size, kv_dtype, score_scales,
+      tree_rows, live_blocks, out_attention, out_lse);
+}
+
+bool mlx_inkling2_paged_prefill_attention_forward_validated(
+    mlx_array* q,
+    mlx_array* k_pool,
+    mlx_array* v_pool,
+    mlx_array* k_scale,
+    mlx_array* v_scale,
+    mlx_array* block_table,
+    mlx_array* workspace,
+    mlx_array* rel_bias,
+    mlx_array* rel_bias_w,
+    mlx_array* gate,
+    mlx_array* sink,
+    int committed_tokens,
+    int splits,
+    int max_splits,
+    int block_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_size,
+    int sliding_window,
+    int rel_extent,
+    uint8_t kv_dtype,
+    bool int8_queries,
+    float scale,
+    mlx_array* tree_rows,
+    int live_blocks,
+    bool /*block_table_validated*/,
+    mlx_array** out_attention,
+    mlx_array** out_lse,
+    mlx_array** out_workspace) {
+  return mlx_inkling2_paged_prefill_attention_forward(
+      q, k_pool, v_pool, k_scale, v_scale, block_table, workspace, rel_bias,
+      rel_bias_w, gate, sink, committed_tokens, splits, max_splits, block_size,
+      num_q_heads, num_kv_heads, head_size, sliding_window, rel_extent,
+      kv_dtype, int8_queries, scale, tree_rows, live_blocks, out_attention,
+      out_lse, out_workspace);
+}
+
+int mlx_inkling2_cuda_sm_count() {
   return 0;
 }
+
+void mlx_inkling2_cuda_precompile_long_ctx(bool /*use_int8_kv*/) {}
+
+} // extern "C"
 
 #endif // MLX_NODE_CUDA_ENABLED

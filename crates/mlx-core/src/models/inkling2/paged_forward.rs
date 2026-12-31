@@ -59,8 +59,8 @@ use super::dflash2::Inkling2DraftContext;
 use super::dspark::Inkling2DsparkContext;
 use super::kernels::{
     Inkling2KvDtype, inkling2_block_attn_res, inkling2_lm_head_softcap,
-    inkling2_lm_head_softcap_argmax, inkling2_paged_attention_ex_tree,
-    inkling2_paged_prefill_attention_ex_tree, inkling2_paged_prefill_mpp_supported,
+    inkling2_lm_head_softcap_argmax, inkling2_paged_attention_ex_tree_validated,
+    inkling2_paged_prefill_attention_ex_tree_validated, inkling2_paged_prefill_mpp_supported,
     inkling2_qr_clip, inkling2_qr_clip_sconv_k4_kv_prep_paged_tree,
 };
 #[cfg(target_os = "macos")]
@@ -1076,6 +1076,9 @@ pub struct GroupAttentionMeta {
     /// Prebuilt `int64` write slot mapping (`(slot_mapping, total_queries)`) computed ONCE
     /// per KV group before the 48-visit loop for fused `sconv_k4_kv_prep_paged` writes.
     write_slot_mapping: Option<(MxArray, u32)>,
+    /// Physical pool block capacity against which every host `block_table` entry in this
+    /// `GroupAttentionMeta` was validated before CUDA/MLX upload (0 if unvalidated).
+    validated_num_blocks: u32,
 }
 
 /// How the paged attention primitive writes K/V and dispatches attention for a forward wave.
@@ -1404,6 +1407,7 @@ fn build_group_attention_meta_for_mode(
     }
     let block_size = adapter.block_size().max(1);
     let sliding_window = adapter.sliding_window();
+    let pool_num_blocks = adapter.block_capacity();
     let mut seq_lens_vec = Vec::with_capacity(num_seqs);
     let mut cu_q_vec = Vec::with_capacity(num_seqs + 1);
     cu_q_vec.push(0i32);
@@ -1486,13 +1490,15 @@ fn build_group_attention_meta_for_mode(
             single_live_blocks = seq_live;
         }
         if need_per_seq_1d {
-            let bt_1d = MxArray::from_int32(&seq_bt, &[nb as i64])?;
+            validate_host_block_table(&seq_bt, pool_num_blocks, "inkling2_bt_1d")?;
+            let bt_1d = from_i32_cuda_pooled_guard(&seq_bt, &[nb as i64], "inkling2_bt_1d")?;
             if let Some(specs) = fallback_lane_specs {
                 if let Some((first_pos, q_len)) = specs.get(s_idx).copied().flatten() {
                     // Build directly as a host-available leaf array (`Status::available`) rather
                     // than a lazy `reshape` view (`Status::evaluated`) so CUDA `read_metadata_host`
                     // takes the zero-sync host `memcpy` path.
-                    let bt_lane = MxArray::from_int32(&seq_bt, &[1, nb as i64])?;
+                    let bt_lane =
+                        from_i32_cuda_pooled_guard(&seq_bt, &[1, nb as i64], "inkling2_bt_lane")?;
                     let sl_lane = MxArray::from_int32(&[(first_pos + q_len) as i32], &[1])?;
                     let cu_lane = MxArray::from_int32(&[0, q_len as i32], &[2])?;
                     per_seq_fallback_meta.push(Some((bt_lane, sl_lane, cu_lane)));
@@ -1507,12 +1513,21 @@ fn build_group_attention_meta_for_mode(
         Some(seen) => seen.len() as i32,
         None => single_live_blocks,
     };
-    let block_table_2d = MxArray::from_int32(&bt_flat, &[num_seqs as i64, max_blocks as i64])?;
+    validate_host_block_table(&bt_flat, pool_num_blocks, "inkling2_bt_2d")?;
+    let block_table_2d = from_i32_cuda_pooled_guard(
+        &bt_flat,
+        &[num_seqs as i64, max_blocks as i64],
+        "inkling2_bt_2d",
+    )?;
     let block_table_1d = if need_block_table_1d && num_seqs == 1 {
         // Construct directly as a host-available 1D leaf array (`Status::available`) rather than
         // `block_table_2d.reshape(...)` (whose `Reshape` primitive leaves `Status::evaluated` and
         // would force `cudaStreamSynchronize` 48x/chunk in `read_metadata_host`).
-        Some(MxArray::from_int32(&bt_flat, &[max_blocks as i64])?)
+        Some(from_i32_cuda_pooled_guard(
+            &bt_flat,
+            &[max_blocks as i64],
+            "inkling2_bt_1d_single",
+        )?)
     } else {
         None
     };
@@ -1528,10 +1543,55 @@ fn build_group_attention_meta_for_mode(
         live_blocks,
         per_seq_live_blocks,
         write_slot_mapping: None,
+        validated_num_blocks: pool_num_blocks,
     })
 }
 
-#[derive(Clone, Copy)]
+/// Validate every entry of a host `i32` block-table slice against `num_blocks`
+/// (`0 <= bid < num_blocks`) before uploading to CUDA so the trusted scheduler
+/// hot path enforces identical bounds to native `verify_block_table_bounds_*`
+/// with zero GPU D2H syncs.
+#[inline]
+fn validate_host_block_table(data: &[i32], num_blocks: u32, ctx: &'static str) -> Result<()> {
+    let limit = num_blocks as usize;
+    for &bid in data {
+        if bid < 0 || (bid as usize) >= limit {
+            return Err(Error::from_reason(format!(
+                "{ctx}: block_table entry {bid} out of range [0, {num_blocks})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Upload an `i32` host slice into an [`MxArray`], routing payloads `>= 16 KiB`
+/// on CUDA through the persistent pinned staging ring (`sync_after_copy = true`)
+/// so MLX's 16 KiB `move_to_device_memory` `encoder.synchronize()` cliff never
+/// stalls the compute stream on long-context block tables or 4096-row chunks.
+#[inline]
+fn from_i32_cuda_pooled_guard(data: &[i32], shape: &[i64], ctx: &'static str) -> Result<MxArray> {
+    let nbytes = std::mem::size_of_val(data);
+    if crate::accelerator::active_backend() == crate::accelerator::ActiveBackend::CudaGpu
+        && nbytes >= 16_384
+    {
+        let handle = unsafe {
+            mlx_sys::mlx_array_from_host_bytes_cuda_pooled(
+                data.as_ptr().cast(),
+                nbytes,
+                shape.as_ptr(),
+                shape.len(),
+                DType::Int32 as i32,
+                true,
+            )
+        };
+        if !handle.is_null() {
+            return MxArray::from_handle(handle, ctx);
+        }
+    }
+    MxArray::from_int32(data, shape)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SubmitSchedule {
     None,
     Mid16_32,
@@ -1541,21 +1601,31 @@ enum SubmitSchedule {
 }
 
 #[inline]
+fn resolve_paged_submit_schedule(env_val: Option<&str>, _is_cuda: bool) -> SubmitSchedule {
+    match env_val {
+        Some("none" | "0") => SubmitSchedule::None,
+        Some("16_32") => SubmitSchedule::Mid16_32,
+        Some("2_16_32") => SubmitSchedule::Early2_16_32,
+        Some("exp" | "2_6_14_30") => SubmitSchedule::Exp2_6_14_30,
+        Some("legacy") => SubmitSchedule::Legacy,
+        // Wake the idle GPU (Metal and CUDA) after just 2 visits (`visit_idx == 1, 15, 31`:
+        // max 3 flushes/wave so MLX never hits `MAX_ACTIVE_TASKS = 10` stalls while overlapping
+        // early GPU execution with CPU graph construction across the remaining 46 visits).
+        // Live matched-context CUDA traces confirm `Early2_16_32` is -6 to -12.9 ms/cyc faster
+        // on c=4 and solo tree_verify while preserving `MLX_INKLING2_SUBMIT_MODE` overrides.
+        _ => SubmitSchedule::Early2_16_32,
+    }
+}
+
+#[inline]
 fn paged_submit_schedule() -> SubmitSchedule {
     static MODE: std::sync::OnceLock<SubmitSchedule> = std::sync::OnceLock::new();
-    *MODE.get_or_init(
-        || match std::env::var("MLX_INKLING2_SUBMIT_MODE").as_deref() {
-            Ok("none" | "0") => SubmitSchedule::None,
-            Ok("16_32") => SubmitSchedule::Mid16_32,
-            Ok("2_16_32") => SubmitSchedule::Early2_16_32,
-            Ok("exp" | "2_6_14_30") => SubmitSchedule::Exp2_6_14_30,
-            Ok("legacy") => SubmitSchedule::Legacy,
-            // Wake the idle Metal GPU after just 2 visits (`visit_idx == 1, 15, 31`: max 3
-            // flushes/wave so MLX never hits `MAX_ACTIVE_TASKS = 10` stalls while overlapping
-            // early GPU execution with CPU graph construction across the remaining 46 visits).
-            _ => SubmitSchedule::Early2_16_32,
-        },
-    )
+    *MODE.get_or_init(|| {
+        let is_cuda =
+            crate::accelerator::cuda_ops_available() && !crate::accelerator::host_has_metal();
+        let env_val = std::env::var("MLX_INKLING2_SUBMIT_MODE").ok();
+        resolve_paged_submit_schedule(env_val.as_deref(), is_cuda)
+    })
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -3633,7 +3703,8 @@ impl Inkling2Inner {
 
         let build_res: Result<Inkling2PrefillRun> = (|| {
             let ids_i32: Vec<i32> = chunk.iter().map(|&id| id as i32).collect();
-            let ids_arr = MxArray::from_int32(&ids_i32, &[rows as i64])?;
+            let ids_arr =
+                from_i32_cuda_pooled_guard(&ids_i32, &[rows as i64], "inkling2_prefill_ids")?;
             let partial = if act_dtype == DType::BFloat16
                 && let Some(fused) = super::cuda_forward::try_embed_rmsnorm_cuda(
                     &self.embed_tokens,
@@ -5725,7 +5796,7 @@ impl Inkling2Inner {
         let ids_arr = match token_ids {
             WaveTokenIds::Host(slice) => {
                 let ids_i32: Vec<i32> = slice.iter().map(|&id| id as i32).collect();
-                ids_owned = MxArray::from_int32(&ids_i32, &[t as i64])?;
+                ids_owned = from_i32_cuda_pooled_guard(&ids_i32, &[t as i64], "inkling2_wave_ids")?;
                 &ids_owned
             }
             WaveTokenIds::Device { ids, .. } => ids,
@@ -6850,6 +6921,8 @@ pub fn dispatch_paged_attention_kernel_ex(
     let n_kv_i32 = num_kv_heads as i32;
     let hd_i32 = head_dim as i32;
     let cores = device_gpu_cores();
+    let block_table_validated = group_meta.validated_num_blocks > 0
+        && k_pool.shape_at(0)? >= i64::from(group_meta.validated_num_blocks);
 
     match mode {
         PagedWaveMode::Single {
@@ -6892,7 +6965,7 @@ pub fn dispatch_paged_attention_kernel_ex(
                 page_block_size,
                 splits,
             );
-            let (out, lse, ws_next) = inkling2_paged_prefill_attention_ex_tree(
+            let (out, lse, ws_next) = inkling2_paged_prefill_attention_ex_tree_validated(
                 q_cur,
                 k_pool,
                 v_pool,
@@ -6918,6 +6991,7 @@ pub fn dispatch_paged_attention_kernel_ex(
                 scale,
                 None,
                 Some(group_meta.live_blocks),
+                block_table_validated,
             )?;
             *ws = ws_next;
             Ok((out, lse))
@@ -6961,7 +7035,7 @@ pub fn dispatch_paged_attention_kernel_ex(
                     page_block_size,
                     splits,
                 );
-                let (out, lse, ws_next) = inkling2_paged_prefill_attention_ex_tree(
+                let (out, lse, ws_next) = inkling2_paged_prefill_attention_ex_tree_validated(
                     q_cur,
                     k_pool,
                     v_pool,
@@ -6987,6 +7061,7 @@ pub fn dispatch_paged_attention_kernel_ex(
                     scale,
                     *tree_rows,
                     Some(group_meta.live_blocks),
+                    block_table_validated,
                 )?;
                 *ws = ws_next;
                 Ok((out, lse))
@@ -7062,33 +7137,35 @@ pub fn dispatch_paged_attention_kernel_ex(
                                     "Inkling2 paged verify: missing persistent MPP workspace for lane {lane_idx}"
                                 ))
                             })?;
-                        let (out_l, lse_l, ws_next) = inkling2_paged_prefill_attention_ex_tree(
-                            &q_lane,
-                            k_pool,
-                            v_pool,
-                            k_scale,
-                            v_scale,
-                            bt_1d,
-                            ws,
-                            Some(&rb_lane),
-                            rel_bias_w,
-                            gs_lane,
-                            want_lse,
-                            r.first_logical_position as i32,
-                            splits as i32,
-                            Pass::Verify.max_splits() as i32,
-                            bs_i32,
-                            n_q_i32,
-                            n_kv_i32,
-                            hd_i32,
-                            swa_i32,
-                            rel_extent_i32,
-                            kv_dtype,
-                            use_int8_q,
-                            scale,
-                            tree_lane,
-                            lane_live_blocks,
-                        )?;
+                        let (out_l, lse_l, ws_next) =
+                            inkling2_paged_prefill_attention_ex_tree_validated(
+                                &q_lane,
+                                k_pool,
+                                v_pool,
+                                k_scale,
+                                v_scale,
+                                bt_1d,
+                                ws,
+                                Some(&rb_lane),
+                                rel_bias_w,
+                                gs_lane,
+                                want_lse,
+                                r.first_logical_position as i32,
+                                splits as i32,
+                                Pass::Verify.max_splits() as i32,
+                                bs_i32,
+                                n_q_i32,
+                                n_kv_i32,
+                                hd_i32,
+                                swa_i32,
+                                rel_extent_i32,
+                                kv_dtype,
+                                use_int8_q,
+                                scale,
+                                tree_lane,
+                                lane_live_blocks,
+                                block_table_validated,
+                            )?;
                         *ws = ws_next;
                         (out_l, lse_l)
                     } else {
@@ -7111,7 +7188,7 @@ pub fn dispatch_paged_attention_kernel_ex(
                             );
                             (&owned_fallback.0, &owned_fallback.1, &owned_fallback.2)
                         };
-                        inkling2_paged_attention_ex_tree(
+                        inkling2_paged_attention_ex_tree_validated(
                             &q_lane,
                             k_pool,
                             v_pool,
@@ -7135,6 +7212,7 @@ pub fn dispatch_paged_attention_kernel_ex(
                             None,
                             tree_lane,
                             lane_live_blocks,
+                            block_table_validated,
                         )?
                     };
                     lane_outs.push(out_l);
@@ -7153,7 +7231,7 @@ pub fn dispatch_paged_attention_kernel_ex(
                 Ok((out_cat, lse_cat))
             }
         }
-        _ => inkling2_paged_attention_ex_tree(
+        _ => inkling2_paged_attention_ex_tree_validated(
             q_cur,
             k_pool,
             v_pool,
@@ -7177,6 +7255,7 @@ pub fn dispatch_paged_attention_kernel_ex(
             None,
             mode.tree_rows(),
             Some(group_meta.live_blocks),
+            block_table_validated,
         ),
     }
 }
@@ -8339,6 +8418,8 @@ pub struct Inkling2PrefixState {
     pub live_continuation: bool,
     /// Whether this turn is allowed to publish checkpoints/states into the shared `StateStore`.
     pub reuse_cache: bool,
+    /// `"warm_live"`, `"ram_state"`, `"ssd_state"`, or `"none"`.
+    pub match_source: &'static str,
 }
 
 impl PagedPrefix for Inkling2PrefixState {
@@ -8348,6 +8429,10 @@ impl PagedPrefix for Inkling2PrefixState {
 
     fn suffix_len(&self) -> usize {
         self.suffix_len
+    }
+
+    fn prefix_match_source(&self) -> Option<&'static str> {
+        Some(self.match_source)
     }
 }
 
@@ -10070,5 +10155,212 @@ impl PagedBackend for Inkling2Inner {
         }
         self.cached_token_history.clear();
         self.cached_image_key = None;
+    }
+}
+
+#[cfg(test)]
+mod batch1_cuda_tests {
+    use super::*;
+    use crate::models::inkling2::kernels::{
+        inkling2_paged_attention, inkling2_paged_prefill_attention,
+    };
+
+    #[test]
+    fn submit_schedule_defaults_to_early2_16_32_on_cuda_and_honors_overrides() {
+        assert_eq!(
+            resolve_paged_submit_schedule(None, true),
+            SubmitSchedule::Early2_16_32
+        );
+        assert_eq!(
+            resolve_paged_submit_schedule(None, false),
+            SubmitSchedule::Early2_16_32
+        );
+        assert_eq!(
+            resolve_paged_submit_schedule(Some("none"), true),
+            SubmitSchedule::None
+        );
+        assert_eq!(
+            resolve_paged_submit_schedule(Some("0"), true),
+            SubmitSchedule::None
+        );
+        assert_eq!(
+            resolve_paged_submit_schedule(Some("2_16_32"), true),
+            SubmitSchedule::Early2_16_32
+        );
+        assert_eq!(
+            resolve_paged_submit_schedule(Some("16_32"), true),
+            SubmitSchedule::Mid16_32
+        );
+        assert_eq!(
+            resolve_paged_submit_schedule(Some("none"), false),
+            SubmitSchedule::None
+        );
+        assert_eq!(
+            resolve_paged_submit_schedule(Some("0"), false),
+            SubmitSchedule::None
+        );
+    }
+
+    #[test]
+    fn host_block_table_validation_enforces_bounds() {
+        assert!(validate_host_block_table(&[0, 1, 7], 8, "test").is_ok());
+        assert!(validate_host_block_table(&[], 0, "test").is_ok());
+        assert!(validate_host_block_table(&[0, 8], 8, "test").is_err());
+        assert!(validate_host_block_table(&[-1, 0], 8, "test").is_err());
+        assert!(validate_host_block_table(&[0], 0, "test").is_err());
+    }
+
+    #[test]
+    fn public_paged_attention_rejects_oob_device_resident_block_table() {
+        if !(crate::accelerator::cuda_ops_available() && !crate::accelerator::host_has_metal()) {
+            return;
+        }
+        let num_blocks = 2i64;
+        let num_kv_heads = 1i64;
+        let num_q_heads = 3i64;
+        let head_dim = 128i64;
+        let block_size = 32i64;
+        let scale = 1.0_f32 / (head_dim as f32).sqrt();
+
+        let q1 = MxArray::zeros(&[1, num_q_heads, head_dim], Some(DType::BFloat16)).expect("q1");
+        let q4 = MxArray::zeros(&[4, num_q_heads, head_dim], Some(DType::BFloat16)).expect("q4");
+        let k_pool = MxArray::zeros(
+            &[num_blocks, num_kv_heads, block_size, head_dim],
+            Some(DType::Int8),
+        )
+        .expect("k_pool");
+        let v_pool = MxArray::zeros(
+            &[num_blocks, num_kv_heads, head_dim, block_size],
+            Some(DType::Int8),
+        )
+        .expect("v_pool");
+        let k_scale = MxArray::ones(
+            &[num_blocks, num_kv_heads, block_size],
+            Some(DType::Float32),
+        )
+        .expect("k_scale");
+        let v_scale = MxArray::ones(
+            &[num_blocks, num_kv_heads, block_size],
+            Some(DType::Float32),
+        )
+        .expect("v_scale");
+        let seq_lens = MxArray::from_int32(&[32], &[1]).expect("seq_lens");
+        let cu_seqlens_q = MxArray::from_int32(&[0, 1], &[2]).expect("cu_seqlens_q");
+        let workspace = MxArray::zeros(&[1], Some(DType::Float32)).expect("ws");
+
+        // >= 16 KiB host payload routes through `mlx_array_from_host_bytes_cuda_pooled`
+        // into a device-resident CUDA buffer (`cbuf->device >= 0`).
+        let mut oob_bt = vec![0i32; 4096];
+        oob_bt[0] = 99;
+        let bt_2d_oob =
+            from_i32_cuda_pooled_guard(&oob_bt, &[1, 4096], "test_oob_2d").expect("bt_2d_oob");
+        let (attn_2d, _lse_2d) = inkling2_paged_attention(
+            &q1,
+            &k_pool,
+            &v_pool,
+            &bt_2d_oob,
+            &seq_lens,
+            &cu_seqlens_q,
+            &k_scale,
+            &v_scale,
+            None,
+            scale,
+            0,
+            0,
+            block_size as i32,
+            num_q_heads as i32,
+            num_kv_heads as i32,
+            head_dim as i32,
+            Inkling2KvDtype::Int8,
+            None,
+        )
+        .expect("build public 2d attention");
+        assert!(
+            MxArray::eval_arrays_with_context(&[&attn_2d], "test_oob_2d").is_err(),
+            "public inkling2_paged_attention must reject OOB device-resident block_table"
+        );
+
+        let bt_1d_oob =
+            from_i32_cuda_pooled_guard(&oob_bt, &[4096], "test_oob_1d").expect("bt_1d_oob");
+        let (attn_1d, _lse_1d, _ws_1d) = inkling2_paged_prefill_attention(
+            &q4,
+            &k_pool,
+            &v_pool,
+            &k_scale,
+            &v_scale,
+            &bt_1d_oob,
+            &workspace,
+            None,
+            0,
+            1,
+            32,
+            block_size as i32,
+            num_q_heads as i32,
+            num_kv_heads as i32,
+            head_dim as i32,
+            0,
+            0,
+            Inkling2KvDtype::Int8,
+            false,
+            scale,
+        )
+        .expect("build public 1d prefill attention");
+        assert!(
+            MxArray::eval_arrays_with_context(&[&attn_1d], "test_oob_1d").is_err(),
+            "public inkling2_paged_prefill_attention must reject OOB device-resident block_table"
+        );
+
+        // Valid host-checked device-resident table succeeds on the validated scheduler path.
+        let mut valid_bt = vec![0i32; 4096];
+        valid_bt[0] = 1;
+        validate_host_block_table(&valid_bt, num_blocks as u32, "test_valid_2d")
+            .expect("host validation passes");
+        let bt_2d_ok =
+            from_i32_cuda_pooled_guard(&valid_bt, &[1, 4096], "test_valid_2d").expect("bt_2d_ok");
+        let (attn_ok, _lse_ok) = inkling2_paged_attention_ex_tree_validated(
+            &q1,
+            &k_pool,
+            &v_pool,
+            &bt_2d_ok,
+            &seq_lens,
+            &cu_seqlens_q,
+            &k_scale,
+            &v_scale,
+            None,
+            None,
+            None,
+            false,
+            scale,
+            0,
+            0,
+            block_size as i32,
+            num_q_heads as i32,
+            num_kv_heads as i32,
+            head_dim as i32,
+            Inkling2KvDtype::Int8,
+            None,
+            None,
+            Some(1),
+            true,
+        )
+        .expect("build validated 2d attention");
+        MxArray::eval_arrays_with_context(&[&attn_ok], "test_valid_2d")
+            .expect("validated device-resident block_table must succeed");
+    }
+
+    #[test]
+    fn prefix_match_source_reports_each_source() {
+        for source in ["warm_live", "ram_state", "ssd_state", "none"] {
+            let state = Inkling2PrefixState {
+                effective_cached_prefix_len: if source == "none" { 0 } else { 1024 },
+                suffix_len: 16,
+                full_tokens: Vec::new(),
+                cache_salt: 0,
+                live_continuation: source == "warm_live",
+                reuse_cache: true,
+                match_source: source,
+            };
+            assert_eq!(state.prefix_match_source(), Some(source));
+        }
     }
 }

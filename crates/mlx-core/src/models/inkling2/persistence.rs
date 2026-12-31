@@ -67,27 +67,128 @@ use crate::models::qwen3_5::dflash2::{DFlash2TargetShape, load_dflash2, read_dfl
 pub const FAMILY_NAME: &str = "inkling2";
 
 /// Minimal warmup prefill slice rows for non-Metal (CUDA) loads: exercises
-/// multi-block prefill (`2 * block_size = 64`), batched decode widths, and
-/// optional speculative draft/verify without running the 56 Metal shader-bucket
-/// row classes (`pipelines=0, compile_ms=0.0` on CUDA).
+/// multi-block prefill (`2 * block_size = 64`), `rows < 4` scalar prefill,
+/// `9..32` MoE bucket, batched decode widths, solo `SampledVerifyTree`, and
+/// multi-lane `IS_VARLEN=true` speculative verify without running all 56 Metal
+/// shader-bucket row classes.
 const INKLING2_CUDA_WARMUP_SLICE_ROWS: u32 = 64;
+
+#[inline]
+fn parse_skip_warmup_env(raw: Option<&str>) -> bool {
+    raw.is_some_and(|raw| {
+        matches!(
+            raw.trim(),
+            "1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON"
+        )
+    })
+}
+
+#[inline]
+fn skip_warmup_env_set() -> bool {
+    parse_skip_warmup_env(std::env::var("MLX_SKIP_WARMUP").ok().as_deref())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoadWarmupMode {
+    /// Skip both CUDA long-context precompile and scheduler warmup,
+    /// constructing `Inkling2SchedulerState::new(inner)` directly.
+    Skip,
+    /// Run Metal serving scheduler warmup (`warmup::serving_scheduler`).
+    Metal,
+    /// Run targeted non-Metal / CUDA warmup (`warmup::run_plan`), optionally
+    /// preceded by `mlx_inkling2_cuda_precompile_long_ctx`.
+    CudaPlan { precompile_long_ctx: bool },
+}
+
+#[inline]
+fn select_load_warmup_mode(
+    host_has_metal: bool,
+    scheduler_cache_available: bool,
+    cuda_ops_available: bool,
+    is_test: bool,
+    skip_warmup_env: bool,
+) -> LoadWarmupMode {
+    if skip_warmup_env || !scheduler_cache_available {
+        return LoadWarmupMode::Skip;
+    }
+    if host_has_metal {
+        return LoadWarmupMode::Metal;
+    }
+    LoadWarmupMode::CudaPlan {
+        precompile_long_ctx: !is_test && cuda_ops_available,
+    }
+}
+
+/// Build the targeted CUDA load-warmup plan for Inkling-2-Mini so all hot CUDA
+/// NVRTC/cublasLt kernels compile at load instead of stalling live turns:
+/// - `MaxPrefill` (`64` rows -> `M >= 33` MoE + TC prefill) + `RestoreCopy` + `Widen(2..=lanes)`,
+/// - `Class(2)` (`rows < 4` scalar `ink2_paged_prefill_split_cuda`),
+/// - `Class(16)` (`9..32` MoE bucket + TC prefill),
+/// - `Speculative { width: 1, drafts: draft_block_size }` (solo `SampledVerifyTree`),
+/// - `Speculative { width: 1, drafts: 4 }` + `Speculative { width: 2, drafts: 4 }` when
+///   `lanes >= 2` (linear `propose_block` + batched DFlash2 + `IS_VARLEN=true` TC attention).
+pub(crate) fn inkling2_cuda_warmup_plan_for(
+    lanes: u32,
+    slice_rows: u32,
+    speculative: bool,
+    draft_block_size: Option<u32>,
+) -> crate::engine::warmup::WarmupPlan {
+    use crate::engine::warmup::{Step, WarmupPlan};
+
+    let lanes = lanes.max(1);
+    let mut steps = vec![Step::MaxPrefill, Step::RestoreCopy];
+    steps.extend((2..=lanes).map(Step::Widen));
+    for rows in [2u32, 16u32] {
+        if rows <= slice_rows {
+            steps.push(Step::Class(rows));
+        }
+    }
+    if speculative {
+        let solo_tree_drafts = draft_block_size.unwrap_or(7).max(1);
+        steps.push(Step::Speculative {
+            width: 1,
+            drafts: solo_tree_drafts,
+        });
+        if lanes >= 2 {
+            steps.push(Step::Speculative {
+                width: 1,
+                drafts: 4,
+            });
+            steps.push(Step::Speculative {
+                width: 2,
+                drafts: 4,
+            });
+        } else if solo_tree_drafts != 4 {
+            steps.push(Step::Speculative {
+                width: 1,
+                drafts: 4,
+            });
+        }
+    }
+    WarmupPlan {
+        lanes,
+        slice_rows,
+        steps,
+    }
+}
 
 /// Compute the host-RAM anchor cap for [`super::state_disk::Inkling2StateStore`]
 /// from planned concurrent decode lanes, dynamic engine headroom
 /// (`memory_plan.dynamic_budget_bytes`), and single-anchor blob size.
 ///
 /// - Low-headroom hosts stay at the legacy `(lanes * 4).clamp(8, 32)` floor.
-/// - Generous-headroom hosts (e.g. 64–256 GB unified memory) scale up to ~8% of
-///   `dynamic_budget_bytes` (capped at `96` anchors) so multi-round concurrent
-///   turns stay hot in RAM without thrashing SSD spills, while the Governor
-///   still reclaims anchors on demand whenever KV or host memory tightens.
+/// - Generous-headroom hosts (e.g. 64–256 GB unified memory) scale up to ~10% of
+///   `dynamic_budget_bytes` (capped at `128` anchors) so multi-round concurrent
+///   parent + subagent turns stay hot in RAM without evicting parent sessions,
+///   while the Governor still reclaims anchors on demand whenever KV or host
+///   memory tightens.
 pub fn planned_ram_state_cap(lanes: u32, dynamic_budget_bytes: u64, state_bytes: u64) -> usize {
     let lane_floor = (lanes.max(1) as usize).saturating_mul(4).clamp(8, 32);
     if state_bytes == 0 {
         return lane_floor;
     }
-    let budget_cap = ((dynamic_budget_bytes / 12) / state_bytes).min(usize::MAX as u64) as usize;
-    budget_cap.clamp(lane_floor, 96)
+    let budget_cap = ((dynamic_budget_bytes / 10) / state_bytes).min(usize::MAX as u64) as usize;
+    budget_cap.clamp(lane_floor, 128)
 }
 
 /// Load an Inkling2 / Inkling-2-Mini inner model from a directory or GGUF file path
@@ -582,15 +683,71 @@ pub async fn load_model_with_options(
                 weight_guard,
                 pool_guards,
             };
-            let (scheduler_state, warmup) = if crate::accelerator::host_has_metal() {
-                crate::engine::warmup::serving_scheduler(inner, &progress, true)?
-            } else {
-                crate::engine::warmup::serving_scheduler_minimal(
-                    inner,
-                    &progress,
-                    true,
-                    INKLING2_CUDA_WARMUP_SLICE_ROWS,
-                )?
+            let warmup_mode = select_load_warmup_mode(
+                crate::accelerator::host_has_metal(),
+                crate::engine::hybrid_scheduler::HybridSchedulerBackend::scheduler_cache_available(
+                    &inner,
+                ),
+                crate::accelerator::cuda_ops_available(),
+                cfg!(test),
+                skip_warmup_env_set(),
+            );
+            let (scheduler_state, warmup) = match warmup_mode {
+                LoadWarmupMode::Skip => (Inkling2SchedulerState::new(inner)?, None),
+                LoadWarmupMode::Metal => {
+                    crate::engine::warmup::serving_scheduler(inner, &progress, true)?
+                }
+                LoadWarmupMode::CudaPlan {
+                    precompile_long_ctx,
+                } => {
+                    use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+                    if precompile_long_ctx {
+                        let use_int8_kv = inner.paged.as_ref().is_some_and(|rt| {
+                            rt.coordinator.kv_dtype() == super::kernels::Inkling2KvDtype::Int8
+                        });
+                        let precompile_t0 = std::time::Instant::now();
+                        // SAFETY: FFI precompiles long-context CUDA attention NVRTC kernels
+                        // (no-op on non-CUDA builds).
+                        unsafe {
+                            mlx_sys::mlx_inkling2_cuda_precompile_long_ctx(use_int8_kv);
+                        }
+                        tracing::info!(
+                            target: "mlx_core::inference",
+                            use_int8_kv,
+                            ms = precompile_t0.elapsed().as_secs_f64() * 1000.0,
+                            "inkling2 cuda long-context attention precompile"
+                        );
+                    }
+                    let lanes = crate::engine::warmup::WarmupPlan::lanes(
+                        inner.scheduler_capacity(),
+                        Inkling2SchedulerState::force_serial(),
+                    );
+                    let draft_block_size =
+                        inner.dflash2.as_ref().map(|d| d.config.block_size as u32);
+                    let plan = inkling2_cuda_warmup_plan_for(
+                        lanes,
+                        INKLING2_CUDA_WARMUP_SLICE_ROWS,
+                        inner.supports_scheduled_speculation(),
+                        draft_block_size,
+                    );
+                    let warmed = crate::engine::warmup::run_plan(inner, &progress, plan)?;
+                    let report = &warmed.report;
+                    tracing::info!(
+                        target: "mlx_core::inference",
+                        steps = report.steps,
+                        skipped = report.skipped,
+                        reset = report.reset,
+                        turns = warmed.trace.seq_ids.len(),
+                        pipelines = report.pipelines,
+                        compile_ms = report.compile_ms,
+                        ms = report.ms,
+                        "load warm-up"
+                    );
+                    (
+                        Inkling2SchedulerState::resume(warmed.inner, warmed.next_seq_id)?,
+                        Some(warmed.report),
+                    )
+                }
             };
             meta.warmup = warmup;
             Ok((scheduler_state, meta))
@@ -4471,4 +4628,94 @@ pub fn remap_inkling2_per_layer_quant(
 
     *per_layer_quant = remapped;
     Ok(())
+}
+
+#[cfg(test)]
+mod batch1_cuda_tests {
+    use super::*;
+    use crate::engine::warmup::Step;
+
+    #[test]
+    fn cuda_warmup_plan_covers_scalar_prefill_moe_bucket_tree_and_varlen_verify() {
+        let plan = inkling2_cuda_warmup_plan_for(4, INKLING2_CUDA_WARMUP_SLICE_ROWS, true, Some(8));
+        assert_eq!(plan.lanes, 4);
+        assert_eq!(plan.slice_rows, 64);
+        assert!(plan.steps.contains(&Step::Class(2)));
+        assert!(plan.steps.contains(&Step::Class(16)));
+        assert!(plan.steps.contains(&Step::Speculative {
+            width: 1,
+            drafts: 8,
+        }));
+        assert!(plan.steps.contains(&Step::Speculative {
+            width: 1,
+            drafts: 4,
+        }));
+        assert!(plan.steps.contains(&Step::Speculative {
+            width: 2,
+            drafts: 4,
+        }));
+    }
+
+    #[test]
+    fn planned_ram_state_cap_scales_on_large_ram_and_keeps_small_floor() {
+        let state_bytes = 87 * 1024 * 1024; // ~87 MiB
+        // Low-headroom host keeps lane_floor (4 * 4 = 16).
+        assert_eq!(planned_ram_state_cap(4, 6 * (1 << 30), state_bytes), 16);
+        // 128 GiB host (~90 GiB dynamic budget) scales past 96 up to 128 cap.
+        let large_cap = planned_ram_state_cap(4, 90 * (1 << 30), state_bytes);
+        assert!((100..=128).contains(&large_cap), "got {large_cap}");
+        assert_eq!(planned_ram_state_cap(4, 200 * (1 << 30), state_bytes), 128);
+    }
+
+    #[test]
+    fn load_warmup_mode_skips_precompile_and_scheduler_warmup_when_env_set() {
+        assert!(parse_skip_warmup_env(Some("1")));
+        assert!(parse_skip_warmup_env(Some(" true ")));
+        assert!(parse_skip_warmup_env(Some("YES")));
+        assert!(!parse_skip_warmup_env(Some("0")));
+        assert!(!parse_skip_warmup_env(Some("false")));
+        assert!(!parse_skip_warmup_env(None));
+
+        // MLX_SKIP_WARMUP=1 skips both CUDA long-context precompile and
+        // scheduler warmup even when scheduler cache and CUDA ops are available.
+        let skip = parse_skip_warmup_env(Some("1"));
+        assert_eq!(
+            select_load_warmup_mode(false, true, true, false, skip),
+            LoadWarmupMode::Skip
+        );
+        assert_eq!(
+            select_load_warmup_mode(true, true, false, false, skip),
+            LoadWarmupMode::Skip
+        );
+
+        // Without MLX_SKIP_WARMUP, live CUDA runs both precompile and warmup plan,
+        // Metal runs Metal warmup, and unavailable cache skips warmup.
+        let run = parse_skip_warmup_env(None);
+        assert_eq!(
+            select_load_warmup_mode(false, true, true, false, run),
+            LoadWarmupMode::CudaPlan {
+                precompile_long_ctx: true,
+            }
+        );
+        assert_eq!(
+            select_load_warmup_mode(false, true, true, true, run),
+            LoadWarmupMode::CudaPlan {
+                precompile_long_ctx: false,
+            }
+        );
+        assert_eq!(
+            select_load_warmup_mode(false, true, false, false, run),
+            LoadWarmupMode::CudaPlan {
+                precompile_long_ctx: false,
+            }
+        );
+        assert_eq!(
+            select_load_warmup_mode(true, true, false, false, run),
+            LoadWarmupMode::Metal
+        );
+        assert_eq!(
+            select_load_warmup_mode(false, false, true, false, run),
+            LoadWarmupMode::Skip
+        );
+    }
 }

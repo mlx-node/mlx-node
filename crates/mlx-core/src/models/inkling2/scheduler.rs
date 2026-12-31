@@ -1992,6 +1992,7 @@ impl Inkling2Inner {
                     cache_salt,
                     live_continuation: true,
                     reuse_cache,
+                    match_source: if boundary > 0 { "warm_live" } else { "none" },
                 });
             }
 
@@ -2005,7 +2006,7 @@ impl Inkling2Inner {
                 )
             });
             if let Some(hit) = hit
-                && let Some(boundary) = self.install_state_hit_sync(
+                && let Some((boundary, from_ssd)) = self.install_state_hit_sync_with_source(
                     seq_id,
                     tokens,
                     extra_keys,
@@ -2034,6 +2035,13 @@ impl Inkling2Inner {
                     cache_salt,
                     live_continuation: false,
                     reuse_cache,
+                    match_source: if boundary == 0 {
+                        "none"
+                    } else if from_ssd {
+                        "ssd_state"
+                    } else {
+                        "ram_state"
+                    },
                 });
             }
         }
@@ -2066,6 +2074,7 @@ impl Inkling2Inner {
             cache_salt,
             live_continuation: false,
             reuse_cache,
+            match_source: "none",
         })
     }
 
@@ -2073,7 +2082,7 @@ impl Inkling2Inner {
     /// Global KV SSD restore + StateDisk blob read). Returns `Ok(Some(depth))` on hit or
     /// `Ok(None)` if the hit fell back cleanly to cold.
     #[cfg(not(feature = "test-hooks"))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     fn install_state_hit_sync(
         &mut self,
         seq_id: SeqId,
@@ -2083,14 +2092,16 @@ impl Inkling2Inner {
         hit: StoreHit,
         is_preemption_replay: bool,
     ) -> Result<Option<usize>> {
-        self.install_state_hit_sync_inner(
-            seq_id,
-            tokens,
-            extra_keys,
-            cache_salt,
-            hit,
-            is_preemption_replay,
-        )
+        Ok(self
+            .install_state_hit_sync_with_source(
+                seq_id,
+                tokens,
+                extra_keys,
+                cache_salt,
+                hit,
+                is_preemption_replay,
+            )?
+            .map(|(depth, _)| depth))
     }
 
     #[cfg(feature = "test-hooks")]
@@ -2105,18 +2116,20 @@ impl Inkling2Inner {
         hit: StoreHit,
         is_preemption_replay: bool,
     ) -> Result<Option<usize>> {
-        self.install_state_hit_sync_inner(
-            seq_id,
-            tokens,
-            extra_keys,
-            cache_salt,
-            hit,
-            is_preemption_replay,
-        )
+        Ok(self
+            .install_state_hit_sync_with_source(
+                seq_id,
+                tokens,
+                extra_keys,
+                cache_salt,
+                hit,
+                is_preemption_replay,
+            )?
+            .map(|(depth, _)| depth))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn install_state_hit_sync_inner(
+    fn install_state_hit_sync_with_source(
         &mut self,
         seq_id: SeqId,
         tokens: &[u32],
@@ -2124,7 +2137,7 @@ impl Inkling2Inner {
         cache_salt: u64,
         hit: StoreHit,
         is_preemption_replay: bool,
-    ) -> Result<Option<usize>> {
+    ) -> Result<Option<(usize, bool)>> {
         #[cfg(any(test, feature = "test-hooks"))]
         if FAIL_INSTALL_STATE_HIT_SEQ.with(std::cell::Cell::get) == Some(seq_id) {
             return Err(Error::from_reason(format!(
@@ -2169,7 +2182,7 @@ impl Inkling2Inner {
                 })
         };
         self.flush_state_disk_direct_failures();
-        let Some((anchor, _from_ssd)) = anchor else {
+        let Some((anchor, anchor_from_ssd)) = anchor else {
             return Ok(None);
         };
 
@@ -2194,7 +2207,9 @@ impl Inkling2Inner {
         // `host_exempt = true` and retries with `arm_state_restore(depth)` instead of silently
         // declining with `state_chain_incomplete`. Under `Pressure::Critical` or unfulfillable
         // `EngineBudget`, release `seq_id` and fall back cleanly to cold (`Ok(None)`).
-        let restored_global = if let Some((gov, claim, spec)) = self.active_governor_claim() {
+        let (restored_global, kv_from_ssd) = if let Some((gov, claim, spec)) =
+            self.active_governor_claim()
+        {
             let refusal_policy = if spec.cls == ClaimClass::InService {
                 Refusal::Waits
             } else {
@@ -2247,7 +2262,7 @@ impl Inkling2Inner {
                             if plan.cached_prefix_len == depth && !plan.continued_live_prefix =>
                         {
                             KvAdmission {
-                                result: Ok(Some(plan.cached_prefix_len)),
+                                result: Ok(Some((plan.cached_prefix_len, !chain_hot))),
                                 refusal: None,
                                 failure: None,
                             }
@@ -2328,7 +2343,7 @@ impl Inkling2Inner {
                 };
                 match prepared {
                     Ok(plan) if plan.cached_prefix_len == depth && !plan.continued_live_prefix => {
-                        break plan.cached_prefix_len;
+                        break (plan.cached_prefix_len, !chain_hot);
                     }
                     Ok(_) => {
                         if let Some(rt) = self.paged.as_mut() {
@@ -2554,7 +2569,7 @@ impl Inkling2Inner {
                 now,
             );
         }
-        Ok(Some(hit.depth))
+        Ok(Some((hit.depth, anchor_from_ssd || kv_from_ssd)))
     }
 
     fn is_critical_pressure(&self) -> bool {
@@ -2665,6 +2680,7 @@ impl Inkling2Inner {
                                     cache_salt,
                                     live_continuation: false,
                                     reuse_cache,
+                                    match_source: "none",
                                 },
                                 restore: Inkling2Restore::reading(*prefetch, cache_salt),
                             });
@@ -2785,6 +2801,7 @@ impl Inkling2Inner {
                 cache_salt,
                 live_continuation: false,
                 reuse_cache,
+                match_source: "none",
             },
             restore: Inkling2Restore::waiting_for_staging(
                 cache_salt,
@@ -3060,7 +3077,7 @@ impl Inkling2Inner {
                 if let Some(rt) = self.paged.as_mut() {
                     rt.coordinator.full_adapter_mut().arm_landed_chain(prefetch);
                 }
-                let res = self.install_state_hit_sync(
+                let res = self.install_state_hit_sync_with_source(
                     seq_id,
                     tokens,
                     &[],
@@ -3072,7 +3089,7 @@ impl Inkling2Inner {
                     rt.coordinator.full_adapter_mut().disarm_landed_chain();
                 }
                 match res {
-                    Ok(Some(matched)) => {
+                    Ok(Some((matched, from_ssd))) => {
                         bytes_restored = landed_bytes;
                         self.dspark_turn_contexts.remove(&seq_id);
                         self.abort_scheduled_solo_verify_tree_dflash2(seq_id);
@@ -3086,6 +3103,13 @@ impl Inkling2Inner {
                             cache_salt: salt,
                             live_continuation: false,
                             reuse_cache: true,
+                            match_source: if matched == 0 {
+                                "none"
+                            } else if landed_bytes > 0 || from_ssd {
+                                "ssd_state"
+                            } else {
+                                "ram_state"
+                            },
                         }
                     }
                     Ok(None) => {
@@ -3212,7 +3236,7 @@ impl Inkling2Inner {
                     }
                 }
                 if can_install_hot {
-                    match self.install_state_hit_sync(
+                    match self.install_state_hit_sync_with_source(
                         seq_id,
                         tokens,
                         &[],
@@ -3220,7 +3244,7 @@ impl Inkling2Inner {
                         hit,
                         is_preemption_replay,
                     ) {
-                        Ok(Some(matched)) => {
+                        Ok(Some((matched, from_ssd))) => {
                             self.dspark_turn_contexts.remove(&seq_id);
                             self.abort_scheduled_solo_verify_tree_dflash2(seq_id);
                             self.scheduled_dspark.seq_lanes.remove(&seq_id);
@@ -3233,6 +3257,13 @@ impl Inkling2Inner {
                                 cache_salt: salt,
                                 live_continuation: false,
                                 reuse_cache: true,
+                                match_source: if matched == 0 {
+                                    "none"
+                                } else if from_ssd {
+                                    "ssd_state"
+                                } else {
+                                    "ram_state"
+                                },
                             }
                         }
                         Ok(None) => {
@@ -5279,6 +5310,7 @@ impl HybridSchedulerBackend for Inkling2Inner {
             cache_salt: base.cache_salt,
             live_continuation: base.live_continuation,
             reuse_cache: base.reuse_cache,
+            match_source: base.match_source,
         }
     }
 

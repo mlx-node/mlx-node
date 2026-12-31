@@ -960,7 +960,8 @@ impl NemoChonkInner {
 mod tests {
     use super::next_nemochonk_model_id;
     use crate::models::nemochonk::model::{
-        clamp_initial_blocks_for_zero_copy_cuda_vmm, mtp_bytes_per_token_for_dims,
+        clamp_initial_blocks_for_zero_copy_cuda_vmm, effective_vmm_growth_max_step_blocks,
+        mtp_bytes_per_token_for_dims,
     };
 
     #[test]
@@ -989,34 +990,82 @@ mod tests {
     }
 
     #[test]
-    fn zero_copy_cuda_vmm_clamps_initial_blocks_to_runway_without_reducing_metal() {
-        // Zero-copy CUDA VMM clamps Metal-scaled 8,192 initial_blocks down to runway (512).
+    fn zero_copy_cuda_vmm_presizes_initial_blocks_by_headroom_and_stays_lean_on_tight_hosts() {
+        const GIB: u64 = 1u64 << 30;
+        const BPB: u64 = 413_696; // ~404 KiB/block (NemoChonk INT8/FP8 32-tok page)
+
+        // Abundant headroom (>= 16 GiB, e.g. 46 GiB free after weights): targets 4 GiB upfront
+        // (aligned down to 256-block VMM granularity).
+        let abundant =
+            clamp_initial_blocks_for_zero_copy_cuda_vmm(8192, 256, 65536, BPB, 46 * GIB, true);
+        assert_eq!(abundant, (((4 * GIB) / BPB) as u32) & !255u32);
+        assert!((257..=65536).contains(&abundant));
+
+        // Mid headroom (10 GiB -> 2 GiB target, <= 10/4 = 2.5 GiB).
+        let mid_10g =
+            clamp_initial_blocks_for_zero_copy_cuda_vmm(8192, 256, 65536, BPB, 10 * GIB, true);
+        assert_eq!(mid_10g, (((2 * GIB) / BPB) as u32) & !255u32);
+
+        // Moderate headroom (6 GiB -> 1 GiB target, <= 6/4 = 1.5 GiB).
+        let mid_6g =
+            clamp_initial_blocks_for_zero_copy_cuda_vmm(8192, 256, 65536, BPB, 6 * GIB, true);
+        assert_eq!(mid_6g, ((GIB / BPB) as u32) & !255u32);
+
+        // Tight headroom (< 4 GiB): stays lean at runway_blocks.
         assert_eq!(
-            clamp_initial_blocks_for_zero_copy_cuda_vmm(8192, 512, 65536, true),
+            clamp_initial_blocks_for_zero_copy_cuda_vmm(8192, 512, 65536, BPB, 3 * GIB, true),
             512
         );
+
         // Metal / non-VMM preserves scaled initial_blocks.
         assert_eq!(
-            clamp_initial_blocks_for_zero_copy_cuda_vmm(8192, 512, 65536, false),
+            clamp_initial_blocks_for_zero_copy_cuda_vmm(8192, 512, 65536, BPB, 46 * GIB, false),
             8192
         );
+
         // Respects max_blocks ceiling and >= 1 floor in both modes.
         assert_eq!(
-            clamp_initial_blocks_for_zero_copy_cuda_vmm(8192, 512, 256, true),
+            clamp_initial_blocks_for_zero_copy_cuda_vmm(8192, 512, 256, BPB, 46 * GIB, true),
             256
         );
         assert_eq!(
-            clamp_initial_blocks_for_zero_copy_cuda_vmm(8192, 512, 256, false),
+            clamp_initial_blocks_for_zero_copy_cuda_vmm(8192, 512, 256, BPB, 46 * GIB, false),
             256
         );
         assert_eq!(
-            clamp_initial_blocks_for_zero_copy_cuda_vmm(0, 0, 128, true),
+            clamp_initial_blocks_for_zero_copy_cuda_vmm(0, 0, 128, BPB, 0, true),
             1
         );
         assert_eq!(
-            clamp_initial_blocks_for_zero_copy_cuda_vmm(128, 512, 1024, false),
+            clamp_initial_blocks_for_zero_copy_cuda_vmm(128, 512, 1024, BPB, 0, false),
             512
         );
+    }
+
+    #[test]
+    fn windows_vmm_growth_max_step_caps_at_512_mib_while_non_windows_keeps_16x() {
+        const MIB: u64 = 1u64 << 20;
+        const BPB: u64 = 413_696; // ~404 KiB/block
+        let extent_blocks: u32 = 324; // ~128 MiB extent
+        let max_blocks: u32 = 65_536; // ~25.8 GiB pool
+
+        let win_step =
+            effective_vmm_growth_max_step_blocks(extent_blocks, max_blocks, BPB, true, true);
+        let expected_cap = ((512 * MIB) / BPB) as u32;
+        assert_eq!(win_step, expected_cap);
+        assert!(u64::from(win_step) * BPB <= 512 * MIB);
+        assert!(win_step >= extent_blocks);
+
+        // Even when extent_blocks itself exceeds 512 MiB, floor stays at extent_blocks.
+        let huge_extent = 2048u32;
+        let win_huge =
+            effective_vmm_growth_max_step_blocks(huge_extent, max_blocks, BPB, true, true);
+        assert_eq!(win_huge, huge_extent);
+
+        // Non-Windows preserves the >= 16 * extent_blocks zero-copy boost.
+        let non_win_step =
+            effective_vmm_growth_max_step_blocks(extent_blocks, max_blocks, BPB, true, false);
+        assert!(non_win_step >= extent_blocks * 16);
     }
 
     #[test]

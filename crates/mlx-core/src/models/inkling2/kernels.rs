@@ -92,6 +92,122 @@ pub fn inkling2_paged_prefill_mpp_supported() -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn inkling2_paged_attention_ex_tree_validated(
+    q: &MxArray,
+    k_pool: &MxArray,
+    v_pool: &MxArray,
+    block_table: &MxArray,
+    seq_lens: &MxArray,
+    cu_seqlens_q: &MxArray,
+    k_scale: &MxArray,
+    v_scale: &MxArray,
+    rel_bias: Option<&MxArray>,
+    rel_bias_w: Option<&MxArray>,
+    gate_sink: Option<(&MxArray, &MxArray)>,
+    want_lse: bool,
+    scale: f32,
+    sliding_window: i32,
+    rel_extent: i32,
+    block_size: i32,
+    num_q_heads: i32,
+    num_kv_heads: i32,
+    head_size: i32,
+    kv_dtype: Inkling2KvDtype,
+    score_scales: Option<&MxArray>,
+    tree_rows: Option<&MxArray>,
+    live_blocks: Option<i32>,
+    block_table_validated: bool,
+) -> Result<(MxArray, Option<MxArray>)> {
+    let (gate_ptr, sink_ptr) = match gate_sink {
+        Some((g, s)) => (g.as_raw_ptr(), s.as_raw_ptr()),
+        None => (std::ptr::null_mut(), std::ptr::null_mut()),
+    };
+    let mut out_attn = std::ptr::null_mut();
+    let mut out_lse = std::ptr::null_mut();
+    let out_lse_ptr = if want_lse {
+        &mut out_lse as *mut *mut mlx_sys::mlx_array
+    } else {
+        std::ptr::null_mut()
+    };
+    // SAFETY: all input pointers are live `MxArray` handles; optional pointers may be null.
+    let ok = unsafe {
+        if block_table_validated {
+            mlx_sys::mlx_inkling2_paged_attention_forward_validated(
+                q.as_raw_ptr(),
+                k_pool.as_raw_ptr(),
+                v_pool.as_raw_ptr(),
+                block_table.as_raw_ptr(),
+                seq_lens.as_raw_ptr(),
+                cu_seqlens_q.as_raw_ptr(),
+                k_scale.as_raw_ptr(),
+                v_scale.as_raw_ptr(),
+                rel_bias.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+                rel_bias_w.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+                gate_ptr,
+                sink_ptr,
+                scale,
+                sliding_window,
+                rel_extent,
+                block_size,
+                num_q_heads,
+                num_kv_heads,
+                head_size,
+                kv_dtype as u8,
+                score_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+                tree_rows.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+                live_blocks.unwrap_or(-1),
+                true,
+                &mut out_attn,
+                out_lse_ptr,
+            )
+        } else {
+            mlx_sys::mlx_inkling2_paged_attention_forward(
+                q.as_raw_ptr(),
+                k_pool.as_raw_ptr(),
+                v_pool.as_raw_ptr(),
+                block_table.as_raw_ptr(),
+                seq_lens.as_raw_ptr(),
+                cu_seqlens_q.as_raw_ptr(),
+                k_scale.as_raw_ptr(),
+                v_scale.as_raw_ptr(),
+                rel_bias.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+                rel_bias_w.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+                gate_ptr,
+                sink_ptr,
+                scale,
+                sliding_window,
+                rel_extent,
+                block_size,
+                num_q_heads,
+                num_kv_heads,
+                head_size,
+                kv_dtype as u8,
+                score_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+                tree_rows.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+                live_blocks.unwrap_or(-1),
+                &mut out_attn,
+                out_lse_ptr,
+            )
+        }
+    };
+    if !ok {
+        return Err(Error::from_reason(
+            "mlx_inkling2_paged_attention_forward failed (invalid contract or Metal unavailable)",
+        ));
+    }
+    let attn = MxArray::from_handle(out_attn, "inkling2_paged_attention.out")?;
+    let lse = if want_lse {
+        Some(MxArray::from_handle(
+            out_lse,
+            "inkling2_paged_attention.lse",
+        )?)
+    } else {
+        None
+    };
+    Ok((attn, lse))
+}
+
 /// Inkling-2-Mini varlen relative-bias + LSE paged attention (head_size = 128) with optional
 /// on-the-fly `r_for_rel @ rel_bias_w^T`, optional fused gate+sink epilogue, optional speculative
 /// verify `tree_rows` (`[T, 2]` `UInt32`), and optional precomputed `live_blocks` count.
@@ -123,62 +239,32 @@ pub fn inkling2_paged_attention_ex_tree(
     tree_rows: Option<&MxArray>,
     live_blocks: Option<i32>,
 ) -> Result<(MxArray, Option<MxArray>)> {
-    let (gate_ptr, sink_ptr) = match gate_sink {
-        Some((g, s)) => (g.as_raw_ptr(), s.as_raw_ptr()),
-        None => (std::ptr::null_mut(), std::ptr::null_mut()),
-    };
-    let mut out_attn = std::ptr::null_mut();
-    let mut out_lse = std::ptr::null_mut();
-    let out_lse_ptr = if want_lse {
-        &mut out_lse as *mut *mut mlx_sys::mlx_array
-    } else {
-        std::ptr::null_mut()
-    };
-    // SAFETY: all input pointers are live `MxArray` handles; optional pointers may be null.
-    let ok = unsafe {
-        mlx_sys::mlx_inkling2_paged_attention_forward(
-            q.as_raw_ptr(),
-            k_pool.as_raw_ptr(),
-            v_pool.as_raw_ptr(),
-            block_table.as_raw_ptr(),
-            seq_lens.as_raw_ptr(),
-            cu_seqlens_q.as_raw_ptr(),
-            k_scale.as_raw_ptr(),
-            v_scale.as_raw_ptr(),
-            rel_bias.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
-            rel_bias_w.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
-            gate_ptr,
-            sink_ptr,
-            scale,
-            sliding_window,
-            rel_extent,
-            block_size,
-            num_q_heads,
-            num_kv_heads,
-            head_size,
-            kv_dtype as u8,
-            score_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
-            tree_rows.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
-            live_blocks.unwrap_or(-1),
-            &mut out_attn,
-            out_lse_ptr,
-        )
-    };
-    if !ok {
-        return Err(Error::from_reason(
-            "mlx_inkling2_paged_attention_forward failed (invalid contract or Metal unavailable)",
-        ));
-    }
-    let attn = MxArray::from_handle(out_attn, "inkling2_paged_attention.out")?;
-    let lse = if want_lse {
-        Some(MxArray::from_handle(
-            out_lse,
-            "inkling2_paged_attention.lse",
-        )?)
-    } else {
-        None
-    };
-    Ok((attn, lse))
+    inkling2_paged_attention_ex_tree_validated(
+        q,
+        k_pool,
+        v_pool,
+        block_table,
+        seq_lens,
+        cu_seqlens_q,
+        k_scale,
+        v_scale,
+        rel_bias,
+        rel_bias_w,
+        gate_sink,
+        want_lse,
+        scale,
+        sliding_window,
+        rel_extent,
+        block_size,
+        num_q_heads,
+        num_kv_heads,
+        head_size,
+        kv_dtype,
+        score_scales,
+        tree_rows,
+        live_blocks,
+        false,
+    )
 }
 
 /// Inkling-2-Mini varlen relative-bias + LSE paged attention (head_size = 128) with optional
@@ -292,6 +378,129 @@ pub fn inkling2_paged_attention(
     Ok((attn, lse))
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn inkling2_paged_prefill_attention_ex_tree_validated(
+    q: &MxArray,
+    k_pool: &MxArray,
+    v_pool: &MxArray,
+    k_scale: &MxArray,
+    v_scale: &MxArray,
+    block_table: &MxArray,
+    workspace: &MxArray,
+    rel_bias: Option<&MxArray>,
+    rel_bias_w: Option<&MxArray>,
+    gate_sink: Option<(&MxArray, &MxArray)>,
+    want_lse: bool,
+    committed_tokens: i32,
+    splits: i32,
+    max_splits: i32,
+    block_size: i32,
+    num_q_heads: i32,
+    num_kv_heads: i32,
+    head_size: i32,
+    sliding_window: i32,
+    rel_extent: i32,
+    kv_dtype: Inkling2KvDtype,
+    int8_queries: bool,
+    scale: f32,
+    tree_rows: Option<&MxArray>,
+    live_blocks: Option<i32>,
+    block_table_validated: bool,
+) -> Result<(MxArray, Option<MxArray>, MxArray)> {
+    let (gate_ptr, sink_ptr) = match gate_sink {
+        Some((g, s)) => (g.as_raw_ptr(), s.as_raw_ptr()),
+        None => (std::ptr::null_mut(), std::ptr::null_mut()),
+    };
+    let mut out_attn = std::ptr::null_mut();
+    let mut out_lse = std::ptr::null_mut();
+    let mut out_ws = std::ptr::null_mut();
+    let out_lse_ptr = if want_lse {
+        &mut out_lse as *mut *mut mlx_sys::mlx_array
+    } else {
+        std::ptr::null_mut()
+    };
+    // SAFETY: all input pointers are live `MxArray` handles; optional pointers may be null.
+    let ok = unsafe {
+        if block_table_validated {
+            mlx_sys::mlx_inkling2_paged_prefill_attention_forward_validated(
+                q.as_raw_ptr(),
+                k_pool.as_raw_ptr(),
+                v_pool.as_raw_ptr(),
+                k_scale.as_raw_ptr(),
+                v_scale.as_raw_ptr(),
+                block_table.as_raw_ptr(),
+                workspace.as_raw_ptr(),
+                rel_bias.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+                rel_bias_w.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+                gate_ptr,
+                sink_ptr,
+                committed_tokens,
+                splits,
+                max_splits,
+                block_size,
+                num_q_heads,
+                num_kv_heads,
+                head_size,
+                sliding_window,
+                rel_extent,
+                kv_dtype as u8,
+                int8_queries,
+                scale,
+                tree_rows.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+                live_blocks.unwrap_or(-1),
+                true,
+                &mut out_attn,
+                out_lse_ptr,
+                &mut out_ws,
+            )
+        } else {
+            mlx_sys::mlx_inkling2_paged_prefill_attention_forward(
+                q.as_raw_ptr(),
+                k_pool.as_raw_ptr(),
+                v_pool.as_raw_ptr(),
+                k_scale.as_raw_ptr(),
+                v_scale.as_raw_ptr(),
+                block_table.as_raw_ptr(),
+                workspace.as_raw_ptr(),
+                rel_bias.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+                rel_bias_w.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+                gate_ptr,
+                sink_ptr,
+                committed_tokens,
+                splits,
+                max_splits,
+                block_size,
+                num_q_heads,
+                num_kv_heads,
+                head_size,
+                sliding_window,
+                rel_extent,
+                kv_dtype as u8,
+                int8_queries,
+                scale,
+                tree_rows.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+                live_blocks.unwrap_or(-1),
+                &mut out_attn,
+                out_lse_ptr,
+                &mut out_ws,
+            )
+        }
+    };
+    if !ok {
+        return Err(Error::from_reason(
+            "mlx_inkling2_paged_prefill_attention_forward failed",
+        ));
+    }
+    let attn = MxArray::from_handle(out_attn, "inkling2_paged_prefill.out")?;
+    let lse = if want_lse {
+        Some(MxArray::from_handle(out_lse, "inkling2_paged_prefill.lse")?)
+    } else {
+        None
+    };
+    let ws = MxArray::from_handle(out_ws, "inkling2_paged_prefill.workspace")?;
+    Ok((attn, lse, ws))
+}
+
 /// Inkling-2-Mini in-place MPP paged prefill / verify attention (G=3, D=128) with optional
 /// on-the-fly `r_for_rel @ rel_bias_w^T`, optional fused gate+sink epilogue, optional LSE,
 /// optional speculative verify `tree_rows` (`[T, 2]` `UInt32`), and optional precomputed
@@ -324,64 +533,34 @@ pub fn inkling2_paged_prefill_attention_ex_tree(
     tree_rows: Option<&MxArray>,
     live_blocks: Option<i32>,
 ) -> Result<(MxArray, Option<MxArray>, MxArray)> {
-    let (gate_ptr, sink_ptr) = match gate_sink {
-        Some((g, s)) => (g.as_raw_ptr(), s.as_raw_ptr()),
-        None => (std::ptr::null_mut(), std::ptr::null_mut()),
-    };
-    let mut out_attn = std::ptr::null_mut();
-    let mut out_lse = std::ptr::null_mut();
-    let mut out_ws = std::ptr::null_mut();
-    let out_lse_ptr = if want_lse {
-        &mut out_lse as *mut *mut mlx_sys::mlx_array
-    } else {
-        std::ptr::null_mut()
-    };
-    // SAFETY: all input pointers are live `MxArray` handles; optional pointers may be null.
-    let ok = unsafe {
-        mlx_sys::mlx_inkling2_paged_prefill_attention_forward(
-            q.as_raw_ptr(),
-            k_pool.as_raw_ptr(),
-            v_pool.as_raw_ptr(),
-            k_scale.as_raw_ptr(),
-            v_scale.as_raw_ptr(),
-            block_table.as_raw_ptr(),
-            workspace.as_raw_ptr(),
-            rel_bias.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
-            rel_bias_w.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
-            gate_ptr,
-            sink_ptr,
-            committed_tokens,
-            splits,
-            max_splits,
-            block_size,
-            num_q_heads,
-            num_kv_heads,
-            head_size,
-            sliding_window,
-            rel_extent,
-            kv_dtype as u8,
-            int8_queries,
-            scale,
-            tree_rows.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
-            live_blocks.unwrap_or(-1),
-            &mut out_attn,
-            out_lse_ptr,
-            &mut out_ws,
-        )
-    };
-    if !ok {
-        return Err(Error::from_reason(
-            "mlx_inkling2_paged_prefill_attention_forward failed",
-        ));
-    }
-    let attn = MxArray::from_handle(out_attn, "inkling2_paged_prefill.out")?;
-    let lse = if want_lse {
-        Some(MxArray::from_handle(out_lse, "inkling2_paged_prefill.lse")?)
-    } else {
-        None
-    };
-    let ws = MxArray::from_handle(out_ws, "inkling2_paged_prefill.workspace")?;
-    Ok((attn, lse, ws))
+    inkling2_paged_prefill_attention_ex_tree_validated(
+        q,
+        k_pool,
+        v_pool,
+        k_scale,
+        v_scale,
+        block_table,
+        workspace,
+        rel_bias,
+        rel_bias_w,
+        gate_sink,
+        want_lse,
+        committed_tokens,
+        splits,
+        max_splits,
+        block_size,
+        num_q_heads,
+        num_kv_heads,
+        head_size,
+        sliding_window,
+        rel_extent,
+        kv_dtype,
+        int8_queries,
+        scale,
+        tree_rows,
+        live_blocks,
+        false,
+    )
 }
 
 /// Inkling-2-Mini in-place MPP paged prefill / verify attention (G=3, D=128) with optional

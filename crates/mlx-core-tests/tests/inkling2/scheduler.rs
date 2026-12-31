@@ -4219,6 +4219,7 @@ mod tests {
                 cache_salt: 77 + u64::from(seq_id),
                 live_continuation: false,
                 reuse_cache: false,
+                match_source: "none",
             };
             {
                 let rt = inner.paged.as_mut().expect("paged");
@@ -4783,6 +4784,7 @@ mod tests {
             cache_salt: 808,
             live_continuation: false,
             reuse_cache: true,
+            match_source: "none",
         };
         {
             let rt = inner.paged.as_mut().expect("paged");
@@ -4849,6 +4851,7 @@ mod tests {
             cache_salt: 809,
             live_continuation: false,
             reuse_cache: true,
+            match_source: "none",
         };
         let mut ctx_inj = Inkling2Dflash2Context::new(&draft_cfg);
         let logits_inj = inner

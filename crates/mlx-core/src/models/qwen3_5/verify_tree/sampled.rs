@@ -59,6 +59,13 @@ pub const INKLING2_CALIBRATED_COST_SLOPE_MS: f64 = 2.3;
 pub const INKLING2_CALIBRATED_COST_CTX_MS_PER_1K: f64 = 0.09;
 pub const INKLING2_CALIBRATED_MIN_NODES: usize = 4;
 
+/// Calibrated Inkling-2-Mini CUDA (RTX Spark) MoE verify-tree step-cost parameters:
+/// matches `inkling2::cuda_spec::INKLING2_TREE_COST_DEFAULT` (`base = 36.0 ms + 0.09 ms/1k ctx`,
+/// `slope = 1.41 ms/node`, `min_nodes = 4`, `bucketed = true` -> canonical CUDA Graph buckets
+/// `[4, 6, 8, 12, 16]`).
+pub const INKLING2_CUDA_CALIBRATED_COST_BASE_MS: f64 = 36.0;
+pub const INKLING2_CUDA_CALIBRATED_COST_SLOPE_MS: f64 = 1.41;
+
 #[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     /// Test-only thread-local override for `MLX_INKLING2_SAMPLED_TREE` so
@@ -202,16 +209,33 @@ impl Inkling2CostCurveOverrides {
         }
     }
 
-    /// Context-aware calibrated M5 Max MoE [`TreeCostModel`] at `anchor_pos`.
-    pub fn calibrated_cost_model(&self, anchor_pos: u32, max_tree_rows: usize) -> TreeCostModel {
+    /// Context-aware calibrated backend MoE [`TreeCostModel`] at `anchor_pos`.
+    /// - Metal (M5 Max): `base = 14.0 + 0.09 * ctx_k`, `slope = 2.3`, `bucketed = false`.
+    /// - CUDA (RTX Spark): `base = 36.0 + 0.09 * ctx_k`, `slope = 1.41`, `bucketed = true`
+    ///   (canonical CUDA Graph buckets `[4, 6, 8, 12, 16]`).
+    pub fn calibrated_cost_model_for_backend(
+        &self,
+        anchor_pos: u32,
+        max_tree_rows: usize,
+        is_cuda: bool,
+    ) -> TreeCostModel {
         let ctx_k = f64::from(anchor_pos) / 1000.0;
-        let base_ms = self
-            .custom_base_ms
-            .unwrap_or(INKLING2_CALIBRATED_COST_BASE_MS)
+        let (default_base_ms, default_slope_ms, bucketed) = if is_cuda {
+            (
+                INKLING2_CUDA_CALIBRATED_COST_BASE_MS,
+                INKLING2_CUDA_CALIBRATED_COST_SLOPE_MS,
+                true,
+            )
+        } else {
+            (
+                INKLING2_CALIBRATED_COST_BASE_MS,
+                INKLING2_CALIBRATED_COST_SLOPE_MS,
+                false,
+            )
+        };
+        let base_ms = self.custom_base_ms.unwrap_or(default_base_ms)
             + INKLING2_CALIBRATED_COST_CTX_MS_PER_1K * ctx_k;
-        let slope_ms = self
-            .custom_slope_ms
-            .unwrap_or(INKLING2_CALIBRATED_COST_SLOPE_MS);
+        let slope_ms = self.custom_slope_ms.unwrap_or(default_slope_ms);
         let min_nodes = self
             .custom_min_nodes
             .unwrap_or(INKLING2_CALIBRATED_MIN_NODES)
@@ -220,8 +244,15 @@ impl Inkling2CostCurveOverrides {
             base_ms,
             slope_ms,
             min_nodes,
-            bucketed: false,
+            bucketed,
         }
+    }
+
+    /// Context-aware calibrated MoE [`TreeCostModel`] at `anchor_pos` for the active backend.
+    pub fn calibrated_cost_model(&self, anchor_pos: u32, max_tree_rows: usize) -> TreeCostModel {
+        let is_cuda =
+            crate::accelerator::cuda_ops_available() && !crate::accelerator::host_has_metal();
+        self.calibrated_cost_model_for_backend(anchor_pos, max_tree_rows, is_cuda)
     }
 }
 
@@ -2398,4 +2429,42 @@ pub fn finalize_sampled_tree_walk(
         return Err(Error::from_reason(err));
     }
     Ok((walked.walk, lookup_accepted))
+}
+
+#[cfg(test)]
+mod inkling2_cost_model_tests {
+    use super::*;
+
+    #[test]
+    fn inkling2_cost_model_calibrates_cuda_and_preserves_metal() {
+        let defaults = Inkling2CostCurveOverrides::default();
+
+        let metal_0 = defaults.calibrated_cost_model_for_backend(0, 16, false);
+        assert!((metal_0.base_ms - 14.0).abs() < 1e-9);
+        assert!((metal_0.slope_ms - 2.3).abs() < 1e-9);
+        assert_eq!(metal_0.min_nodes, 4);
+        assert!(!metal_0.bucketed);
+
+        let cuda_0 = defaults.calibrated_cost_model_for_backend(0, 16, true);
+        assert!((cuda_0.base_ms - 36.0).abs() < 1e-9);
+        assert!((cuda_0.slope_ms - 1.41).abs() < 1e-9);
+        assert_eq!(cuda_0.min_nodes, 4);
+        assert!(cuda_0.bucketed);
+
+        let cuda_75k = defaults.calibrated_cost_model_for_backend(75_000, 16, true);
+        assert!((cuda_75k.base_ms - (36.0 + 0.09 * 75.0)).abs() < 1e-9);
+        assert!((cuda_75k.slope_ms - 1.41).abs() < 1e-9);
+        assert!(cuda_75k.bucketed);
+
+        let overrides = Inkling2CostCurveOverrides {
+            custom_base_ms: Some(42.0),
+            custom_slope_ms: Some(1.75),
+            custom_min_nodes: Some(6),
+        };
+        let custom_cuda = overrides.calibrated_cost_model_for_backend(10_000, 16, true);
+        assert!((custom_cuda.base_ms - (42.0 + 0.9)).abs() < 1e-9);
+        assert!((custom_cuda.slope_ms - 1.75).abs() < 1e-9);
+        assert_eq!(custom_cuda.min_nodes, 6);
+        assert!(custom_cuda.bucketed);
+    }
 }

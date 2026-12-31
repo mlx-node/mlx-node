@@ -1608,13 +1608,16 @@ pub fn coalesce_byte_spans(mut spans: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 }
 
 /// Step through coalesced `(mapped, start, end)` spans in sequential
-/// `chunk_bytes` chunks, invoking `advise` on each chunk and aborting
-/// immediately once `cancel` is set. Returns `(warmed_bytes, cancelled)`.
+/// `chunk_bytes` chunks, invoking `advise` on each chunk, yielding briefly
+/// while `active_prefills` is non-zero (preventing cold-start SSD/page-cache
+/// I/O contention with live prefill turns), and aborting immediately once
+/// `cancel` is set. Returns `(warmed_bytes, cancelled)`.
 #[cfg(any(unix, windows))]
-pub fn run_safe_ple_prewarm_with(
+pub fn run_safe_ple_prewarm_pausable_with(
     spans: Vec<(Arc<MappedFile>, u64, u64)>,
     chunk_bytes: usize,
     cancel: &AtomicBool,
+    active_prefills: Option<&AtomicUsize>,
     mut advise: impl FnMut(&MappedFile, u64, usize),
 ) -> (u64, bool) {
     let chunk_bytes = chunk_bytes.max(1) as u64;
@@ -1625,6 +1628,17 @@ pub fn run_safe_ple_prewarm_with(
             if cancel.load(Ordering::Acquire) {
                 return (warmed_bytes, true);
             }
+            if let Some(active) = active_prefills {
+                while active.load(Ordering::Acquire) > 0 {
+                    if cancel.load(Ordering::Acquire) {
+                        return (warmed_bytes, true);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                if cancel.load(Ordering::Acquire) {
+                    return (warmed_bytes, true);
+                }
+            }
             let len = (end - off).min(chunk_bytes) as usize;
             advise(&mapped, off, len);
             warmed_bytes = warmed_bytes.saturating_add(len as u64);
@@ -1632,6 +1646,41 @@ pub fn run_safe_ple_prewarm_with(
         }
     }
     (warmed_bytes, false)
+}
+
+/// Step through coalesced `(mapped, start, end)` spans in sequential
+/// `chunk_bytes` chunks, invoking `advise` on each chunk and aborting
+/// immediately once `cancel` is set. Returns `(warmed_bytes, cancelled)`.
+#[cfg(any(unix, windows))]
+pub fn run_safe_ple_prewarm_with(
+    spans: Vec<(Arc<MappedFile>, u64, u64)>,
+    chunk_bytes: usize,
+    cancel: &AtomicBool,
+    advise: impl FnMut(&MappedFile, u64, usize),
+) -> (u64, bool) {
+    run_safe_ple_prewarm_pausable_with(spans, chunk_bytes, cancel, None, advise)
+}
+
+/// Step through coalesced `(mapped, start, end)` spans in sequential
+/// `chunk_bytes` chunks calling `MappedFile::advise_willneed`, yielding while
+/// `active_prefills` is non-zero and aborting immediately once `cancel` is set.
+/// Never compiled on macOS where `MADV_WILLNEED` blocks synchronously.
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+pub fn run_safe_ple_prewarm_pausable(
+    spans: Vec<(Arc<MappedFile>, u64, u64)>,
+    chunk_bytes: usize,
+    cancel: &AtomicBool,
+    active_prefills: Option<&AtomicUsize>,
+) -> (u64, bool) {
+    run_safe_ple_prewarm_pausable_with(
+        spans,
+        chunk_bytes,
+        cancel,
+        active_prefills,
+        |mapped, off, len| {
+            mapped.advise_willneed(&[(off, len)]);
+        },
+    )
 }
 
 /// Step through coalesced `(mapped, start, end)` spans in sequential
@@ -1644,9 +1693,20 @@ pub fn run_safe_ple_prewarm(
     chunk_bytes: usize,
     cancel: &AtomicBool,
 ) -> (u64, bool) {
-    run_safe_ple_prewarm_with(spans, chunk_bytes, cancel, |mapped, off, len| {
-        mapped.advise_willneed(&[(off, len)]);
-    })
+    run_safe_ple_prewarm_pausable(spans, chunk_bytes, cancel, None)
+}
+
+/// RAII guard decrementing [`Store::ple_warm_active_prefills`] on drop so the
+/// background safetensors PLE pre-warmer resumes automatically once prefill
+/// finishes or unwinds.
+pub(super) struct PrefillWarmPauseGuard {
+    active_prefills: Arc<AtomicUsize>,
+}
+
+impl Drop for PrefillWarmPauseGuard {
+    fn drop(&mut self) {
+        self.active_prefills.fetch_sub(1, Ordering::Release);
+    }
 }
 
 /// RAII cancellation flag embedded in [`Store`] so dropping the store stops any
@@ -1814,6 +1874,10 @@ pub struct Store {
     /// thread; declared before `mapped_files` so drop cancels pre-warming first.
     #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
     ple_warm_cancel: PleWarmCancelGuard,
+    /// Number of active prefill passes on this store; while `> 0`, the
+    /// background safetensors PLE pre-warmer yields between 64 MiB chunks to
+    /// avoid cold-start I/O contention.
+    ple_warm_active_prefills: Arc<AtomicUsize>,
     /// Read-only `mmap` handles for shard file(s) containing demand-fetched PLE
     /// tables (`per_layer_token_embd.weight` on Unix, safetensors
     /// `.ple_embedding.ngram_embedding.*` on Unix/Windows) for zero-syscall row gathers.
@@ -2326,6 +2390,7 @@ impl Store {
             files: HashMap::new(),
             #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
             ple_warm_cancel: PleWarmCancelGuard::new(),
+            ple_warm_active_prefills: Arc::clone(&self.ple_warm_active_prefills),
             #[cfg(any(unix, windows))]
             mapped_files: self.mapped_files.clone(),
             #[cfg(any(unix, windows))]
@@ -3073,6 +3138,15 @@ impl Store {
         (out, total_bytes)
     }
 
+    /// Mark a prefill pass active on this store so any background safetensors
+    /// PLE pre-warmer yields between 64 MiB chunks until the returned guard drops.
+    pub(super) fn enter_active_prefill(&self) -> PrefillWarmPauseGuard {
+        self.ple_warm_active_prefills.fetch_add(1, Ordering::AcqRel);
+        PrefillWarmPauseGuard {
+            active_prefills: Arc::clone(&self.ple_warm_active_prefills),
+        }
+    }
+
     /// Spawn a cancelable background thread to sequentially pre-warm
     /// `mmap`-backed safetensors PLE shards in [`SAFE_PLE_WARM_CHUNK_BYTES`]
     /// chunks into clean OS page-cache / Standby RAM on high-RAM hosts
@@ -3108,6 +3182,7 @@ impl Store {
                 return;
             }
             let cancel = self.ple_warm_cancel.token();
+            let active_prefills = Arc::clone(&self.ple_warm_active_prefills);
             let total_gib = total_bytes as f64 / (1u64 << 30) as f64;
             let span_count = spans.len();
             tracing::debug!(
@@ -3124,8 +3199,12 @@ impl Store {
                     #[cfg(windows)]
                     win_mmap::enter_background_io_priority();
                     let started = std::time::Instant::now();
-                    let (requested_bytes, cancelled) =
-                        run_safe_ple_prewarm(spans, SAFE_PLE_WARM_CHUNK_BYTES, &cancel);
+                    let (requested_bytes, cancelled) = run_safe_ple_prewarm_pausable(
+                        spans,
+                        SAFE_PLE_WARM_CHUNK_BYTES,
+                        &cancel,
+                        Some(&active_prefills),
+                    );
                     let elapsed_ms = started.elapsed().as_millis() as u64;
                     let requested_gib = requested_bytes as f64 / (1u64 << 30) as f64;
                     tracing::debug!(
@@ -3335,6 +3414,7 @@ impl Store {
             files: HashMap::new(),
             #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
             ple_warm_cancel: PleWarmCancelGuard::new(),
+            ple_warm_active_prefills: Arc::new(AtomicUsize::new(0)),
             #[cfg(any(unix, windows))]
             mapped_files: HashMap::new(),
             #[cfg(any(unix, windows))]
@@ -6031,4 +6111,86 @@ fn read_and_validate_qwen4_index_overlay(
 
     let overlay_sha256: [u8; 32] = Sha256::digest(&raw_bytes).into();
     Ok((Arc::new(raw_bytes), overlay_sha256))
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod prewarm_pause_tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn safe_ple_prewarm_pauses_while_prefill_active_and_resumes_or_cancels() {
+        let dir = std::env::temp_dir().join(format!(
+            "qwen4_ple_prewarm_pause_{}_{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shard.bin");
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&vec![0x5Au8; 4096]).unwrap();
+        }
+        let mapped = Arc::new(
+            MappedFile::open(&path)
+                .unwrap()
+                .expect("non-empty temp shard should mmap"),
+        );
+
+        // 1. Paused while active_prefills > 0, resumes once decremented to 0.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicUsize::new(1));
+        let chunks_seen = Arc::new(AtomicUsize::new(0));
+        let spans = vec![(Arc::clone(&mapped), 0u64, 4096u64)];
+        let cancel_bg = Arc::clone(&cancel);
+        let active_bg = Arc::clone(&active);
+        let chunks_bg = Arc::clone(&chunks_seen);
+        let handle = std::thread::spawn(move || {
+            run_safe_ple_prewarm_pausable_with(
+                spans,
+                1024,
+                &cancel_bg,
+                Some(&active_bg),
+                |_m, _off, _len| {
+                    chunks_bg.fetch_add(1, Ordering::AcqRel);
+                },
+            )
+        });
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(
+            chunks_seen.load(Ordering::Acquire),
+            0,
+            "pre-warmer must not issue chunks while active_prefills > 0"
+        );
+        active.store(0, Ordering::Release);
+        let (warmed, cancelled) = handle.join().unwrap();
+        assert!(!cancelled);
+        assert_eq!(warmed, 4096);
+        assert_eq!(chunks_seen.load(Ordering::Acquire), 4);
+
+        // 2. Cancels immediately even while paused on active_prefills > 0.
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let active2 = Arc::new(AtomicUsize::new(1));
+        let spans2 = vec![(Arc::clone(&mapped), 0u64, 4096u64)];
+        let cancel2_bg = Arc::clone(&cancel2);
+        let active2_bg = Arc::clone(&active2);
+        let handle2 = std::thread::spawn(move || {
+            run_safe_ple_prewarm_pausable_with(
+                spans2,
+                1024,
+                &cancel2_bg,
+                Some(&active2_bg),
+                |_m, _off, _len| {},
+            )
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        cancel2.store(true, Ordering::Release);
+        let (warmed2, cancelled2) = handle2.join().unwrap();
+        assert!(cancelled2);
+        assert_eq!(warmed2, 0);
+
+        drop(mapped);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

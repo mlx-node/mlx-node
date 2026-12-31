@@ -156,6 +156,13 @@ pub struct TurnState<P> {
     /// Splash `Request::overtaken`: prefill units in a row that served
     /// later arrivals and not it, up to [`MAX_OVERTAKES`].
     pub overtaken: u32,
+    /// Cumulative overtakes across chunks of the current prompt prefill, up to
+    /// [`MAX_TOTAL_OVERTAKES`]. Unlike `overtaken`, this persists across
+    /// intermediate chunks, spends [`OVERDUE_SERVE_CREDIT`] whenever a
+    /// lifetime-overdue prompt receives an intermediate chunk (preventing both
+    /// `N_chunks * MAX_OVERTAKES` starvation and whole-prompt monopoly), and
+    /// resets to 0 once the prompt finishes prefill.
+    pub total_overtakes: u32,
     /// Its contended prefill units run in passes of a few layers.
     pub prefill_passes: bool,
     /// The unit a pass started, `(start, rows)`, until its last pass.
@@ -321,6 +328,7 @@ impl<P> TurnState<P> {
             resource_wait: ResourceWait::default(),
             admission: 0,
             overtaken: 0,
+            total_overtakes: 0,
             prefill_passes: false,
             prefill_unit: None,
             submitted_order: None,
@@ -615,6 +623,25 @@ pub(crate) const MAX_OVERTAKES: u32 = PREFILL_MAX_LANES as u32 - 1;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub const MAX_OVERTAKES: u32 = PREFILL_MAX_LANES as u32 - 1;
+/// Lifetime overtake threshold across prefill chunks of a single prompt.
+/// Once a multi-chunk prompt reaches this many total overtakes, it becomes
+/// overdue for its next chunk and then spends [`OVERDUE_SERVE_CREDIT`] from
+/// `total_overtakes` when served an intermediate chunk, guaranteeing steady
+/// progress without monopolizing all remaining chunks against fresh short
+/// prompts under decode contention.
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) const MAX_TOTAL_OVERTAKES: u32 = MAX_OVERTAKES + 1;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const MAX_TOTAL_OVERTAKES: u32 = MAX_OVERTAKES + 1;
+/// Credit subtracted from `total_overtakes` when a lifetime-overdue prompt
+/// receives an intermediate prefill chunk, allowing at most this many short
+/// newcomers to jump ahead before the long prompt regains overdue priority.
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) const OVERDUE_SERVE_CREDIT: u32 = 2;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const OVERDUE_SERVE_CREDIT: u32 = 2;
 /// Splash `SchedulerConfig::decodeGapMilliseconds` (G); also the decode-gap
 /// classifier's threshold (Splash `Engine::decodeGap`).
 #[cfg(not(feature = "test-hooks"))]
@@ -844,6 +871,16 @@ struct PrefillLane {
     whole: bool,
 }
 
+#[inline]
+fn total_overtakes_after_serve(total_overtakes: u32, overtaken: u32) -> u32 {
+    let prior = total_overtakes.max(overtaken).min(MAX_TOTAL_OVERTAKES);
+    if prior >= MAX_TOTAL_OVERTAKES {
+        prior.saturating_sub(OVERDUE_SERVE_CREDIT)
+    } else {
+        prior
+    }
+}
+
 fn prefill_lane<P>(turn: &TurnState<P>) -> PrefillLane {
     let exact_slice_rows = (turn.exact_prefill_breaks || turn.whole_prompt_prefill).then(|| {
         turn.next_prefill_boundary()
@@ -855,7 +892,7 @@ fn prefill_lane<P>(turn: &TurnState<P>) -> PrefillLane {
         arrival_order: turn.arrival_order,
         processed: turn.num_computed_tokens,
         remaining: turn.prompt_tokens - turn.num_computed_tokens,
-        overdue: turn.overtaken >= MAX_OVERTAKES,
+        overdue: turn.overtaken >= MAX_OVERTAKES || turn.total_overtakes >= MAX_TOTAL_OVERTAKES,
         passes: turn.prefill_passes,
         started_rows: turn
             .prefill_unit
@@ -2726,9 +2763,20 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
                     let advanced = started.min(lane.remaining);
                     lane.processed = lane.processed.saturating_add(advanced);
                     lane.remaining = lane.remaining.saturating_sub(advanced);
-                    // Mirrors `Scheduler::complete` (`turn.overtaken = 0` on
-                    // the served lane once its pass unit finishes).
-                    lane.overdue = false;
+                    // Mirrors `observe_prefill_unit`: `turn.overtaken` resets
+                    // to 0 on the served lane once its pass unit finishes, and
+                    // a lifetime-overdue lane spends `OVERDUE_SERVE_CREDIT`
+                    // from `total_overtakes` so a shorter newcomer can jump
+                    // ahead before the long prompt regains overdue priority.
+                    lane.overdue = self
+                        .running
+                        .iter()
+                        .chain(self.waiting.iter())
+                        .find(|turn| turn.seq_id == lane.seq_id)
+                        .is_some_and(|turn| {
+                            total_overtakes_after_serve(turn.total_overtakes, turn.overtaken)
+                                >= MAX_TOTAL_OVERTAKES
+                        });
                     if lane.remaining == 0 {
                         // Peer completes its prompt at the end of its held pass
                         // unit and transitions to decode, so the next prefill
@@ -2766,7 +2814,9 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
                         .chain(self.waiting.iter())
                         .find(|turn| turn.seq_id == lane.seq_id)
                     {
-                        lane.overdue = turn.overtaken.saturating_add(1) >= MAX_OVERTAKES;
+                        let next_total = turn.total_overtakes.max(turn.overtaken).saturating_add(1);
+                        lane.overdue = turn.overtaken.saturating_add(1) >= MAX_OVERTAKES
+                            || next_total >= MAX_TOTAL_OVERTAKES;
                     }
                 }
                 projected.push(lane);
@@ -3231,9 +3281,18 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
                 continue;
             }
             if served.contains(&turn.seq_id) {
+                turn.total_overtakes =
+                    total_overtakes_after_serve(turn.total_overtakes, turn.overtaken);
                 turn.overtaken = 0;
-            } else if turn.arrival_order < youngest && turn.overtaken < MAX_OVERTAKES {
-                turn.overtaken += 1;
+            } else if turn.arrival_order < youngest {
+                turn.total_overtakes = turn
+                    .total_overtakes
+                    .max(turn.overtaken)
+                    .saturating_add(1)
+                    .min(MAX_TOTAL_OVERTAKES);
+                if turn.overtaken < MAX_OVERTAKES {
+                    turn.overtaken += 1;
+                }
             }
         }
         (true, decode_ran)
@@ -3469,6 +3528,7 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
             // Splash `Scheduler::promptCompleted`.
             if turn.num_computed_tokens >= turn.prompt_tokens {
                 turn.overtaken = 0;
+                turn.total_overtakes = 0;
             }
             if turn.block_size != 0 {
                 turn.block_materialized_blocks = turn
@@ -3718,5 +3778,404 @@ mod tests {
         assert_eq!(scheduler.running()[0].num_computed_tokens, 9);
         assert_eq!(scheduler.running()[0].num_tokens, 10);
         assert_eq!(scheduler.running()[0].token_history.last(), Some(&106));
+    }
+
+    #[test]
+    fn multi_chunk_long_prompt_retains_starvation_protection_across_chunks() {
+        let mut scheduler = Scheduler::<(), (), ()>::new(32, PREFILL_CHUNK_ROWS)
+            .expect("scheduler")
+            .with_measured_prefill_cut(MeasuredConfig {
+                native_window: 262_144,
+                decode_share: 0.0,
+            });
+
+        // Contending decoder (seq 1) so each prefill step runs a single lane.
+        let mut decoder = TurnState::new(1, vec![1; 4], 4, Vec::new(), None, ()).expect("decoder");
+        decoder.token_history.push(7);
+        decoder.num_tokens = 5;
+        scheduler.enqueue_turn(decoder).expect("enqueue decoder");
+
+        // Long 6-chunk prompt (seq 2, 12,288 tokens) running in 2048-token pass units.
+        let mut long_turn = TurnState::new(
+            2,
+            vec![1; 6 * PREFILL_CHUNK_ROWS as usize],
+            0,
+            Vec::new(),
+            None,
+            (),
+        )
+        .expect("long turn");
+        long_turn.prefill_passes = true;
+        scheduler.enqueue_turn(long_turn).expect("enqueue long");
+
+        // 15 shorter newcomers (seq 10..25, 300 tokens each) so short demand
+        // persists across all 6 chunks of the long prompt.
+        for seq in 10..25 {
+            let mut short =
+                TurnState::new(seq, vec![1; 300], 0, Vec::new(), None, ()).expect("short turn");
+            short.prefill_passes = true;
+            scheduler.enqueue_turn(short).expect("enqueue short");
+        }
+
+        let run_step = |sched: &mut Scheduler<(), (), ()>| -> Option<SeqId> {
+            let Prepared::Plan(plan) = sched.prepare_step(None).expect("prepare") else {
+                panic!("expected plan");
+            };
+            let mut prefill_seq = None;
+            let mut rows = Vec::with_capacity(plan.rows.len());
+            let mut decode_count = 0usize;
+            for row in &plan.rows {
+                if row.kind == StepKind::Decode {
+                    decode_count += 1;
+                    rows.push(RowStepResult {
+                        seq_id: row.seq_id,
+                        num_computed_tokens: row.num_tokens,
+                        generated_token: Some(7),
+                        speculative: None,
+                        finished: false,
+                        allocation_blocked: false,
+                        prefill_micros: 0,
+                        prefill_in_flight: false,
+                    });
+                } else {
+                    prefill_seq = Some(row.seq_id);
+                    let prompt_tokens = sched
+                        .running()
+                        .iter()
+                        .find(|t| t.seq_id == row.seq_id)
+                        .expect("running prefill turn")
+                        .prompt_tokens;
+                    let finishes_prompt = row.token_start + row.num_tokens >= prompt_tokens;
+                    rows.push(RowStepResult {
+                        seq_id: row.seq_id,
+                        num_computed_tokens: row.num_tokens,
+                        generated_token: None,
+                        speculative: None,
+                        finished: finishes_prompt && row.seq_id >= 10,
+                        allocation_blocked: false,
+                        prefill_micros: 50_000,
+                        prefill_in_flight: false,
+                    });
+                }
+            }
+            sched
+                .apply_result(
+                    &plan,
+                    StepResult {
+                        rows,
+                        executed_decode_batch: decode_count,
+                        executed_greedy_epilogue_batch: 0,
+                        rows_alloc_evicted: 0,
+                        prefill_wall_micros: if prefill_seq.is_some() { 50_000 } else { 0 },
+                        prefill_io_wait_micros: 0,
+                        decode_wall_micros: if decode_count > 0 { 10_000 } else { 0 },
+                    },
+                )
+                .expect("apply_result");
+            prefill_seq
+        };
+
+        let mut short_overtakes_before_long_done = 0u32;
+        let mut overtakes_since_last_long = 0u32;
+        let mut gaps_before_chunk = Vec::new();
+        let mut long_chunks = 0u32;
+        loop {
+            let served = run_step(&mut scheduler).expect("prefill row");
+            if served == 2 {
+                long_chunks += 1;
+                gaps_before_chunk.push(overtakes_since_last_long);
+                overtakes_since_last_long = 0;
+            } else {
+                short_overtakes_before_long_done += 1;
+                overtakes_since_last_long += 1;
+            }
+            let long = scheduler
+                .running()
+                .iter()
+                .find(|t| t.seq_id == 2)
+                .expect("long turn");
+            if long.num_computed_tokens >= long.prompt_tokens {
+                assert_eq!(long.overtaken, 0);
+                assert_eq!(long.total_overtakes, 0);
+                break;
+            }
+        }
+        assert_eq!(long_chunks, 6);
+        // Chunk 1 runs after MAX_OVERTAKES (3); chunk 2 hits MAX_TOTAL_OVERTAKES
+        // after 1 more overtake and spends OVERDUE_SERVE_CREDIT (2), so every
+        // remaining chunk allows exactly 2 short overtakes (steady progress with
+        // no starvation AND no multi-chunk monopoly).
+        assert_eq!(
+            gaps_before_chunk,
+            vec![
+                MAX_OVERTAKES,
+                MAX_TOTAL_OVERTAKES - MAX_OVERTAKES,
+                OVERDUE_SERVE_CREDIT,
+                OVERDUE_SERVE_CREDIT,
+                OVERDUE_SERVE_CREDIT,
+                OVERDUE_SERVE_CREDIT,
+            ]
+        );
+        assert_eq!(
+            short_overtakes_before_long_done,
+            MAX_TOTAL_OVERTAKES + 4 * OVERDUE_SERVE_CREDIT
+        );
+
+        // Trickled overtakes (1 short turn arriving before each intermediate chunk,
+        // then a burst once cumulative overtakes hit MAX_TOTAL_OVERTAKES) must
+        // promote the long prompt via `total_overtakes` without waiting for
+        // `overtaken == MAX_OVERTAKES`, and still bound later bursts to
+        // `OVERDUE_SERVE_CREDIT`.
+        let mut trickled = Scheduler::<(), (), ()>::new(32, PREFILL_CHUNK_ROWS)
+            .expect("scheduler")
+            .with_measured_prefill_cut(MeasuredConfig {
+                native_window: 262_144,
+                decode_share: 0.0,
+            });
+        let mut dec2 = TurnState::new(1, vec![1; 4], 4, Vec::new(), None, ()).expect("decoder");
+        dec2.token_history.push(7);
+        dec2.num_tokens = 5;
+        trickled.enqueue_turn(dec2).expect("enqueue dec2");
+        let mut long2 = TurnState::new(
+            2,
+            vec![1; 6 * PREFILL_CHUNK_ROWS as usize],
+            0,
+            Vec::new(),
+            None,
+            (),
+        )
+        .expect("long2");
+        long2.prefill_passes = true;
+        trickled.enqueue_turn(long2).expect("enqueue long2");
+
+        let mut next_short: SeqId = 100;
+        // First 3 chunks: 1 short arrives per round -> `overtaken` stays <= 1 while
+        // `total_overtakes` climbs to 3.
+        for expected_total in 1..=3u32 {
+            let mut short =
+                TurnState::new(next_short, vec![1; 300], 0, Vec::new(), None, ()).expect("short");
+            short.prefill_passes = true;
+            trickled.enqueue_turn(short).expect("enqueue short");
+            let short_id = next_short;
+            next_short += 1;
+
+            assert_eq!(run_step(&mut trickled), Some(short_id));
+            assert_eq!(run_step(&mut trickled), Some(2));
+            let long = trickled
+                .running()
+                .iter()
+                .find(|t| t.seq_id == 2)
+                .expect("long2");
+            assert_eq!(long.overtaken, 0);
+            assert_eq!(long.total_overtakes, expected_total);
+        }
+
+        // Round 4: enqueue 3 short turns at once. The first short pushes
+        // `total_overtakes` from 3 -> 4 (MAX_TOTAL_OVERTAKES) with `overtaken == 1`,
+        // so the long prompt immediately takes overdue priority ahead of the
+        // remaining 2 short turns!
+        let mut burst_ids = Vec::new();
+        for _ in 0..3 {
+            let mut short =
+                TurnState::new(next_short, vec![1; 300], 0, Vec::new(), None, ()).expect("short");
+            short.prefill_passes = true;
+            trickled.enqueue_turn(short).expect("enqueue short");
+            burst_ids.push(next_short);
+            next_short += 1;
+        }
+        assert_eq!(run_step(&mut trickled), Some(burst_ids[0]));
+        let long_after_one = trickled
+            .running()
+            .iter()
+            .find(|t| t.seq_id == 2)
+            .expect("long2");
+        assert_eq!(long_after_one.overtaken, 1);
+        assert_eq!(long_after_one.total_overtakes, MAX_TOTAL_OVERTAKES);
+
+        // Long chunk 4 preempts burst_ids[1] and burst_ids[2], then spends
+        // OVERDUE_SERVE_CREDIT (4 -> 2).
+        assert_eq!(run_step(&mut trickled), Some(2));
+        let long_after_chunk4 = trickled
+            .running()
+            .iter()
+            .find(|t| t.seq_id == 2)
+            .expect("long2");
+        assert_eq!(long_after_chunk4.overtaken, 0);
+        assert_eq!(
+            long_after_chunk4.total_overtakes,
+            MAX_TOTAL_OVERTAKES - OVERDUE_SERVE_CREDIT
+        );
+
+        // `serves_candidate_after_started_passes` must mirror
+        // `observe_prefill_unit`:
+        // (a) once a lifetime-overdue started lane finishes its held chunk, it
+        //     spends `OVERDUE_SERVE_CREDIT` and yields to a shorter newcomer;
+        // (b) when a younger started lane finishes while an older unstarted lane
+        //     is at `MAX_TOTAL_OVERTAKES - 1`, the older lane promotes to
+        //     overdue and beats a fresh shorter newcomer.
+        let mut proj = Scheduler::<(), (), ()>::new(8, PREFILL_CHUNK_ROWS)
+            .expect("scheduler")
+            .with_measured_prefill_cut(MeasuredConfig {
+                native_window: 262_144,
+                decode_share: 0.0,
+            });
+        let mut dec3 = TurnState::new(1, vec![1; 4], 4, Vec::new(), None, ()).expect("dec3");
+        dec3.token_history.push(7);
+        dec3.num_tokens = 5;
+        proj.enqueue_turn(dec3).expect("enqueue dec3");
+        let mut long3 = TurnState::new(2, vec![1; 40_000], 0, Vec::new(), None, ()).expect("long3");
+        long3.prefill_passes = true;
+        long3.total_overtakes = MAX_TOTAL_OVERTAKES;
+        long3.prefill_unit = Some((0, PREFILL_CHUNK_ROWS));
+        proj.enqueue_turn(long3).expect("enqueue long3");
+        let _ = proj.prepare_step(None).expect("admit");
+        assert!(
+            proj.serves_candidate_after_started_passes(9, 0, 300, None, 0, true, None),
+            "after an overdue started chunk completes, a shorter newcomer must be able to jump ahead"
+        );
+
+        let mut proj_promote = Scheduler::<(), (), ()>::new(8, PREFILL_CHUNK_ROWS)
+            .expect("scheduler")
+            .with_measured_prefill_cut(MeasuredConfig {
+                native_window: 262_144,
+                decode_share: 0.0,
+            });
+        let mut dec4 = TurnState::new(1, vec![1; 4], 4, Vec::new(), None, ()).expect("dec4");
+        dec4.token_history.push(7);
+        dec4.num_tokens = 5;
+        proj_promote.enqueue_turn(dec4).expect("enqueue dec4");
+        let mut long4 = TurnState::new(2, vec![1; 40_000], 0, Vec::new(), None, ()).expect("long4");
+        long4.prefill_passes = true;
+        long4.total_overtakes = MAX_TOTAL_OVERTAKES - 1;
+        long4.overtaken = 1;
+        proj_promote.enqueue_turn(long4).expect("enqueue long4");
+        let mut young_started =
+            TurnState::new(3, vec![1; 300], 0, Vec::new(), None, ()).expect("young_started");
+        young_started.prefill_passes = true;
+        young_started.prefill_unit = Some((0, 300));
+        proj_promote
+            .enqueue_turn(young_started)
+            .expect("enqueue young_started");
+        let _ = proj_promote.prepare_step(None).expect("admit");
+        assert!(
+            !proj_promote.serves_candidate_after_started_passes(9, 0, 300, None, 0, true, None),
+            "unstarted older lane at MAX_TOTAL_OVERTAKES - 1 must promote to overdue after younger started pass finishes"
+        );
+    }
+
+    #[test]
+    fn overdue_long_prompt_yields_to_short_newcomer_then_regains_priority() {
+        let mut scheduler = Scheduler::<(), (), ()>::new(16, PREFILL_CHUNK_ROWS)
+            .expect("scheduler")
+            .with_measured_prefill_cut(MeasuredConfig {
+                native_window: 262_144,
+                decode_share: 0.0,
+            });
+
+        // Contending decoder (seq 1).
+        let mut decoder = TurnState::new(1, vec![1; 4], 4, Vec::new(), None, ()).expect("decoder");
+        decoder.token_history.push(7);
+        decoder.num_tokens = 5;
+        scheduler.enqueue_turn(decoder).expect("enqueue decoder");
+
+        // Long multi-chunk prompt (seq 2) that has already reached MAX_TOTAL_OVERTAKES.
+        let mut long_turn = TurnState::new(
+            2,
+            vec![1; 6 * PREFILL_CHUNK_ROWS as usize],
+            0,
+            Vec::new(),
+            None,
+            (),
+        )
+        .expect("long turn");
+        long_turn.prefill_passes = true;
+        long_turn.total_overtakes = MAX_TOTAL_OVERTAKES;
+        scheduler.enqueue_turn(long_turn).expect("enqueue long");
+
+        // Enqueue 3 short newcomers under decode contention.
+        for seq in [10, 11, 12] {
+            let mut short =
+                TurnState::new(seq, vec![1; 300], 0, Vec::new(), None, ()).expect("short");
+            short.prefill_passes = true;
+            scheduler.enqueue_turn(short).expect("enqueue short");
+        }
+
+        let step_once = |sched: &mut Scheduler<(), (), ()>| -> SeqId {
+            let Prepared::Plan(plan) = sched.prepare_step(None).expect("prepare") else {
+                panic!("expected plan");
+            };
+            let mut prefill_seq = None;
+            let mut rows = Vec::with_capacity(plan.rows.len());
+            let mut decode_count = 0usize;
+            for row in &plan.rows {
+                if row.kind == StepKind::Decode {
+                    decode_count += 1;
+                    rows.push(RowStepResult {
+                        seq_id: row.seq_id,
+                        num_computed_tokens: row.num_tokens,
+                        generated_token: Some(7),
+                        speculative: None,
+                        finished: false,
+                        allocation_blocked: false,
+                        prefill_micros: 0,
+                        prefill_in_flight: false,
+                    });
+                } else {
+                    prefill_seq = Some(row.seq_id);
+                    let prompt_tokens = sched
+                        .running()
+                        .iter()
+                        .find(|t| t.seq_id == row.seq_id)
+                        .expect("running prefill turn")
+                        .prompt_tokens;
+                    let finishes = row.token_start + row.num_tokens >= prompt_tokens;
+                    rows.push(RowStepResult {
+                        seq_id: row.seq_id,
+                        num_computed_tokens: row.num_tokens,
+                        generated_token: None,
+                        speculative: None,
+                        finished: finishes && row.seq_id >= 10,
+                        allocation_blocked: false,
+                        prefill_micros: 50_000,
+                        prefill_in_flight: false,
+                    });
+                }
+            }
+            sched
+                .apply_result(
+                    &plan,
+                    StepResult {
+                        rows,
+                        executed_decode_batch: decode_count,
+                        executed_greedy_epilogue_batch: 0,
+                        rows_alloc_evicted: 0,
+                        prefill_wall_micros: 50_000,
+                        prefill_io_wait_micros: 0,
+                        decode_wall_micros: 10_000,
+                    },
+                )
+                .expect("apply_result");
+            prefill_seq.expect("prefill row")
+        };
+
+        // Step 1: overdue long prompt runs its chunk first, spending OVERDUE_SERVE_CREDIT.
+        assert_eq!(step_once(&mut scheduler), 2);
+        let long = scheduler.running().iter().find(|t| t.seq_id == 2).unwrap();
+        assert_eq!(long.overtaken, 0);
+        assert_eq!(
+            long.total_overtakes,
+            MAX_TOTAL_OVERTAKES - OVERDUE_SERVE_CREDIT
+        );
+
+        // Steps 2 & 3: shorter newcomers 10 and 11 jump ahead (2 overtakes = OVERDUE_SERVE_CREDIT),
+        // restoring the long prompt back to MAX_TOTAL_OVERTAKES without monopolizing prefill.
+        assert_eq!(step_once(&mut scheduler), 10);
+        assert_eq!(step_once(&mut scheduler), 11);
+        let long = scheduler.running().iter().find(|t| t.seq_id == 2).unwrap();
+        assert_eq!(long.overtaken, OVERDUE_SERVE_CREDIT);
+        assert_eq!(long.total_overtakes, MAX_TOTAL_OVERTAKES);
+
+        // Step 4: long prompt has regained overdue priority and beats short newcomer 12.
+        assert_eq!(step_once(&mut scheduler), 2);
     }
 }

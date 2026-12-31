@@ -191,9 +191,100 @@ pub(super) struct WaveTreeGdnLayout {
     pub(super) expected_active_prev_mask: u32,
     pub(super) prev_keep_arr: MxArray,
     pub(super) prev_indices_arr: MxArray,
-    dummy_conv: Option<MxArray>,
-    dummy_state: Option<MxArray>,
-    dummy_prev: Option<(MxArray, MxArray, MxArray, MxArray)>,
+}
+
+/// Decoder-lifetime read-only zero placeholder tensors for
+/// `gdn_tree_batch_lanes_cuda` when a lane joins a multi-lane wave without
+/// `recurrent`, `conv`, or `cuda_pending_gdn`. Allocated and submitted lazily
+/// ONCE per shape instead of running blocking `eval_arrays_with_context` on
+/// every wave.
+#[derive(Default)]
+pub(super) struct CudaTreeGdnDummyCache {
+    conv: Option<(i64, MxArray)>,
+    state: Option<((i64, i64, i64), MxArray)>,
+    prev: Option<((i64, i64, i64, i64), (MxArray, MxArray, MxArray, MxArray))>,
+}
+
+impl CudaTreeGdnDummyCache {
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    pub(super) fn get_or_init(
+        &mut self,
+        need_state: bool,
+        need_conv: bool,
+        need_prev: bool,
+        conv_width: i64,
+        kh: i64,
+        nh: i64,
+        kd: i64,
+        vd: i64,
+    ) -> Result<(
+        Option<MxArray>,
+        Option<MxArray>,
+        Option<(MxArray, MxArray, MxArray, MxArray)>,
+    )> {
+        let mut newly_created: Vec<MxArray> = Vec::new();
+
+        let state = if need_state {
+            let key = (nh, vd, kd);
+            if let Some((k, ref s)) = self.state
+                && k == key
+            {
+                Some(s.clone())
+            } else {
+                let z = MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32))?;
+                newly_created.push(z.clone());
+                self.state = Some((key, z.clone()));
+                Some(z)
+            }
+        } else {
+            None
+        };
+
+        let conv = if need_conv {
+            if let Some((k, ref c)) = self.conv
+                && k == conv_width
+            {
+                Some(c.clone())
+            } else {
+                let z = MxArray::zeros(&[3, conv_width], Some(DType::BFloat16))?;
+                newly_created.push(z.clone());
+                self.conv = Some((conv_width, z.clone()));
+                Some(z)
+            }
+        } else {
+            None
+        };
+
+        let prev = if need_prev {
+            let key = (kh, nh, kd, vd);
+            if let Some((k, ref p)) = self.prev
+                && k == key
+            {
+                Some(p.clone())
+            } else {
+                let pk = MxArray::zeros(&[1, kh, kd], Some(DType::BFloat16))?;
+                let pv = MxArray::zeros(&[1, nh, vd], Some(DType::BFloat16))?;
+                let pg = MxArray::zeros(&[1, nh], Some(DType::Float32))?;
+                let pb = MxArray::zeros(&[1, nh], Some(DType::Float32))?;
+                newly_created.push(pk.clone());
+                newly_created.push(pv.clone());
+                newly_created.push(pg.clone());
+                newly_created.push(pb.clone());
+                let tuple = (pk, pv, pg, pb);
+                self.prev = Some((key, tuple.clone()));
+                Some(tuple)
+            }
+        } else {
+            None
+        };
+
+        if !newly_created.is_empty() {
+            let refs: Vec<&MxArray> = newly_created.iter().collect();
+            MxArray::async_eval_arrays_with_context(&refs, "qwen4::tree_gdn::dummies")?;
+        }
+
+        Ok((state, conv, prev))
+    }
 }
 
 /// Deferred slot handles for [`WaveTreeGdnLayout`] queued into a shared
@@ -222,9 +313,6 @@ impl PendingWaveTreeGdnLayout {
             expected_active_prev_mask: self.expected_active_prev_mask,
             prev_keep_arr: packed[self.prev_keep_slot.index()].clone(),
             prev_indices_arr: packed[self.prev_indices_slot.index()].clone(),
-            dummy_conv: None,
-            dummy_state: None,
-            dummy_prev: None,
         }
     }
 }
@@ -292,46 +380,6 @@ impl WaveTreeGdnLayout {
             prev_indices_slot,
         })
     }
-
-    pub(super) fn dummy_conv(&mut self, conv_width: i64) -> Result<MxArray> {
-        if let Some(ref c) = self.dummy_conv {
-            return Ok(c.clone());
-        }
-        let z = MxArray::zeros(&[3, conv_width], Some(DType::BFloat16))?;
-        MxArray::eval_arrays_with_context(&[&z], "qwen4::tree_gdn::dummy_conv")?;
-        self.dummy_conv = Some(z.clone());
-        Ok(z)
-    }
-
-    pub(super) fn dummy_state(&mut self, nh: i64, vd: i64, kd: i64) -> Result<MxArray> {
-        if let Some(ref s) = self.dummy_state {
-            return Ok(s.clone());
-        }
-        let z = MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32))?;
-        MxArray::eval_arrays_with_context(&[&z], "qwen4::tree_gdn::dummy_state")?;
-        self.dummy_state = Some(z.clone());
-        Ok(z)
-    }
-
-    pub(super) fn dummy_prev(
-        &mut self,
-        kh: i64,
-        nh: i64,
-        kd: i64,
-        vd: i64,
-    ) -> Result<(MxArray, MxArray, MxArray, MxArray)> {
-        if let Some(ref p) = self.dummy_prev {
-            return Ok(p.clone());
-        }
-        let pk = MxArray::zeros(&[1, kh, kd], Some(DType::BFloat16))?;
-        let pv = MxArray::zeros(&[1, nh, vd], Some(DType::BFloat16))?;
-        let pg = MxArray::zeros(&[1, nh], Some(DType::Float32))?;
-        let pb = MxArray::zeros(&[1, nh], Some(DType::Float32))?;
-        MxArray::eval_arrays_with_context(&[&pk, &pv, &pg, &pb], "qwen4::tree_gdn::dummy_prev")?;
-        let tuple = (pk, pv, pg, pb);
-        self.dummy_prev = Some(tuple.clone());
-        Ok(tuple)
-    }
 }
 
 /// Lightweight per-layer rollback snapshot for a flat CUDA deferred verify
@@ -374,15 +422,12 @@ impl Decoder {
         }
     }
 
-    /// Fold any remaining pending CUDA deferred GDN updates into
-    /// `self.caches[i].recurrent` via `gdn::replay` and clear `cuda_pending_gdn`.
-    /// Atomic: borrows `cuda_pending_gdn` and evaluates every replayed state
-    /// FIRST; only commits `caches[i].recurrent` and clears `cuda_pending_gdn`
-    /// once `eval_arrays_with_context` returns `Ok(())`.
-    /// Must be called on turn finish, `Drop`, or before any non-deferred step.
-    pub fn settle_cuda_pending_gdn(&mut self) -> Result<()> {
+    /// Build lazy replayed recurrent states for any non-empty
+    /// `self.cuda_pending_gdn` slots without mutating `self.caches` or
+    /// `self.cuda_pending_gdn` and without synchronizing the GPU stream.
+    pub(super) fn build_cuda_pending_gdn_settle_pairs(&self) -> Result<Vec<(usize, MxArray)>> {
         if !self.cuda_pending_gdn.iter().any(Option::is_some) {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let nh = self.config.linear_num_value_heads as i64;
         let kd = self.config.linear_key_head_dim as i64;
@@ -418,6 +463,20 @@ impl Decoder {
                     })?;
             settled_pairs.push((i, settled));
         }
+        Ok(settled_pairs)
+    }
+
+    /// Fold any remaining pending CUDA deferred GDN updates into
+    /// `self.caches[i].recurrent` via `gdn::replay` and clear `cuda_pending_gdn`.
+    /// Atomic: borrows `cuda_pending_gdn` and evaluates every replayed state
+    /// FIRST; only commits `caches[i].recurrent` and clears `cuda_pending_gdn`
+    /// once `eval_arrays_with_context` returns `Ok(())`.
+    /// Must be called on turn finish, `Drop`, or before any non-deferred step.
+    pub fn settle_cuda_pending_gdn(&mut self) -> Result<()> {
+        if !self.cuda_pending_gdn.iter().any(Option::is_some) {
+            return Ok(());
+        }
+        let settled_pairs = self.build_cuda_pending_gdn_settle_pairs()?;
         if !settled_pairs.is_empty() {
             let refs: Vec<&MxArray> = settled_pairs.iter().map(|(_, arr)| arr).collect();
             MxArray::eval_arrays_with_context(&refs, "qwen4::decoder::settle_gdn")?;

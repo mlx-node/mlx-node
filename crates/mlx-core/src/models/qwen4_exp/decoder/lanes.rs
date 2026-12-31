@@ -916,7 +916,7 @@ impl Decoder {
             self.weights
                 .prefetch_table_rows(&emb_key, &all_token_rows)?;
         }
-        if !self.config.ple_layer_ids.is_empty() {
+        let mut pending_ple = if !self.config.ple_layer_ids.is_empty() {
             let mut ple_specs = [(&[][..], &[][..], &[][..]); LANE_ROWS];
             let n = lanes.len();
             for (slot, lane) in ple_specs[..n].iter_mut().zip(lanes.iter()) {
@@ -926,8 +926,14 @@ impl Decoder {
                     lane.tree.parent.as_slice(),
                 );
             }
-            self.prefetch_tree_ple_rows_lanes(&ple_specs[..n])?;
-        }
+            let pending = self.begin_async_ple_tree_lanes(&ple_specs[..n])?;
+            if pending.is_none() {
+                self.prefetch_tree_ple_rows_lanes(&ple_specs[..n])?;
+            }
+            pending
+        } else {
+            None
+        };
         let emb = self
             .weights
             .lookup_rows(&emb_key, &all_token_rows)?
@@ -974,7 +980,7 @@ impl Decoder {
             .map(|slot| slot.map(|s| packed_wave[s.index()].clone()))
             .collect();
         let paged_tree_plan = pending_qsa_plan.finish(&packed_wave);
-        let mut wave_tree_gdn_layout = pending_gdn_layout.finish(&packed_wave);
+        let wave_tree_gdn_layout = pending_gdn_layout.finish(&packed_wave);
         let direct_cuda =
             self.weights.direct_identity_ready(layers) && super::super::cuda_qwen4_fast_enabled();
         let mut next_normed: Option<MxArray> = None;
@@ -990,8 +996,9 @@ impl Decoder {
                 lanes,
                 i,
                 &paged_tree_plan,
-                &mut wave_tree_gdn_layout,
+                &wave_tree_gdn_layout,
                 &ple_taps_per_lane,
+                &mut pending_ple,
                 next_normed.as_ref(),
                 want_mix,
             )?;
@@ -1193,7 +1200,7 @@ impl Decoder {
         projections: &GdnProjections,
         lanes: &mut [VerifyTreeLane<'_>],
         i: usize,
-        layout: &mut cuda_deferred::WaveTreeGdnLayout,
+        layout: &cuda_deferred::WaveTreeGdnLayout,
     ) -> Result<Option<MxArray>> {
         let num_lanes = lanes.len();
         let c = self.config.clone();
@@ -1275,21 +1282,16 @@ impl Decoder {
             }
         }
         let conv_width = (2 * kh + nh) * kd;
-        let dummy_state = if need_dummy_state {
-            Some(layout.dummy_state(nh, vd, kd)?)
-        } else {
-            None
-        };
-        let dummy_conv = if need_dummy_conv {
-            Some(layout.dummy_conv(conv_width)?)
-        } else {
-            None
-        };
-        let dummy_prev = if need_dummy_prev {
-            Some(layout.dummy_prev(kh, nh, kd, vd)?)
-        } else {
-            None
-        };
+        let (dummy_state, dummy_conv, dummy_prev) = self.cuda_tree_gdn_dummies.get_or_init(
+            need_dummy_state,
+            need_dummy_conv,
+            need_dummy_prev,
+            conv_width,
+            kh,
+            nh,
+            kd,
+            vd,
+        )?;
 
         let matches_wave = active_prev_mask == layout.expected_active_prev_mask
             && cur_prev_keep[..num_lanes] == layout.expected_prev_keep[..]
@@ -1466,8 +1468,9 @@ impl Decoder {
         lanes: &mut [VerifyTreeLane<'_>],
         i: usize,
         paged_tree_plan: &attention_window::PagedMultiLaneTreeQsaPlan,
-        wave_tree_gdn_layout: &mut cuda_deferred::WaveTreeGdnLayout,
+        wave_tree_gdn_layout: &cuda_deferred::WaveTreeGdnLayout,
         ple_taps_per_lane: &[Option<MxArray>],
+        pending_ple: &mut Option<ple::PendingPleBatch>,
         attn_normed: Option<&MxArray>,
         want_mix: bool,
     ) -> Result<(MxArray, Option<MxArray>, Option<MxArray>)> {
@@ -1475,18 +1478,23 @@ impl Decoder {
         let has_ple = self.config.ple_layer_ids.contains(&(i + 1));
         let x = if has_ple {
             let dtype = x.dtype()?;
-            let ple_emb = {
-                let mut specs = [(&[][..], &[][..], &[][..]); LANE_ROWS];
-                let n = lanes.len();
-                for (slot, lane) in specs[..n].iter_mut().zip(lanes.iter()) {
-                    *slot = (
-                        lane.state.history.as_slice(),
-                        lane.tree.tokens.as_slice(),
-                        lane.tree.parent.as_slice(),
-                    );
+            let ple_started = std::time::Instant::now();
+            let ple_emb = match self.finish_async_ple(pending_ple, i, dtype)? {
+                Some(emb) => emb,
+                None => {
+                    let mut specs = [(&[][..], &[][..], &[][..]); LANE_ROWS];
+                    let n = lanes.len();
+                    for (slot, lane) in specs[..n].iter_mut().zip(lanes.iter()) {
+                        *slot = (
+                            lane.state.history.as_slice(),
+                            lane.tree.tokens.as_slice(),
+                            lane.tree.parent.as_slice(),
+                        );
+                    }
+                    self.ple_embeddings_tree_lanes(&specs[..n], i, dtype)?
                 }
-                self.ple_embeddings_tree_lanes(&specs[..n], i, dtype)?
             };
+            self.weights.live.record_tree_ple(ple_started.elapsed());
             let (pk, pv) = self.ple_projections(&ple_emb, i)?;
             let mut parts = Vec::with_capacity(lanes.len());
             let mut offset = 0i64;

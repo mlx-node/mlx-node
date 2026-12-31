@@ -2858,7 +2858,13 @@ impl Inkling2StateStore {
                         && pending_id != Some(entry.id())
                         && !self.is_protected_by_pending_direct_publish(entry.id())
                 })
-                .min_by_key(|entry| (entry.last_used(), entry.id()))
+                .min_by_key(|entry| {
+                    (
+                        self.is_prompt_head(entry.id()),
+                        entry.last_used(),
+                        entry.id(),
+                    )
+                })
                 .map(Entry::id);
             if let Some(id) = landed_victim {
                 self.demote_ram_on_durable.remove(&id);
