@@ -2112,7 +2112,7 @@ __metadata:
     stream-markdown-parser: "npm:1.2.43"
     tailwindcss: "npm:^4.3.5"
     tldts: "npm:7.6.10"
-    tm-grammars: "npm:1.34.7"
+    tm-grammars: "npm:1.34.8"
     typescript: "npm:^7.0.2"
     vite: "catalog:"
     vite-plus: "catalog:"
@@ -11943,10 +11943,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"tm-grammars@npm:1.34.7":
-  version: 1.34.7
-  resolution: "tm-grammars@npm:1.34.7"
-  checksum: 10c0/6bd0c77b1d42f897b6a0d1a390825b3bc056e57b63b62ef027ca52cd83249f949dc7bc3836b424af75df57d902338d4cd74e2b1dfd04b6cb4d0f4090f7472c78
+"tm-grammars@npm:1.34.8":
+  version: 1.34.8
+  resolution: "tm-grammars@npm:1.34.8"
+  checksum: 10c0/508facc410b3e57fcd3cf39ee86f60b1370810e9a0c1588ce7c3b4050c2d8d17d70baf0dab42c60bb836a4c52c3ca3045f32bdd6f6699bf5a8d738220e7184bb
   languageName: node
   linkType: hard
 
