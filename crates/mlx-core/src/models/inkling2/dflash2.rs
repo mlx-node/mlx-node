@@ -1404,7 +1404,7 @@ impl Inkling2Dflash2Context {
     /// Batched multi-lane tree-path counterpart to [`Self::append_taps_batched`]:
     /// gathers each healthy lane's accepted path rows (fast slice when contiguous,
     /// else `take(axis=0)`), stacks along axis 0, and runs ONE `draft.fuse_context`
-    /// + ONE [`DFlash2ContextCache::append_batched`] across all healthy lanes with
+    /// and ONE [`DFlash2ContextCache::append_batched`] across all healthy lanes with
     /// full per-lane fault isolation.
     #[allow(clippy::type_complexity)]
     pub fn append_taps_paths_batched(

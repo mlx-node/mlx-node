@@ -4544,7 +4544,7 @@ impl Inkling2Inner {
             }
             let mut lane_blocks = Vec::with_capacity(num_groups);
             let mut lane_refusals = Vec::with_capacity(num_groups);
-            for gid in 0..num_groups {
+            for (gid, total_needed) in group_total_needed.iter_mut().enumerate() {
                 let adapter = rt.coordinator.adapter(gid).map_err(Error::from_reason)?;
                 let Some(current_tokens) = adapter
                     .request_tokens_for(seq_id)
@@ -4572,7 +4572,7 @@ impl Inkling2Inner {
                 lane_refusals.push(adapter.block_refusal_for(seq_id));
                 let cur_u32 = u32::try_from(current_blocks).unwrap_or(u32::MAX);
                 let needed = new_total.div_ceil(bs).saturating_sub(cur_u32);
-                group_total_needed[gid] = group_total_needed[gid].saturating_add(needed);
+                *total_needed = total_needed.saturating_add(needed);
             }
             prior_blocks.push(lane_blocks);
             prior_refusals.push(lane_refusals);

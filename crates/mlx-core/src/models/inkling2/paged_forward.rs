@@ -7825,8 +7825,7 @@ fn forward_attention_paged(
             && !crate::accelerator::host_has_metal()
             && all_non_empty
             && (1..=4).contains(&num_seqs)
-            && t_i64 >= 1
-            && t_i64 <= 32
+            && (1..=32).contains(&t_i64)
             && q_dim == 3072
             && y_3d.dtype()? == DType::BFloat16
             && attn.post_conv.dtype()? == DType::Float32
@@ -10525,7 +10524,7 @@ mod batch1_cuda_tests {
         let v_scale = MxArray::from_float32(&scale_vals, &[num_blocks, num_kv_heads, block_size])
             .expect("v_scale");
         let block_table = MxArray::from_int32(&[0, 1], &[2]).expect("block_table");
-        let ws_len = (rows * num_q_heads * (head_dim + 2)) as i64;
+        let ws_len = rows * num_q_heads * (head_dim + 2);
         let ws_ref = MxArray::zeros(&[ws_len], Some(DType::Float32)).expect("ws_ref");
         let ws_slice = MxArray::zeros(&[ws_len], Some(DType::Float32)).expect("ws_slice");
 
@@ -10535,9 +10534,9 @@ mod batch1_cuda_tests {
             0b0001,
             u32::from(u16::MAX),
             0b0011,
-            0 | (1 << 16),
+            1 << 16,
             0b0101,
-            0 | (1 << 16),
+            1 << 16,
             0b1011,
             1 | (2 << 16),
         ];
@@ -10705,9 +10704,9 @@ mod batch1_cuda_tests {
                         let blk = bt[k_idx / bs] as usize;
                         let off = k_idx % bs;
                         let v_sc = scale_vals[(blk * hkv + kvh) * bs + off];
-                        for dim in 0..d {
+                        for (dim, slot) in acc.iter_mut().enumerate() {
                             let v_idx = ((blk * hkv + kvh) * d + dim) * bs + off;
-                            acc[dim] += p * (v_vals[v_idx] as f32 * v_sc);
+                            *slot += p * (v_vals[v_idx] as f32 * v_sc);
                         }
                     }
                     for dim in 0..d {
@@ -10750,13 +10749,13 @@ mod batch1_cuda_tests {
             0b0000_0001,
             u32::from(u16::MAX),
             0b0000_0011,
-            0 | (1 << 16),
+            1 << 16,
             0b0000_0111,
             1 | (2 << 16),
             0b0000_1111,
             2 | (3 << 16),
             0b0001_0001,
-            0 | (1 << 16),
+            1 << 16,
             0b0011_0001,
             4 | (2 << 16),
             0b0100_0011,
@@ -10767,7 +10766,7 @@ mod batch1_cuda_tests {
         let tree_long = MxArray::from_uint32(&packed_long, &[long_rows, 2]).expect("tree_long");
         let bt_long_host = [0i32, 1, 2, 3, 4];
         let bt_long = MxArray::from_int32(&bt_long_host, &[5]).expect("bt_long");
-        let ws_long_len = (long_rows * num_q_heads * (head_dim + 2)) as i64;
+        let ws_long_len = long_rows * num_q_heads * (head_dim + 2);
         for swa in [0i32, 96i32] {
             let ws_long = MxArray::zeros(&[ws_long_len], Some(DType::Float32)).expect("ws_long");
             let (out_long, _, _) = inkling2_paged_prefill_attention_ex_tree(
@@ -10854,15 +10853,15 @@ mod batch1_cuda_tests {
             0b0001,
             u32::from(u16::MAX),
             0b0011,
-            0 | (1 << 16),
+            1 << 16,
             0b0101,
-            0 | (1 << 16),
+            1 << 16,
             0b1011,
             1 | (2 << 16),
             0b0001,
             u32::from(u16::MAX),
             0b0011,
-            0 | (1 << 16),
+            1 << 16,
         ];
         let tree_vl = MxArray::from_uint32(&packed_vl, &[varlen_rows, 2]).expect("tree_vl");
         let bt_lane0 = [0i32, 1, 2, 3, 4];
