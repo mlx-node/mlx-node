@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -1763,26 +1764,24 @@ class Qwen4PagedQsaAttentionBatchCuda final : public Primitive {
             k_topk, dim3(T_tot, 1, 1), dim3(256, 1, 1), {}, 0, targs.args());
       }
     } else if (export_blocks_) {
-      auto run_memsets = [&](cudaStream_t s) {
-        CHECK_CUDA_ERROR(cudaMemsetAsync(
-            gpu_ptr<void>(outputs[1]), 0, outputs[1].nbytes(), s));
-        CHECK_CUDA_ERROR(cudaMemsetAsync(
-            gpu_ptr<void>(outputs[2]), 0, outputs[2].nbytes(), s));
-        CHECK_CUDA_ERROR(cuMemsetD32Async(
-            reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(outputs[3])),
-            1u,
-            static_cast<size_t>(T_tot),
-            static_cast<CUstream>(s)));
-      };
-      if (cu::get_use_cuda_graphs()) {
-        auto capture = encoder.capture_context();
-        run_memsets(encoder.stream());
-        encoder.set_output_array(outputs[1]);
-        encoder.set_output_array(outputs[2]);
-        encoder.set_output_array(outputs[3]);
-      } else {
-        run_memsets(encoder.stream());
-      }
+      encoder.set_output_array(outputs[1]);
+      encoder.set_output_array(outputs[2]);
+      encoder.set_output_array(outputs[3]);
+      auto k_fill = cu::jit_kernel(
+          encoder.device(), qwen4_qsa_paged_source,
+          "qwen4_qsa_fill_dense_blocks_cuda");
+      const int cols = outputs[1].shape(1);
+      const int total_elems = std::max(T_tot, T_tot * cols);
+      const uint32_t grid_x =
+          static_cast<uint32_t>(std::max(1, (total_elems + 255) / 256));
+      cu::KernelArgs fargs;
+      fargs.append(outputs[1]);
+      fargs.append(outputs[2]);
+      fargs.append(outputs[3]);
+      fargs.append<int32_t>(T_tot);
+      fargs.append<int32_t>(cols);
+      encoder.add_kernel_node_raw(
+          k_fill, dim3(grid_x, 1, 1), dim3(256, 1, 1), {}, 0, fargs.args());
     }
 
     const float scale_log2 = scale_ * kLog2E;
@@ -2392,6 +2391,279 @@ class Qwen4PagedKvCompactRowsCuda final : public Primitive {
  private:
   int keep_;
   bool is_nvfp4_;
+};
+
+// ============================================================================
+// 6B. Batched Paged KV Row Compaction (`mlx_qwen4_paged_kv_compact_rows_batch_cuda`)
+// ============================================================================
+struct LaneCompactOffsets {
+  int32_t off[17];
+};
+static_assert(sizeof(LaneCompactOffsets) == 68);
+
+class Qwen4PagedKvCompactRowsBatchCuda final : public Primitive {
+ public:
+  Qwen4PagedKvCompactRowsBatchCuda(
+      Stream stream,
+      int num_lanes,
+      LaneCompactOffsets offsets,
+      bool is_nvfp4)
+      : Primitive(stream),
+        num_lanes_(num_lanes),
+        offsets_(offsets),
+        is_nvfp4_(is_nvfp4) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("Qwen4PagedKvCompactRowsBatchCuda requires CUDA");
+  }
+
+  void eval_gpu(
+      const std::vector<array>& inputs,
+      std::vector<array>& outputs) override {
+    auto& encoder = cu::get_command_encoder(stream());
+    const array& k_pool = inputs[0];
+    const array& v_pool = inputs[1];
+    const array* k_scales = is_nvfp4_ ? &inputs[2] : nullptr;
+    const array* v_scales = is_nvfp4_ ? &inputs[3] : nullptr;
+    const array& src_raw = is_nvfp4_ ? inputs[4] : inputs[2];
+    const array& dst_raw = is_nvfp4_ ? inputs[5] : inputs[3];
+
+    const void* kp_buf = k_pool.buffer().ptr();
+    const void* vp_buf = v_pool.buffer().ptr();
+    if (kp_buf == vp_buf) {
+      throw std::invalid_argument(
+          "Qwen4PagedKvCompactRowsBatchCuda: k_pool and v_pool alias");
+    }
+    if (is_nvfp4_) {
+      const void* ks_buf = k_scales->buffer().ptr();
+      const void* vs_buf = v_scales->buffer().ptr();
+      if (ks_buf == vs_buf || ks_buf == kp_buf || ks_buf == vp_buf ||
+          vs_buf == kp_buf || vs_buf == vp_buf) {
+        throw std::invalid_argument(
+            "Qwen4PagedKvCompactRowsBatchCuda: scale planes alias pool planes");
+      }
+    }
+
+    mlx_node::inkling2_cuda::commit_if_kv_pool_read(
+        encoder, k_pool, v_pool, k_scales, v_scales);
+
+    outputs[0].copy_shared_buffer(k_pool);
+    outputs[1].copy_shared_buffer(v_pool);
+    if (is_nvfp4_) {
+      outputs[2].copy_shared_buffer(*k_scales);
+      outputs[3].copy_shared_buffer(*v_scales);
+    }
+    const int total_slots = static_cast<int>(src_raw.shape(0));
+    if (num_lanes_ <= 0 || total_slots <= 0) {
+      return;
+    }
+
+    array src_slots =
+        cu::ensure_row_contiguous_aligned<4>(src_raw, stream(), encoder);
+    array dst_slots =
+        cu::ensure_row_contiguous_aligned<4>(dst_raw, stream(), encoder);
+
+    encoder.set_input_array(src_slots);
+    encoder.set_input_array(dst_slots);
+    encoder.set_output_array(outputs[0]);
+    encoder.set_output_array(outputs[1]);
+    if (is_nvfp4_) {
+      encoder.set_output_array(outputs[2]);
+      encoder.set_output_array(outputs[3]);
+    }
+
+    const int num_blocks = k_pool.shape(0);
+    const int Hkv = k_pool.shape(1);
+    const int block_size = k_pool.shape(2);
+    const int64_t pool_capacity =
+        static_cast<int64_t>(num_blocks) * static_cast<int64_t>(block_size);
+
+    if (is_nvfp4_) {
+      const int S_bytes = k_scales->shape(3);
+      auto kernel = cu::jit_kernel(
+          encoder.device(), qwen4_qsa_paged_source,
+          "qwen4_paged_kv_compact_rows_batch_nvfp4_cuda");
+      cu::KernelArgs args;
+      args.append(outputs[0]);
+      args.append(outputs[1]);
+      args.append(outputs[2]);
+      args.append(outputs[3]);
+      args.append(src_slots);
+      args.append(dst_slots);
+      args.append_ptr(&offsets_);
+      args.append<int32_t>(total_slots);
+      args.append<int32_t>(Hkv);
+      args.append<int32_t>(block_size);
+      args.append<int32_t>(S_bytes);
+      args.append<int64_t>(pool_capacity);
+      encoder.add_kernel_node_raw(
+          kernel, dim3(2 * Hkv, num_lanes_, 1), dim3(32, 1, 1), {}, 0,
+          args.args());
+      return;
+    }
+
+    const int D = k_pool.shape(3);
+    int threads = 256;
+    if ((D & 7) == 0 && (D >> 3) <= 256) {
+      const int d_u4 = D >> 3;
+      threads = std::max(32, ((d_u4 + 31) / 32) * 32);
+    }
+
+    auto kernel = cu::jit_kernel(
+        encoder.device(), qwen4_qsa_paged_source,
+        "qwen4_paged_kv_compact_rows_batch_cuda");
+    cu::KernelArgs args;
+    args.append(outputs[0]);
+    args.append(outputs[1]);
+    args.append(src_slots);
+    args.append(dst_slots);
+    args.append_ptr(&offsets_);
+    args.append<int32_t>(total_slots);
+    args.append<int32_t>(Hkv);
+    args.append<int32_t>(block_size);
+    args.append<int32_t>(D);
+    args.append<int64_t>(pool_capacity);
+    encoder.add_kernel_node_raw(
+        kernel, dim3(2 * Hkv, num_lanes_, 1), dim3(threads, 1, 1), {}, 0,
+        args.args());
+  }
+
+  DEFINE_NAME(Qwen4PagedKvCompactRowsBatchCuda)
+
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    if (is_nvfp4_) {
+      return {
+          inputs[0].shape(), inputs[1].shape(), inputs[2].shape(),
+          inputs[3].shape()};
+    }
+    return {inputs[0].shape(), inputs[1].shape()};
+  }
+
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs =
+        dynamic_cast<const Qwen4PagedKvCompactRowsBatchCuda*>(&other);
+    return rhs && num_lanes_ == rhs->num_lanes_ &&
+        is_nvfp4_ == rhs->is_nvfp4_ &&
+        std::memcmp(offsets_.off, rhs->offsets_.off, sizeof(offsets_.off)) == 0;
+  }
+
+  std::vector<array> vjp(
+      const std::vector<array>&,
+      const std::vector<array>&,
+      const std::vector<int>&,
+      const std::vector<array>&) override {
+    throw std::runtime_error(
+        "Qwen4PagedKvCompactRowsBatchCuda is inference-only");
+  }
+
+ private:
+  int num_lanes_;
+  LaneCompactOffsets offsets_;
+  bool is_nvfp4_;
+};
+
+// ============================================================================
+// 6C. Zero-D2H Archive Gather Index Builder (`mlx_qwen4_build_archive_gather_idx_cuda`)
+// ============================================================================
+class Qwen4BuildArchiveGatherIdxCuda final : public Primitive {
+ public:
+  Qwen4BuildArchiveGatherIdxCuda(
+      Stream stream,
+      int row_idx,
+      int64_t archive_start,
+      int64_t archive_end,
+      int64_t archive_cap,
+      int window_rows,
+      int max_blocks,
+      int min_blocks)
+      : Primitive(stream),
+        row_idx_(row_idx),
+        archive_start_(archive_start),
+        archive_end_(archive_end),
+        archive_cap_(archive_cap),
+        window_rows_(window_rows),
+        max_blocks_(max_blocks),
+        min_blocks_(min_blocks) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("Qwen4BuildArchiveGatherIdxCuda requires CUDA");
+  }
+
+  void eval_gpu(
+      const std::vector<array>& inputs,
+      std::vector<array>& outputs) override {
+    auto& encoder = cu::get_command_encoder(stream());
+    array block_ids =
+        cu::ensure_row_contiguous_aligned<4>(inputs[0], stream(), encoder);
+    array num_selected =
+        cu::ensure_row_contiguous_aligned<4>(inputs[1], stream(), encoder);
+    array row_is_dense =
+        cu::ensure_row_contiguous_aligned<4>(inputs[2], stream(), encoder);
+
+    array& out = outputs[0];
+    out.set_data(cu::malloc_async(out.nbytes(), encoder));
+
+    encoder.set_input_array(block_ids);
+    encoder.set_input_array(num_selected);
+    encoder.set_input_array(row_is_dense);
+    encoder.set_output_array(out);
+
+    const int cols = block_ids.shape(1);
+    auto kernel = cu::jit_kernel(
+        encoder.device(), qwen4_qsa_paged_source,
+        "qwen4_build_archive_gather_idx_cuda");
+    cu::KernelArgs args;
+    args.append(block_ids);
+    args.append(num_selected);
+    args.append(row_is_dense);
+    args.append(out);
+    args.append<int32_t>(cols);
+    args.append<int32_t>(row_idx_);
+    args.append<int64_t>(archive_start_);
+    args.append<int64_t>(archive_end_);
+    args.append<int64_t>(archive_cap_);
+    args.append<int32_t>(window_rows_);
+    args.append<int32_t>(max_blocks_);
+    args.append<int32_t>(min_blocks_);
+    encoder.add_kernel_node_raw(
+        kernel, dim3(1, 1, 1), dim3(512, 1, 1), {}, 0, args.args());
+  }
+
+  DEFINE_NAME(Qwen4BuildArchiveGatherIdxCuda)
+
+  std::vector<Shape> output_shapes(const std::vector<array>&) override {
+    return {Shape{window_rows_}};
+  }
+
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs =
+        dynamic_cast<const Qwen4BuildArchiveGatherIdxCuda*>(&other);
+    return rhs && row_idx_ == rhs->row_idx_ &&
+        archive_start_ == rhs->archive_start_ &&
+        archive_end_ == rhs->archive_end_ &&
+        archive_cap_ == rhs->archive_cap_ &&
+        window_rows_ == rhs->window_rows_ &&
+        max_blocks_ == rhs->max_blocks_ &&
+        min_blocks_ == rhs->min_blocks_;
+  }
+
+  std::vector<array> vjp(
+      const std::vector<array>&,
+      const std::vector<array>&,
+      const std::vector<int>&,
+      const std::vector<array>&) override {
+    throw std::runtime_error(
+        "Qwen4BuildArchiveGatherIdxCuda is inference-only");
+  }
+
+ private:
+  int row_idx_;
+  int64_t archive_start_;
+  int64_t archive_end_;
+  int64_t archive_cap_;
+  int window_rows_;
+  int max_blocks_;
+  int min_blocks_;
 };
 
 // Helper: parse iq tensor layout -> sets iq_is_qhd and validates dims against Q.
@@ -5394,6 +5666,175 @@ extern "C" bool mlx_qwen4_paged_kv_compact_rows_cuda(
   }
 }
 
+extern "C" bool mlx_qwen4_paged_kv_compact_rows_batch_cuda(
+    mlx_array* k_pool_h,
+    mlx_array* v_pool_h,
+    mlx_array* k_scales_h,
+    mlx_array* v_scales_h,
+    mlx_array* src_slots_h,
+    mlx_array* dst_slots_h,
+    const int32_t* lane_offsets,
+    int32_t num_lanes,
+    mlx_array** out_k_pool,
+    mlx_array** out_v_pool,
+    mlx_array** out_k_scales,
+    mlx_array** out_v_scales) {
+  if (out_k_pool) *out_k_pool = nullptr;
+  if (out_v_pool) *out_v_pool = nullptr;
+  if (out_k_scales) *out_k_scales = nullptr;
+  if (out_v_scales) *out_v_scales = nullptr;
+  try {
+    using namespace mlx::core;
+    using namespace mlx::core::qwen4_ops;
+    if (!k_pool_h || !v_pool_h || !src_slots_h || !dst_slots_h ||
+        !lane_offsets || num_lanes < 1 || num_lanes > 16 ||
+        !out_k_pool || !out_v_pool ||
+        default_device() != Device::gpu) {
+      return false;
+    }
+    const auto& kp = *reinterpret_cast<array*>(k_pool_h);
+    const auto& vp = *reinterpret_cast<array*>(v_pool_h);
+    const auto& src = *reinterpret_cast<array*>(src_slots_h);
+    const auto& dst = *reinterpret_cast<array*>(dst_slots_h);
+
+    const bool is_nvfp4 = (kp.dtype() == uint8);
+    const bool pool_dtype_ok = is_nvfp4
+        ? (kp.dtype() == uint8 && vp.dtype() == uint8)
+        : (kp.dtype() == bfloat16 && vp.dtype() == bfloat16);
+    if (!pool_dtype_ok || kp.ndim() != 4 || vp.ndim() != 4 ||
+        kp.shape() != vp.shape() || !kp.flags().row_contiguous ||
+        !vp.flags().row_contiguous || kp.shape(0) < 1 || kp.shape(1) < 1 ||
+        kp.shape(2) < 1 || kp.shape(3) < 1 || src.ndim() != 1 ||
+        dst.ndim() != 1 || src.dtype() != int32 || dst.dtype() != int32 ||
+        src.shape(0) != dst.shape(0)) {
+      return false;
+    }
+    if (lane_offsets[0] != 0) {
+      return false;
+    }
+    LaneCompactOffsets host_offsets{};
+    host_offsets.off[0] = 0;
+    for (int l = 0; l < num_lanes; ++l) {
+      const int32_t a = lane_offsets[l];
+      const int32_t b = lane_offsets[l + 1];
+      if (b < a || (b - a) > 16) {
+        return false;
+      }
+      host_offsets.off[l + 1] = b;
+    }
+    if (static_cast<int64_t>(host_offsets.off[num_lanes]) >
+        static_cast<int64_t>(src.shape(0))) {
+      return false;
+    }
+
+    auto stream = default_stream(Device::gpu);
+    if (is_nvfp4) {
+      if (!k_scales_h || !v_scales_h || !out_k_scales || !out_v_scales ||
+          (kp.shape(3) % 8) != 0) {
+        return false;
+      }
+      const auto& ks = *reinterpret_cast<array*>(k_scales_h);
+      const auto& vs = *reinterpret_cast<array*>(v_scales_h);
+      const int logical_dim = kp.shape(3) * 2;
+      if (!is_nvfp4_scales_valid(kp, ks, vs, logical_dim) ||
+          !ks.flags().row_contiguous || !vs.flags().row_contiguous) {
+        return false;
+      }
+      auto outputs = array::make_arrays(
+          {kp.shape(), vp.shape(), ks.shape(), vs.shape()},
+          {uint8, uint8, uint8, uint8},
+          std::make_shared<Qwen4PagedKvCompactRowsBatchCuda>(
+              stream, num_lanes, host_offsets, /*is_nvfp4=*/true),
+          {kp, vp, ks, vs, src, dst});
+      *out_k_pool = reinterpret_cast<mlx_array*>(new array(std::move(outputs[0])));
+      *out_v_pool = reinterpret_cast<mlx_array*>(new array(std::move(outputs[1])));
+      *out_k_scales =
+          reinterpret_cast<mlx_array*>(new array(std::move(outputs[2])));
+      *out_v_scales =
+          reinterpret_cast<mlx_array*>(new array(std::move(outputs[3])));
+      return true;
+    }
+
+    if (k_scales_h != nullptr || v_scales_h != nullptr) {
+      return false;
+    }
+    auto outputs = array::make_arrays(
+        {kp.shape(), vp.shape()},
+        {bfloat16, bfloat16},
+        std::make_shared<Qwen4PagedKvCompactRowsBatchCuda>(
+            stream, num_lanes, host_offsets, /*is_nvfp4=*/false),
+        {kp, vp, src, dst});
+    *out_k_pool = reinterpret_cast<mlx_array*>(new array(std::move(outputs[0])));
+    *out_v_pool = reinterpret_cast<mlx_array*>(new array(std::move(outputs[1])));
+    return true;
+  } catch (const std::exception& e) {
+    std::fprintf(
+        stderr, "mlx_qwen4_paged_kv_compact_rows_batch_cuda: %s\n", e.what());
+    return false;
+  }
+}
+
+extern "C" mlx_array* mlx_qwen4_build_archive_gather_idx_cuda(
+    mlx_array* block_ids_h,
+    mlx_array* num_selected_h,
+    mlx_array* row_is_dense_h,
+    int32_t row_idx,
+    int64_t archive_start,
+    int64_t archive_end,
+    int64_t archive_cap,
+    int32_t window_rows,
+    int32_t max_blocks,
+    int32_t min_blocks) {
+  try {
+    using namespace mlx::core;
+    using namespace mlx::core::qwen4_ops;
+    if (!block_ids_h || !num_selected_h || !row_is_dense_h ||
+        default_device() != Device::gpu || archive_start < 0 ||
+        archive_end <= archive_start || archive_cap <= 0 ||
+        archive_cap > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
+        window_rows <= 0 ||
+        archive_end < static_cast<int64_t>(window_rows) ||
+        max_blocks < 0 || max_blocks > 512 || min_blocks < 0) {
+      return nullptr;
+    }
+    const auto& block_ids = *reinterpret_cast<array*>(block_ids_h);
+    const auto& num_selected = *reinterpret_cast<array*>(num_selected_h);
+    const auto& row_is_dense = *reinterpret_cast<array*>(row_is_dense_h);
+
+    if (block_ids.dtype() != int32 || num_selected.dtype() != int32 ||
+        row_is_dense.dtype() != int32 || block_ids.ndim() != 2 ||
+        num_selected.ndim() != 1 || row_is_dense.ndim() != 1) {
+      return nullptr;
+    }
+    const int T_tot = block_ids.shape(0);
+    const int cols = block_ids.shape(1);
+    if (T_tot < 1 || cols < 1 || cols > 512 ||
+        num_selected.shape(0) != T_tot || row_is_dense.shape(0) != T_tot ||
+        row_idx < 0 || row_idx >= T_tot) {
+      return nullptr;
+    }
+
+    auto result = array(
+        Shape{window_rows},
+        int32,
+        std::make_shared<Qwen4BuildArchiveGatherIdxCuda>(
+            default_stream(Device::gpu),
+            row_idx,
+            archive_start,
+            archive_end,
+            archive_cap,
+            window_rows,
+            max_blocks,
+            min_blocks),
+        {block_ids, num_selected, row_is_dense});
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    std::fprintf(
+        stderr, "mlx_qwen4_build_archive_gather_idx_cuda: %s\n", e.what());
+    return nullptr;
+  }
+}
+
 extern "C" bool mlx_qwen4_ssd_kv_index_select_cuda(
     mlx_array* iq_h,
     mlx_array* iw_h,
@@ -5978,6 +6419,45 @@ extern "C" bool mlx_qwen4_paged_kv_compact_rows_cuda(
   (void)k_pool_h; (void)v_pool_h; (void)k_scales_h; (void)v_scales_h;
   (void)src_slots_h; (void)dst_slots_h; (void)keep;
   return false;
+}
+
+extern "C" bool mlx_qwen4_paged_kv_compact_rows_batch_cuda(
+    mlx_array* k_pool_h,
+    mlx_array* v_pool_h,
+    mlx_array* k_scales_h,
+    mlx_array* v_scales_h,
+    mlx_array* src_slots_h,
+    mlx_array* dst_slots_h,
+    const int32_t* lane_offsets,
+    int32_t num_lanes,
+    mlx_array** out_k_pool,
+    mlx_array** out_v_pool,
+    mlx_array** out_k_scales,
+    mlx_array** out_v_scales) {
+  if (out_k_pool) *out_k_pool = nullptr;
+  if (out_v_pool) *out_v_pool = nullptr;
+  if (out_k_scales) *out_k_scales = nullptr;
+  if (out_v_scales) *out_v_scales = nullptr;
+  (void)k_pool_h; (void)v_pool_h; (void)k_scales_h; (void)v_scales_h;
+  (void)src_slots_h; (void)dst_slots_h; (void)lane_offsets; (void)num_lanes;
+  return false;
+}
+
+extern "C" mlx_array* mlx_qwen4_build_archive_gather_idx_cuda(
+    mlx_array* block_ids_h,
+    mlx_array* num_selected_h,
+    mlx_array* row_is_dense_h,
+    int32_t row_idx,
+    int64_t archive_start,
+    int64_t archive_end,
+    int64_t archive_cap,
+    int32_t window_rows,
+    int32_t max_blocks,
+    int32_t min_blocks) {
+  (void)block_ids_h; (void)num_selected_h; (void)row_is_dense_h;
+  (void)row_idx; (void)archive_start; (void)archive_end;
+  (void)archive_cap; (void)window_rows; (void)max_blocks; (void)min_blocks;
+  return nullptr;
 }
 
 extern "C" bool mlx_qwen4_ssd_kv_index_select_cuda(

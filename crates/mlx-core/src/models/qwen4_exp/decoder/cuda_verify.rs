@@ -1,5 +1,20 @@
 use super::*;
 
+/// Deferred paged-KV compaction & rollback state returned by
+/// [`Decoder::commit_tree_deferred_inner`] when `defer_paged_compact == true`
+/// so a multi-lane commit wave can compact all non-contiguous lanes in ONE
+/// batched CUDA kernel per QSA layer BEFORE running per-lane `rollback_last_tokens`.
+pub(in super::super) struct DeferredPagedTreeCommit {
+    pub(in super::super) total: usize,
+    pub(in super::super) keep: usize,
+    pub(in super::super) is_contiguous_prefix: bool,
+    /// Shared `tree_slots` when all QSA layers have identical slot lists.
+    pub(in super::super) shared_tree_slots: Option<Vec<i32>>,
+    /// Per-QSA-layer `(layer_idx, tree_slots)` fallback if any QSA layer differs.
+    pub(in super::super) per_layer_tree_slots: Vec<(usize, Vec<i32>)>,
+    pub(in super::super) needs_war_eval: bool,
+}
+
 impl Decoder {
     /// Flat CUDA deferred-GDN verification pass: folds any pending previous
     /// cycle's accepted GDN rows in-register via `fused_step_deferred_with_gate`,
@@ -148,6 +163,7 @@ impl Decoder {
                         v: tape.v,
                         g: tape.g,
                         beta: tape.beta,
+                        prev_qkv: None,
                         keep,
                         prev_indices: None,
                         accepted_nodes: (0..keep as i32).collect(),
@@ -541,24 +557,32 @@ impl Decoder {
             is_contiguous_prefix,
             is_chain,
             false,
+            false,
         )
         .map(|_| ())
     }
 
     /// Internal [`Self::commit_tree_deferred`] supporting deferred WAR pool
-    /// sync for multi-lane commits: when `defer_war_eval` is `true`, returns
-    /// `Ok(true)` if a non-contiguous rollback crossed a KV block boundary so
-    /// the caller can perform ONE batched `eval` after all lanes commit instead
-    /// of blocking per lane (while shared/cached COW rewinds still drain
-    /// synchronously inside `rollback_last_tokens`).
+    /// sync and deferred batched paged-KV compaction for multi-lane commits:
+    /// - When `defer_war_eval` is `true`, sets `needs_war_eval` on the returned
+    ///   [`DeferredPagedTreeCommit`] if a non-contiguous rollback crosses a KV
+    ///   block boundary so the caller can perform ONE batched `eval` instead of
+    ///   blocking per lane.
+    /// - When `defer_paged_compact` is `true`, skips per-lane
+    ///   `paged_kv_compact_rows_cuda`, `compact_recorded_tree_tokens_for`, and
+    ///   `rollback_last_tokens`, returning the lane's `tree_slots` so the
+    ///   caller can run ONE batched compaction pass across all non-contiguous
+    ///   lanes BEFORE calling per-lane `rollback_last_tokens` (preserving COW
+    ///   rewind visibility of compacted pool writes).
     pub(in super::super) fn commit_tree_deferred_inner(
         &mut self,
         mut ticket: TreeVerifyTicket,
         accepted_nodes: &[usize],
         is_contiguous_prefix: bool,
-        is_chain: bool,
+        _is_chain: bool,
         defer_war_eval: bool,
-    ) -> Result<bool> {
+        defer_paged_compact: bool,
+    ) -> Result<DeferredPagedTreeCommit> {
         let keep = accepted_nodes.len();
         let total = ticket.tree_tokens.len();
         if keep == 0
@@ -597,21 +621,19 @@ impl Decoder {
             })
             .collect();
 
-        let commit_res: Result<bool> = (|| {
+        let commit_res: Result<DeferredPagedTreeCommit> = (|| {
             for &node in accepted_nodes {
                 self.history.push(ticket.tree_tokens[node]);
             }
 
             let accepted_nodes_i32: Vec<i32> = accepted_nodes.iter().map(|&n| n as i32).collect();
             let layers = self.config.num_hidden_layers;
-            let conv_hist = self.config.linear_conv_kernel_dim.saturating_sub(1);
-            let conv_hist_i64 = conv_hist as i64;
             let ple_keep =
                 self.config.ple_conv_kernel_size.saturating_sub(1) * self.config.ngram_size;
             let ple_keep_i64 = ple_keep as i64;
-            // Detect wave-shared `row_offset` once across the ticket so all 36
-            // GDN layers and 12 QSA layers share hoisted shifted index tensors
-            // with zero intermediate `slice_axis` ops.
+            // Detect wave-shared `row_offset` once across the ticket so all
+            // QSA layers share hoisted shifted index tensors with zero
+            // intermediate `slice_axis` ops.
             let lane_wave_row_offset = ticket
                 .gdn_tapes
                 .iter()
@@ -629,9 +651,9 @@ impl Decoder {
                 .unwrap_or(0);
 
             // Pack all non-contiguous commit index tensors (`accepted_i32`,
-            // `shifted_accepted_i32`, `gdn_tail_i32`, `ple_tail_i32`,
-            // `src_arr`, `dst_arr`) into ONE buffer upload per lane.
-            let mut commit_pack = crate::array::PackedU32Builder::with_capacity(96, 6);
+            // `shifted_accepted_i32`, `ple_tail_i32`, `src_arr`, `dst_arr`)
+            // into ONE buffer upload per lane.
+            let mut commit_pack = crate::array::PackedU32Builder::with_capacity(96, 5);
             let accepted_slot = if is_contiguous_prefix {
                 None
             } else {
@@ -646,17 +668,6 @@ impl Decoder {
             } else {
                 None
             };
-            // Pre-build the shared tail index array for non-contiguous GDN conv rebuild
-            // when `keep >= conv_hist` so all 36 GDN layers share one 12-byte tensor.
-            let gdn_tail_slot = if !is_contiguous_prefix && keep >= conv_hist && conv_hist > 0 {
-                let tail_idx: Vec<i32> = accepted_nodes_i32[keep - conv_hist..keep]
-                    .iter()
-                    .map(|&n| lane_wave_row_offset as i32 + n)
-                    .collect();
-                Some(commit_pack.push_i32(&tail_idx, &[conv_hist_i64])?)
-            } else {
-                None
-            };
             let ple_tail_slot = if !is_contiguous_prefix
                 && keep >= ple_keep
                 && ticket.ple_tapes.iter().any(Option::is_some)
@@ -667,8 +678,10 @@ impl Decoder {
                 None
             };
             // Hoist `(src_arr, dst_arr)` ONCE per non-contiguous lane instead of
-            // calling `MxArray::from_int32` 24x across the 12 QSA layers.
+            // calling `MxArray::from_int32` 24x across the 12 QSA layers (skip
+            // when `defer_paged_compact` defers compaction to a wave-batched pass).
             let compact_slots_pending = if !is_contiguous_prefix
+                && !defer_paged_compact
                 && let Some(first_slots) = ticket
                     .attn_tapes
                     .iter()
@@ -689,7 +702,6 @@ impl Decoder {
             let shifted_accepted_i32 = shifted_slot
                 .map(|s| packed_commit[s.index()].clone())
                 .or_else(|| accepted_i32.clone());
-            let gdn_tail_i32 = gdn_tail_slot.map(|s| packed_commit[s.index()].clone());
             let ple_tail_i32 = ple_tail_slot.map(|s| packed_commit[s.index()].clone());
             let hoisted_compact_slots = compact_slots_pending.map(|(slots, s, d)| {
                 (
@@ -698,6 +710,11 @@ impl Decoder {
                     packed_commit[d.index()].clone(),
                 )
             });
+
+            let mut shared_tree_slots: Option<Vec<i32>> = None;
+            let mut per_layer_tree_slots: Vec<(usize, Vec<i32>)> = Vec::new();
+            let mut deferred_qsa_layers: Vec<usize> = Vec::new();
+            let mut all_qsa_slots_identical = true;
 
             for i in 0..layers {
                 if let Some(ple_tape) = ticket.ple_tapes[i].take() {
@@ -745,82 +762,19 @@ impl Decoder {
                             "Qwen4 tree commit missing GDN tape at layer {i}"
                         ))
                     })?;
-                    // `gdn::prepare_tree` / `gdn_tree_batch_lanes_cuda` already produced
-                    // the exact `conv` state iff the entire linear chain was accepted
-                    // contiguously; otherwise rebuild from `tape.pre_conv` + accepted rows
-                    // of `tape.qkv` (shifted by `tape.row_offset` for wave-shared tapes).
-                    if !(is_chain && is_contiguous_prefix && keep == total) {
-                        let qkv_2d = if tape.qkv.ndim()? == 3 {
-                            tape.qkv.squeeze(Some(&[0]))?
-                        } else {
-                            tape.qkv.clone()
-                        };
-                        let off_i64 = tape.row_offset as i64;
-                        let keep_i64 = keep as i64;
-                        let new_conv = if keep >= conv_hist {
-                            if is_contiguous_prefix {
-                                qkv_2d.slice_axis(
-                                    0,
-                                    off_i64 + keep_i64 - conv_hist_i64,
-                                    off_i64 + keep_i64,
-                                )?
-                            } else if tape.row_offset == lane_wave_row_offset {
-                                qkv_2d.take(
-                                    gdn_tail_i32.as_ref().ok_or_else(|| {
-                                        Error::from_reason("Qwen4 GDN tree commit missing tail_i32")
-                                    })?,
-                                    0,
-                                )?
-                            } else {
-                                let tail_idx: Vec<i32> = accepted_nodes_i32[keep - conv_hist..keep]
-                                    .iter()
-                                    .map(|&n| tape.row_offset as i32 + n)
-                                    .collect();
-                                let idx_arr = MxArray::from_int32(&tail_idx, &[conv_hist_i64])?;
-                                qkv_2d.take(&idx_arr, 0)?
-                            }
-                        } else {
-                            let old_conv = match tape.pre_conv {
-                                Some(prev) => prev,
-                                None => MxArray::zeros(
-                                    &[conv_hist_i64, qkv_2d.shape_at(1)?],
-                                    Some(qkv_2d.dtype()?),
-                                )?,
-                            };
-                            let kept_old = old_conv.slice_axis(0, keep_i64, conv_hist_i64)?;
-                            let kept_new = if is_contiguous_prefix {
-                                qkv_2d.slice_axis(0, off_i64, off_i64 + keep_i64)?
-                            } else if tape.row_offset == lane_wave_row_offset {
-                                qkv_2d.take(
-                                    shifted_accepted_i32.as_ref().ok_or_else(|| {
-                                        Error::from_reason(
-                                            "Qwen4 GDN tree commit missing shifted_accepted_i32",
-                                        )
-                                    })?,
-                                    0,
-                                )?
-                            } else {
-                                let lane_qkv =
-                                    qkv_2d.slice_axis(0, off_i64, off_i64 + tape.row_len as i64)?;
-                                lane_qkv.take(
-                                    accepted_i32.as_ref().ok_or_else(|| {
-                                        Error::from_reason(
-                                            "Qwen4 GDN tree commit missing accepted_i32",
-                                        )
-                                    })?,
-                                    0,
-                                )?
-                            };
-                            MxArray::concatenate(&kept_old, &kept_new, 0)?
-                        };
-                        self.caches[i].conv = Some(new_conv);
-                    }
+                    // Defer GDN conv rebuild into `cuda_pending_gdn[i]` (`prev_qkv`):
+                    // `self.caches[i].conv` already holds the settled pre-wave conv
+                    // (`tape.pre_conv`), and the next wave's
+                    // `qwen4_gdn_tree_batch_prepare_cuda` (or `settle_cuda_pending_gdn`)
+                    // folds `tape.qkv` along `accepted_nodes` in-register with zero
+                    // commit-time slice/take/concat ops across the 36 GDN layers.
                     self.ensure_cuda_pending_gdn_len();
                     self.cuda_pending_gdn[i] = Some(CudaPendingGdn {
                         k: tape.k,
                         v: tape.v,
                         g: tape.g,
                         beta: tape.beta,
+                        prev_qkv: Some(tape.qkv),
                         keep,
                         prev_indices: accepted_i32.clone(),
                         accepted_nodes: accepted_nodes_i32.clone(),
@@ -833,6 +787,25 @@ impl Decoder {
                             "Qwen4 tree commit missing attn tape at layer {i}"
                         ))
                     })?;
+                    if defer_paged_compact && !is_contiguous_prefix && !tape.tree_slots.is_empty() {
+                        if !all_qsa_slots_identical {
+                            per_layer_tree_slots.push((i, tape.tree_slots.clone()));
+                        } else if let Some(ref first) = shared_tree_slots {
+                            if *first != tape.tree_slots {
+                                all_qsa_slots_identical = false;
+                                for prev_layer in deferred_qsa_layers.drain(..) {
+                                    per_layer_tree_slots.push((prev_layer, first.clone()));
+                                }
+                                shared_tree_slots = None;
+                                per_layer_tree_slots.push((i, tape.tree_slots.clone()));
+                            } else {
+                                deferred_qsa_layers.push(i);
+                            }
+                        } else {
+                            shared_tree_slots = Some(tape.tree_slots.clone());
+                            deferred_qsa_layers.push(i);
+                        }
+                    }
                     let compact_pair = hoisted_compact_slots
                         .as_ref()
                         .filter(|(slots, _, _)| *slots == tape.tree_slots)
@@ -843,7 +816,7 @@ impl Decoder {
                         None
                     };
                     let mut cache = std::mem::take(&mut self.caches[i]);
-                    let res = self.commit_attn_tree_layer(
+                    let res = self.commit_attn_tree_layer_with_options(
                         i,
                         &mut cache,
                         tape,
@@ -853,6 +826,7 @@ impl Decoder {
                         accepted_i32.as_ref(),
                         shifted_ik_idx,
                         compact_pair,
+                        defer_paged_compact,
                     );
                     self.caches[i] = cache;
                     res?;
@@ -861,57 +835,77 @@ impl Decoder {
             let mut needs_war_eval = false;
             if let Some(adapter) = self.paged.as_mut() {
                 let drop_tokens = total - keep;
-                if !is_contiguous_prefix {
-                    let active_seq = adapter.active_seq_id().ok_or_else(|| {
-                        Error::from_reason("Qwen4 paged tree commit missing active seq_id")
-                    })?;
-                    adapter
-                        .compact_recorded_tree_tokens_for(active_seq, total, accepted_nodes)
-                        .map_err(Error::from_reason)?;
-                    if drop_tokens > 0 {
+                if defer_paged_compact {
+                    if !is_contiguous_prefix && drop_tokens > 0 {
                         let block_size = adapter.block_size() as usize;
                         let cur_len = adapter.request_tokens().len();
                         let frees_block = block_size == 0
                             || cur_len.saturating_sub(drop_tokens).div_ceil(block_size)
                                 < cur_len.div_ceil(block_size);
                         if frees_block {
-                            if defer_war_eval {
-                                needs_war_eval = true;
-                            } else if super::super::cuda_qwen4_fast_enabled() {
-                                // CUDA FIFO default stream + cross-stream `default_stream`
-                                // sync inside block-pool ops guarantee compaction reads
-                                // complete before any recycled block is touched, without
-                                // blocking the host thread.
-                                let writes = adapter.pending_pool_write_arrays_for_eval();
-                                if !writes.is_empty() {
-                                    let refs: Vec<&MxArray> = writes.iter().collect();
-                                    MxArray::async_eval_arrays_with_context(
-                                        &refs,
-                                        "qwen4::decoder::commit_tree_war_async",
-                                    )?;
+                            needs_war_eval = true;
+                        }
+                    }
+                } else {
+                    if !is_contiguous_prefix {
+                        let active_seq = adapter.active_seq_id().ok_or_else(|| {
+                            Error::from_reason("Qwen4 paged tree commit missing active seq_id")
+                        })?;
+                        adapter
+                            .compact_recorded_tree_tokens_for(active_seq, total, accepted_nodes)
+                            .map_err(Error::from_reason)?;
+                        if drop_tokens > 0 {
+                            let block_size = adapter.block_size() as usize;
+                            let cur_len = adapter.request_tokens().len();
+                            let frees_block = block_size == 0
+                                || cur_len.saturating_sub(drop_tokens).div_ceil(block_size)
+                                    < cur_len.div_ceil(block_size);
+                            if frees_block {
+                                if defer_war_eval {
+                                    needs_war_eval = true;
+                                } else if super::super::cuda_qwen4_fast_enabled() {
+                                    // CUDA FIFO default stream + cross-stream `default_stream`
+                                    // sync inside block-pool ops guarantee compaction reads
+                                    // complete before any recycled block is touched, without
+                                    // blocking the host thread.
+                                    let writes = adapter.pending_pool_write_arrays_for_eval();
+                                    if !writes.is_empty() {
+                                        let refs: Vec<&MxArray> = writes.iter().collect();
+                                        MxArray::async_eval_arrays_with_context(
+                                            &refs,
+                                            "qwen4::decoder::commit_tree_war_async",
+                                        )?;
+                                    }
+                                    adapter.mark_pending_pool_writes_submitted();
+                                } else {
+                                    // WAR safety: finish in-place pool compaction reads from trailing
+                                    // slots BEFORE rollback_last_tokens can recycle their blocks.
+                                    adapter
+                                        .eval_pending_pool_writes()
+                                        .map_err(Error::from_reason)?;
                                 }
-                                adapter.mark_pending_pool_writes_submitted();
-                            } else {
-                                // WAR safety: finish in-place pool compaction reads from trailing
-                                // slots BEFORE rollback_last_tokens can recycle their blocks.
-                                adapter
-                                    .eval_pending_pool_writes()
-                                    .map_err(Error::from_reason)?;
                             }
                         }
                     }
-                }
-                if drop_tokens > 0 {
-                    adapter
-                        .rollback_last_tokens(drop_tokens as u32)
-                        .map_err(Error::from_reason)?;
+                    if drop_tokens > 0 {
+                        adapter
+                            .rollback_last_tokens(drop_tokens as u32)
+                            .map_err(Error::from_reason)?;
+                    }
                 }
             }
-            Ok(needs_war_eval)
+            Ok(DeferredPagedTreeCommit {
+                total,
+                keep,
+                is_contiguous_prefix,
+                shared_tree_slots,
+                per_layer_tree_slots,
+                needs_war_eval,
+            })
         })();
 
         match commit_res {
-            Ok(needs_war_eval) => Ok(needs_war_eval),
+            Ok(deferred) => Ok(deferred),
             Err(err) => {
                 crate::array::synchronize();
                 self.history.truncate(pre_len);

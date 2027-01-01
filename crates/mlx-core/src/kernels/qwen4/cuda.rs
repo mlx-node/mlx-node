@@ -2248,6 +2248,179 @@ fn paged_kv_compact_rows_cuda_impl(
     )))
 }
 
+/// Batched in-place overlap-safe CUDA compaction across `1..=16` lanes
+/// (each `keep_l <= 16` rows, disjoint physical slots across lanes) inside
+/// BF16 or NVFP4 token-major `k_pool`/`v_pool`
+/// (`mlx_qwen4_paged_kv_compact_rows_batch_cuda`).
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn paged_kv_compact_rows_batch_cuda(
+    k_pool: &MxArray,
+    v_pool: &MxArray,
+    k_scales: Option<&MxArray>,
+    v_scales: Option<&MxArray>,
+    src_slots: &MxArray,
+    dst_slots: &MxArray,
+    lane_offsets: &[i32],
+) -> Result<Option<(MxArray, MxArray, Option<MxArray>, Option<MxArray>)>> {
+    if active_backend() != ActiveBackend::CudaGpu
+        || k_scales.is_some() != v_scales.is_some()
+        || lane_offsets.len() < 2
+        || lane_offsets.len() > 17
+    {
+        return Ok(None);
+    }
+    let num_lanes = (lane_offsets.len() - 1) as i32;
+    let ks_ptr = k_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let vs_ptr = v_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let want_scales = k_scales.is_some() && v_scales.is_some();
+    let (mut ok_k, mut ok_v) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let (mut ok_ks, mut ok_vs) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let ok = unsafe {
+        sys::mlx_qwen4_paged_kv_compact_rows_batch_cuda(
+            k_pool.as_raw_ptr(),
+            v_pool.as_raw_ptr(),
+            ks_ptr,
+            vs_ptr,
+            src_slots.as_raw_ptr(),
+            dst_slots.as_raw_ptr(),
+            lane_offsets.as_ptr(),
+            num_lanes,
+            &mut ok_k,
+            &mut ok_v,
+            if want_scales {
+                &mut ok_ks
+            } else {
+                std::ptr::null_mut()
+            },
+            if want_scales {
+                &mut ok_vs
+            } else {
+                std::ptr::null_mut()
+            },
+        )
+    };
+    if !ok
+        || ok_k.is_null()
+        || ok_v.is_null()
+        || (want_scales && (ok_ks.is_null() || ok_vs.is_null()))
+    {
+        unsafe {
+            for ptr in [ok_k, ok_v, ok_ks, ok_vs] {
+                if !ptr.is_null() {
+                    sys::mlx_array_delete(ptr);
+                }
+            }
+        }
+        return Ok(None);
+    }
+    let out_k = match MxArray::from_handle(ok_k, "qwen4_paged_kv_compact_rows_batch_cuda:k_pool") {
+        Ok(arr) => arr,
+        Err(err) => {
+            unsafe {
+                for ptr in [ok_v, ok_ks, ok_vs] {
+                    if !ptr.is_null() {
+                        sys::mlx_array_delete(ptr);
+                    }
+                }
+            }
+            return Err(err);
+        }
+    };
+    let out_v = match MxArray::from_handle(ok_v, "qwen4_paged_kv_compact_rows_batch_cuda:v_pool") {
+        Ok(arr) => arr,
+        Err(err) => {
+            unsafe {
+                for ptr in [ok_ks, ok_vs] {
+                    if !ptr.is_null() {
+                        sys::mlx_array_delete(ptr);
+                    }
+                }
+            }
+            return Err(err);
+        }
+    };
+    let out_ks = if !ok_ks.is_null() {
+        match MxArray::from_handle(ok_ks, "qwen4_paged_kv_compact_rows_batch_cuda:k_scales") {
+            Ok(arr) => Some(arr),
+            Err(err) => {
+                unsafe {
+                    if !ok_vs.is_null() {
+                        sys::mlx_array_delete(ok_vs);
+                    }
+                }
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+    let out_vs = if !ok_vs.is_null() {
+        Some(MxArray::from_handle(
+            ok_vs,
+            "qwen4_paged_kv_compact_rows_batch_cuda:v_scales",
+        )?)
+    } else {
+        None
+    };
+    Ok(Some((out_k, out_v, out_ks, out_vs)))
+}
+
+/// Zero-D2H CUDA builder for the DFlash2 long-context archive virtual-window
+/// gather index vector `[window_rows]` Int32
+/// (`mlx_qwen4_build_archive_gather_idx_cuda`).
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn build_archive_gather_idx_cuda(
+    block_ids: &MxArray,
+    num_selected: &MxArray,
+    row_is_dense: &MxArray,
+    row_idx: usize,
+    archive_start: i64,
+    archive_end: i64,
+    archive_cap: i64,
+    window_rows: usize,
+    max_blocks: usize,
+    min_blocks: usize,
+) -> Result<Option<MxArray>> {
+    if active_backend() != ActiveBackend::CudaGpu {
+        return Ok(None);
+    }
+    let Ok(row_idx_i32) = i32::try_from(row_idx) else {
+        return Ok(None);
+    };
+    let Ok(window_rows_i32) = i32::try_from(window_rows) else {
+        return Ok(None);
+    };
+    let Ok(max_blocks_i32) = i32::try_from(max_blocks) else {
+        return Ok(None);
+    };
+    let Ok(min_blocks_i32) = i32::try_from(min_blocks) else {
+        return Ok(None);
+    };
+    let ptr = unsafe {
+        sys::mlx_qwen4_build_archive_gather_idx_cuda(
+            block_ids.as_raw_ptr(),
+            num_selected.as_raw_ptr(),
+            row_is_dense.as_raw_ptr(),
+            row_idx_i32,
+            archive_start,
+            archive_end,
+            archive_cap,
+            window_rows_i32,
+            max_blocks_i32,
+            min_blocks_i32,
+        )
+    };
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(MxArray::from_handle(
+        ptr,
+        "qwen4_build_archive_gather_idx_cuda",
+    )?))
+}
+
 /// Batched multi-lane deferred-fold CUDA GDN verify kernel
 /// (`mlx_qwen4_gdn_verify_batch_cuda`, deferred mode: 2 launches per layer).
 ///
@@ -2885,7 +3058,7 @@ pub fn qwen35_moe_kquant_cuda(
 }
 
 /// Outputs of [`gdn_tree_batch_lanes_cuda`] returning wave-shared GDN tapes and
-/// per-lane `[3, W]` conv histories + `[1, Hv, 128, 128]` settled states.
+/// per-lane `[3, W]` settled pre-wave conv histories + `[1, Hv, 128, 128]` settled states.
 #[allow(dead_code)]
 pub struct GdnTreeBatchLanesOutputs {
     pub out: MxArray,
@@ -2901,6 +3074,12 @@ pub struct GdnTreeBatchLanesOutputs {
 /// (`mlx_qwen4_gdn_tree_batch_lanes_cuda`, `1 <= L <= 4`, `1 <= T_tot <= 32`,
 /// 2 launches per layer with 0-ULP parity vs per-lane `prepare_tree` +
 /// `tree_step_deferred_with_gate_inplace`).
+///
+/// When `(active_prev_conv_mask & (1 << l)) != 0`, Launch 1 folds `prev_keep[l]`
+/// accepted rows from `prev_qkvs[l]` along `prev_indices[l]` into `conv_ins[l]`
+/// in registers, writes the settled pre-wave conv history to a fresh `conv_outs[l]`,
+/// and uses it for causal conv1d taps; otherwise `conv_outs[l]` aliases `conv_ins[l]`
+/// read-only with zero allocation and zero write.
 #[inline]
 #[allow(dead_code, clippy::too_many_arguments)]
 pub fn gdn_tree_batch_lanes_cuda(
@@ -2919,11 +3098,13 @@ pub fn gdn_tree_batch_lanes_cuda(
     prev_indices: &MxArray,
     state_ins: &[&MxArray],
     conv_ins: &[&MxArray],
+    prev_qkvs: &[&MxArray],
     prev_ks: &[&MxArray],
     prev_vs: &[&MxArray],
     prev_gs: &[&MxArray],
     prev_betas: &[&MxArray],
     active_prev_mask: u32,
+    active_prev_conv_mask: u32,
     inplace_state_mask: u32,
     eps: f64,
     tiled_heads: bool,
@@ -2934,6 +3115,7 @@ pub fn gdn_tree_batch_lanes_cuda(
         || num_lanes == 0
         || num_lanes > 4
         || conv_ins.len() != num_lanes
+        || prev_qkvs.len() != num_lanes
         || prev_ks.len() != num_lanes
         || prev_vs.len() != num_lanes
         || prev_gs.len() != num_lanes
@@ -2943,6 +3125,7 @@ pub fn gdn_tree_batch_lanes_cuda(
     }
     let mut state_ptrs: [*const sys::mlx_array; 4] = [std::ptr::null(); 4];
     let mut conv_ptrs: [*const sys::mlx_array; 4] = [std::ptr::null(); 4];
+    let mut pqkv_ptrs: [*const sys::mlx_array; 4] = [std::ptr::null(); 4];
     let mut pk_ptrs: [*const sys::mlx_array; 4] = [std::ptr::null(); 4];
     let mut pv_ptrs: [*const sys::mlx_array; 4] = [std::ptr::null(); 4];
     let mut pg_ptrs: [*const sys::mlx_array; 4] = [std::ptr::null(); 4];
@@ -2950,6 +3133,7 @@ pub fn gdn_tree_batch_lanes_cuda(
     for l in 0..num_lanes {
         state_ptrs[l] = state_ins[l].as_raw_ptr() as *const sys::mlx_array;
         conv_ptrs[l] = conv_ins[l].as_raw_ptr() as *const sys::mlx_array;
+        pqkv_ptrs[l] = prev_qkvs[l].as_raw_ptr() as *const sys::mlx_array;
         pk_ptrs[l] = prev_ks[l].as_raw_ptr() as *const sys::mlx_array;
         pv_ptrs[l] = prev_vs[l].as_raw_ptr() as *const sys::mlx_array;
         pg_ptrs[l] = prev_gs[l].as_raw_ptr() as *const sys::mlx_array;
@@ -2974,12 +3158,14 @@ pub fn gdn_tree_batch_lanes_cuda(
             prev_indices.as_raw_ptr(),
             state_ptrs.as_ptr(),
             conv_ptrs.as_ptr(),
+            pqkv_ptrs.as_ptr(),
             pk_ptrs.as_ptr(),
             pv_ptrs.as_ptr(),
             pg_ptrs.as_ptr(),
             pb_ptrs.as_ptr(),
             num_lanes as i32,
             active_prev_mask,
+            active_prev_conv_mask,
             inplace_state_mask,
             eps,
             tiled_heads,

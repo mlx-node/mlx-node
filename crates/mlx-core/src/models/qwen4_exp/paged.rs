@@ -10901,6 +10901,7 @@ impl HybridSchedulerBackend for Inner {
                 keep_nodes,
                 is_contiguous_prefix,
                 emitted_tokens,
+                false,
             )
         }
     }
@@ -10928,6 +10929,7 @@ impl HybridSchedulerBackend for Inner {
                 keep_nodes,
                 is_contiguous_prefix,
                 emitted_tokens,
+                will_continue,
             )
         }
     }
@@ -10952,7 +10954,7 @@ impl HybridSchedulerBackend for Inner {
         if crate::accelerator::host_has_metal() {
             self.commit_scheduled_multi_lane_verify_tree_metal(commits)
         } else {
-            self.commit_scheduled_multi_lane_verify_tree_impl(commits)
+            self.commit_scheduled_multi_lane_verify_tree_impl(commits, None)
         }
     }
     fn commit_scheduled_multi_lane_verify_tree_with_continue(
@@ -10963,7 +10965,7 @@ impl HybridSchedulerBackend for Inner {
         if crate::accelerator::host_has_metal() {
             self.commit_scheduled_multi_lane_verify_tree_metal_with_continue(commits, will_continue)
         } else {
-            self.commit_scheduled_multi_lane_verify_tree_impl(commits)
+            self.commit_scheduled_multi_lane_verify_tree_impl(commits, Some(will_continue))
         }
     }
     fn abort_scheduled_multi_lane_verify_tree(&mut self, seq_ids: &[SeqId]) {

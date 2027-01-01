@@ -866,6 +866,11 @@ struct LaneConvPtrs {
   nv_bfloat16* out[4];
 };
 
+struct LanePrevQkvPtrs {
+  const nv_bfloat16* qkv[4];
+  int len[4];
+};
+
 struct LanePrevTreePtrs {
   const nv_bfloat16* k[4];
   const nv_bfloat16* v[4];
@@ -938,10 +943,13 @@ __global__ __launch_bounds__(128, 4) void qwen4_gdn_tree_batch_prepare_cuda(
     const void* __restrict__ b_ptr,
     const float* __restrict__ conv_w,
     LaneConvPtrs conv_ptrs,
+    LanePrevQkvPtrs prev_qkv_ptrs,
     const float* __restrict__ scale,
     const float* __restrict__ dt,
     const int* __restrict__ row_offsets,
     const int* __restrict__ conv_taps,
+    const int* __restrict__ prev_keep,
+    const int* __restrict__ prev_indices,
     nv_bfloat16* __restrict__ q_out,
     nv_bfloat16* __restrict__ k_out,
     nv_bfloat16* __restrict__ v_out,
@@ -949,6 +957,7 @@ __global__ __launch_bounds__(128, 4) void qwen4_gdn_tree_batch_prepare_cuda(
     float* __restrict__ beta_out,
     int T_tot,
     int num_lanes,
+    unsigned int active_prev_conv_mask,
     int Hk,
     int Hv) {
   const int num_vecs = 2 * Hk + Hv;
@@ -972,6 +981,37 @@ __global__ __launch_bounds__(128, 4) void qwen4_gdn_tree_batch_prepare_cuda(
 
   const nv_bfloat16* history = conv_ptrs.in[lane];
   nv_bfloat16* next_history = conv_ptrs.out[lane];
+  const bool has_prev_conv =
+      ((active_prev_conv_mask & (1u << lane)) != 0u);
+
+  nv_bfloat16 settled[3][4];
+  if (has_prev_conv) {
+    const int pk = min(max(prev_keep[lane], 0), 16);
+    const nv_bfloat16* pqkv = prev_qkv_ptrs.qkv[lane];
+    const int plen = prev_qkv_ptrs.len[lane];
+#pragma unroll
+    for (int hr = 0; hr < 3; ++hr) {
+      const int src = pk + hr;
+      const nv_bfloat16* src_row = nullptr;
+      if (src < 3) {
+        src_row = history + static_cast<size_t>(src) * W;
+      } else if (plen > 0 && pqkv != nullptr) {
+        const int raw_idx = prev_indices[lane * 16 + (src - 3)];
+        const int idx = min(max(raw_idx, 0), plen - 1);
+        src_row = pqkv + static_cast<size_t>(idx) * W;
+      }
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int ch = vec * 128 + lane_t * 4 + i;
+        settled[hr][i] = (src_row != nullptr)
+            ? src_row[ch]
+            : __float2bfloat16(0.0f);
+        if (local_t == 0 && next_history != nullptr) {
+          next_history[static_cast<size_t>(hr) * W + ch] = settled[hr][i];
+        }
+      }
+    }
+  }
 
   int taps[4];
 #pragma unroll
@@ -991,9 +1031,13 @@ __global__ __launch_bounds__(128, 4) void qwen4_gdn_tree_batch_prepare_cuda(
       nv_bfloat16 src;
       if (src_idx < 0) {
         const int hrow = 3 + src_idx;
-        src = (hrow >= 0 && hrow < 3)
-            ? history[static_cast<size_t>(hrow) * W + ch]
-            : __float2bfloat16(0.0f);
+        if (hrow >= 0 && hrow < 3) {
+          src = has_prev_conv
+              ? settled[hrow][i]
+              : history[static_cast<size_t>(hrow) * W + ch];
+        } else {
+          src = __float2bfloat16(0.0f);
+        }
       } else {
         src = (src_idx < r_l)
             ? qkv[static_cast<size_t>(r_start + src_idx) * W + ch]
@@ -1006,16 +1050,6 @@ __global__ __launch_bounds__(128, 4) void qwen4_gdn_tree_batch_prepare_cuda(
     const float vf = __bfloat162float(activated);
     values[i] = vf;
     squared += vf * vf;
-
-    if (local_t == 0) {
-#pragma unroll
-      for (int row = 0; row < 3; ++row) {
-        const int source = r_l + row;
-        next_history[static_cast<size_t>(row) * W + ch] = (source < 3)
-            ? history[static_cast<size_t>(source) * W + ch]
-            : qkv[static_cast<size_t>(r_start + (source - 3)) * W + ch];
-      }
-    }
   }
 
   const size_t qk_stride = static_cast<size_t>(Hk) * 128;

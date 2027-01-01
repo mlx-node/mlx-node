@@ -2587,6 +2587,172 @@ const MAX_IDLE_ARCHIVES: usize = 4;
 /// by default on CUDA fast hosts (`MLX_QWEN4_DRAFT_ARCHIVE` overrides).
 const DRAFT_ARCHIVE_MIN_BUDGET_BYTES: u64 = 40 * 1024 * 1024 * 1024;
 
+/// Speculative next-cycle 5-layer DFlash2 transition lattice (and on Metal,
+/// deferred target tree commit) kicked asynchronously in ONE merged wave at
+/// the end of solo/multi-lane tree commit so GPU execution overlaps CPU
+/// detokenization, streaming emit, and scheduler planning.
+pub struct TreeDecodeAhead {
+    pub(super) anchor: u32,
+    pub(super) committed: usize,
+    pub(super) draft_slots: usize,
+    pub(super) cands: MxArray,
+    pub(super) scores: MxArray,
+    /// `true` on Metal when `pending_tree_commit_flush` + dirty `pool_writes`
+    /// were submitted asynchronously alongside `[cands, scores]` in the single
+    /// merged CB and remain armed for checked GPU stream confirmation.
+    pub(super) fused_pending_commit: bool,
+    /// Cache-salt domain bound to `lookup_index` when this entry was committed.
+    pub(super) cache_salt: u64,
+    /// Exact `lookup_index.total_len()` immediately after commit appended
+    /// `emitted_tokens` (`None` when lookup was disabled or empty).
+    pub(super) lookup_synced_len: Option<usize>,
+    /// Number of newly appended tokens to verify in O(1) at the tail of
+    /// `req.token_history` before skipping full-history SAM `memcmp`.
+    pub(super) lookup_tail_len: usize,
+    /// `true` when commit inductively preserved `adapter.request_tokens() == history`.
+    pub(super) frontier_verified: bool,
+    /// `true` when eager append inductively preserved
+    /// `lane.context.token_history() == history[..committed]`.
+    pub(super) context_history_verified: bool,
+    /// Host build + async-submit time of `propose_tree_lattice` paid inside
+    /// commit, added to post-emit wait on consumption so `WaveCostModel`
+    /// observes the true effective propose overhead without distortion.
+    /// Refunded back to `live.record_{solo,multi}_tree_commit` on `Drop` if
+    /// this entry is ever discarded unused.
+    pub(super) build_elapsed: std::time::Duration,
+    pub(super) live: Arc<super::super::live::Live>,
+    pub(super) from_multi_lane: bool,
+    pub(super) consumed: bool,
+}
+
+impl TreeDecodeAhead {
+    pub(super) fn bytes_held(&self) -> u64 {
+        (self.cands.nbytes() as u64).saturating_add(self.scores.nbytes() as u64)
+    }
+}
+
+impl Drop for TreeDecodeAhead {
+    fn drop(&mut self) {
+        if !self.consumed && !self.build_elapsed.is_zero() {
+            if self.from_multi_lane {
+                self.live
+                    .record_multi_tree_commit(self.build_elapsed.as_secs_f64() * 1e3);
+            } else {
+                self.live
+                    .record_solo_tree_commit(self.build_elapsed.as_secs_f64() * 1e3);
+            }
+        }
+    }
+}
+
+/// Keeps `build_elapsed` conserved between consuming a solo [`TreeDecodeAhead`]
+/// and `live.record_solo_tree` without holding GPU tensor handles alive; if the
+/// cycle exits early before `record_solo_tree`, refunds `build_elapsed` back to
+/// the originating commit counter (`record_solo_tree_commit` or
+/// `record_multi_tree_commit`).
+pub(super) struct SoloDecodeAheadMetricsGuard {
+    pub(super) live: Arc<super::super::live::Live>,
+    pub(super) build_elapsed: std::time::Duration,
+    pub(super) from_multi_lane: bool,
+    pub(super) recorded: bool,
+}
+
+impl SoloDecodeAheadMetricsGuard {
+    pub(super) fn new(
+        live: Arc<super::super::live::Live>,
+        build_elapsed: std::time::Duration,
+        from_multi_lane: bool,
+    ) -> Self {
+        Self {
+            live,
+            build_elapsed,
+            from_multi_lane,
+            recorded: false,
+        }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.recorded = true;
+    }
+}
+
+impl Drop for SoloDecodeAheadMetricsGuard {
+    fn drop(&mut self) {
+        if !self.recorded && !self.build_elapsed.is_zero() {
+            if self.from_multi_lane {
+                self.live
+                    .record_multi_tree_commit(self.build_elapsed.as_secs_f64() * 1e3);
+            } else {
+                self.live
+                    .record_solo_tree_commit(self.build_elapsed.as_secs_f64() * 1e3);
+            }
+        }
+    }
+}
+
+/// Per-lane prefetched DFlash2 lattice entry inside [`MultiLaneTreeDecodeAhead`].
+pub(super) struct MultiLaneTreeDecodeAheadEntry {
+    pub(super) anchor: u32,
+    pub(super) committed: usize,
+    pub(super) cands: MxArray,
+    pub(super) scores: MxArray,
+    /// Cache-salt domain bound to `lookup_index` when this entry was committed.
+    pub(super) cache_salt: u64,
+    /// Exact `lookup_index.total_len()` immediately after commit appended
+    /// `emitted_tokens` (`None` when lookup was disabled or empty).
+    pub(super) lookup_synced_len: Option<usize>,
+    /// Number of newly appended tokens to verify in O(1) at the tail of
+    /// `req.token_history` before skipping full-history SAM `memcmp`.
+    pub(super) lookup_tail_len: usize,
+    /// `true` when commit inductively preserved `adapter.request_tokens() == history`.
+    pub(super) frontier_verified: bool,
+    /// `true` when eager append inductively preserved
+    /// `lane.context.token_history() == history[..committed]`.
+    pub(super) context_history_verified: bool,
+}
+
+/// Speculative next-cycle batched 5-layer DFlash2 transition lattices kicked
+/// asynchronously alongside target commit + eager draft context append in ONE
+/// merged wave at the end of multi-lane tree commit (Metal and CUDA).
+pub(in super::super) struct MultiLaneTreeDecodeAhead {
+    pub(super) draft_slots: usize,
+    /// Host build + async-submit time of `propose_tree_lattice_arrays_batched`
+    /// paid inside multi-lane commit, added to post-emit wait on consumption so
+    /// `WaveCostModel` observes the true effective propose overhead without
+    /// distortion. Refunded back to `live.record_multi_tree_commit` on `Drop`
+    /// if ever discarded unused.
+    pub(super) build_elapsed: std::time::Duration,
+    pub(super) live: Arc<super::super::live::Live>,
+    pub(super) consumed: bool,
+    pub(super) entries: std::collections::HashMap<SeqId, MultiLaneTreeDecodeAheadEntry>,
+}
+
+impl MultiLaneTreeDecodeAhead {
+    pub(super) fn remove_seq(&mut self, seq: SeqId) {
+        self.entries.remove(&seq);
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(super) fn bytes_held(&self) -> u64 {
+        self.entries.values().fold(0u64, |acc, entry| {
+            acc.saturating_add(entry.cands.nbytes() as u64)
+                .saturating_add(entry.scores.nbytes() as u64)
+        })
+    }
+}
+
+impl Drop for MultiLaneTreeDecodeAhead {
+    fn drop(&mut self) {
+        if !self.consumed && !self.build_elapsed.is_zero() {
+            self.live
+                .record_multi_tree_commit(self.build_elapsed.as_secs_f64() * 1e3);
+        }
+    }
+}
+
 /// Per-sequence DFlash2 speculative state (bounded by `max_lanes <= MAX_LANES = 8`).
 pub(in super::super) struct DraftLane {
     pub(in super::super) context: DFlash2ContextCache,
@@ -2625,9 +2791,9 @@ pub(in super::super) struct DraftLane {
     pub(in super::super) last_full_accept: bool,
     /// Open uncommitted Metal solo verify-tree cycle for this sequence.
     pub(in super::super) open_tree: Option<tree_metal::OpenMetalSoloTree>,
-    /// Speculative next-cycle 5-layer DFlash2 lattice + deferred target commit
-    /// prefetched asynchronously at the end of `commit_scheduled_solo_verify_tree_metal`.
-    pub(in super::super) metal_decode_ahead: Option<tree_metal::MetalDecodeAhead>,
+    /// Speculative next-cycle 5-layer DFlash2 lattice prefetched asynchronously
+    /// at the end of solo/multi-lane tree commit (Metal and CUDA).
+    pub(in super::super) tree_decode_ahead: Option<TreeDecodeAhead>,
 }
 
 impl DraftLane {
@@ -2648,7 +2814,7 @@ impl DraftLane {
             verify_budget: VerifyBudget::new(),
             last_full_accept: false,
             open_tree: None,
-            metal_decode_ahead: None,
+            tree_decode_ahead: None,
         }
     }
 
@@ -2661,7 +2827,7 @@ impl DraftLane {
     }
 
     fn restore_rollback(&mut self) -> Result<()> {
-        self.metal_decode_ahead = None;
+        self.tree_decode_ahead = None;
         if let Some((rollback, mut prev_taps)) = self.pre_propose_rollback.take() {
             if let Err(err) = self.context.restore_append_rollback(rollback) {
                 self.context.reset();
@@ -2693,9 +2859,9 @@ impl DraftLane {
             .map(|a| a.nbytes() as u64)
             .sum();
         let ahead_bytes = self
-            .metal_decode_ahead
+            .tree_decode_ahead
             .as_ref()
-            .map_or(0, tree_metal::MetalDecodeAhead::bytes_held);
+            .map_or(0, TreeDecodeAhead::bytes_held);
         ctx_bytes
             .saturating_add(tap_bytes)
             .saturating_add(ahead_bytes)
@@ -2891,9 +3057,8 @@ pub struct DraftSlot {
     pub(in super::super) pending_multi_lane_tree_metal:
         Option<tree_metal_lanes::PendingScheduledMultiLaneTreeMetal>,
     /// Speculative next-cycle batched DFlash2 transition lattices prefetched
-    /// asynchronously at the end of `commit_scheduled_multi_lane_verify_tree_metal`.
-    pub(in super::super) metal_multi_lane_decode_ahead:
-        Option<tree_metal_lanes::MetalMultiLaneDecodeAhead>,
+    /// asynchronously at the end of multi-lane tree commit (Metal and CUDA).
+    pub(in super::super) multi_lane_tree_decode_ahead: Option<MultiLaneTreeDecodeAhead>,
     /// Per-turn scheduled solo CUDA VerifyTree phase timings & acceptance stats.
     pub(in super::super) solo_tree_stats: tree_cuda::SoloTreeStats,
     /// Per-lane-count scheduled multi-lane CUDA VerifyTree phase timings & acceptance stats.
@@ -3234,10 +3399,10 @@ impl DraftSlot {
     }
 
     pub(super) fn clear_multi_lane_decode_ahead_for(&mut self, seq: SeqId) {
-        if let Some(ahead) = self.metal_multi_lane_decode_ahead.as_mut() {
+        if let Some(ahead) = self.multi_lane_tree_decode_ahead.as_mut() {
             ahead.remove_seq(seq);
             if ahead.is_empty() {
-                self.metal_multi_lane_decode_ahead = None;
+                self.multi_lane_tree_decode_ahead = None;
             }
         }
     }
@@ -3315,13 +3480,20 @@ impl super::super::Inner {
         let default_archive = super::super::cuda_qwen4_fast_enabled()
             && self.memory_plan.hard_budget_bytes >= DRAFT_ARCHIVE_MIN_BUDGET_BYTES;
         let raw_archive_env = std::env::var("MLX_QWEN4_DRAFT_ARCHIVE").ok();
-        let draft_archive_multi_lane = super::super::cuda_qwen4_fast_enabled()
-            && raw_archive_env
-                .as_deref()
-                .is_some_and(|v| v.trim().eq_ignore_ascii_case("all"));
-        let draft_archive_enabled = super::super::cuda_qwen4_fast_enabled()
-            && (draft_archive_multi_lane
-                || tree_cuda::env_flag_default("MLX_QWEN4_DRAFT_ARCHIVE", default_archive));
+        let (draft_archive_enabled, draft_archive_multi_lane) =
+            if !super::super::cuda_qwen4_fast_enabled() {
+                (false, false)
+            } else {
+                match raw_archive_env.as_deref().map(str::trim) {
+                    Some(v) if v.eq_ignore_ascii_case("solo") => (true, false),
+                    Some(v) if v.eq_ignore_ascii_case("all") => (true, true),
+                    _ => {
+                        let enabled =
+                            tree_cuda::env_flag_default("MLX_QWEN4_DRAFT_ARCHIVE", default_archive);
+                        (enabled, enabled)
+                    }
+                }
+            };
         let draft_archive_cap = DRAFT_ARCHIVE_CAP;
         let mut solo_context =
             DFlash2ContextCache::new_with_guard_slots(&model.config, DRAFT_RING_GUARD_SLOTS);
@@ -3347,7 +3519,7 @@ impl super::super::Inner {
             pending_solo_tree: None,
             pending_multi_lane_tree: None,
             pending_multi_lane_tree_metal: None,
-            metal_multi_lane_decode_ahead: None,
+            multi_lane_tree_decode_ahead: None,
             solo_tree_stats: tree_cuda::SoloTreeStats::default(),
             multi_tree_stats: tree_cuda::MultiTreeStats::default(),
             exclusive_decode_checkpoint: None,
@@ -3407,9 +3579,9 @@ impl super::super::Inner {
             .map(|entry| entry.archive.buffer_bytes())
             .sum();
         let multi_ahead_bytes = slot
-            .metal_multi_lane_decode_ahead
+            .multi_lane_tree_decode_ahead
             .as_ref()
-            .map_or(0, tree_metal_lanes::MetalMultiLaneDecodeAhead::bytes_held);
+            .map_or(0, MultiLaneTreeDecodeAhead::bytes_held);
         solo_bytes
             .saturating_add(lane_bytes)
             .saturating_add(staged_archive_bytes)
@@ -3841,7 +4013,7 @@ impl super::super::Inner {
                 lane.last_lookup_offer = None;
                 lane.last_q_max = None;
                 lane.last_full_accept = false;
-                lane.metal_decode_ahead = None;
+                lane.tree_decode_ahead = None;
             }
         }
     }
@@ -3922,7 +4094,7 @@ impl super::super::Inner {
             self.abort_scheduled_solo_verify_tree_metal(seq);
         }
         if let Some(slot) = self.draft.as_mut() {
-            slot.metal_multi_lane_decode_ahead = None;
+            slot.multi_lane_tree_decode_ahead = None;
             slot.lanes.clear();
             slot.staged_adopted_archives.clear();
             slot.open_draft_turns.clear();
@@ -4037,7 +4209,7 @@ impl super::super::Inner {
                 .entry(seq)
                 .or_insert_with(|| DraftLane::new_with_archive(&slot.model, archive_cap));
             lane.last_used_gen = use_gen;
-            lane.metal_decode_ahead = None;
+            lane.tree_decode_ahead = None;
             if let Some(cap) = archive_cap {
                 lane.context.enable_archive(cap);
             }
@@ -4220,7 +4392,7 @@ impl super::super::Inner {
         lane.verify_budget = VerifyBudget::new();
         lane.last_full_accept = false;
         lane.open_tree = None;
-        lane.metal_decode_ahead = None;
+        lane.tree_decode_ahead = None;
         let cached_history: Option<&[u32]> = if self.active_seq == Some(seq) {
             Some(self.decoder.history.as_slice())
         } else {
@@ -4316,7 +4488,7 @@ impl super::super::Inner {
                 lane.last_lookup_offer = None;
                 lane.last_q_max = None;
                 lane.last_full_accept = false;
-                lane.metal_decode_ahead = None;
+                lane.tree_decode_ahead = None;
                 if let Some(history) = history.as_deref() {
                     let passes = std::mem::take(&mut lane.pending_taps);
                     if (!passes.is_empty()
@@ -4448,7 +4620,7 @@ impl super::super::Inner {
             lane.last_full_accept = false;
             lane.pre_propose_rollback = None;
             lane.context.clear_pre_propose_handles();
-            lane.metal_decode_ahead = None;
+            lane.tree_decode_ahead = None;
             let rows = tapped_rows(std::slice::from_ref(&pass), position, position + keep)?;
             lane.push_taps(
                 vec![TappedRows {
@@ -4503,7 +4675,7 @@ impl super::super::Inner {
             slot.clear_multi_lane_decode_ahead_for(seq);
             if let Some(lane) = slot.lanes.get_mut(&seq) {
                 lane.pre_propose_rollback = None;
-                lane.metal_decode_ahead = None;
+                lane.tree_decode_ahead = None;
                 lane.record.observe(&self.decoder.history, anchor);
                 if let Some(q_offer) = lane.last_q_max.take() {
                     observe_q_max_offer(&mut slot.verify_budget, &q_offer, &self.decoder.history);
@@ -4754,10 +4926,10 @@ impl super::super::Inner {
         }
         if let Some(slot) = self.draft.as_mut() {
             slot.cost_model.clear_pending_verify();
-            slot.metal_multi_lane_decode_ahead = None;
+            slot.multi_lane_tree_decode_ahead = None;
             for req in requests.iter() {
                 if let Some(lane) = slot.lanes.get_mut(&req.seq_id) {
-                    lane.metal_decode_ahead = None;
+                    lane.tree_decode_ahead = None;
                 }
             }
         }
@@ -7300,7 +7472,7 @@ impl super::super::Inner {
         self.decoder.reset();
         self.clear_saved_history();
         if let Some(slot) = self.draft.as_mut() {
-            slot.metal_multi_lane_decode_ahead = None;
+            slot.multi_lane_tree_decode_ahead = None;
             slot.lanes.clear();
             slot.staged_adopted_archives.clear();
             slot.open_draft_turns.clear();

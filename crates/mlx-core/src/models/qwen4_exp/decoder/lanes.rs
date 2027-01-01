@@ -1289,8 +1289,10 @@ impl Decoder {
         let mut cur_prev_keep = [0i32; 4];
         let mut cur_prev_indices = [0i32; 4 * 16];
         let mut active_prev_mask = 0u32;
+        let mut active_prev_conv_mask = 0u32;
         let mut need_dummy_state = false;
         let mut need_dummy_conv = false;
+        let mut need_dummy_prev_qkv = false;
         let mut need_dummy_prev = false;
         for (l, lane) in lanes.iter().enumerate() {
             if lane.state.caches[i].recurrent.is_none() {
@@ -1304,6 +1306,11 @@ impl Decoder {
             {
                 cur_prev_keep[l] = pend.keep as i32;
                 active_prev_mask |= 1u32 << l;
+                if pend.prev_qkv.is_some() {
+                    active_prev_conv_mask |= 1u32 << l;
+                } else {
+                    need_dummy_prev_qkv = true;
+                }
                 let base = pend.row_offset as i32;
                 for j in 0..pend.keep {
                     let local = pend.accepted_nodes.get(j).copied().unwrap_or(j as i32);
@@ -1311,19 +1318,22 @@ impl Decoder {
                 }
             } else {
                 need_dummy_prev = true;
+                need_dummy_prev_qkv = true;
             }
         }
         let conv_width = (2 * kh + nh) * kd;
-        let (dummy_state, dummy_conv, dummy_prev) = self.cuda_tree_gdn_dummies.get_or_init(
-            need_dummy_state,
-            need_dummy_conv,
-            need_dummy_prev,
-            conv_width,
-            kh,
-            nh,
-            kd,
-            vd,
-        )?;
+        let (dummy_state, dummy_conv, dummy_prev_qkv, dummy_prev) =
+            self.cuda_tree_gdn_dummies.get_or_init(
+                need_dummy_state,
+                need_dummy_conv,
+                need_dummy_prev_qkv,
+                need_dummy_prev,
+                conv_width,
+                kh,
+                nh,
+                kd,
+                vd,
+            )?;
 
         let matches_wave = active_prev_mask == layout.expected_active_prev_mask
             && cur_prev_keep[..num_lanes] == layout.expected_prev_keep[..]
@@ -1372,6 +1382,7 @@ impl Decoder {
         let call_res = (|| -> Result<Option<crate::kernels::qwen4::GdnTreeBatchLanesOutputs>> {
             let mut state_refs: Vec<&MxArray> = Vec::with_capacity(num_lanes);
             let mut conv_refs: Vec<&MxArray> = Vec::with_capacity(num_lanes);
+            let mut prev_qkv_refs: Vec<&MxArray> = Vec::with_capacity(num_lanes);
             let mut pk_refs: Vec<&MxArray> = Vec::with_capacity(num_lanes);
             let mut pv_refs: Vec<&MxArray> = Vec::with_capacity(num_lanes);
             let mut pg_refs: Vec<&MxArray> = Vec::with_capacity(num_lanes);
@@ -1393,11 +1404,22 @@ impl Decoder {
                 };
                 conv_refs.push(c_ref);
                 if let Some(pend) = taken_pendings[l].as_ref().filter(|p| p.keep > 0) {
+                    let pqkv_ref = match pend.prev_qkv.as_ref() {
+                        Some(pq) => pq,
+                        None => dummy_prev_qkv.as_ref().ok_or_else(|| {
+                            Error::from_reason("Qwen4 tree GDN batch missing dummy_prev_qkv")
+                        })?,
+                    };
+                    prev_qkv_refs.push(pqkv_ref);
                     pk_refs.push(&pend.k);
                     pv_refs.push(&pend.v);
                     pg_refs.push(&pend.g);
                     pb_refs.push(&pend.beta);
                 } else {
+                    let pqkv_ref = dummy_prev_qkv.as_ref().ok_or_else(|| {
+                        Error::from_reason("Qwen4 tree GDN batch missing dummy_prev_qkv")
+                    })?;
+                    prev_qkv_refs.push(pqkv_ref);
                     let (dk, dv, dg, db) = dummy_prev.as_ref().ok_or_else(|| {
                         Error::from_reason("Qwen4 tree GDN batch missing dummy_prev")
                     })?;
@@ -1424,11 +1446,13 @@ impl Decoder {
                 prev_indices_arr,
                 &state_refs,
                 &conv_refs,
+                &prev_qkv_refs,
                 &pk_refs,
                 &pv_refs,
                 &pg_refs,
                 &pb_refs,
                 active_prev_mask,
+                active_prev_conv_mask,
                 inplace_state_mask,
                 c.rms_norm_eps,
                 self.gguf(),
@@ -1466,8 +1490,16 @@ impl Decoder {
         for (l, ((lane, conv_out), state_out)) in
             lanes.iter_mut().zip(conv_outs).zip(state_outs).enumerate()
         {
-            let pre_conv = lane.state.caches[i].conv.take();
-            lane.state.caches[i].conv = Some(conv_out);
+            if (active_prev_conv_mask & (1u32 << l)) != 0 {
+                lane.state.caches[i].conv = Some(conv_out);
+            }
+            // Capture `pre_conv` AFTER installing `settled_conv_out` so
+            // `abort_tree_deferred`, `cell_from_tree_prefix`, and mid-pass
+            // rollback all see the settled pre-wave conv (while lanes with
+            // `active_prev_conv_mask` bit 0 keep original `cache.conv` untouched
+            // to preserve `Arc::strong_count` on shared prefix cells and avoid
+            // aliasing `dummy_conv`).
+            let pre_conv = lane.state.caches[i].conv.clone();
             if (active_prev_mask & (1u32 << l)) == 0 {
                 // `prev_keep[l] == 0`: kernel skipped writing `state_out`, so
                 // keep the original `MxArray` (or `None`) untouched to preserve

@@ -414,96 +414,8 @@ pub struct OpenMetalSoloTree {
     pub(super) context_history_verified: bool,
 }
 
-/// Speculative next-cycle 5-layer DFlash2 transition lattice + deferred target
-/// tree commit kicked asynchronously in ONE merged Metal CB at the end of
-/// `commit_scheduled_solo_verify_tree_metal_with_continue` so GPU execution
-/// overlaps CPU detokenization, streaming emit, and scheduler planning.
-pub struct MetalDecodeAhead {
-    pub(super) anchor: u32,
-    pub(super) committed: usize,
-    pub(super) draft_slots: usize,
-    pub(super) cands: MxArray,
-    pub(super) scores: MxArray,
-    /// `true` when `pending_tree_commit_flush` + dirty `pool_writes` were
-    /// submitted asynchronously alongside `[cands, scores]` in the single
-    /// merged CB and remain armed for checked GPU stream confirmation.
-    pub(super) fused_pending_commit: bool,
-    /// Cache-salt domain bound to `lookup_index` when this entry was committed.
-    pub(super) cache_salt: u64,
-    /// Exact `lookup_index.total_len()` immediately after commit appended
-    /// `emitted_tokens` (`None` when lookup was disabled or empty).
-    pub(super) lookup_synced_len: Option<usize>,
-    /// Number of newly appended tokens to verify in O(1) at the tail of
-    /// `req.token_history` before skipping full-history SAM `memcmp`.
-    pub(super) lookup_tail_len: usize,
-    /// `true` when commit inductively preserved `adapter.request_tokens() == history`.
-    pub(super) frontier_verified: bool,
-    /// `true` when eager append inductively preserved
-    /// `lane.context.token_history() == history[..committed]`.
-    pub(super) context_history_verified: bool,
-    /// Host build + async-submit time of `propose_tree_lattice` paid inside
-    /// `commit_scheduled_solo_verify_tree_metal_with_continue`, added to
-    /// post-emit wait in `consume_solo_tree_metal_decode_ahead` so
-    /// `WaveCostModel::observe_propose` observes the true effective propose
-    /// overhead without distortion. Refunded back to `live.record_solo_tree_commit`
-    /// on `Drop` if this entry is ever discarded unused.
-    pub(super) build_elapsed: Duration,
-    pub(super) live: Arc<super::super::super::live::Live>,
-    pub(super) from_multi_lane: bool,
-    pub(super) consumed: bool,
-}
-
-impl MetalDecodeAhead {
-    pub(super) fn bytes_held(&self) -> u64 {
-        (self.cands.nbytes() as u64).saturating_add(self.scores.nbytes() as u64)
-    }
-}
-
-impl Drop for MetalDecodeAhead {
-    fn drop(&mut self) {
-        if !self.consumed && !self.build_elapsed.is_zero() {
-            if self.from_multi_lane {
-                self.live
-                    .record_multi_tree_commit(self.build_elapsed.as_secs_f64() * 1e3);
-            } else {
-                self.live
-                    .record_solo_tree_commit(self.build_elapsed.as_secs_f64() * 1e3);
-            }
-        }
-    }
-}
-
-/// Keeps `build_elapsed` conserved between `consume_solo_tree_metal_decode_ahead`
-/// and `live.record_solo_tree` without holding GPU tensor handles alive; if the
-/// cycle exits early before `record_solo_tree`, refunds `build_elapsed` back to
-/// the originating commit counter (`record_solo_tree_commit` or
-/// `record_multi_tree_commit`).
-struct SoloDecodeAheadMetricsGuard {
-    live: Arc<super::super::super::live::Live>,
-    build_elapsed: Duration,
-    from_multi_lane: bool,
-    recorded: bool,
-}
-
-impl SoloDecodeAheadMetricsGuard {
-    fn disarm(&mut self) {
-        self.recorded = true;
-    }
-}
-
-impl Drop for SoloDecodeAheadMetricsGuard {
-    fn drop(&mut self) {
-        if !self.recorded && !self.build_elapsed.is_zero() {
-            if self.from_multi_lane {
-                self.live
-                    .record_multi_tree_commit(self.build_elapsed.as_secs_f64() * 1e3);
-            } else {
-                self.live
-                    .record_solo_tree_commit(self.build_elapsed.as_secs_f64() * 1e3);
-            }
-        }
-    }
-}
+pub type MetalDecodeAhead = super::TreeDecodeAhead;
+use super::SoloDecodeAheadMetricsGuard;
 
 #[inline]
 fn metal_tree_env_enabled() -> bool {
@@ -4611,7 +4523,7 @@ impl Inner {
             if let Some(slot) = self.draft.as_mut() {
                 slot.clear_multi_lane_decode_ahead_for(req.seq_id);
                 if let Some(lane) = slot.lanes.get_mut(&req.seq_id) {
-                    lane.metal_decode_ahead = None;
+                    lane.tree_decode_ahead = None;
                 }
             }
             if self.decoder.has_pending_tree_commit()
@@ -4661,7 +4573,7 @@ impl Inner {
                         .live
                         .record_tree_commit_wait(wait_started.elapsed());
                     if let Some(slot) = self.draft.as_mut() {
-                        slot.metal_multi_lane_decode_ahead = None;
+                        slot.multi_lane_tree_decode_ahead = None;
                     }
                     return Err(err);
                 }
@@ -4670,14 +4582,14 @@ impl Inner {
         // Multi -> Solo DecodeAhead handoff: if the prior multi-lane wave
         // already prefetched `(cands, scores)` for `req.seq_id` and its GPU
         // commit confirmed cleanly (or `req.seq_id` is still the sole owner),
-        // promote that entry into `lane.metal_decode_ahead` instead of throwing
+        // promote that entry into `lane.tree_decode_ahead` instead of throwing
         // it away and re-running synchronous DFlash2 propose.
         if let Some(slot) = self.draft.as_mut() {
             if !peer_commit_confirmed_ok {
-                slot.metal_multi_lane_decode_ahead = None;
+                slot.multi_lane_tree_decode_ahead = None;
             } else if slot.lanes.contains_key(&req.seq_id) {
                 let promoted = slot
-                    .metal_multi_lane_decode_ahead
+                    .multi_lane_tree_decode_ahead
                     .as_mut()
                     .and_then(|ahead| {
                         let remaining_before = ahead.entries.len() as u32;
@@ -4714,10 +4626,10 @@ impl Inner {
                     });
                 if let Some((promoted, empty_after)) = promoted {
                     if empty_after {
-                        slot.metal_multi_lane_decode_ahead = None;
+                        slot.multi_lane_tree_decode_ahead = None;
                     }
                     if let Some(lane) = slot.lanes.get_mut(&req.seq_id) {
-                        lane.metal_decode_ahead = Some(promoted);
+                        lane.tree_decode_ahead = Some(promoted);
                     }
                 }
             }
@@ -4735,7 +4647,7 @@ impl Inner {
             if let Some(slot) = self.draft.as_mut()
                 && let Some(lane) = slot.lanes.get_mut(&req.seq_id)
             {
-                lane.metal_decode_ahead = None;
+                lane.tree_decode_ahead = None;
             }
             self.decoder
                 .flush_pending_tree_commit("qwen4::decoder::solo_tree_fallback")?;
@@ -4758,7 +4670,7 @@ impl Inner {
             if !passes.is_empty()
                 || usize::try_from(lane.context.logical_len()).ok() != Some(anchor_pos)
             {
-                lane.metal_decode_ahead = None;
+                lane.tree_decode_ahead = None;
                 if let Err(err) =
                     follow_history_lazy(&model, &mut lane.context, &passes, &self.decoder.history)
                 {
@@ -4771,7 +4683,7 @@ impl Inner {
                 follow_dirty = true;
             }
             if usize::try_from(lane.context.logical_len()).ok() != Some(anchor_pos) {
-                lane.metal_decode_ahead = None;
+                lane.tree_decode_ahead = None;
                 if follow_dirty {
                     flush_draft_context(&lane.context, "qwen4::draft::follow_rollback")?;
                 }
@@ -4783,7 +4695,7 @@ impl Inner {
                 && !follow_dirty
                 && lane.lookup_cache_salt == seq_salt
                 && lane.lookup_index.total_len() == req.token_history.len()
-                && lane.metal_decode_ahead.as_ref().is_some_and(|ahead| {
+                && lane.tree_decode_ahead.as_ref().is_some_and(|ahead| {
                     ahead.anchor == req.anchor
                         && ahead.committed == anchor_pos
                         && ahead.cache_salt == seq_salt
@@ -4835,7 +4747,7 @@ impl Inner {
                 .lanes
                 .get_mut(&req.seq_id)
                 .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft lane"))?;
-            let matched_ahead = lane.metal_decode_ahead.take().filter(|ahead| {
+            let matched_ahead = lane.tree_decode_ahead.take().filter(|ahead| {
                 !follow_dirty
                     && ahead.anchor == req.anchor
                     && ahead.committed == anchor_pos
@@ -5410,7 +5322,7 @@ impl Inner {
             if let Some(lane) = slot.lanes.get_mut(&seq) {
                 lane.pre_propose_rollback = None;
                 lane.context.clear_pre_propose_handles();
-                lane.metal_decode_ahead = None;
+                lane.tree_decode_ahead = None;
                 if let Some(taps) = accepted_taps {
                     lane.push_taps(vec![taps], keep_window);
                 }
@@ -5521,7 +5433,7 @@ impl Inner {
                                                 {
                                                     lane.context.reset();
                                                 }
-                                                lane.metal_decode_ahead = None;
+                                                lane.tree_decode_ahead = None;
                                             } else {
                                                 let pool_writes = if self
                                                     .decoder
@@ -5598,7 +5510,7 @@ impl Inner {
                                                                     .mark_pending_pool_writes_submitted();
                                                             }
                                                         }
-                                                        lane.metal_decode_ahead =
+                                                        lane.tree_decode_ahead =
                                                             Some(MetalDecodeAhead {
                                                                 anchor: next_anchor,
                                                                 committed: history_len,
@@ -5631,7 +5543,7 @@ impl Inner {
                                                         {
                                                             lane.context.reset();
                                                         }
-                                                        lane.metal_decode_ahead = None;
+                                                        lane.tree_decode_ahead = None;
                                                         if has_target_writes {
                                                             tracing::warn!(
                                                                 "Qwen4Exp draft: solo Metal DecodeAhead merged async_eval failed for seq {seq} ({err}); quarantining pending target commit owners"
@@ -5692,7 +5604,7 @@ impl Inner {
                                                 "Qwen4Exp draft: solo Metal DecodeAhead propose build failed for seq {seq} ({err}); restoring pre-propose handles and flushing commit + draft context"
                                             );
                                             lane.context.restore_pre_propose_handles();
-                                            lane.metal_decode_ahead = None;
+                                            lane.tree_decode_ahead = None;
                                             if let Err(inj_err) =
                                                 super::tree_cuda::submit_eager_draft_flush_metal(&[])
                                             {
@@ -6000,7 +5912,7 @@ impl Inner {
         let open = if let Some(slot) = self.draft.as_mut()
             && let Some(lane) = slot.lanes.get_mut(&seq)
         {
-            lane.metal_decode_ahead = None;
+            lane.tree_decode_ahead = None;
             lane.open_tree.take()
         } else {
             None

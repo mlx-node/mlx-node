@@ -4787,6 +4787,186 @@ fn qwen4_moe_nvfp4_prefill_i512_lpt_and_oob_parity() {
     }
 }
 
+/// Regime-2 LPT heavy-first sorting (`q4nv_plan_few` 512-thread adaptive bitonic sort)
+/// + unified intra-iter/cross-iter software prefetch (`q4nv_few_gu_fast_c1/c2` and
+/// `q4nv_few_dn_fast_c1/c2`) parity test:
+/// 1) `(E=64, H=2048, I=512, K=4, M=16)`: exact Qwen4 `h_w_u4=64, i_w_u4=16` with
+///    deliberately inverted expert counts (`e=60, 55` -> `cnt=10, 6` MMA; `e=40, 35` ->
+///    `cnt=4, 3` `c34`; low IDs -> `cnt=2, 1` `c2/c1`).
+/// 2) `(E=32, H=256, I=1024, K=4, M=12)`: `h_w_u4=8 < 32` AND `i_w_u4=32` exercising
+///    both the small-`H` OOB guard and `u+16` + `iter+1` down-projection prefetch.
+#[test]
+fn qwen4_moe_nvfp4_regime2_lpt_and_prefetch_parity() {
+    if !cuda_available() {
+        return;
+    }
+
+    let run_case = |label: &str,
+                    seed: u64,
+                    e: usize,
+                    h: usize,
+                    i_dim: usize,
+                    k_top: usize,
+                    m: usize,
+                    outer_lo: f32,
+                    outer_hi: f32,
+                    ids: &[u32],
+                    ws: &[f32]| {
+        let mut rng = Rng::new(seed);
+        let (wg, sg, go, _go_v, wg_deq) =
+            build_nvfp4_bank(&mut rng, e, i_dim, h, outer_lo, outer_hi);
+        let (wu, su, uo, _uo_v, wu_deq) =
+            build_nvfp4_bank(&mut rng, e, i_dim, h, outer_lo, outer_hi);
+        let (wd, sd, d_o, _do_v, wd_deq) =
+            build_nvfp4_bank(&mut rng, e, h, i_dim, outer_lo, outer_hi);
+
+        let x_vals: Vec<f32> = (0..m * h)
+            .map(|_| f32_round_bf16(rng.uniform(-1.0, 1.0)))
+            .collect();
+        let x_arr = bf16_array(&x_vals, &[m as i64, h as i64]);
+        let ids_arr = MxArray::from_uint32(ids, &[m as i64, k_top as i64]).unwrap();
+        let w_arr = MxArray::from_float32(ws, &[m as i64, k_top as i64]).unwrap();
+
+        let mut ref_out = vec![0.0f32; m * h];
+        for t in 0..m {
+            let xr = &x_vals[t * h..(t + 1) * h];
+            let mut y = vec![0.0f64; h];
+            for k in 0..k_top {
+                let exp = ids[t * k_top + k] as usize;
+                let wk = ws[t * k_top + k] as f64;
+                let mut mid = vec![0.0f64; i_dim];
+                for ii in 0..i_dim {
+                    let g_row = &wg_deq[(exp * i_dim + ii) * h..(exp * i_dim + ii + 1) * h];
+                    let u_row = &wu_deq[(exp * i_dim + ii) * h..(exp * i_dim + ii + 1) * h];
+                    let mut g_acc = 0.0f64;
+                    let mut u_acc = 0.0f64;
+                    for hh in 0..h {
+                        let xv = xr[hh] as f64;
+                        g_acc += xv * (g_row[hh] as f64);
+                        u_acc += xv * (u_row[hh] as f64);
+                    }
+                    let silu_g = g_acc / (1.0 + (-g_acc).exp());
+                    mid[ii] = silu_g * u_acc;
+                }
+                for hh in 0..h {
+                    let d_row = &wd_deq[(exp * h + hh) * i_dim..(exp * h + hh + 1) * i_dim];
+                    let mut d_acc = 0.0f64;
+                    for ii in 0..i_dim {
+                        d_acc += mid[ii] * (d_row[ii] as f64);
+                    }
+                    y[hh] += wk * d_acc;
+                }
+            }
+            for hh in 0..h {
+                ref_out[t * h + hh] = y[hh] as f32;
+            }
+        }
+
+        let got = moe_nvfp4_cuda(
+            &x_arr,
+            &ids_arr,
+            &w_arr,
+            None,
+            None,
+            &wg,
+            &sg,
+            Some(&go),
+            &wu,
+            &su,
+            Some(&uo),
+            &wd,
+            &sd,
+            Some(&d_o),
+            k_top as i32,
+        )
+        .unwrap()
+        .unwrap_or_else(|| panic!("moe_nvfp4_cuda({label}) must be admitted"));
+
+        assert_close(label, &read_bf16_f32(&got), &ref_out, 0.05, 0.01);
+    };
+
+    // Case 1: (E=64, H=2048, I=512, K=4, M=16) -> h_w_u4=64, i_w_u4=16
+    // Inverted expert counts:
+    //   e=60 -> cnt=10 (MMA), e=55 -> cnt=6 (MMA)
+    //   e=40 -> cnt=4 (c34),  e=35 -> cnt=3 (c34)
+    //   e=1,2,3,4,5,18,20 -> cnt=2 (c2)
+    //   e=0,6..14,21..34,41..43 -> cnt=1 (c1)
+    {
+        const E: usize = 64;
+        const H: usize = 2048;
+        const I: usize = 512;
+        const K: usize = 4;
+        const M: usize = 16;
+        let mut ids = vec![0u32; M * K];
+        let mut ws = vec![0.0f32; M * K];
+        let slot1: [u32; M] = [
+            40, 40, 40, 40, 35, 35, 35, 20, 20, 18, 18, 10, 11, 12, 13, 14,
+        ];
+        let slot2: [u32; M] = [2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 21, 22, 23, 24];
+        let slot3: [u32; M] = [1, 1, 0, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 41, 42, 43];
+        let raw = [0.40f32, 0.30, 0.20, 0.10];
+        for t in 0..M {
+            let e0 = if t < 10 { 60u32 } else { 55u32 };
+            let chosen = [e0, slot1[t], slot2[t], slot3[t]];
+            for k in 0..K {
+                ids[t * K + k] = chosen[k];
+                ws[t * K + k] = raw[k];
+            }
+        }
+        run_case(
+            "moe_nvfp4_regime2_lpt_h2048_i512",
+            0x2048_0512,
+            E,
+            H,
+            I,
+            K,
+            M,
+            0.02,
+            0.06,
+            &ids,
+            &ws,
+        );
+    }
+
+    // Case 2: (E=32, H=256, I=1024, K=4, M=12) -> h_w_u4=8 (< 32) AND i_w_u4=32
+    // Exercises small-H guard in gu_fast_c1/c2 + intra (u+16) & cross-iter (iter+1)
+    // prefetch in dn_fast_c1/c2 + adaptive sort_n=32 LPT sort.
+    {
+        const E: usize = 32;
+        const H: usize = 256;
+        const I: usize = 1024;
+        const K: usize = 4;
+        const M: usize = 12;
+        let mut ids = vec![0u32; M * K];
+        let mut ws = vec![0.0f32; M * K];
+        let slot1: [u32; M] = [24, 24, 24, 24, 22, 22, 22, 18, 18, 15, 16, 17];
+        let slot2: [u32; M] = [2, 2, 3, 3, 4, 4, 5, 6, 7, 8, 9, 10];
+        let slot3: [u32; M] = [1, 1, 0, 11, 12, 13, 14, 19, 20, 21, 25, 26];
+        let raw = [0.40f32, 0.30, 0.20, 0.10];
+        for t in 0..M {
+            let e0 = if t < 7 { 30u32 } else { 28u32 };
+            let chosen = [e0, slot1[t], slot2[t], slot3[t]];
+            for k in 0..K {
+                ids[t * K + k] = chosen[k];
+                ws[t * K + k] = raw[k];
+            }
+        }
+        run_case(
+            "moe_nvfp4_regime2_small_h_large_i",
+            0x0256_1024,
+            E,
+            H,
+            I,
+            K,
+            M,
+            0.03,
+            0.10,
+            &ids,
+            &ws,
+        );
+    }
+}
+
 #[test]
 fn qwen4_q6k_lm_head_greedy_argmax_parity() {
     if !cuda_available() {
@@ -6905,6 +7085,7 @@ fn qwen4_gdn_tree_batch_lanes_cuda_zero_ulp_parity() {
         let mut state_in_bits = Vec::with_capacity(num_lanes);
         let mut conv_ins = Vec::with_capacity(num_lanes);
         let mut conv_in_bits = Vec::with_capacity(num_lanes);
+        let mut prev_qkvs = Vec::with_capacity(num_lanes);
         let mut prev_ks = Vec::with_capacity(num_lanes);
         let mut prev_vs = Vec::with_capacity(num_lanes);
         let mut prev_gs = Vec::with_capacity(num_lanes);
@@ -6930,6 +7111,7 @@ fn qwen4_gdn_tree_batch_lanes_cuda_zero_ulp_parity() {
             c_arr.eval();
             conv_in_bits.push(c_arr.to_uint16_native().unwrap());
             conv_ins.push(c_arr);
+            prev_qkvs.push(MxArray::zeros(&[1, w as i64], Some(DType::BFloat16)).unwrap());
 
             if cfg.prev_keep > 0 {
                 active_prev_mask |= 1u32 << l;
@@ -7099,11 +7281,14 @@ fn qwen4_gdn_tree_batch_lanes_cuda_zero_ulp_parity() {
         // `state_outs[l]` and leave `state_ins[l]` bit-for-bit untouched!).
         let state_in_ptrs: Vec<*const std::ffi::c_void> =
             state_ins.iter().map(MxArray::storage_ptr).collect();
+        let conv_in_ptrs: Vec<*const std::ffi::c_void> =
+            conv_ins.iter().map(MxArray::storage_ptr).collect();
         for (l, &p) in state_in_ptrs.iter().enumerate() {
             assert!(!p.is_null(), "{tag} lane {l}: evaluated state_in ptr null");
         }
         let s_refs: Vec<&MxArray> = state_ins.iter().collect();
         let c_refs: Vec<&MxArray> = conv_ins.iter().collect();
+        let pqkv_refs: Vec<&MxArray> = prev_qkvs.iter().collect();
         let pk_refs: Vec<&MxArray> = prev_ks.iter().collect();
         let pv_refs: Vec<&MxArray> = prev_vs.iter().collect();
         let pg_refs: Vec<&MxArray> = prev_gs.iter().collect();
@@ -7124,11 +7309,13 @@ fn qwen4_gdn_tree_batch_lanes_cuda_zero_ulp_parity() {
             &pidx_arr,
             &s_refs,
             &c_refs,
+            &pqkv_refs,
             &pk_refs,
             &pv_refs,
             &pg_refs,
             &pb_refs,
             active_prev_mask,
+            0,
             0,
             EPS,
             tiled_heads,
@@ -7191,11 +7378,19 @@ fn qwen4_gdn_tree_batch_lanes_cuda_zero_ulp_parity() {
                 "{tag} lane {l}: beta_tape 0-ULP mismatch"
             );
 
+            // With `active_prev_conv_mask == 0`, `conv_outs[l]` is a zero-copy
+            // read-only alias of `conv_ins[l]` (settled pre-wave conv).
             assert_eq!(
                 got.conv_outs[l].to_uint16_native().unwrap(),
-                ref_convs[l].to_uint16_native().unwrap(),
-                "{tag} lane {l}: conv_out 0-ULP mismatch"
+                conv_in_bits[l],
+                "{tag} lane {l}: conv_out alias 0-ULP mismatch"
             );
+            assert_eq!(
+                got.conv_outs[l].storage_ptr(),
+                conv_in_ptrs[l],
+                "{tag} lane {l}: active_prev_conv_mask=0 MUST alias conv_in read-only"
+            );
+            let _ = &ref_convs[l];
             // Verify `conv_ins[l]` was NOT mutated
             assert_eq!(
                 conv_ins[l].to_uint16_native().unwrap(),
@@ -7284,11 +7479,13 @@ fn qwen4_gdn_tree_batch_lanes_cuda_zero_ulp_parity() {
                 &pidx_arr,
                 &os_refs,
                 &c_refs,
+                &pqkv_refs,
                 &pk_refs,
                 &pv_refs,
                 &pg_refs,
                 &pb_refs,
                 active_prev_mask,
+                0,
                 active_prev_mask,
                 EPS,
                 tiled_heads,
@@ -7370,11 +7567,13 @@ fn qwen4_gdn_tree_batch_lanes_cuda_zero_ulp_parity() {
                     &pidx_arr,
                     &m_refs,
                     &c_refs,
+                    &pqkv_refs,
                     &pk_refs,
                     &pv_refs,
                     &pg_refs,
                     &pb_refs,
                     active_prev_mask,
+                    0,
                     mixed_mask,
                     EPS,
                     tiled_heads,
@@ -14182,5 +14381,1064 @@ fn qwen4_paged_qsa_batch_with_blocks_cuda_parity() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn qwen4_gdn_tree_batch_lanes_deferred_conv_zero_ulp_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const D: usize = 128;
+    const EPS: f64 = 1e-6;
+    let mut rng = Rng::new(0xD3F3_C047);
+
+    struct LaneCfg {
+        parents: Vec<i32>,
+        prev_keep: usize,
+        prev_local_idx: Vec<i32>,
+        shared_prev_off: Option<usize>,
+        defer_conv: bool,
+    }
+
+    // 4-lane heterogeneous case exercising:
+    //  - Lane 0: prev_keep == 0, defer_conv == false (read-only conv & state alias)
+    //  - Lane 1: pk = 1 (< 3), non-contiguous prev_indices, per-lane [1, 8, W] prev_qkv
+    //  - Lane 2: pk = 2 (< 3), non-contiguous prev_indices on wave-shared [16, W] at off=0
+    //  - Lane 3: pk = 5 (>= 3), non-contiguous prev_indices on wave-shared [16, W] at off=8
+    // Plus a second case where one active_prev_mask lane has defer_conv == false
+    // (conv already settled, only state deferred) alongside pk=1 and pk=4 deferred conv lanes.
+    let cases: Vec<(&str, usize, usize, bool, bool, Vec<LaneCfg>)> = vec![
+        (
+            "L4_deferred_conv_pk_lt3_and_ge3_tiled_sigmoid",
+            16,
+            48,
+            true,
+            true,
+            vec![
+                LaneCfg {
+                    parents: vec![-1, 0, 1, 0, 3],
+                    prev_keep: 0,
+                    prev_local_idx: vec![],
+                    shared_prev_off: None,
+                    defer_conv: false,
+                },
+                LaneCfg {
+                    parents: vec![-1, 0, 1, 2, 0, 4, 5],
+                    prev_keep: 1,
+                    prev_local_idx: vec![4],
+                    shared_prev_off: None,
+                    defer_conv: true,
+                },
+                LaneCfg {
+                    parents: vec![-1, 0, 0, 1, 3, 4],
+                    prev_keep: 2,
+                    prev_local_idx: vec![1, 6],
+                    shared_prev_off: Some(0),
+                    defer_conv: true,
+                },
+                LaneCfg {
+                    parents: vec![-1, 0, 1, 2, 3, 1, 5, 6],
+                    prev_keep: 5,
+                    prev_local_idx: vec![0, 2, 3, 5, 7],
+                    shared_prev_off: Some(8),
+                    defer_conv: true,
+                },
+            ],
+        ),
+        (
+            "L3_mixed_conv_mask_nontiled_silu",
+            16,
+            32,
+            false,
+            false,
+            vec![
+                LaneCfg {
+                    parents: vec![-1, 0, 1, 2],
+                    prev_keep: 2,
+                    prev_local_idx: vec![0, 3],
+                    shared_prev_off: None,
+                    defer_conv: false,
+                },
+                LaneCfg {
+                    parents: vec![-1, 0, 0, 2, 3],
+                    prev_keep: 1,
+                    prev_local_idx: vec![5],
+                    shared_prev_off: None,
+                    defer_conv: true,
+                },
+                LaneCfg {
+                    parents: vec![-1, 0, 1, 2, 3, 4],
+                    prev_keep: 4,
+                    prev_local_idx: vec![0, 1, 4, 6],
+                    shared_prev_off: None,
+                    defer_conv: true,
+                },
+            ],
+        ),
+    ];
+
+    for (tag, hk, hv, tiled_heads, sigmoid_gate, lane_cfgs) in cases {
+        let num_lanes = lane_cfgs.len();
+        let w = (2 * hk + hv) * D;
+        let z_dim = hv * D;
+        let t_tot: usize = lane_cfgs.iter().map(|c| c.parents.len()).sum();
+
+        let qkv_v: Vec<f32> = (0..t_tot * w)
+            .map(|_| f32_round_bf16(rng.uniform(-0.8, 0.8)))
+            .collect();
+        let z_v: Vec<f32> = (0..t_tot * z_dim)
+            .map(|_| f32_round_bf16(rng.uniform(-1.5, 1.5)))
+            .collect();
+        let a_v: Vec<f32> = (0..t_tot * hv)
+            .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+            .collect();
+        let b_v: Vec<f32> = (0..t_tot * hv)
+            .map(|_| f32_round_bf16(rng.uniform(-1.2, 1.2)))
+            .collect();
+        let conv_w_v: Vec<f32> = (0..w * 4).map(|_| rng.uniform(-0.3, 0.3)).collect();
+        let scale_v: Vec<f32> = (0..hv).map(|_| rng.uniform(-0.8, -0.05)).collect();
+        let dt_v: Vec<f32> = (0..hv).map(|_| rng.uniform(-0.5, 0.5)).collect();
+        let norm_w_v: Vec<f32> = (0..D)
+            .map(|_| f32_round_bf16(rng.uniform(0.5, 1.5)))
+            .collect();
+
+        let qkv_all = bf16_array(&qkv_v, &[1, t_tot as i64, w as i64]);
+        let z_all = bf16_array(&z_v, &[1, t_tot as i64, z_dim as i64]);
+        let a_all = bf16_array(&a_v, &[1, t_tot as i64, hv as i64]);
+        let b_all = bf16_array(&b_v, &[1, t_tot as i64, hv as i64]);
+        let conv_w = MxArray::from_float32(&conv_w_v, &[w as i64, 4]).unwrap();
+        let scale = MxArray::from_float32(&scale_v, &[hv as i64]).unwrap();
+        let dt = MxArray::from_float32(&dt_v, &[hv as i64]).unwrap();
+        let norm_w = bf16_array(&norm_w_v, &[D as i64]);
+
+        let shared_pqkv_v: Vec<f32> = (0..16 * w)
+            .map(|_| f32_round_bf16(rng.uniform(-0.8, 0.8)))
+            .collect();
+        let shared_pk_v: Vec<f32> = (0..16 * hk * D)
+            .map(|_| f32_round_bf16(rng.uniform(-0.3, 0.3)))
+            .collect();
+        let shared_pv_v: Vec<f32> = (0..16 * hv * D)
+            .map(|_| f32_round_bf16(rng.uniform(-0.4, 0.4)))
+            .collect();
+        let shared_pg_v: Vec<f32> = (0..16 * hv).map(|_| rng.uniform(0.85, 0.99)).collect();
+        let shared_pb_v: Vec<f32> = (0..16 * hv).map(|_| rng.uniform(0.05, 0.95)).collect();
+        let shared_pqkv = bf16_array(&shared_pqkv_v, &[16, w as i64]);
+        shared_pqkv.eval();
+        let shared_pqkv_bits = shared_pqkv.to_uint16_native().unwrap();
+        let shared_pk = bf16_array(&shared_pk_v, &[16, hk as i64, D as i64]);
+        let shared_pv = bf16_array(&shared_pv_v, &[16, hv as i64, D as i64]);
+        let shared_pg = MxArray::from_float32(&shared_pg_v, &[16, hv as i64]).unwrap();
+        let shared_pb = MxArray::from_float32(&shared_pb_v, &[16, hv as i64]).unwrap();
+
+        let mut row_offsets = vec![0i32];
+        let mut all_conv_taps = Vec::with_capacity(t_tot * 4);
+        let mut all_parents = Vec::with_capacity(t_tot);
+        let mut prev_keep_host = vec![0i32; num_lanes];
+        let mut prev_indices_host = vec![0i32; num_lanes * 16];
+        let mut active_prev_mask = 0u32;
+        let mut active_prev_conv_mask = 0u32;
+
+        let mut state_ins = Vec::with_capacity(num_lanes);
+        let mut conv_ins = Vec::with_capacity(num_lanes);
+        let mut conv_in_bits = Vec::with_capacity(num_lanes);
+        let mut prev_qkvs = Vec::with_capacity(num_lanes);
+        let mut prev_qkv_bits = Vec::with_capacity(num_lanes);
+        let mut prev_ks = Vec::with_capacity(num_lanes);
+        let mut prev_vs = Vec::with_capacity(num_lanes);
+        let mut prev_gs = Vec::with_capacity(num_lanes);
+        let mut prev_bs = Vec::with_capacity(num_lanes);
+
+        let mut cursor = 0i32;
+        for (l, cfg) in lane_cfgs.iter().enumerate() {
+            cursor += cfg.parents.len() as i32;
+            row_offsets.push(cursor);
+            all_conv_taps.extend_from_slice(&build_conv_taps_for_tree(&cfg.parents));
+            all_parents.extend_from_slice(&cfg.parents);
+
+            let s_v: Vec<f32> = (0..hv * D * D).map(|_| rng.uniform(-0.2, 0.2)).collect();
+            let s_arr = MxArray::from_float32(&s_v, &[1, hv as i64, D as i64, D as i64]).unwrap();
+            s_arr.eval();
+            state_ins.push(s_arr);
+
+            let c_v: Vec<f32> = (0..3 * w)
+                .map(|_| f32_round_bf16(rng.uniform(-0.8, 0.8)))
+                .collect();
+            let c_arr = bf16_array(&c_v, &[3, w as i64]);
+            c_arr.eval();
+            conv_in_bits.push(c_arr.to_uint16_native().unwrap());
+            conv_ins.push(c_arr);
+
+            if cfg.prev_keep > 0 {
+                active_prev_mask |= 1u32 << l;
+                if cfg.defer_conv {
+                    active_prev_conv_mask |= 1u32 << l;
+                }
+                prev_keep_host[l] = cfg.prev_keep as i32;
+                let base_off = cfg.shared_prev_off.unwrap_or(0) as i32;
+                for j in 0..cfg.prev_keep {
+                    prev_indices_host[l * 16 + j] = base_off + cfg.prev_local_idx[j];
+                }
+                if cfg.shared_prev_off.is_some() {
+                    prev_qkvs.push(shared_pqkv.clone());
+                    prev_qkv_bits.push(shared_pqkv_bits.clone());
+                    prev_ks.push(shared_pk.clone());
+                    prev_vs.push(shared_pv.clone());
+                    prev_gs.push(shared_pg.clone());
+                    prev_bs.push(shared_pb.clone());
+                } else {
+                    let s_len = 8i64;
+                    let pqkv_v: Vec<f32> = (0..s_len as usize * w)
+                        .map(|_| f32_round_bf16(rng.uniform(-0.8, 0.8)))
+                        .collect();
+                    let pqkv_arr = bf16_array(&pqkv_v, &[1, s_len, w as i64]);
+                    pqkv_arr.eval();
+                    prev_qkv_bits.push(pqkv_arr.to_uint16_native().unwrap());
+                    prev_qkvs.push(pqkv_arr);
+
+                    let pk_v: Vec<f32> = (0..s_len as usize * hk * D)
+                        .map(|_| f32_round_bf16(rng.uniform(-0.3, 0.3)))
+                        .collect();
+                    let pv_v: Vec<f32> = (0..s_len as usize * hv * D)
+                        .map(|_| f32_round_bf16(rng.uniform(-0.4, 0.4)))
+                        .collect();
+                    let pg_v: Vec<f32> = (0..s_len as usize * hv)
+                        .map(|_| rng.uniform(0.85, 0.99))
+                        .collect();
+                    let pb_v: Vec<f32> = (0..s_len as usize * hv)
+                        .map(|_| rng.uniform(0.05, 0.95))
+                        .collect();
+                    prev_ks.push(bf16_array(&pk_v, &[1, s_len, hk as i64, D as i64]));
+                    prev_vs.push(bf16_array(&pv_v, &[1, s_len, hv as i64, D as i64]));
+                    prev_gs.push(MxArray::from_float32(&pg_v, &[1, s_len, hv as i64]).unwrap());
+                    prev_bs.push(MxArray::from_float32(&pb_v, &[1, s_len, hv as i64]).unwrap());
+                }
+            } else {
+                let zqkv = MxArray::zeros(&[1, w as i64], Some(DType::BFloat16)).unwrap();
+                zqkv.eval();
+                prev_qkv_bits.push(zqkv.to_uint16_native().unwrap());
+                prev_qkvs.push(zqkv);
+                prev_ks.push(
+                    MxArray::zeros(&[1, hk as i64, D as i64], Some(DType::BFloat16)).unwrap(),
+                );
+                prev_vs.push(
+                    MxArray::zeros(&[1, hv as i64, D as i64], Some(DType::BFloat16)).unwrap(),
+                );
+                prev_gs.push(MxArray::zeros(&[1, hv as i64], Some(DType::Float32)).unwrap());
+                prev_bs.push(MxArray::zeros(&[1, hv as i64], Some(DType::Float32)).unwrap());
+            }
+        }
+
+        let roff_arr = MxArray::from_int32(&row_offsets, &[(num_lanes + 1) as i64]).unwrap();
+        let taps_arr = MxArray::from_int32(&all_conv_taps, &[t_tot as i64, 4]).unwrap();
+        let parent_arr = MxArray::from_int32(&all_parents, &[t_tot as i64]).unwrap();
+        let pkeep_arr = MxArray::from_int32(&prev_keep_host, &[num_lanes as i64]).unwrap();
+        let pidx_arr = MxArray::from_int32(&prev_indices_host, &[num_lanes as i64, 16]).unwrap();
+
+        // CPU/per-lane reference: explicitly build settled pre-wave conv[l], then
+        // run per-lane `prepare_tree` + `tree_step_deferred_with_gate`.
+        let mut ref_settled_conv_bits = Vec::with_capacity(num_lanes);
+        let mut ref_outs = Vec::with_capacity(num_lanes);
+        let mut ref_ks = Vec::with_capacity(num_lanes);
+        let mut ref_vs = Vec::with_capacity(num_lanes);
+        let mut ref_gs = Vec::with_capacity(num_lanes);
+        let mut ref_bs = Vec::with_capacity(num_lanes);
+        let mut ref_states = Vec::with_capacity(num_lanes);
+        for (l, cfg) in lane_cfgs.iter().enumerate() {
+            let settled_bits = if (active_prev_conv_mask & (1u32 << l)) != 0 {
+                let pk = cfg.prev_keep;
+                let mut rows = Vec::with_capacity(3 * w);
+                for hr in 0..3 {
+                    let src = pk + hr;
+                    if src < 3 {
+                        rows.extend_from_slice(&conv_in_bits[l][src * w..(src + 1) * w]);
+                    } else {
+                        let idx = prev_indices_host[l * 16 + (src - 3)] as usize;
+                        rows.extend_from_slice(&prev_qkv_bits[l][idx * w..(idx + 1) * w]);
+                    }
+                }
+                rows
+            } else {
+                conv_in_bits[l].clone()
+            };
+            let settled_conv = MxArray::from_bfloat16(&settled_bits, &[3, w as i64]).unwrap();
+            ref_settled_conv_bits.push(settled_bits);
+
+            let lo = row_offsets[l] as i64;
+            let hi = row_offsets[l + 1] as i64;
+            let r_l = (hi - lo) as usize;
+            let qkv_l = qkv_all.slice_axis(1, lo, hi).unwrap();
+            let a_l = a_all.slice_axis(1, lo, hi).unwrap();
+            let b_l = b_all.slice_axis(1, lo, hi).unwrap();
+            let z_l = z_all.slice_axis(1, lo, hi).unwrap();
+            let taps_l =
+                MxArray::from_int32(&build_conv_taps_for_tree(&cfg.parents), &[r_l as i64, 4])
+                    .unwrap();
+            let par_l = MxArray::from_int32(&cfg.parents, &[r_l as i64]).unwrap();
+            let [ql, kl, vl, gl, bl, _] = gdn_hooks::prepare_tree(
+                &qkv_l,
+                &a_l,
+                &b_l,
+                &conv_w,
+                &settled_conv,
+                &scale,
+                &dt,
+                &taps_l,
+                false,
+                false,
+            )
+            .unwrap()
+            .expect("prepare_tree admitted");
+
+            let (pk4, pv4, pg3, pb3, pidx_opt) = if cfg.prev_keep > 0 {
+                let (k4, v4, g3, b3) = if let Some(off) = cfg.shared_prev_off {
+                    (
+                        prev_ks[l]
+                            .slice_axis(0, off as i64, off as i64 + 8)
+                            .unwrap()
+                            .expand_dims(0)
+                            .unwrap(),
+                        prev_vs[l]
+                            .slice_axis(0, off as i64, off as i64 + 8)
+                            .unwrap()
+                            .expand_dims(0)
+                            .unwrap(),
+                        prev_gs[l]
+                            .slice_axis(0, off as i64, off as i64 + 8)
+                            .unwrap()
+                            .expand_dims(0)
+                            .unwrap(),
+                        prev_bs[l]
+                            .slice_axis(0, off as i64, off as i64 + 8)
+                            .unwrap()
+                            .expand_dims(0)
+                            .unwrap(),
+                    )
+                } else {
+                    (
+                        prev_ks[l].clone(),
+                        prev_vs[l].clone(),
+                        prev_gs[l].clone(),
+                        prev_bs[l].clone(),
+                    )
+                };
+                let idx_arr =
+                    MxArray::from_int32(&cfg.prev_local_idx, &[cfg.prev_local_idx.len() as i64])
+                        .unwrap();
+                (Some(k4), Some(v4), Some(g3), Some(b3), Some(idx_arr))
+            } else {
+                (None, None, None, None, None)
+            };
+            let pending = if cfg.prev_keep > 0 {
+                Some((
+                    pk4.as_ref().unwrap(),
+                    pv4.as_ref().unwrap(),
+                    pg3.as_ref().unwrap(),
+                    pb3.as_ref().unwrap(),
+                    cfg.prev_keep as i32,
+                    pidx_opt.as_ref(),
+                ))
+            } else {
+                None
+            };
+            let (out_l, state_l) = gdn_hooks::tree_step_deferred_with_gate(
+                &ql,
+                &kl,
+                &vl,
+                &gl,
+                &bl,
+                &state_ins[l],
+                pending,
+                &par_l,
+                &z_l,
+                &norm_w,
+                EPS as f32,
+                tiled_heads,
+                sigmoid_gate,
+            )
+            .unwrap()
+            .expect("tree_step_deferred_with_gate admitted");
+            ref_outs.push(out_l);
+            ref_ks.push(kl);
+            ref_vs.push(vl);
+            ref_gs.push(gl);
+            ref_bs.push(bl);
+            ref_states.push(state_l);
+        }
+
+        let conv_in_ptrs: Vec<*const std::ffi::c_void> =
+            conv_ins.iter().map(MxArray::storage_ptr).collect();
+        let s_refs: Vec<&MxArray> = state_ins.iter().collect();
+        let c_refs: Vec<&MxArray> = conv_ins.iter().collect();
+        let pqkv_refs: Vec<&MxArray> = prev_qkvs.iter().collect();
+        let pk_refs: Vec<&MxArray> = prev_ks.iter().collect();
+        let pv_refs: Vec<&MxArray> = prev_vs.iter().collect();
+        let pg_refs: Vec<&MxArray> = prev_gs.iter().collect();
+        let pb_refs: Vec<&MxArray> = prev_bs.iter().collect();
+        let got = gdn_tree_batch_lanes_cuda(
+            &qkv_all,
+            &z_all,
+            &a_all,
+            &b_all,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            &roff_arr,
+            &taps_arr,
+            &parent_arr,
+            &pkeep_arr,
+            &pidx_arr,
+            &s_refs,
+            &c_refs,
+            &pqkv_refs,
+            &pk_refs,
+            &pv_refs,
+            &pg_refs,
+            &pb_refs,
+            active_prev_mask,
+            active_prev_conv_mask,
+            0,
+            EPS,
+            tiled_heads,
+            sigmoid_gate,
+        )
+        .unwrap()
+        .expect("deferred-conv gdn_tree_batch_lanes_cuda admitted");
+
+        let got_out_bits = got.out.to_uint16_native().unwrap();
+        let got_k_bits = got.k_tape.to_uint16_native().unwrap();
+        let got_v_bits = got.v_tape.to_uint16_native().unwrap();
+        let got_g_f32 = got.g_tape.to_float32().unwrap();
+        let got_b_f32 = got.beta_tape.to_float32().unwrap();
+
+        for l in 0..num_lanes {
+            let lo = row_offsets[l] as usize;
+            let hi = row_offsets[l + 1] as usize;
+            assert_eq!(
+                got.conv_outs[l].to_uint16_native().unwrap(),
+                ref_settled_conv_bits[l],
+                "{tag} lane {l}: settled conv_out 0-ULP mismatch"
+            );
+            let got_c_ptr = got.conv_outs[l].storage_ptr();
+            if (active_prev_conv_mask & (1u32 << l)) != 0 {
+                assert_ne!(
+                    got_c_ptr, conv_in_ptrs[l],
+                    "{tag} lane {l}: active_prev_conv_mask bit=1 MUST allocate fresh conv_out"
+                );
+            } else {
+                assert_eq!(
+                    got_c_ptr, conv_in_ptrs[l],
+                    "{tag} lane {l}: active_prev_conv_mask bit=0 MUST alias conv_in read-only"
+                );
+            }
+            assert_eq!(
+                conv_ins[l].to_uint16_native().unwrap(),
+                conv_in_bits[l],
+                "{tag} lane {l}: conv_in was mutated!"
+            );
+            assert_eq!(
+                &got_out_bits[lo * z_dim..hi * z_dim],
+                &ref_outs[l].to_uint16_native().unwrap()[..],
+                "{tag} lane {l}: out (q + recurrent) 0-ULP mismatch"
+            );
+            assert_eq!(
+                &got_k_bits[lo * hk * D..hi * hk * D],
+                &ref_ks[l].to_uint16_native().unwrap()[..],
+                "{tag} lane {l}: k_tape 0-ULP mismatch"
+            );
+            assert_eq!(
+                &got_v_bits[lo * hv * D..hi * hv * D],
+                &ref_vs[l].to_uint16_native().unwrap()[..],
+                "{tag} lane {l}: v_tape 0-ULP mismatch"
+            );
+            let ref_g_bits: Vec<u32> = ref_gs[l]
+                .to_float32()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            let got_g_bits: Vec<u32> = got_g_f32[lo * hv..hi * hv]
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            assert_eq!(
+                got_g_bits, ref_g_bits,
+                "{tag} lane {l}: g_tape 0-ULP mismatch"
+            );
+            let ref_b_bits: Vec<u32> = ref_bs[l]
+                .to_float32()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            let got_b_bits: Vec<u32> = got_b_f32[lo * hv..hi * hv]
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            assert_eq!(
+                got_b_bits, ref_b_bits,
+                "{tag} lane {l}: beta_tape 0-ULP mismatch"
+            );
+            let got_s_bits: Vec<u32> = got.state_outs[l]
+                .to_float32()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            let ref_s_bits: Vec<u32> = ref_states[l]
+                .to_float32()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            assert_eq!(
+                got_s_bits, ref_s_bits,
+                "{tag} lane {l}: state_out 0-ULP mismatch"
+            );
+        }
+    }
+}
+
+#[test]
+fn qwen4_paged_kv_compact_rows_batch_cuda_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const NUM_BLOCKS: usize = 16;
+    const HKV: usize = 2;
+    const BLOCK_SIZE: usize = 8;
+    const D_BF16: usize = 256;
+    const D_NVFP4_BYTES: usize = 128; // D=256 packed 4-bit
+    const S_NVFP4_BYTES: usize = 16; // D/16=16
+
+    // 4 lanes with disjoint physical slot ranges and varying keep_l: [0, 3, 7, 16].
+    // Within each active lane, src_slots and dst_slots overlap (forward shift,
+    // backward shift, cyclic permutation, cross-page moves, and identity s == d)
+    // so register staging is required for correctness.
+    let lane_moves: [(&[i32], &[i32]); 4] = [
+        // Lane 0 (pages 0..2, slots 0..16): keep = 0
+        (&[], &[]),
+        // Lane 1 (pages 2..4, slots 16..32): keep = 3 (3-cycle spanning page boundary)
+        (&[22, 23, 24], &[23, 24, 22]),
+        // Lane 2 (pages 4..8, slots 32..64): keep = 7 (overlapping forward/backward + identity)
+        (&[33, 34, 35, 40, 41, 42, 43], &[34, 35, 36, 40, 42, 41, 33]),
+        // Lane 3 (pages 8..16, slots 64..128): keep = 16 (overlapping permutation across 4 pages)
+        (
+            &[
+                64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 80, 81, 88, 95,
+            ],
+            &[
+                65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 64, 81, 80, 95, 88,
+            ],
+        ),
+    ];
+
+    let mut all_src = Vec::new();
+    let mut all_dst = Vec::new();
+    let mut lane_offsets = vec![0i32];
+    for (src, dst) in lane_moves {
+        assert_eq!(src.len(), dst.len());
+        all_src.extend_from_slice(src);
+        all_dst.extend_from_slice(dst);
+        lane_offsets.push(all_src.len() as i32);
+    }
+    assert_eq!(lane_offsets, vec![0, 0, 3, 10, 26]);
+
+    let src_batch_arr = MxArray::from_int32(&all_src, &[all_src.len() as i64]).unwrap();
+    let dst_batch_arr = MxArray::from_int32(&all_dst, &[all_dst.len() as i64]).unwrap();
+
+    let mut rng = Rng::new(0xBA7C_4C0D);
+
+    // 1. BF16 pools
+    {
+        let n_elems = NUM_BLOCKS * HKV * BLOCK_SIZE * D_BF16;
+        let k_init_bits: Vec<u16> = (0..n_elems)
+            .map(|_| (rng.next_u32() >> 16) as u16)
+            .collect();
+        let v_init_bits: Vec<u16> = (0..n_elems)
+            .map(|_| (rng.next_u32() >> 16) as u16)
+            .collect();
+        let shape = [
+            NUM_BLOCKS as i64,
+            HKV as i64,
+            BLOCK_SIZE as i64,
+            D_BF16 as i64,
+        ];
+
+        let mut ref_k = MxArray::from_bfloat16(&k_init_bits, &shape).unwrap();
+        let mut ref_v = MxArray::from_bfloat16(&v_init_bits, &shape).unwrap();
+        for (src, dst) in lane_moves {
+            if src.is_empty() {
+                continue;
+            }
+            let s_arr = MxArray::from_int32(src, &[src.len() as i64]).unwrap();
+            let d_arr = MxArray::from_int32(dst, &[dst.len() as i64]).unwrap();
+            let (nk, nv, ks, vs) =
+                paged_kv_compact_rows_cuda(&ref_k, &ref_v, None, None, &s_arr, &d_arr, src.len())
+                    .unwrap()
+                    .expect("BF16 per-lane paged_kv_compact_rows_cuda admitted");
+            assert!(ks.is_none() && vs.is_none());
+            ref_k = nk;
+            ref_v = nv;
+        }
+        MxArray::eval_arrays(&[&ref_k, &ref_v]).unwrap();
+
+        let kp = MxArray::from_bfloat16(&k_init_bits, &shape).unwrap();
+        let vp = MxArray::from_bfloat16(&v_init_bits, &shape).unwrap();
+        let (got_k, got_v, got_ks, got_vs) = paged_kv_compact_rows_batch_cuda(
+            &kp,
+            &vp,
+            None,
+            None,
+            &src_batch_arr,
+            &dst_batch_arr,
+            &lane_offsets,
+        )
+        .unwrap()
+        .expect("BF16 paged_kv_compact_rows_batch_cuda admitted");
+        assert!(got_ks.is_none() && got_vs.is_none());
+        MxArray::eval_arrays(&[&got_k, &got_v]).unwrap();
+
+        assert_eq!(
+            got_k.to_uint16_native().unwrap(),
+            ref_k.to_uint16_native().unwrap(),
+            "BF16 batched compact k_pool mismatch vs per-lane"
+        );
+        assert_eq!(
+            got_v.to_uint16_native().unwrap(),
+            ref_v.to_uint16_native().unwrap(),
+            "BF16 batched compact v_pool mismatch vs per-lane"
+        );
+
+        // Negative validation: per-lane segment > 16, non-monotonic offsets,
+        // non-zero start, and out-of-bounds end must all return Ok(None) cleanly.
+        let src_17 = MxArray::from_int32(&(0..17i32).collect::<Vec<_>>(), &[17]).unwrap();
+        let dst_17 = MxArray::from_int32(&(1..18i32).collect::<Vec<_>>(), &[17]).unwrap();
+        assert!(
+            paged_kv_compact_rows_batch_cuda(&kp, &vp, None, None, &src_17, &dst_17, &[0, 17])
+                .unwrap()
+                .is_none(),
+            "BF16 batched compact must reject per-lane segment > 16"
+        );
+        assert!(
+            paged_kv_compact_rows_batch_cuda(
+                &kp,
+                &vp,
+                None,
+                None,
+                &src_batch_arr,
+                &dst_batch_arr,
+                &[0, 5, 3]
+            )
+            .unwrap()
+            .is_none(),
+            "BF16 batched compact must reject non-monotonic lane_offsets"
+        );
+        assert!(
+            paged_kv_compact_rows_batch_cuda(
+                &kp,
+                &vp,
+                None,
+                None,
+                &src_batch_arr,
+                &dst_batch_arr,
+                &[1, 3]
+            )
+            .unwrap()
+            .is_none(),
+            "BF16 batched compact must reject lane_offsets[0] != 0"
+        );
+        assert!(
+            paged_kv_compact_rows_batch_cuda(
+                &kp,
+                &vp,
+                None,
+                None,
+                &src_batch_arr,
+                &dst_batch_arr,
+                &[0, 10, 20, 30]
+            )
+            .unwrap()
+            .is_none(),
+            "BF16 batched compact must reject lane_offsets[num_lanes] > src.shape(0)"
+        );
+    }
+
+    // 2. NVFP4 pools + scale planes
+    {
+        let d_elems = NUM_BLOCKS * HKV * BLOCK_SIZE * D_NVFP4_BYTES;
+        let s_elems = NUM_BLOCKS * HKV * BLOCK_SIZE * S_NVFP4_BYTES;
+        let k_data_init: Vec<u8> = (0..d_elems).map(|_| (rng.next_u32() >> 24) as u8).collect();
+        let v_data_init: Vec<u8> = (0..d_elems).map(|_| (rng.next_u32() >> 24) as u8).collect();
+        let k_scale_init: Vec<u8> = (0..s_elems)
+            .map(|_| ((rng.next_u32() >> 24) as u8) & 0x7E)
+            .collect();
+        let v_scale_init: Vec<u8> = (0..s_elems)
+            .map(|_| ((rng.next_u32() >> 24) as u8) & 0x7E)
+            .collect();
+        let d_shape = [
+            NUM_BLOCKS as i64,
+            HKV as i64,
+            BLOCK_SIZE as i64,
+            D_NVFP4_BYTES as i64,
+        ];
+        let s_shape = [
+            NUM_BLOCKS as i64,
+            HKV as i64,
+            BLOCK_SIZE as i64,
+            S_NVFP4_BYTES as i64,
+        ];
+
+        let mut ref_k = MxArray::from_uint8(&k_data_init, &d_shape).unwrap();
+        let mut ref_v = MxArray::from_uint8(&v_data_init, &d_shape).unwrap();
+        let mut ref_ks = MxArray::from_uint8(&k_scale_init, &s_shape).unwrap();
+        let mut ref_vs = MxArray::from_uint8(&v_scale_init, &s_shape).unwrap();
+        for (src, dst) in lane_moves {
+            if src.is_empty() {
+                continue;
+            }
+            let s_arr = MxArray::from_int32(src, &[src.len() as i64]).unwrap();
+            let d_arr = MxArray::from_int32(dst, &[dst.len() as i64]).unwrap();
+            let (nk, nv, nks, nvs) = paged_kv_compact_rows_cuda(
+                &ref_k,
+                &ref_v,
+                Some(&ref_ks),
+                Some(&ref_vs),
+                &s_arr,
+                &d_arr,
+                src.len(),
+            )
+            .unwrap()
+            .expect("NVFP4 per-lane paged_kv_compact_rows_cuda admitted");
+            ref_k = nk;
+            ref_v = nv;
+            ref_ks = nks.expect("NVFP4 per-lane k_scales");
+            ref_vs = nvs.expect("NVFP4 per-lane v_scales");
+        }
+        MxArray::eval_arrays(&[&ref_k, &ref_v, &ref_ks, &ref_vs]).unwrap();
+
+        let kp = MxArray::from_uint8(&k_data_init, &d_shape).unwrap();
+        let vp = MxArray::from_uint8(&v_data_init, &d_shape).unwrap();
+        let ks = MxArray::from_uint8(&k_scale_init, &s_shape).unwrap();
+        let vs = MxArray::from_uint8(&v_scale_init, &s_shape).unwrap();
+        let (got_k, got_v, got_ks, got_vs) = paged_kv_compact_rows_batch_cuda(
+            &kp,
+            &vp,
+            Some(&ks),
+            Some(&vs),
+            &src_batch_arr,
+            &dst_batch_arr,
+            &lane_offsets,
+        )
+        .unwrap()
+        .expect("NVFP4 paged_kv_compact_rows_batch_cuda admitted");
+        let got_ks = got_ks.expect("NVFP4 batch k_scales");
+        let got_vs = got_vs.expect("NVFP4 batch v_scales");
+        MxArray::eval_arrays(&[&got_k, &got_v, &got_ks, &got_vs]).unwrap();
+
+        assert_eq!(
+            got_k.to_uint8().unwrap(),
+            ref_k.to_uint8().unwrap(),
+            "NVFP4 batched compact k_pool mismatch vs per-lane"
+        );
+        assert_eq!(
+            got_v.to_uint8().unwrap(),
+            ref_v.to_uint8().unwrap(),
+            "NVFP4 batched compact v_pool mismatch vs per-lane"
+        );
+        assert_eq!(
+            got_ks.to_uint8().unwrap(),
+            ref_ks.to_uint8().unwrap(),
+            "NVFP4 batched compact k_scales mismatch vs per-lane"
+        );
+        assert_eq!(
+            got_vs.to_uint8().unwrap(),
+            ref_vs.to_uint8().unwrap(),
+            "NVFP4 batched compact v_scales mismatch vs per-lane"
+        );
+
+        // Negative validation for NVFP4: segment > 16 must return Ok(None) cleanly.
+        let src_17 = MxArray::from_int32(&(0..17i32).collect::<Vec<_>>(), &[17]).unwrap();
+        let dst_17 = MxArray::from_int32(&(1..18i32).collect::<Vec<_>>(), &[17]).unwrap();
+        assert!(
+            paged_kv_compact_rows_batch_cuda(
+                &kp,
+                &vp,
+                Some(&ks),
+                Some(&vs),
+                &src_17,
+                &dst_17,
+                &[0, 17]
+            )
+            .unwrap()
+            .is_none(),
+            "NVFP4 batched compact must reject per-lane segment > 16"
+        );
+    }
+}
+
+#[test]
+fn qwen4_build_archive_gather_idx_parity_cuda() {
+    if !cuda_available() {
+        return;
+    }
+    use mlx_core::models::qwen3_5::dflash2::filter_archive_blocks;
+
+    let cpu_expected = |block_ids_flat: &[i32],
+                        cols: usize,
+                        num_selected: &[i32],
+                        row_is_dense: &[i32],
+                        row_idx: usize,
+                        archive_start: i64,
+                        archive_end: i64,
+                        archive_cap: i64,
+                        window_rows: usize,
+                        max_blocks: usize,
+                        min_blocks: usize|
+     -> Vec<i32> {
+        let evicted_end = archive_end - window_rows as i64;
+        let eff_max = max_blocks.min(window_rows / 4);
+        let chosen = if row_is_dense[row_idx] != 0
+            || num_selected[row_idx] <= 0
+            || eff_max == 0
+            || evicted_end <= archive_start
+        {
+            Vec::new()
+        } else {
+            let n_sel = (num_selected[row_idx] as usize).min(cols);
+            let row = &block_ids_flat[row_idx * cols..row_idx * cols + n_sel];
+            filter_archive_blocks(row, archive_start, evicted_end, eff_max, min_blocks)
+        };
+        let n_ret = (chosen.len() * 4) as i64;
+        let n_recent = window_rows as i64 - n_ret;
+        let recent_start = archive_end - n_recent;
+        let mut out = Vec::with_capacity(window_rows);
+        for &b in &chosen {
+            let base = i64::from(b) * 4;
+            for off in 0..4i64 {
+                out.push((base + off).rem_euclid(archive_cap) as i32);
+            }
+        }
+        for p in recent_start..archive_end {
+            out.push(p.rem_euclid(archive_cap) as i32);
+        }
+        out
+    };
+
+    let run_case = |label: &str,
+                    block_ids_flat: &[i32],
+                    t_tot: usize,
+                    cols: usize,
+                    num_selected: &[i32],
+                    row_is_dense: &[i32],
+                    row_idx: usize,
+                    archive_start: i64,
+                    archive_end: i64,
+                    archive_cap: i64,
+                    window_rows: usize,
+                    max_blocks: usize,
+                    min_blocks: usize| {
+        let bid_arr = MxArray::from_int32(block_ids_flat, &[t_tot as i64, cols as i64]).unwrap();
+        let nsel_arr = MxArray::from_int32(num_selected, &[t_tot as i64]).unwrap();
+        let dense_arr = MxArray::from_int32(row_is_dense, &[t_tot as i64]).unwrap();
+        let got_arr = build_archive_gather_idx_cuda(
+            &bid_arr,
+            &nsel_arr,
+            &dense_arr,
+            row_idx,
+            archive_start,
+            archive_end,
+            archive_cap,
+            window_rows,
+            max_blocks,
+            min_blocks,
+        )
+        .unwrap()
+        .expect("build_archive_gather_idx_cuda admitted");
+        got_arr.eval();
+        let got = got_arr.to_int32().unwrap().to_vec();
+        let want = cpu_expected(
+            block_ids_flat,
+            cols,
+            num_selected,
+            row_is_dense,
+            row_idx,
+            archive_start,
+            archive_end,
+            archive_cap,
+            window_rows,
+            max_blocks,
+            min_blocks,
+        );
+        assert_eq!(
+            got, want,
+            "{label}: gather indices mismatch vs CPU reference"
+        );
+    };
+
+    // Case 1: unsorted + duplicates + negatives + OOB across row_idx > 0
+    {
+        let t_tot = 4;
+        let cols = 32;
+        let mut flat = vec![5i32; t_tot * cols];
+        // Populate row 2 with mixed unsorted/dup/negative/OOB values; tail >= 16 must be ignored
+        let row2 = [
+            -10, -1, 0, 2, 15, 7, 15, 3, 7, 18, 17, 999, 10, 3, 12, 17,
+            // indices 16..32 beyond num_selected[2]=16 must be ignored even though valid
+            4, 5, 6, 8, 9, 11, 13, 14, 16, 4, 5, 6, 8, 9, 11, 13,
+        ];
+        flat[2 * cols..3 * cols].copy_from_slice(&row2);
+        run_case(
+            "case1_unsorted_dup_neg_oob_row2",
+            &flat,
+            t_tot,
+            cols,
+            &[32, 32, 16, 32],
+            &[1, 1, 0, 1],
+            2,
+            12,  // blocks >= 3
+            200, // evicted_end = 200 - 127 = 73 -> blocks <= 17 (17*4+4=72 <= 73)
+            1024,
+            127,
+            16,
+            2,
+        );
+    }
+
+    // Case 2: capping tot_uniq > max_blocks keeping newest ascending
+    {
+        let cols = 64;
+        let mut row = Vec::with_capacity(cols);
+        for i in (0..40).rev() {
+            row.push(10 + i * 2);
+        }
+        // Add duplicates + OOB to fill 64 entries
+        for i in 0..24 {
+            row.push(if i % 2 == 0 { 10 + i * 2 } else { -3 });
+        }
+        run_case(
+            "case2_cap_newest_ascending",
+            &row,
+            1,
+            cols,
+            &[64],
+            &[0],
+            0,
+            0,
+            1000,
+            4096,
+            127,
+            12,
+            4,
+        );
+    }
+
+    // Case 3: wraparound archive_end > archive_cap
+    {
+        let cols = 32;
+        let row = [
+            81, 50, 64, 63, 75, 63, 55, 70, 82, 49, 60, 65, 78, 52, 68, 72, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        run_case(
+            "case3_wraparound_ring",
+            &row,
+            1,
+            cols,
+            &[16],
+            &[0],
+            0,
+            200, // block 50+
+            456, // > cap=256; evicted_end = 456 - 127 = 329 -> block <= 81 (81*4+4=328)
+            256,
+            127,
+            20,
+            4,
+        );
+    }
+
+    // Case 4: dense fallback (row_is_dense == 1)
+    {
+        let cols = 32;
+        let row: Vec<i32> = (0..32).collect();
+        run_case(
+            "case4_dense_fallback",
+            &row,
+            1,
+            cols,
+            &[32],
+            &[1],
+            0,
+            0,
+            400,
+            256,
+            127,
+            16,
+            4,
+        );
+    }
+
+    // Case 5: under-min-blocks fallback (duplicates collapse below min_blocks)
+    {
+        let cols = 32;
+        let mut row = vec![-1i32; cols];
+        // Only 3 unique eligible blocks (5, 9, 12) repeated many times, min_blocks = 4
+        for (i, slot) in row.iter_mut().take(20).enumerate() {
+            *slot = match i % 4 {
+                0 => 5,
+                1 => 9,
+                2 => 12,
+                _ => 999,
+            };
+        }
+        run_case(
+            "case5_under_min_blocks_fallback",
+            &row,
+            1,
+            cols,
+            &[20],
+            &[0],
+            0,
+            0,
+            400,
+            256,
+            127,
+            16,
+            4,
+        );
+    }
+
+    // Case 6: full cols == 512 with wraparound and > max_blocks unique eligible
+    {
+        let mut rng = Rng::new(0xA4C4_17E6);
+        let t_tot = 2;
+        let cols = 512;
+        let mut flat = vec![0i32; t_tot * cols];
+        // Row 1: 512 shuffled entries mixing eligible [1000..4584), duplicates, negatives, OOB
+        for j in 0..cols {
+            let v = match j % 11 {
+                0 => -((rng.next_u32() % 50) as i32) - 1,
+                1 => 5000 + (rng.next_u32() % 200) as i32,
+                2 => 1500 + (j as i32 % 17), // intentional duplicates
+                _ => 1000 + (rng.next_u32() % 3500) as i32,
+            };
+            flat[cols + j] = v;
+        }
+        run_case(
+            "case6_cols512_wrapped_capped",
+            &flat,
+            t_tot,
+            cols,
+            &[0, 512],
+            &[1, 0],
+            1,
+            4000,   // block >= 1000
+            20_384, // > cap=16384; evicted_end = 20384 - 2047 = 18337 -> block <= 4583
+            16_384,
+            2047,
+            256,
+            16,
+        );
     }
 }

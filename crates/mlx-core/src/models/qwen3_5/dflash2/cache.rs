@@ -271,6 +271,7 @@ pub struct DraftKvArchive {
     pub start: i64,
     pub end: i64,
     cap: i64,
+    slots: i64,
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -281,6 +282,7 @@ impl Clone for DraftKvArchive {
             start: self.start,
             end: self.end,
             cap: self.cap,
+            slots: self.slots,
         }
     }
 }
@@ -300,6 +302,7 @@ struct DraftArchiveRollback {
 impl DraftKvArchive {
     pub fn new(num_layers: usize, cap: usize) -> Self {
         let cap = (cap.max(1)) as i64;
+        let slots = cap + DRAFT_RING_GUARD_SLOTS as i64;
         Self {
             layers: (0..num_layers)
                 .map(|_| DraftKvArchiveLayer {
@@ -310,11 +313,17 @@ impl DraftKvArchive {
             start: 0,
             end: 0,
             cap,
+            slots,
         }
     }
 
     pub fn cap(&self) -> usize {
         self.cap as usize
+    }
+
+    /// Physical ring slot count (`cap + DRAFT_RING_GUARD_SLOTS`).
+    pub fn slots(&self) -> i64 {
+        self.slots
     }
 
     #[allow(clippy::len_without_is_empty)]
@@ -411,8 +420,8 @@ impl DraftKvArchive {
             self.start = base;
             self.end = base;
         }
-        let slot = base.rem_euclid(self.cap);
-        let first = rows.min(self.cap - slot);
+        let slot = base.rem_euclid(self.slots);
+        let first = rows.min(self.slots - slot);
         for (layer, (k_in, v_in)) in self.layers.iter_mut().zip(pre_rope_kv.iter()) {
             let sliced;
             let (k_src, v_src) = if skip > 0 {
@@ -430,7 +439,7 @@ impl DraftKvArchive {
                         &[
                             arr.shape_at(0)?,
                             arr.shape_at(1)?,
-                            self.cap,
+                            self.slots,
                             arr.shape_at(3)?,
                         ],
                         Some(arr.dtype()?),
@@ -477,7 +486,14 @@ impl DraftKvArchive {
         if !self.has_buffers() {
             return Vec::new();
         }
-        overwritten_ring_slot_ranges(self.start, self.end, self.cap, self.cap, base, append_rows)
+        overwritten_ring_slot_ranges(
+            self.start,
+            self.end,
+            self.slots,
+            self.cap,
+            base,
+            append_rows,
+        )
     }
 
     fn snapshot_for_append(&self, base: i64, append_rows: i64) -> Result<DraftArchiveRollback> {
@@ -1516,7 +1532,7 @@ impl DFlash2ContextCache {
         if virt_start < 0 {
             return Ok(false);
         }
-        let Ok(virt_start_i32) = i32::try_from(virt_start) else {
+        let Ok(_virt_start_i32) = i32::try_from(virt_start) else {
             return Ok(false);
         };
 
@@ -1524,13 +1540,115 @@ impl DFlash2ContextCache {
         for &b in &blocks {
             let base_p = i64::from(b) * 4;
             for off in 0..4i64 {
-                slot_indices.push((base_p + off).rem_euclid(archive.cap) as i32);
+                slot_indices.push((base_p + off).rem_euclid(archive.slots) as i32);
             }
         }
         for p in recent_start..end {
-            slot_indices.push(p.rem_euclid(archive.cap) as i32);
+            slot_indices.push(p.rem_euclid(archive.slots) as i32);
         }
         let slot_idx_arr = MxArray::from_int32(&slot_indices, &[n_total])?;
+        self.apply_virtual_window_gather(model, &slot_idx_arr, virt_start, end, blocks.len())
+    }
+
+    /// Zero-D2H GPU counterpart to [`Self::maybe_refresh_virtual_window`]:
+    /// builds the `[window_rows]` archive gather-index tensor directly on CUDA
+    /// from Layer-39 QSA outputs `(block_ids, num_selected, row_is_dense)` at
+    /// `row_idx`, then runs [`Self::apply_virtual_window_gather`] with one
+    /// contiguous RoPE pass starting at `virt_start = end - window_rows`.
+    ///
+    /// When `row_is_dense[row_idx] != 0` or fewer than `min_blocks` evicted
+    /// blocks are eligible, the GPU kernel fills `gather_indices` with the
+    /// contiguous recent window `[end - window_rows, end) mod archive.slots`, so
+    /// `virtual_windows` matches the contiguous sliding window bit-exact with
+    /// zero host synchronization.
+    pub fn maybe_refresh_virtual_window_gpu(
+        &mut self,
+        model: &DFlash2Model,
+        block_ids: &MxArray,
+        num_selected: &MxArray,
+        row_is_dense: &MxArray,
+        row_idx: usize,
+    ) -> Result<bool> {
+        if !self.needs_virtual_refresh() {
+            return Ok(false);
+        }
+        let Some(archive) = self.archive.as_ref() else {
+            return Ok(false);
+        };
+        let num_layers = self.layers.len();
+        if num_layers == 0
+            || num_layers != model.layers.len()
+            || archive.layers.len() != num_layers
+            || !archive.has_buffers()
+        {
+            return Ok(false);
+        }
+        let window_rows = self.layers[0].window();
+        let Ok(window_rows_usize) = usize::try_from(window_rows) else {
+            return Ok(false);
+        };
+        let end = archive.end;
+        let recent_tail = Self::archive_recent_tail_for_window(window_rows);
+        let evicted_end = end - window_rows;
+        let virt_start = evicted_end;
+        if virt_start < 0 || i32::try_from(virt_start).is_err() {
+            return Ok(false);
+        }
+        let max_ret_tokens = (window_rows - recent_tail)
+            .min(evicted_end - archive.start)
+            .max(0);
+        let max_blocks = ((max_ret_tokens / 4) as usize).min(ARCHIVE_MAX_BLOCKS);
+        let min_blocks = if max_blocks > 0 && max_blocks < ARCHIVE_MIN_BLOCKS {
+            1
+        } else {
+            ARCHIVE_MIN_BLOCKS
+        };
+        let archive_start = archive.start;
+        let archive_slots = archive.slots;
+        self.virtual_refresh_attempt_end = end;
+        let Some(slot_idx_arr) = crate::kernels::qwen4::build_archive_gather_idx_cuda(
+            block_ids,
+            num_selected,
+            row_is_dense,
+            row_idx,
+            archive_start,
+            end,
+            archive_slots,
+            window_rows_usize,
+            max_blocks,
+            min_blocks,
+        )?
+        else {
+            return Ok(false);
+        };
+        self.apply_virtual_window_gather(model, &slot_idx_arr, virt_start, end, 0)
+    }
+
+    /// Gather pre-RoPE K and V from `self.archive` at `slot_idx_arr` (`[window_rows]`
+    /// int32), apply one contiguous RoPE pass starting at `virt_start`, and populate
+    /// `self.virtual_windows` with the resulting virtual window ending at `end`.
+    pub(crate) fn apply_virtual_window_gather(
+        &mut self,
+        model: &DFlash2Model,
+        slot_idx_arr: &MxArray,
+        virt_start: i64,
+        end: i64,
+        retrieved_blocks: usize,
+    ) -> Result<bool> {
+        if virt_start < 0 {
+            return Ok(false);
+        }
+        let Ok(virt_start_i32) = i32::try_from(virt_start) else {
+            return Ok(false);
+        };
+        let Some(archive) = self.archive.as_ref() else {
+            return Ok(false);
+        };
+        let num_layers = self.layers.len();
+        if num_layers == 0 || num_layers != model.layers.len() || archive.layers.len() != num_layers
+        {
+            return Ok(false);
+        }
 
         let mut gathered_k = Vec::with_capacity(num_layers);
         let mut gathered_v = Vec::with_capacity(num_layers);
@@ -1538,8 +1656,8 @@ impl DFlash2ContextCache {
             let (Some(k_buf), Some(v_buf)) = (&layer.keys_pre_rope, &layer.values) else {
                 return Ok(false);
             };
-            gathered_k.push(k_buf.take(&slot_idx_arr, 2)?);
-            gathered_v.push(v_buf.take(&slot_idx_arr, 2)?);
+            gathered_k.push(k_buf.take(slot_idx_arr, 2)?);
+            gathered_v.push(v_buf.take(slot_idx_arr, 2)?);
         }
 
         // Virtual positions `[virt_start, virt_start + n_total)` are strictly
@@ -1604,7 +1722,7 @@ impl DFlash2ContextCache {
         }
         self.virtual_windows = Some(v_wins);
         self.virtual_refresh_end = end;
-        self.last_retrieved_blocks = blocks.len();
+        self.last_retrieved_blocks = retrieved_blocks;
         self.mask_memo = None;
         self.pre_propose_handles = None;
         self.pre_propose_virtual_handles = None;

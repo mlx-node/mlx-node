@@ -2013,6 +2013,53 @@ fn cuda_verify_tree_solo_online_calibration_converges_and_resists_cold_jit_spike
 }
 
 #[test]
+fn cuda_verify_tree_solo_sustained_slow_backend_seeds_on_second_observation() {
+    let mut model = WaveCostModel::with_moe_cuda(256, 8);
+    let ctx = 1_024;
+    let cold = model.fit_tree_cost_model_for_lanes_ctx(1, ctx);
+
+    // Cold prior at L=1, T=8 is `26.0 + 1.7 * 8 = 39.6 ms`.
+    // A genuinely slower backend (~3.0x prior = 120.0 ms, > 2.5x clamp ratio
+    // and <= 8x reject ratio) skips the 1st observation as a potential cold
+    // spike (`cell_count == 0`) so a one-off JIT spike never seeds at alpha=1,
+    // then MUST seed `TreeCtxBucket` on the 2nd consistent clean observation
+    // instead of skipping forever!
+    model.observe_cuda_tree_propose(1, 10.0);
+    model.observe_cuda_tree_verify(1, 8, 120.0, ctx);
+    assert_eq!(
+        model.tree_bucket_obs_count(ctx, 8),
+        0,
+        "1st >2.5x cold observation should be skipped in TreeCtxBucket"
+    );
+
+    model.observe_cuda_tree_verify(1, 8, 120.0, ctx);
+    assert_eq!(
+        model.tree_bucket_obs_count(ctx, 8),
+        1,
+        "2nd consistent >2.5x slow observation must seed TreeCtxBucket instead of skipping forever"
+    );
+    let after_second = model.fit_tree_cost_model_for_lanes_ctx(1, ctx);
+    assert!(
+        after_second.base_ms > cold.base_ms * 1.5 && after_second.slope_ms > cold.slope_ms * 1.5,
+        "seeded TreeCtxBucket should reflect slower backend: cold={cold:?} after_second={after_second:?}"
+    );
+
+    // Additional widths on the same slow backend (`verify(T) = 80.0 + 5.0 * T`,
+    // `propose = 10.0` -> `base = 90.0, slope = 5.0`) converge OLS cleanly.
+    for _ in 0..4 {
+        model.observe_cuda_tree_propose(1, 10.0);
+        model.observe_cuda_tree_verify(1, 4, 100.0, ctx);
+        model.observe_cuda_tree_verify(1, 8, 120.0, ctx);
+        model.observe_cuda_tree_verify(1, 12, 140.0, ctx);
+    }
+    let converged = model.fit_tree_cost_model_for_lanes_ctx(1, ctx);
+    assert!(
+        (converged.base_ms - 90.0).abs() < 0.5 && (converged.slope_ms - 5.0).abs() < 0.1,
+        "sustained slow backend must converge to (base=90.0, slope=5.0), got {converged:?}"
+    );
+}
+
+#[test]
 fn cuda_verify_tree_multilane_online_calibration_converges_and_resists_jit_spikes() {
     let mut model = WaveCostModel::with_moe_cuda(256, 8);
     let ctx = 8_192;

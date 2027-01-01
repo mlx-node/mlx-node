@@ -162,52 +162,8 @@ impl PendingScheduledMultiLaneTreeMetal {
     }
 }
 
-/// Per-lane prefetched DFlash2 lattice entry inside [`MetalMultiLaneDecodeAhead`].
-pub(super) struct MetalMultiLaneDecodeAheadEntry {
-    pub(super) anchor: u32,
-    pub(super) committed: usize,
-    pub(super) cands: MxArray,
-    pub(super) scores: MxArray,
-    /// Cache-salt domain bound to `lookup_index` when this entry was committed.
-    pub(super) cache_salt: u64,
-    /// Exact `lookup_index.total_len()` immediately after commit appended
-    /// `emitted_tokens` (`None` when lookup was disabled or empty).
-    pub(super) lookup_synced_len: Option<usize>,
-    /// Number of newly appended tokens to verify in O(1) at the tail of
-    /// `req.token_history` before skipping full-history SAM `memcmp`.
-    pub(super) lookup_tail_len: usize,
-    /// `true` when commit inductively preserved `adapter.request_tokens() == history`.
-    pub(super) frontier_verified: bool,
-    /// `true` when eager append inductively preserved
-    /// `lane.context.token_history() == history[..committed]`.
-    pub(super) context_history_verified: bool,
-}
-
-/// Speculative next-cycle batched 5-layer DFlash2 transition lattices kicked
-/// asynchronously alongside `[target_refs, pool_writes, non_eager_taps,
-/// draft_ctx]` in ONE merged Metal CB at the end of
-/// `commit_scheduled_multi_lane_verify_tree_metal_with_continue`.
-pub(in super::super::super) struct MetalMultiLaneDecodeAhead {
-    pub(super) draft_slots: usize,
-    /// Host build + async-submit time of `propose_tree_lattice_arrays_batched`
-    /// paid inside `commit_scheduled_multi_lane_verify_tree_metal_with_continue`,
-    /// added to post-emit wait on consumption so `WaveCostModel::observe_propose`
-    /// observes the true effective propose overhead without distortion. Refunded
-    /// back to `live.record_multi_tree_commit` on `Drop` if ever discarded unused.
-    pub(super) build_elapsed: Duration,
-    pub(super) live: Arc<super::super::super::live::Live>,
-    pub(super) consumed: bool,
-    pub(super) entries: HashMap<SeqId, MetalMultiLaneDecodeAheadEntry>,
-}
-
-impl Drop for MetalMultiLaneDecodeAhead {
-    fn drop(&mut self) {
-        if !self.consumed && !self.build_elapsed.is_zero() {
-            self.live
-                .record_multi_tree_commit(self.build_elapsed.as_secs_f64() * 1e3);
-        }
-    }
-}
+pub(super) type MetalMultiLaneDecodeAheadEntry = super::MultiLaneTreeDecodeAheadEntry;
+pub(in super::super::super) type MetalMultiLaneDecodeAhead = super::MultiLaneTreeDecodeAhead;
 
 /// Ensures GPU wait time captured on `confirm_pending_tree_commit_active_stream`
 /// is always attributed — either into `propose_ms` when `MetalMultiLaneDecodeAhead`
@@ -248,23 +204,6 @@ const fn verify_lanes_tree_direct_metal_should_submit(layer_idx: usize, num_laye
         layer_idx == 3 || layer_idx == num_layers / 2
     } else {
         layer_idx == 3
-    }
-}
-
-impl MetalMultiLaneDecodeAhead {
-    pub(super) fn remove_seq(&mut self, seq: SeqId) {
-        self.entries.remove(&seq);
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub(super) fn bytes_held(&self) -> u64 {
-        self.entries.values().fold(0u64, |acc, entry| {
-            acc.saturating_add(entry.cands.nbytes() as u64)
-                .saturating_add(entry.scores.nbytes() as u64)
-        })
     }
 }
 
@@ -3600,12 +3539,12 @@ impl Inner {
         // failed prior commit quarantines ONLY its own committed owners without
         // collaterally failing healthy peers.
         let had_any_decode_ahead = self.draft.as_ref().is_some_and(|s| {
-            s.metal_multi_lane_decode_ahead.is_some()
+            s.multi_lane_tree_decode_ahead.is_some()
                 || lanes.iter().any(|req| {
                     req.speculative
                         && s.lanes
                             .get(&req.seq_id)
-                            .is_some_and(|lane| lane.metal_decode_ahead.is_some())
+                            .is_some_and(|lane| lane.tree_decode_ahead.is_some())
                 })
         });
         let mut decode_ahead_wait = Duration::ZERO;
@@ -3618,10 +3557,10 @@ impl Inner {
             let waited = wait_started.elapsed();
             if wait_res.is_err() {
                 if let Some(slot) = self.draft.as_mut() {
-                    slot.metal_multi_lane_decode_ahead = None;
+                    slot.multi_lane_tree_decode_ahead = None;
                     for req in lanes.iter() {
                         if let Some(lane) = slot.lanes.get_mut(&req.seq_id) {
-                            lane.metal_decode_ahead = None;
+                            lane.tree_decode_ahead = None;
                         }
                     }
                 }
@@ -3658,7 +3597,7 @@ impl Inner {
         }
         if healthy_indices.is_empty() {
             if let Some(slot) = self.draft.as_mut() {
-                slot.metal_multi_lane_decode_ahead = None;
+                slot.multi_lane_tree_decode_ahead = None;
             }
             let mut out: Vec<Option<Result<ScheduledSoloTreeVerifyResult>>> =
                 (0..lanes.len()).map(|_| None).collect();
@@ -3769,7 +3708,7 @@ impl Inner {
                     .record_tree_commit_wait(wait_started.elapsed());
                 if let Err(err) = wait {
                     if let Some(slot) = inner.draft.as_mut() {
-                        slot.metal_multi_lane_decode_ahead = None;
+                        slot.multi_lane_tree_decode_ahead = None;
                     }
                     for req in lanes.iter() {
                         inner.decoder.check_tree_commit_failed(req.seq_id)?;
@@ -3808,7 +3747,7 @@ impl Inner {
                 let mut batch_append_ready: Vec<(usize, SeqId, Vec<u32>)> = Vec::new();
                 for (idx, req) in lanes.iter().enumerate() {
                     if let Some(lane) = slot.lanes.get_mut(&req.seq_id)
-                        && let Some(ahead) = lane.metal_decode_ahead.take()
+                        && let Some(ahead) = lane.tree_decode_ahead.take()
                         && req.speculative
                     {
                         solo_ahead_map.insert(req.seq_id, ahead);
@@ -3964,7 +3903,7 @@ impl Inner {
                             && slot.lanes.get(&req.seq_id).is_some_and(|lane| {
                                 lane.lookup_cache_salt == lane_salts[idx]
                                     && lane.lookup_index.total_len() == req.token_history.len()
-                                    && (slot.metal_multi_lane_decode_ahead.as_ref().is_some_and(
+                                    && (slot.multi_lane_tree_decode_ahead.as_ref().is_some_and(
                                         |ahead| {
                                             ahead.entries.get(&req.seq_id).is_some_and(|e| {
                                                 e.anchor == req.anchor
@@ -4194,7 +4133,7 @@ impl Inner {
             let mut prefetched_multi = inner
                 .draft
                 .as_mut()
-                .and_then(|slot| slot.metal_multi_lane_decode_ahead.take());
+                .and_then(|slot| slot.multi_lane_tree_decode_ahead.take());
 
             if spec_indices.is_empty() {
                 prefetched_multi = None;
@@ -5398,7 +5337,7 @@ impl Inner {
 
         self.in_decode_pass(|inner| {
             if let Some(slot) = inner.draft.as_mut() {
-                slot.metal_multi_lane_decode_ahead = None;
+                slot.multi_lane_tree_decode_ahead = None;
             }
             // Confirm wave-level GPU completion ONCE if not already verified at readback.
             let sync_check_info = inner
@@ -5834,7 +5773,7 @@ impl Inner {
                     {
                         lane.pre_propose_rollback = None;
                         lane.context.clear_pre_propose_handles();
-                        lane.metal_decode_ahead = None;
+                        lane.tree_decode_ahead = None;
                         if lane.active_turn
                             && let Some(taps) = accepted_taps
                         {
@@ -6195,7 +6134,7 @@ impl Inner {
                                         tracing::warn!(
                                             "Qwen4Exp draft: Metal commit synthetic eager draft flush failure ({err}); restoring draft rollbacks and flushing target commit alone"
                                         );
-                                        slot.metal_multi_lane_decode_ahead = None;
+                                        slot.multi_lane_tree_decode_ahead = None;
                                         for (seq, mut lane, _, rb) in extracted {
                                             lane.context.restore_pre_propose_handles();
                                             if let Err(rb_err) =
@@ -6334,7 +6273,7 @@ impl Inner {
                                                     lane.pending_taps.clear();
                                                     lane.pre_propose_rollback = None;
                                                     lane.context.clear_pre_propose_handles();
-                                                    lane.metal_decode_ahead = None;
+                                                    lane.tree_decode_ahead = None;
                                                 }
                                                 if !ahead_pairs.is_empty()
                                                     && let Some(ahead_started) = ahead_started_opt
@@ -6368,7 +6307,7 @@ impl Inner {
                                                             },
                                                         );
                                                     }
-                                                    slot.metal_multi_lane_decode_ahead =
+                                                    slot.multi_lane_tree_decode_ahead =
                                                         Some(MetalMultiLaneDecodeAhead {
                                                             draft_slots,
                                                             build_elapsed,
@@ -6386,7 +6325,7 @@ impl Inner {
                                                 merged_submitted = true;
                                             }
                                             Err(err) => {
-                                                slot.metal_multi_lane_decode_ahead = None;
+                                                slot.multi_lane_tree_decode_ahead = None;
                                                 for (seq, mut lane, _, rb) in extracted {
                                                     lane.context.restore_pre_propose_handles();
                                                     if let Err(rb_err) =
@@ -6880,7 +6819,7 @@ impl Inner {
             for &seq_id in seq_ids {
                 slot.clear_multi_lane_decode_ahead_for(seq_id);
                 if let Some(lane) = slot.lanes.get_mut(&seq_id) {
-                    lane.metal_decode_ahead = None;
+                    lane.tree_decode_ahead = None;
                 }
             }
             if let Some(pending) = slot.pending_multi_lane_tree_metal.as_mut() {

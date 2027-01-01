@@ -484,10 +484,11 @@ fn plan_solo_chain32_enforces_three_condition_gate_and_caps() {
 #[test]
 fn draft_kv_archive_ring_append_wraparound_and_truncate() {
     use mlx_core::array::{DType, MxArray};
-    use mlx_core::models::qwen3_5::dflash2::DraftKvArchive;
+    use mlx_core::models::qwen3_5::dflash2::{DRAFT_RING_GUARD_SLOTS, DraftKvArchive};
 
     let mut archive = DraftKvArchive::new(2, 16);
     assert_eq!(archive.cap(), 16);
+    assert_eq!(archive.slots(), (16 + DRAFT_RING_GUARD_SLOTS) as i64);
     assert_eq!(archive.len(), 0);
     assert!(!archive.has_buffers());
 
@@ -516,7 +517,8 @@ fn draft_kv_archive_ring_append_wraparound_and_truncate() {
             .collect()
     };
 
-    // Append [0..10) then [10..22) -> wraps physical ring of cap=16, live=[6..22).
+    // Append [0..10) then [10..22) -> live=[6..22), then [22..36) wraps physical
+    // ring of `slots = cap + DRAFT_RING_GUARD_SLOTS` (32), live=[20..36).
     archive.append(0, &make_chunk(0, 10)).unwrap();
     assert_eq!((archive.start, archive.end), (0, 10));
     assert!(archive.has_buffers());
@@ -530,7 +532,8 @@ fn draft_kv_archive_ring_append_wraparound_and_truncate() {
     assert!(archive.covers(7));
     assert!(!archive.covers(6));
 
-    // Verify logical row 20 landed at physical slot 20 % 16 = 4 in layer 1.
+    let slots = archive.slots() as usize;
+    // Verify logical row 20 landed at physical slot `20 % slots` in layer 1.
     let k_l1 = archive.layers[1]
         .keys_pre_rope
         .as_ref()
@@ -539,22 +542,43 @@ fn draft_kv_archive_ring_append_wraparound_and_truncate() {
         .unwrap();
     MxArray::eval_arrays(&[&k_l1]).unwrap();
     let k_data = k_l1.to_float32().unwrap();
-    let slot4 = (20usize % 16) * 4;
+    let slot20 = (20usize % slots) * 4;
     assert!(
-        (k_data[slot4] - 120.0).abs() < 0.5,
-        "expected wrapped logical row 20 at slot 4 to hold ~120.0, got {}",
-        k_data[slot4]
+        (k_data[slot20] - 120.0).abs() < 0.5,
+        "expected logical row 20 at slot {} to hold ~120.0, got {}",
+        20 % slots,
+        k_data[slot20]
+    );
+
+    // Physical wraparound past `slots = 32`: logical row 34 lands at slot `34 % 32 = 2`.
+    archive.append(22, &make_chunk(22, 14)).unwrap();
+    assert_eq!((archive.start, archive.end), (20, 36));
+    assert_eq!(archive.len(), 16);
+    let k_l1_wrap = archive.layers[1]
+        .keys_pre_rope
+        .as_ref()
+        .unwrap()
+        .astype(DType::Float32)
+        .unwrap();
+    MxArray::eval_arrays(&[&k_l1_wrap]).unwrap();
+    let k_wrap_data = k_l1_wrap.to_float32().unwrap();
+    let slot34 = (34usize % slots) * 4;
+    assert!(
+        (k_wrap_data[slot34] - 134.0).abs() < 0.5,
+        "expected wrapped logical row 34 at slot {} to hold ~134.0, got {}",
+        34 % slots,
+        k_wrap_data[slot34]
     );
 
     // O(1) prefix truncation inside [start, end] preserves buffers and moves end.
-    archive.truncate_to(18);
-    assert_eq!((archive.start, archive.end), (6, 18));
+    archive.truncate_to(32);
+    assert_eq!((archive.start, archive.end), (20, 32));
     assert!(archive.has_buffers());
-    assert!(archive.covers(18));
-    assert!(!archive.covers(19));
+    assert!(archive.covers(32));
+    assert!(!archive.covers(33));
 
     // Truncating outside [start, end] resets logical bounds while retaining buffers.
-    archive.truncate_to(4);
+    archive.truncate_to(10);
     assert_eq!((archive.start, archive.end), (0, 0));
     assert!(archive.has_buffers());
 }
@@ -650,7 +674,11 @@ fn virtual_window_refresh_and_archive_rollback_safety() {
     let (model, _) = load_dflash2(&dir).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 
-    // 1. Archive rollback across wraparound (cap = 24, append 24 then snapshot + append 4 + restore).
+    // 1. Archive guard slots + rollback across wraparound (cap = 24, slots = 24 + 16 = 40):
+    //    - At ctx >= cap, normal decode appends (`keep = 8 <= DRAFT_RING_GUARD_SLOTS`)
+    //      write strictly into dead guard slots -> 0 saved rollback arrays!
+    //    - Appends larger than `DRAFT_RING_GUARD_SLOTS` (`keep = 20`) still snapshot
+    //      overwritten live archive slots and restore them bit-exact.
     let mut rb_cache =
         DFlash2ContextCache::new_with_guard_slots(&model.config, DRAFT_RING_GUARD_SLOTS);
     rb_cache.enable_archive(24);
@@ -659,18 +687,54 @@ fn virtual_window_refresh_and_archive_rollback_safety() {
     rb_cache.append(&model, &fused24, 0, &toks24).unwrap();
     rb_cache.eval().unwrap();
     assert_eq!(rb_cache.archive_range(), Some((0, 24)));
-    assert!(rb_cache.will_overwrite_live_slots(4));
-
-    let rb = rb_cache.snapshot_for_append(4).unwrap();
-    let fused4 = MxArray::random_normal(&[1, 4, 256], 0.0, 0.1, Some(DType::BFloat16)).unwrap();
-    rb_cache
-        .append(&model, &fused4, 24, &[24, 25, 26, 27])
-        .unwrap();
+    assert!(
+        !rb_cache.will_overwrite_live_slots(8),
+        "keep=8 at ctx>=cap must land strictly in DraftKvArchive dead guard slots"
+    );
+    let rb_guard = rb_cache.snapshot_for_append_lazy(8).unwrap();
+    let mut guard_saved = Vec::new();
+    rb_guard.collect_saved_arrays(&mut guard_saved);
+    assert!(
+        guard_saved.is_empty(),
+        "snapshot_for_append_lazy(keep=8) at ctx>=cap must produce 0 archive rollback copies, got {}",
+        guard_saved.len()
+    );
+    let fused8 = MxArray::random_normal(&[1, 8, 256], 0.0, 0.1, Some(DType::BFloat16)).unwrap();
+    let toks8: Vec<u32> = (24..32).collect();
+    rb_cache.append(&model, &fused8, 24, &toks8).unwrap();
     rb_cache.eval().unwrap();
-    assert_eq!(rb_cache.logical_len(), 28);
-    assert_eq!(rb_cache.archive_range(), Some((4, 28)));
+    assert_eq!(rb_cache.logical_len(), 32);
+    assert_eq!(rb_cache.archive_range(), Some((8, 32)));
+    rb_cache.restore_append_rollback(rb_guard).unwrap();
+    assert_eq!(rb_cache.logical_len(), 24);
+    assert_eq!(rb_cache.archive_range(), Some((0, 24)));
+    assert_eq!(rb_cache.token_history(), &toks24[..]);
 
-    rb_cache.restore_append_rollback(rb).unwrap();
+    let big_keep = DRAFT_RING_GUARD_SLOTS + 4;
+    assert!(
+        rb_cache.will_overwrite_live_slots(big_keep),
+        "keep={big_keep} > DRAFT_RING_GUARD_SLOTS must detect overwritten live archive slots"
+    );
+    let rb_big = rb_cache.snapshot_for_append(big_keep).unwrap();
+    let mut big_saved = Vec::new();
+    rb_big.collect_saved_arrays(&mut big_saved);
+    assert!(
+        !big_saved.is_empty(),
+        "keep={big_keep} > DRAFT_RING_GUARD_SLOTS must snapshot overwritten live archive slots"
+    );
+    let fused_big =
+        MxArray::random_normal(&[1, big_keep as i64, 256], 0.0, 0.1, Some(DType::BFloat16))
+            .unwrap();
+    let toks_big: Vec<u32> = (24..(24 + big_keep as u32)).collect();
+    rb_cache.append(&model, &fused_big, 24, &toks_big).unwrap();
+    rb_cache.eval().unwrap();
+    assert_eq!(rb_cache.logical_len(), 24 + big_keep as i32);
+    assert_eq!(
+        rb_cache.archive_range(),
+        Some((big_keep as i64, 24 + big_keep as i64))
+    );
+
+    rb_cache.restore_append_rollback(rb_big).unwrap();
     assert_eq!(rb_cache.logical_len(), 24);
     assert_eq!(rb_cache.archive_range(), Some((0, 24)));
     assert_eq!(rb_cache.token_history(), &toks24[..]);
@@ -1013,9 +1077,10 @@ fn batched_multi_lane_store_with_archive_and_virtual_windows_matches_unbatched_b
             }
         };
 
-    // Set up 2 lanes with `slots = 32` (`window_rows = 31`) and `archive_cap = 48`:
-    // - Lane 0 at `end = 44`: `44 % 32 = 12`, `44 % 48 = 44` (archive wraps on +6!)
-    // - Lane 1 at `end = 60`: `60 % 32 = 28`, `60 % 48 = 12` (window & virtual wrap on +6!)
+    // Set up 2 lanes with `slots = 32` (`window_rows = 31`) and `archive_cap = 48`
+    // (`archive_slots = 48 + DRAFT_RING_GUARD_SLOTS = 64`):
+    // - Lane 0 at `end = 44`: `44 % 32 = 12`, `44 % 64 = 44` (linear on +6)
+    // - Lane 1 at `end = 60`: `60 % 32 = 28`, `60 % 64 = 60` (window, archive & virtual ALL wrap on +6!)
     let mut lane0 = DFlash2ContextCache::new(&model.config);
     lane0.enable_archive(48);
     let init0_fused = make_deterministic_bf16(&[1, 44, hidden], 1001);
@@ -1051,9 +1116,9 @@ fn batched_multi_lane_store_with_archive_and_virtual_windows_matches_unbatched_b
     let metal_batched =
         unsafe { mlx_sys::mlx_metal_is_available() && mlx_sys::mlx_kv_store_batched_available() };
 
-    // Wave 1 (wraparound): Lane 0 wraps archive (`44..50` mod 48); Lane 1 wraps
-    // window + virtual (`60..66` mod 32). All 2 lanes × 2 layers × 3 rings = 24
-    // tensors must match unbatched `append_batched` bit-exact.
+    // Wave 1 (wraparound): Lane 1 wraps archive (`60..66` mod 64) AND window +
+    // virtual (`60..66` mod 32). All 2 lanes × 2 layers × 3 rings = 24 tensors
+    // must match unbatched `append_batched` bit-exact.
     let w1_taps0 = make_taps(6, 3001);
     let w1_taps1 = make_taps(6, 4001);
     let w1_toks0 = [11u32, 12, 13, 14, 15, 16];
@@ -1196,4 +1261,177 @@ fn batched_multi_lane_store_with_archive_and_virtual_windows_matches_unbatched_b
     lane0.eval().unwrap();
     oracle0.eval().unwrap();
     assert_caches_bit_exact("wave4-solo-fused-lane0", &lane0, &oracle0);
+}
+
+#[test]
+fn virtual_window_refresh_gpu_matches_cpu_bit_exact() {
+    use mlx_core::accelerator::{ActiveBackend, active_backend};
+    use mlx_core::array::{DType, MxArray};
+    use mlx_core::models::qwen3_5::dflash2::{
+        DFlash2ContextCache, DRAFT_RING_GUARD_SLOTS, load_dflash2, write_test_checkpoint,
+    };
+
+    if active_backend() != ActiveBackend::CudaGpu {
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-dflash2-virt-gpu-parity-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let draft_cfg = serde_json::json!({
+        "architectures": ["DFlash2DraftModel"],
+        "hidden_size": 256,
+        "intermediate_size": 256,
+        "num_hidden_layers": 2,
+        "num_target_layers": 4,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 64,
+        "vocab_size": 64,
+        "rms_norm_eps": 1e-6,
+        "max_position_embeddings": 1024,
+        "sliding_window": 32,
+        "layer_types": ["sliding_attention", "sliding_attention"],
+        "is_causal": false,
+        "rope_theta": 10_000.0,
+        "dflash_config": {
+            "block_size": 8,
+            "conv_group_size": 16,
+            "conv_kernel_size": 2,
+            "mask_token_id": 63,
+            "selector_rank": 8,
+            "selector_top_k": 4,
+            "target_layer_ids": [1, 3],
+        },
+    });
+    write_test_checkpoint(&dir, &draft_cfg).unwrap();
+    let (model, _) = load_dflash2(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let hidden = model.config.hidden_size as i64;
+    let make_deterministic_bf16 = |rows: i64, seed: u64| -> MxArray {
+        let len = (rows * hidden) as usize;
+        let mut s = seed;
+        let mut vals = Vec::with_capacity(len);
+        for _ in 0..len {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            vals.push((((s >> 33) as f32) / ((1u64 << 31) as f32) - 1.0) * 0.25);
+        }
+        let arr = MxArray::from_float32(&vals, &[1, rows, hidden])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        arr.eval();
+        arr
+    };
+
+    // Populate with a wrapped DraftKvArchive: cap=64, append 96 tokens ->
+    // archive covers [32, 96), window_rows=31, evicted_end=65, recent_tail=7,
+    // max_blocks=6 (eligible blocks 8..=15 -> 8 blocks, exercising capping too!).
+    let mut base_cache =
+        DFlash2ContextCache::new_with_guard_slots(&model.config, DRAFT_RING_GUARD_SLOTS);
+    base_cache.enable_archive(64);
+    let fused96 = make_deterministic_bf16(96, 0xABCD_1234);
+    let toks96: Vec<u32> = (0..96).map(|i| (i % 63) as u32).collect();
+    base_cache.append(&model, &fused96, 0, &toks96).unwrap();
+    base_cache.eval().unwrap();
+    assert_eq!(base_cache.archive_range(), Some((32, 96)));
+    assert!(base_cache.needs_virtual_refresh());
+
+    let mut cache_cpu = base_cache.clone();
+    let mut cache_gpu = base_cache.clone();
+    let mut cache_dense = base_cache;
+
+    // Unsorted, duplicate, negative, and OOB block IDs with 7 eligible blocks
+    // (8, 9, 10, 11, 13, 14, 15) -> capped to newest 6: [9, 10, 11, 13, 14, 15].
+    let raw_blocks = [20i32, 8, -1, 15, 10, 13, 10, 14, 9, 2, 11, 99, 15];
+    assert!(
+        cache_cpu
+            .maybe_refresh_virtual_window(&model, &raw_blocks)
+            .unwrap()
+    );
+    cache_cpu.eval().unwrap();
+
+    // Build 3-row QSA selection arrays placing `raw_blocks` at row_idx=1 with
+    // decoy entries in rows 0 & 2 and trailing valid block IDs past num_selected[1].
+    let cols = 16usize;
+    let mut block_ids_flat = vec![12i32; 3 * cols];
+    block_ids_flat[cols..cols + raw_blocks.len()].copy_from_slice(&raw_blocks);
+    let block_ids = MxArray::from_int32(&block_ids_flat, &[3, cols as i64]).unwrap();
+    let num_selected = MxArray::from_int32(&[16, raw_blocks.len() as i32, 16], &[3]).unwrap();
+    let row_is_dense = MxArray::from_int32(&[1, 0, 1], &[3]).unwrap();
+
+    assert!(
+        cache_gpu
+            .maybe_refresh_virtual_window_gpu(&model, &block_ids, &num_selected, &row_is_dense, 1)
+            .unwrap()
+    );
+    cache_gpu.eval().unwrap();
+
+    assert_eq!(
+        cache_gpu.virtual_window_range(),
+        cache_cpu.virtual_window_range(),
+        "GPU vs CPU virtual_window_range mismatch"
+    );
+    let gpu_views = cache_gpu
+        .virtual_window_views()
+        .expect("GPU virtual_window_views");
+    let cpu_views = cache_cpu
+        .virtual_window_views()
+        .expect("CPU virtual_window_views");
+    assert_eq!(gpu_views.len(), cpu_views.len());
+    for (li, (gv, cv)) in gpu_views.iter().zip(cpu_views.iter()).enumerate() {
+        let (gk, gval) = gv.as_ref().expect("GPU layer view");
+        let (ck, cval) = cv.as_ref().expect("CPU layer view");
+        MxArray::eval_arrays(&[gk, gval, ck, cval]).unwrap();
+        assert_eq!(
+            gk.to_uint16_native().unwrap(),
+            ck.to_uint16_native().unwrap(),
+            "sparse virtual refresh layer {li}: K mismatch GPU vs CPU"
+        );
+        assert_eq!(
+            gval.to_uint16_native().unwrap(),
+            cval.to_uint16_native().unwrap(),
+            "sparse virtual refresh layer {li}: V mismatch GPU vs CPU"
+        );
+    }
+
+    // Dense fallback (`row_is_dense[1] == 1`) MUST produce exact contiguous
+    // window views matching `cache_dense.window_views()` bit-exact!
+    let row_is_dense_all = MxArray::from_int32(&[1, 1, 1], &[3]).unwrap();
+    assert!(
+        cache_dense
+            .maybe_refresh_virtual_window_gpu(
+                &model,
+                &block_ids,
+                &num_selected,
+                &row_is_dense_all,
+                1,
+            )
+            .unwrap()
+    );
+    cache_dense.eval().unwrap();
+    let dense_virt = cache_dense
+        .virtual_window_views()
+        .expect("dense fallback virtual_window_views");
+    let dense_win = cache_dense.window_views();
+    assert_eq!(dense_virt.len(), dense_win.len());
+    for (li, (vv, wv)) in dense_virt.iter().zip(dense_win.iter()).enumerate() {
+        let (vk, vval) = vv.as_ref().expect("dense virtual layer view");
+        let (wk, wval) = wv.as_ref().expect("contiguous window layer view");
+        MxArray::eval_arrays(&[vk, vval, wk, wval]).unwrap();
+        assert_eq!(
+            vk.to_uint16_native().unwrap(),
+            wk.to_uint16_native().unwrap(),
+            "dense fallback layer {li}: K mismatch vs window_views"
+        );
+        assert_eq!(
+            vval.to_uint16_native().unwrap(),
+            wval.to_uint16_native().unwrap(),
+            "dense fallback layer {li}: V mismatch vs window_views"
+        );
+    }
 }

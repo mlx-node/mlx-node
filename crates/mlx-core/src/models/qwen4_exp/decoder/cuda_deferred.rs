@@ -18,10 +18,10 @@ impl CudaGraphsGuard {
     }
 }
 
-/// Pending CUDA deferred GDN recurrent-state update from the last committed
-/// flat speculative verify cycle: the next verify folds `keep` rows of
-/// `(k, v, g, beta)` into `cache.recurrent` in-register inside
-/// `fused_step_deferred_with_gate` / `tree_step_deferred_with_gate` /
+/// Pending CUDA deferred GDN recurrent-state and conv-history update from the
+/// last committed speculative verify cycle: the next verify folds `keep` rows of
+/// `(k, v, g, beta)` into `cache.recurrent` and (when `prev_qkv.is_some()`)
+/// `keep` rows of `prev_qkv` into `cache.conv` in-register inside
 /// `gdn_tree_batch_lanes_cuda` before advancing its own verify rows.
 #[derive(Clone)]
 pub(in super::super) struct CudaPendingGdn {
@@ -29,6 +29,11 @@ pub(in super::super) struct CudaPendingGdn {
     pub(in super::super) v: MxArray,
     pub(in super::super) g: MxArray,
     pub(in super::super) beta: MxArray,
+    /// Optional deferred `qkv` tape from the last committed tree verify cycle
+    /// (`[S_prev, W]` or `[1, S_prev, W]` BF16). When `Some`, `cache.conv` holds
+    /// the settled pre-previous-wave conv history and the next wave folds `keep`
+    /// accepted rows along `accepted_nodes` / `prev_indices`.
+    pub(in super::super) prev_qkv: Option<MxArray>,
     pub(in super::super) keep: usize,
     /// `None` for contiguous prefix `0..keep`; `Some(int32[keep])` for
     /// non-contiguous accepted branches from a speculative tree.
@@ -82,6 +87,7 @@ impl CudaPendingGdn {
     pub(super) fn arrays(&self) -> impl Iterator<Item = &MxArray> {
         [&self.k, &self.v, &self.g, &self.beta]
             .into_iter()
+            .chain(self.prev_qkv.iter())
             .chain(self.prev_indices.iter())
     }
 
@@ -98,6 +104,101 @@ impl CudaPendingGdn {
             self.row_offset,
             self.row_len,
         )
+    }
+
+    /// Rebuild the settled `[conv_hist, W]` conv history from `old_conv` +
+    /// `self.keep` accepted rows of `self.prev_qkv` (shifted by
+    /// `self.row_offset` for wave-shared tapes). Returns `Ok(None)` when
+    /// `self.prev_qkv` is `None` or `self.keep == 0`.
+    pub(in super::super) fn rebuild_settled_conv(
+        &self,
+        old_conv: Option<&MxArray>,
+        conv_hist: usize,
+    ) -> Result<Option<MxArray>> {
+        let Some(ref prev_qkv) = self.prev_qkv else {
+            return Ok(None);
+        };
+        let keep = self.keep;
+        if keep == 0 || conv_hist == 0 {
+            return Ok(None);
+        }
+        let qkv_2d = if prev_qkv.ndim()? == 3 {
+            prev_qkv.squeeze(Some(&[0]))?
+        } else {
+            prev_qkv.clone()
+        };
+        let off_i64 = self.row_offset as i64;
+        let keep_i64 = keep as i64;
+        let conv_hist_i64 = conv_hist as i64;
+        let is_contiguous_prefix = self.prev_indices.is_none()
+            && (self.accepted_nodes.is_empty()
+                || (self.accepted_nodes.len() >= keep
+                    && self.accepted_nodes[..keep]
+                        .iter()
+                        .enumerate()
+                        .all(|(j, &n)| n == j as i32)));
+        let new_conv = if keep >= conv_hist {
+            if is_contiguous_prefix {
+                qkv_2d.slice_axis(0, off_i64 + keep_i64 - conv_hist_i64, off_i64 + keep_i64)?
+            } else if self.accepted_nodes.len() >= keep {
+                let tail_idx: Vec<i32> = self.accepted_nodes[keep - conv_hist..keep]
+                    .iter()
+                    .map(|&n| self.row_offset as i32 + n)
+                    .collect();
+                let idx_arr = MxArray::from_int32(&tail_idx, &[conv_hist_i64])?;
+                qkv_2d.take(&idx_arr, 0)?
+            } else if let Some(ref idx) = self.prev_indices {
+                let lane_qkv =
+                    if self.row_offset == 0 && self.row_len == qkv_2d.shape_at(0)? as usize {
+                        qkv_2d
+                    } else {
+                        qkv_2d.slice_axis(0, off_i64, off_i64 + self.row_len as i64)?
+                    };
+                let taken = lane_qkv.take(idx, 0)?;
+                if keep == conv_hist {
+                    taken
+                } else {
+                    taken.slice_axis(0, keep_i64 - conv_hist_i64, keep_i64)?
+                }
+            } else {
+                qkv_2d.slice_axis(0, off_i64 + keep_i64 - conv_hist_i64, off_i64 + keep_i64)?
+            }
+        } else {
+            let old_2d = match old_conv {
+                Some(prev) => {
+                    if prev.ndim()? == 3 {
+                        prev.squeeze(Some(&[0]))?
+                    } else {
+                        prev.clone()
+                    }
+                }
+                None => {
+                    MxArray::zeros(&[conv_hist_i64, qkv_2d.shape_at(1)?], Some(qkv_2d.dtype()?))?
+                }
+            };
+            let kept_old = old_2d.slice_axis(0, keep_i64, conv_hist_i64)?;
+            let kept_new = if is_contiguous_prefix {
+                qkv_2d.slice_axis(0, off_i64, off_i64 + keep_i64)?
+            } else if self.row_offset == 0
+                && let Some(ref idx) = self.prev_indices
+            {
+                qkv_2d.take(idx, 0)?
+            } else if self.accepted_nodes.len() >= keep {
+                let shifted: Vec<i32> = self.accepted_nodes[..keep]
+                    .iter()
+                    .map(|&n| self.row_offset as i32 + n)
+                    .collect();
+                let idx_arr = MxArray::from_int32(&shifted, &[keep_i64])?;
+                qkv_2d.take(&idx_arr, 0)?
+            } else if let Some(ref idx) = self.prev_indices {
+                let lane_qkv = qkv_2d.slice_axis(0, off_i64, off_i64 + self.row_len as i64)?;
+                lane_qkv.take(idx, 0)?
+            } else {
+                qkv_2d.slice_axis(0, off_i64, off_i64 + keep_i64)?
+            };
+            MxArray::concatenate(&kept_old, &kept_new, 0)?
+        };
+        Ok(Some(new_conv))
     }
 }
 
@@ -201,6 +302,7 @@ pub(super) struct WaveTreeGdnLayout {
 #[derive(Default)]
 pub(super) struct CudaTreeGdnDummyCache {
     conv: Option<(i64, MxArray)>,
+    prev_qkv: Option<(i64, MxArray)>,
     state: Option<((i64, i64, i64), MxArray)>,
     prev: Option<((i64, i64, i64, i64), (MxArray, MxArray, MxArray, MxArray))>,
 }
@@ -211,6 +313,7 @@ impl CudaTreeGdnDummyCache {
         &mut self,
         need_state: bool,
         need_conv: bool,
+        need_prev_qkv: bool,
         need_prev: bool,
         conv_width: i64,
         kh: i64,
@@ -218,6 +321,7 @@ impl CudaTreeGdnDummyCache {
         kd: i64,
         vd: i64,
     ) -> Result<(
+        Option<MxArray>,
         Option<MxArray>,
         Option<MxArray>,
         Option<(MxArray, MxArray, MxArray, MxArray)>,
@@ -255,6 +359,21 @@ impl CudaTreeGdnDummyCache {
             None
         };
 
+        let prev_qkv = if need_prev_qkv {
+            if let Some((k, ref pq)) = self.prev_qkv
+                && k == conv_width
+            {
+                Some(pq.clone())
+            } else {
+                let z = MxArray::zeros(&[1, conv_width], Some(DType::BFloat16))?;
+                newly_created.push(z.clone());
+                self.prev_qkv = Some((conv_width, z.clone()));
+                Some(z)
+            }
+        } else {
+            None
+        };
+
         let prev = if need_prev {
             let key = (kh, nh, kd, vd);
             if let Some((k, ref p)) = self.prev
@@ -283,7 +402,7 @@ impl CudaTreeGdnDummyCache {
             MxArray::async_eval_arrays_with_context(&refs, "qwen4::tree_gdn::dummies")?;
         }
 
-        Ok((state, conv, prev))
+        Ok((state, conv, prev_qkv, prev))
     }
 }
 
@@ -427,18 +546,22 @@ impl Decoder {
         }
     }
 
-    /// Build lazy replayed recurrent states for any non-empty
-    /// `self.cuda_pending_gdn` slots without mutating `self.caches` or
-    /// `self.cuda_pending_gdn` and without synchronizing the GPU stream.
-    pub(super) fn build_cuda_pending_gdn_settle_pairs(&self) -> Result<Vec<(usize, MxArray)>> {
+    /// Build lazy replayed recurrent states (and settled conv histories when
+    /// `p.prev_qkv.is_some()`) for any non-empty `self.cuda_pending_gdn` slots
+    /// without mutating `self.caches` or `self.cuda_pending_gdn` and without
+    /// synchronizing the GPU stream.
+    pub(super) fn build_cuda_pending_gdn_settle_pairs(
+        &self,
+    ) -> Result<Vec<(usize, MxArray, Option<MxArray>)>> {
         if !self.cuda_pending_gdn.iter().any(Option::is_some) {
             return Ok(Vec::new());
         }
         let nh = self.config.linear_num_value_heads as i64;
         let kd = self.config.linear_key_head_dim as i64;
         let vd = self.config.linear_value_head_dim as i64;
+        let conv_hist = self.config.linear_conv_kernel_dim.saturating_sub(1);
         let tiled = self.gguf();
-        let mut settled_pairs: Vec<(usize, MxArray)> = Vec::new();
+        let mut settled_pairs: Vec<(usize, MxArray, Option<MxArray>)> = Vec::new();
         for (i, slot) in self.cuda_pending_gdn.iter().enumerate() {
             let Some(p) = slot.as_ref() else {
                 continue;
@@ -466,16 +589,18 @@ impl Decoder {
                     .ok_or_else(|| {
                         Error::from_reason("Qwen4 CUDA deferred GDN settle replay failed")
                     })?;
-            settled_pairs.push((i, settled));
+            let settled_conv = p.rebuild_settled_conv(self.caches[i].conv.as_ref(), conv_hist)?;
+            settled_pairs.push((i, settled, settled_conv));
         }
         Ok(settled_pairs)
     }
 
     /// Fold any remaining pending CUDA deferred GDN updates into
-    /// `self.caches[i].recurrent` via `gdn::replay` and clear `cuda_pending_gdn`.
+    /// `self.caches[i].recurrent` (and `self.caches[i].conv` when deferred
+    /// `prev_qkv` is present) via `gdn::replay` and clear `cuda_pending_gdn`.
     /// Atomic: borrows `cuda_pending_gdn` and evaluates every replayed state
-    /// FIRST; only commits `caches[i].recurrent` and clears `cuda_pending_gdn`
-    /// once `eval_arrays_with_context` returns `Ok(())`.
+    /// and settled conv FIRST; only commits `caches[i]` and clears
+    /// `cuda_pending_gdn` once `eval_arrays_with_context` returns `Ok(())`.
     /// Must be called on turn finish, `Drop`, or before any non-deferred step.
     pub fn settle_cuda_pending_gdn(&mut self) -> Result<()> {
         if !self.cuda_pending_gdn.iter().any(Option::is_some) {
@@ -483,11 +608,20 @@ impl Decoder {
         }
         let settled_pairs = self.build_cuda_pending_gdn_settle_pairs()?;
         if !settled_pairs.is_empty() {
-            let refs: Vec<&MxArray> = settled_pairs.iter().map(|(_, arr)| arr).collect();
+            let mut refs: Vec<&MxArray> = Vec::with_capacity(settled_pairs.len() * 2);
+            for (_, rec, conv_opt) in &settled_pairs {
+                refs.push(rec);
+                if let Some(conv) = conv_opt {
+                    refs.push(conv);
+                }
+            }
             MxArray::eval_arrays_with_context(&refs, "qwen4::decoder::settle_gdn")?;
         }
-        for (i, settled) in settled_pairs {
+        for (i, settled, settled_conv) in settled_pairs {
             self.caches[i].recurrent = Some(settled);
+            if let Some(conv) = settled_conv {
+                self.caches[i].conv = Some(conv);
+            }
         }
         for slot in &mut self.cuda_pending_gdn {
             *slot = None;
@@ -674,8 +808,27 @@ impl Decoder {
         }
         let (scale, dt) = self.gdn_scale_dt(i, &p, &g)?;
         let norm_w = self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?;
+        self.ensure_cuda_pending_gdn_len();
+        let prev_pending = self.cuda_pending_gdn[i].take();
+        let orig_conv = cache.conv.clone();
+        // Defensive guard: if the previous cycle deferred `conv` rebuild into
+        // `prev_pending.prev_qkv` (e.g., handoff from tree verify to flat 4-row
+        // verify), settle `cache.conv` before `math::gdn_prepare`.
+        if let Some(ref pend) = prev_pending {
+            let conv_hist = c.linear_conv_kernel_dim.saturating_sub(1);
+            match pend.rebuild_settled_conv(cache.conv.as_ref(), conv_hist) {
+                Ok(Some(settled_conv)) => {
+                    cache.conv = Some(settled_conv);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    self.cuda_pending_gdn[i] = prev_pending;
+                    return Err(err);
+                }
+            }
+        }
         let pre_conv = cache.conv.clone();
-        let Some([q, k, v, decay, beta]) = math::gdn_prepare(
+        let Some([q, k, v, decay, beta]) = (match math::gdn_prepare(
             &projections.qkv,
             &projections.a,
             &projections.b,
@@ -683,9 +836,16 @@ impl Decoder {
             &mut cache.conv,
             &scale,
             &dt,
-        )?
-        else {
-            cache.conv = pre_conv;
+        ) {
+            Ok(opt) => opt,
+            Err(err) => {
+                cache.conv = orig_conv;
+                self.cuda_pending_gdn[i] = prev_pending;
+                return Err(err);
+            }
+        }) else {
+            cache.conv = orig_conv;
+            self.cuda_pending_gdn[i] = prev_pending;
             return Ok(None);
         };
         // Move `cache.recurrent` out so `state_base` is uniquely owned (enabling
@@ -694,11 +854,16 @@ impl Decoder {
             Some(s) => (true, s),
             None => (
                 false,
-                MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32))?,
+                match MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32)) {
+                    Ok(z) => z,
+                    Err(err) => {
+                        cache.conv = orig_conv;
+                        self.cuda_pending_gdn[i] = prev_pending;
+                        return Err(err);
+                    }
+                },
             ),
         };
-        self.ensure_cuda_pending_gdn_len();
-        let prev_pending = self.cuda_pending_gdn[i].take();
         let has_prev_indices = prev_pending
             .as_ref()
             .is_some_and(|p| p.keep > 0 && p.prev_indices.is_some());
@@ -772,7 +937,7 @@ impl Decoder {
                     cache.recurrent = Some(state_base);
                 }
                 self.cuda_pending_gdn[i] = prev_pending;
-                cache.conv = pre_conv;
+                cache.conv = orig_conv;
                 return Err(err);
             }
         }) else {
@@ -780,7 +945,7 @@ impl Decoder {
                 cache.recurrent = Some(state_base);
             }
             self.cuda_pending_gdn[i] = prev_pending;
-            cache.conv = pre_conv;
+            cache.conv = orig_conv;
             return Ok(None);
         };
         let row_len = projections.qkv.shape_at(1)? as usize;
@@ -800,11 +965,15 @@ impl Decoder {
         )))
     }
 
-    /// Tree-verify CUDA deferred GDN step: runs `gdn::prepare_tree` with
-    /// `views.conv_taps_i32` and `gdn::tree_step_deferred_with_gate` with
-    /// `views.parent_i32`, folding any pending previous cycle's accepted rows
-    /// (contiguous or non-contiguous `prev_indices`) into `cache.recurrent`
-    /// in-register without materializing intermediate speculative states.
+    /// Tree-verify CUDA deferred GDN step: routes through
+    /// `gdn_tree_batch_lanes_cuda` (`L = 1`) so any deferred `prev_qkv` conv
+    /// update and `(k, v, g, beta)` recurrent update fold in-register in 2
+    /// launches, falling back cleanly to `gdn::prepare_tree` +
+    /// `gdn::tree_step_deferred_with_gate_inplace` if rejected.
+    ///
+    /// Both fast and fallback paths leave `cache.conv` and `tape.pre_conv` at
+    /// the settled pre-current-wave conv history so `commit_tree_deferred_inner`
+    /// never rebuilds `conv` at commit time.
     pub(super) fn cuda_verify_gdn_tree(
         &mut self,
         projections: &GdnProjections,
@@ -848,13 +1017,220 @@ impl Decoder {
         };
         let (scale, dt) = self.gdn_scale_dt(i, &p, &g)?;
         let norm_w = self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?;
-        let pre_conv = cache.conv.clone();
+        let row_len = if projections.qkv.ndim()? == 3 {
+            projections.qkv.shape_at(1)? as usize
+        } else {
+            projections.qkv.shape_at(0)? as usize
+        };
         let conv_width = (2 * kh + nh) * kd;
+
+        self.ensure_cuda_pending_gdn_len();
+        let prev_pending = self.cuda_pending_gdn[i].take();
+        let orig_conv = cache.conv.clone();
+        let taken_state = cache.recurrent.take();
+
+        // Fast path: route through `gdn_tree_batch_lanes_cuda` with `L = 1` so
+        // `prev_qkv` conv fold and recurrent fold execute in 2 fused launches.
+        let can_try_batch = matches!(norm_w.dtype()?, DType::Float32 | DType::BFloat16)
+            && prev_pending.as_ref().is_none_or(|pend| {
+                pend.keep <= 16
+                    && (pend.prev_indices.is_none() || pend.accepted_nodes.len() >= pend.keep)
+            });
+        if can_try_batch {
+            let mut prev_keep_val = 0i32;
+            let mut prev_indices_vals = [0i32; 16];
+            let mut active_prev_mask = 0u32;
+            let mut active_prev_conv_mask = 0u32;
+            let need_dummy_state = taken_state.is_none();
+            let need_dummy_conv = cache.conv.is_none();
+            let mut need_dummy_prev = true;
+            let mut need_dummy_prev_qkv = true;
+
+            if let Some(pend) = prev_pending.as_ref().filter(|p| p.keep > 0) {
+                prev_keep_val = pend.keep as i32;
+                active_prev_mask = 1u32;
+                need_dummy_prev = false;
+                if pend.prev_qkv.is_some() {
+                    active_prev_conv_mask = 1u32;
+                    need_dummy_prev_qkv = false;
+                }
+                let base = pend.row_offset as i32;
+                for (j, slot) in prev_indices_vals[..pend.keep].iter_mut().enumerate() {
+                    let local = pend.accepted_nodes.get(j).copied().unwrap_or(j as i32);
+                    *slot = base + local;
+                }
+            }
+
+            let batch_res =
+                (|| -> Result<Option<crate::kernels::qwen4::GdnTreeBatchLanesOutputs>> {
+                    let (dummy_state, dummy_conv, dummy_prev_qkv, dummy_prev) =
+                        self.cuda_tree_gdn_dummies.get_or_init(
+                            need_dummy_state,
+                            need_dummy_conv,
+                            need_dummy_prev_qkv,
+                            need_dummy_prev,
+                            conv_width,
+                            kh,
+                            nh,
+                            kd,
+                            vd,
+                        )?;
+                    let mut pack = crate::array::PackedU32Builder::with_capacity(20, 3);
+                    let roff_slot = pack.push_i32(&[0, row_len as i32], &[2])?;
+                    let pkeep_slot = pack.push_i32(&[prev_keep_val], &[1])?;
+                    let pidx_slot = pack.push_i32(&prev_indices_vals, &[1, 16])?;
+                    let packed = pack.finish()?;
+
+                    let inplace_state_mask = if active_prev_mask != 0
+                        && let Some(state) = taken_state.as_ref()
+                        && std::sync::Arc::strong_count(&state.handle) == 1
+                        && unsafe { mlx_sys::mlx_array_is_available(state.as_raw_ptr()) }
+                        && state.shape()?.as_ref() == [1, nh, vd, kd]
+                        && state.dtype()? == DType::Float32
+                    {
+                        1u32
+                    } else {
+                        0u32
+                    };
+
+                    let s_ref = match taken_state.as_ref() {
+                        Some(s) => s,
+                        None => dummy_state.as_ref().ok_or_else(|| {
+                            Error::from_reason("Qwen4 solo tree GDN missing dummy_state")
+                        })?,
+                    };
+                    let c_ref = match cache.conv.as_ref() {
+                        Some(c_arr) => c_arr,
+                        None => dummy_conv.as_ref().ok_or_else(|| {
+                            Error::from_reason("Qwen4 solo tree GDN missing dummy_conv")
+                        })?,
+                    };
+                    let (pqkv_ref, pk_ref, pv_ref, pg_ref, pb_ref) =
+                        if let Some(pend) = prev_pending.as_ref().filter(|p| p.keep > 0) {
+                            let pqkv = match pend.prev_qkv.as_ref() {
+                                Some(q) => q,
+                                None => dummy_prev_qkv.as_ref().ok_or_else(|| {
+                                    Error::from_reason("Qwen4 solo tree GDN missing dummy_prev_qkv")
+                                })?,
+                            };
+                            (pqkv, &pend.k, &pend.v, &pend.g, &pend.beta)
+                        } else {
+                            let pqkv = dummy_prev_qkv.as_ref().ok_or_else(|| {
+                                Error::from_reason("Qwen4 solo tree GDN missing dummy_prev_qkv")
+                            })?;
+                            let (dk, dv, dg, db) = dummy_prev.as_ref().ok_or_else(|| {
+                                Error::from_reason("Qwen4 solo tree GDN missing dummy_prev")
+                            })?;
+                            (pqkv, dk, dv, dg, db)
+                        };
+
+                    crate::kernels::qwen4::gdn_tree_batch_lanes_cuda(
+                        &projections.qkv,
+                        &projections.z,
+                        &projections.a,
+                        &projections.b,
+                        &conv,
+                        &scale,
+                        &dt,
+                        &norm_w,
+                        &packed[roff_slot.index()],
+                        &views.conv_taps_i32,
+                        &views.parent_i32,
+                        &packed[pkeep_slot.index()],
+                        &packed[pidx_slot.index()],
+                        &[s_ref],
+                        &[c_ref],
+                        &[pqkv_ref],
+                        &[pk_ref],
+                        &[pv_ref],
+                        &[pg_ref],
+                        &[pb_ref],
+                        active_prev_mask,
+                        active_prev_conv_mask,
+                        inplace_state_mask,
+                        c.rms_norm_eps,
+                        self.gguf(),
+                        c.output_gate_type == "sigmoid",
+                    )
+                })();
+
+            match batch_res {
+                Ok(Some(batch_out)) => {
+                    let crate::kernels::qwen4::GdnTreeBatchLanesOutputs {
+                        out,
+                        k_tape,
+                        v_tape,
+                        g_tape,
+                        beta_tape,
+                        mut conv_outs,
+                        mut state_outs,
+                    } = batch_out;
+                    if active_prev_conv_mask != 0 {
+                        cache.conv = Some(conv_outs.remove(0));
+                    }
+                    let pre_conv = cache.conv.clone();
+                    if active_prev_mask != 0 {
+                        cache.recurrent = Some(state_outs.remove(0));
+                    } else {
+                        cache.recurrent = taken_state;
+                    }
+                    return Ok((
+                        out,
+                        VerifyGdnLayerTape {
+                            qkv: projections.qkv.clone(),
+                            pre_conv,
+                            k: k_tape,
+                            v: v_tape,
+                            g: g_tape,
+                            beta: beta_tape,
+                            row_offset: 0,
+                            row_len,
+                        },
+                    ));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    cache.recurrent = taken_state;
+                    cache.conv = orig_conv;
+                    self.cuda_pending_gdn[i] = prev_pending;
+                    return Err(err);
+                }
+            }
+        }
+
+        // Clean fallback when `gdn_tree_batch_lanes_cuda` returns `Ok(None)`
+        // (or is bypassed): rebuild `cache.conv` if `prev_qkv.is_some()` before
+        // calling `gdn::prepare_tree`, then leave `cache.conv` at the settled
+        // pre-wave conv (`pre_conv`) to match `commit_tree_deferred_inner`.
+        if let Some(ref pend) = prev_pending {
+            let conv_hist = c.linear_conv_kernel_dim.saturating_sub(1);
+            match pend.rebuild_settled_conv(cache.conv.as_ref(), conv_hist) {
+                Ok(Some(settled_conv)) => {
+                    cache.conv = Some(settled_conv);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    cache.recurrent = taken_state;
+                    cache.conv = orig_conv;
+                    self.cuda_pending_gdn[i] = prev_pending;
+                    return Err(err);
+                }
+            }
+        }
+        let pre_conv = cache.conv.clone();
         let old_conv = match &pre_conv {
             Some(s) => s.clone(),
-            None => MxArray::zeros(&[3, conv_width], Some(DType::BFloat16))?,
+            None => match MxArray::zeros(&[3, conv_width], Some(DType::BFloat16)) {
+                Ok(z) => z,
+                Err(err) => {
+                    cache.recurrent = taken_state;
+                    cache.conv = orig_conv;
+                    self.cuda_pending_gdn[i] = prev_pending;
+                    return Err(err);
+                }
+            },
         };
-        let [q, k, v, decay, beta, next_conv] = crate::kernels::gdn::prepare_tree(
+        let prep_res = crate::kernels::gdn::prepare_tree(
             &projections.qkv,
             &projections.a,
             &projections.b,
@@ -865,19 +1241,36 @@ impl Decoder {
             &views.conv_taps_i32,
             false,
             false,
-        )?
-        .ok_or_else(|| Error::from_reason("Qwen4 CUDA gdn::prepare_tree failed"))?;
-        // Move `cache.recurrent` out so `state_base` is uniquely owned (ready for
-        // in-place buffer donation via `tree_step_deferred_with_gate_inplace`).
-        let (had_recurrent, state_base) = match cache.recurrent.take() {
+        );
+        let [q, k, v, decay, beta, _next_conv] = match prep_res {
+            Ok(Some(arrs)) => arrs,
+            Ok(None) => {
+                cache.recurrent = taken_state;
+                cache.conv = orig_conv;
+                self.cuda_pending_gdn[i] = prev_pending;
+                return Err(Error::from_reason("Qwen4 CUDA gdn::prepare_tree failed"));
+            }
+            Err(err) => {
+                cache.recurrent = taken_state;
+                cache.conv = orig_conv;
+                self.cuda_pending_gdn[i] = prev_pending;
+                return Err(err);
+            }
+        };
+        let (had_recurrent, state_base) = match taken_state {
             Some(s) => (true, s),
             None => (
                 false,
-                MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32))?,
+                match MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32)) {
+                    Ok(z) => z,
+                    Err(err) => {
+                        cache.conv = orig_conv;
+                        self.cuda_pending_gdn[i] = prev_pending;
+                        return Err(err);
+                    }
+                },
             ),
         };
-        self.ensure_cuda_pending_gdn_len();
-        let prev_pending = self.cuda_pending_gdn[i].take();
         let has_prev_keep = prev_pending.as_ref().is_some_and(|p| p.keep > 0);
         let can_alias = had_recurrent
             && has_prev_keep
@@ -916,6 +1309,7 @@ impl Decoder {
                 if had_recurrent {
                     cache.recurrent = Some(state_base);
                 }
+                cache.conv = orig_conv;
                 self.cuda_pending_gdn[i] = prev_pending;
                 return Err(err);
             }
@@ -923,13 +1317,13 @@ impl Decoder {
             if had_recurrent {
                 cache.recurrent = Some(state_base);
             }
+            cache.conv = orig_conv;
             self.cuda_pending_gdn[i] = prev_pending;
             return Err(Error::from_reason(
                 "Qwen4 CUDA gdn::tree_step_deferred_with_gate failed",
             ));
         };
-        let row_len = projections.qkv.shape_at(1)? as usize;
-        cache.conv = Some(next_conv);
+        cache.conv = pre_conv.clone();
         cache.recurrent = Some(next_state_base);
         Ok((
             out,

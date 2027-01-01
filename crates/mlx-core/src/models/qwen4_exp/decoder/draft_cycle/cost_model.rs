@@ -1710,6 +1710,7 @@ impl WaveCostModel {
                 && b_count == 0
                 && (outlier_clamped
                     || (!any_tree_peer
+                        && cell_count == 0
                         && elapsed_ms > VERIFY_OUTLIER_CLAMP_RATIO * prior_obs.max(MIN_SAMPLE_MS)));
             // Never let a one-off cold spike (e.g. cold CUDA Graph capture,
             // JIT, or OS preemption) seed a previously unobserved width at

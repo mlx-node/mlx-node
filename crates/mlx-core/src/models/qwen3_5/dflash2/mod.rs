@@ -1561,20 +1561,22 @@ impl DFlash2Model {
                     return Ok(false);
                 };
                 let cap = archive.cap() as i64;
+                let slots = archive.slots();
                 if archive.layers.len() != num_layers
                     || pre_rope_kv.len() != num_layers
                     || !archive.has_buffers()
                     || archive.end != base_i64
                     || cap <= 0
+                    || slots < cap
                     || rows >= cap
                 {
                     return Ok(false);
                 }
-                let slot_i64 = base_i64 % cap;
+                let slot_i64 = base_i64 % slots;
                 let Ok(slot) = i32::try_from(slot_i64) else {
                     return Ok(false);
                 };
-                let first = rows.min(cap - slot_i64);
+                let first = rows.min(slots - slot_i64);
                 let second = rows - first;
                 for (layer_idx, (arch_layer, (k_pre, v))) in
                     archive.layers.iter().zip(pre_rope_kv.iter()).enumerate()
