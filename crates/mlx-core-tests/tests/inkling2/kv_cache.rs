@@ -230,4 +230,52 @@ mod tests {
                 > free_before_swa
         );
     }
+
+    #[test]
+    fn inkling2_vmm_growth_max_step_windows_cap_and_zero_on_vmm_grow_disabled() {
+        // Exact Inkling-2-Mini Global INT8 KTM bytes per block: 8 layers * 67,584 B = 540,672 B.
+        const GLOBAL_BPB: u64 = 8 * 67_584;
+        const WINDOWS_CAP_BYTES: u64 = 512u64 << 20;
+
+        // Windows caps geometric VMM growth step to <= 512 MiB (floored at extent_blocks).
+        let win_step = effective_vmm_growth_max_step_blocks(256, 32_768, GLOBAL_BPB, true, true);
+        assert_eq!(win_step, (WINDOWS_CAP_BYTES / GLOBAL_BPB) as u32);
+        assert!(u64::from(win_step) * GLOBAL_BPB <= WINDOWS_CAP_BYTES);
+        assert!(win_step >= 256);
+
+        // If a single extent already exceeds 512 MiB, Windows floors at extent_blocks.
+        let big_bpb = 4u64 << 20; // 4 MiB/block -> 256 blocks = 1 GiB
+        assert_eq!(
+            effective_vmm_growth_max_step_blocks(256, 4096, big_bpb, true, true),
+            256
+        );
+
+        // Non-Windows keeps >= 16 * extent on large zero-copy VMM pools.
+        let linux_step = effective_vmm_growth_max_step_blocks(256, 32_768, GLOBAL_BPB, true, false);
+        assert!(linux_step >= 256 * 16);
+
+        // Both Group 0 (Global) and Group 1 (SWA) pools must opt out of VMM grow zeroing.
+        if !mlx_core::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        let cfg = mini_config();
+        let paged_cfg = Inkling2PagedConfig::default_for_config(&cfg)
+            .with_kv_format(KvFormat::Int8)
+            .with_max_model_len(4096)
+            .with_max_chunk(512)
+            .with_max_concurrent_sequences(2);
+        let coord = Inkling2KVCacheCoordinator::new_for_config(&cfg, paged_cfg).unwrap();
+        assert!(
+            !coord.full_adapter().layer_kv_pool().zero_on_vmm_grow(),
+            "Group 0 (Global) pool must set zero_on_vmm_grow = false"
+        );
+        assert!(
+            !coord
+                .sliding_adapter()
+                .unwrap()
+                .layer_kv_pool()
+                .zero_on_vmm_grow(),
+            "Group 1 (SWA) pool must set zero_on_vmm_grow = false"
+        );
+    }
 }

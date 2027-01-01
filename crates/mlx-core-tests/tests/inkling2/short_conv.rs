@@ -751,4 +751,229 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn lazy_visit_short_conv_tape_ranges_match_eager_commits_and_skip_full_accept() {
+        let num_visits = 48usize;
+        let kv_dim = 16usize;
+        let hidden = 32usize;
+        let lane_lens = [8usize, 8, 8];
+        let total_rows: usize = lane_lens.iter().sum();
+
+        let mut seed = 0x1A2B_3C4Du64;
+        let mut next_vals = |count: usize| -> Vec<f32> {
+            let mut v = Vec::with_capacity(count);
+            for _ in 0..count {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                v.push(((seed >> 40) as f32) / 16777216.0 - 0.5);
+            }
+            v
+        };
+
+        let mut lazy_tapes: Vec<Inkling2ShortConvTape> = (0..lane_lens.len())
+            .map(|_| Inkling2ShortConvTape::new(num_visits))
+            .collect();
+        let mut eager_tapes: Vec<Inkling2ShortConvTape> = (0..lane_lens.len())
+            .map(|_| Inkling2ShortConvTape::new(num_visits))
+            .collect();
+        let init_state =
+            Inkling2ShortConvState::new(num_visits, 4, kv_dim, hidden, DType::BFloat16).unwrap();
+
+        for v_idx in 0..num_visits {
+            let shared_k = MxArray::from_float32(
+                &next_vals(total_rows * kv_dim),
+                &[total_rows as i64, kv_dim as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let shared_v = MxArray::from_float32(
+                &next_vals(total_rows * kv_dim),
+                &[total_rows as i64, kv_dim as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let shared_ap = MxArray::from_float32(
+                &next_vals(total_rows * hidden),
+                &[total_rows as i64, hidden as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let shared_mp = MxArray::from_float32(
+                &next_vals(total_rows * hidden),
+                &[total_rows as i64, hidden as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+
+            let mut off = 0i64;
+            for (lane_idx, &len) in lane_lens.iter().enumerate() {
+                let start = off;
+                let end = off + len as i64;
+                off = end;
+                let hk = MxArray::from_float32(&next_vals(3 * kv_dim), &[3, kv_dim as i64])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                let hv = MxArray::from_float32(&next_vals(3 * kv_dim), &[3, kv_dim as i64])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                let hap = MxArray::from_float32(&next_vals(3 * hidden), &[3, hidden as i64])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                let hmp = MxArray::from_float32(&next_vals(3 * hidden), &[3, hidden as i64])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+
+                let lv = &mut lazy_tapes[lane_idx].visits[v_idx];
+                lv.k = Some(StreamShortConvTape {
+                    hist_before: hk.clone(),
+                    rows: shared_k.clone(),
+                });
+                lv.v = Some(StreamShortConvTape {
+                    hist_before: hv.clone(),
+                    rows: shared_v.clone(),
+                });
+                lv.attn_post = Some(StreamShortConvTape {
+                    hist_before: hap.clone(),
+                    rows: shared_ap.clone(),
+                });
+                lv.mlp_post = Some(StreamShortConvTape {
+                    hist_before: hmp.clone(),
+                    rows: shared_mp.clone(),
+                });
+                lv.set_lazy_ranges_for_test(start, end);
+
+                let ev = &mut eager_tapes[lane_idx].visits[v_idx];
+                ev.k = Some(StreamShortConvTape {
+                    hist_before: hk,
+                    rows: shared_k.slice(&[start, 0], &[end, kv_dim as i64]).unwrap(),
+                });
+                ev.v = Some(StreamShortConvTape {
+                    hist_before: hv,
+                    rows: shared_v.slice(&[start, 0], &[end, kv_dim as i64]).unwrap(),
+                });
+                ev.attn_post = Some(StreamShortConvTape {
+                    hist_before: hap,
+                    rows: shared_ap.slice(&[start, 0], &[end, hidden as i64]).unwrap(),
+                });
+                ev.mlp_post = Some(StreamShortConvTape {
+                    hist_before: hmp,
+                    rows: shared_mp.slice(&[start, 0], &[end, hidden as i64]).unwrap(),
+                });
+            }
+        }
+
+        for lane_idx in 0..lane_lens.len() {
+            let lt = &lazy_tapes[lane_idx];
+            let et = &eager_tapes[lane_idx];
+
+            // 1. Prefix commits (0, 1, 2, 3, 5, 8) match eager sliced tape bit-for-bit.
+            for keep in [0usize, 1, 2, 3, 5, 8] {
+                let mut got = init_state.clone();
+                let mut want = init_state.clone();
+                lt.commit_prefix(keep, &mut got).unwrap();
+                et.commit_prefix(keep, &mut want).unwrap();
+                for v in 0..num_visits {
+                    for (name, a, b) in [
+                        ("k", &got.visits[v].k, &want.visits[v].k),
+                        ("v", &got.visits[v].v, &want.visits[v].v),
+                        (
+                            "attn_post",
+                            &got.visits[v].attn_post,
+                            &want.visits[v].attn_post,
+                        ),
+                        (
+                            "mlp_post",
+                            &got.visits[v].mlp_post,
+                            &want.visits[v].mlp_post,
+                        ),
+                    ] {
+                        let av = a.astype(DType::Float32).unwrap().to_float32().unwrap();
+                        let bv = b.astype(DType::Float32).unwrap().to_float32().unwrap();
+                        assert_eq!(
+                            av.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                            bv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                            "lane={lane_idx} keep={keep} visit={v} stream={name}"
+                        );
+                    }
+                }
+            }
+
+            // 2. Full-accept `commit_prefix_after_linear_forward(8)` takes zero-op fast path.
+            let mut full_state = init_state.clone();
+            let ptr_before = full_state.visits[0].k.as_raw_ptr();
+            lt.commit_prefix_after_linear_forward(8, &mut full_state)
+                .unwrap();
+            assert_eq!(
+                full_state.visits[0].k.as_raw_ptr(),
+                ptr_before,
+                "lane={lane_idx}: full-accept linear commit must keep existing handles without slicing"
+            );
+
+            // 3. Tree commits & path commits match eager sliced tape bit-for-bit.
+            for &(path, is_contig) in &[
+                (&[0u32, 3][..], false),
+                (&[0u32, 2, 5, 7][..], false),
+                (&[0u32, 1, 2][..], true),
+            ] {
+                let mut got = init_state.clone();
+                let mut want = init_state.clone();
+                lt.commit_tree(path, is_contig, &mut got).unwrap();
+                et.commit_tree(path, is_contig, &mut want).unwrap();
+                for v in 0..num_visits {
+                    let av = got.visits[v]
+                        .mlp_post
+                        .astype(DType::Float32)
+                        .unwrap()
+                        .to_float32()
+                        .unwrap();
+                    let bv = want.visits[v]
+                        .mlp_post
+                        .astype(DType::Float32)
+                        .unwrap()
+                        .to_float32()
+                        .unwrap();
+                    assert_eq!(
+                        av.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        bv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        "lane={lane_idx} commit_tree={path:?} visit={v}"
+                    );
+                }
+            }
+
+            let mut got_path = init_state.clone();
+            let mut want_path = init_state.clone();
+            lt.commit_path(&[0, 2, 5, 7], &mut got_path).unwrap();
+            et.commit_path(&[0, 2, 5, 7], &mut want_path).unwrap();
+            let av = got_path.visits[0]
+                .k
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap();
+            let bv = want_path.visits[0]
+                .k
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap();
+            assert_eq!(
+                av.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                bv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            );
+
+            // 4. Bounds checks must enforce lane length (8), NOT backing tensor length (24).
+            let mut err_st = init_state.clone();
+            assert!(lt.commit_prefix(9, &mut err_st).is_err());
+            assert!(lt.commit_tree(&[0, 8], false, &mut err_st).is_err());
+            assert!(lt.commit_path(&[0, 8], &mut err_st).is_err());
+        }
+    }
 }

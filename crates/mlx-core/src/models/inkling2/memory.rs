@@ -89,12 +89,14 @@ pub struct Inkling2PoolPlan {
     pub block_size: u32,
     pub max_chunk: u32,
     pub lanes: u32,
-    /// Global (Group 0, 8 visits) initial runway blocks and max growth ceiling.
+    /// Global (Group 0, 8 visits) upfront initial blocks, shrink-floor runway blocks, and max ceiling.
+    pub global_initial_blocks: u32,
     pub global_runway_blocks: u32,
     pub global_max_blocks: u32,
     pub global_extent_blocks: u32,
     pub global_bytes_per_block: u64,
-    /// SWA (Group 1, 40 visits) initial runway blocks and max growth ceiling.
+    /// SWA (Group 1, 40 visits) upfront initial blocks, shrink-floor runway blocks, and max ceiling.
+    pub swa_initial_blocks: u32,
     pub swa_runway_blocks: u32,
     pub swa_max_blocks: u32,
     pub swa_extent_blocks: u32,
@@ -277,14 +279,89 @@ pub fn inkling2_scheduler_lanes() -> u32 {
     }
 }
 
-/// Extent growth quantum (in blocks) for a KV pool with `bytes_per_block`.
-pub fn extent_growth_blocks(bytes_per_block: u64) -> u32 {
+/// Extent growth quantum (in blocks) for a KV pool with `bytes_per_block`, aligned up to a
+/// multiple of `align` blocks so CUDA VMM physical mappings land cleanly on 2 MiB `gran_min`
+/// boundaries without trailing slack.
+pub fn extent_growth_blocks_aligned(bytes_per_block: u64, align: u32) -> u32 {
+    let align_u64 = u64::from(align.max(1));
     if bytes_per_block == 0 {
-        return 64;
+        return align_u64.max(64).min(u64::from(u32::MAX)) as u32;
     }
-    INKLING2_EXTENT_TARGET_BYTES
+    let raw = INKLING2_EXTENT_TARGET_BYTES
         .div_ceil(bytes_per_block)
-        .clamp(16, u64::from(u32::MAX)) as u32
+        .max(align_u64);
+    let aligned = raw.div_ceil(align_u64).saturating_mul(align_u64);
+    aligned.clamp(align_u64, u64::from(u32::MAX)) as u32
+}
+
+/// Extent growth quantum (in blocks) for a KV pool with `bytes_per_block`, aligned to 64-block
+/// multiples for clean 2 MiB VMM physical granularity boundaries.
+pub fn extent_growth_blocks(bytes_per_block: u64) -> u32 {
+    extent_growth_blocks_aligned(bytes_per_block, 64)
+}
+
+/// Size upfront Global (Group 0) `initial_blocks` when zero-copy CUDA VMM is active.
+///
+/// On Metal or non-VMM pools, preserves `initial_blocks.max(runway_blocks).min(max_blocks)`.
+/// On zero-copy CUDA VMM, scales upfront allocation by `dynamic_budget_bytes` to eliminate
+/// mid-burst Windows WDDM `D3DKMTMakeResident` page-commit stalls while staying strictly within
+/// `dynamic_budget_bytes / 4` and `max_blocks`:
+/// - `>= 16 GiB` headroom -> target up to `4 GiB` upfront
+/// - `>= 8 GiB` headroom  -> target up to `2 GiB` upfront
+/// - `>= 4 GiB` headroom  -> target up to `1 GiB` upfront
+/// - `< 4 GiB` headroom   -> stay lean at `runway_blocks`
+#[inline]
+pub fn clamp_global_initial_blocks_for_zero_copy_cuda_vmm(
+    initial_blocks: u32,
+    runway_blocks: u32,
+    max_blocks: u32,
+    bytes_per_block: u64,
+    dynamic_budget_bytes: u64,
+    zero_copy_cuda_vmm: bool,
+) -> u32 {
+    if !zero_copy_cuda_vmm {
+        return initial_blocks.max(runway_blocks).min(max_blocks).max(1);
+    }
+    const GIB: u64 = 1u64 << 30;
+    let target_bytes = if dynamic_budget_bytes >= 16 * GIB {
+        4 * GIB
+    } else if dynamic_budget_bytes >= 8 * GIB {
+        2 * GIB
+    } else if dynamic_budget_bytes >= 4 * GIB {
+        GIB
+    } else {
+        0
+    };
+    let bpb = bytes_per_block.max(1);
+    let capped_bytes = target_bytes.min(dynamic_budget_bytes / 4);
+    // Align down to 256-block multiples so VMM planes start cleanly on 2 MiB
+    // physical granularity boundaries without wasted trailing slack.
+    let target_blocks = ((capped_bytes / bpb).min(u64::from(u32::MAX)) as u32) & !255u32;
+    target_blocks.max(runway_blocks).min(max_blocks).max(1)
+}
+
+/// Size upfront SWA (Group 1) `initial_blocks` when zero-copy CUDA VMM is active.
+///
+/// SWA's full `swa_max_blocks` ceiling is already reserved inside `non_global_state`. When
+/// zero-copy CUDA VMM is active and `dynamic_budget_bytes >= 4 GiB`, pre-size SWA directly to
+/// `swa_max_blocks` to avoid mid-run WDDM VMM commits on all 40 SWA visits; otherwise keep
+/// compact `swa_runway_blocks`.
+#[inline]
+pub fn clamp_swa_initial_blocks_for_zero_copy_cuda_vmm(
+    runway_blocks: u32,
+    max_blocks: u32,
+    dynamic_budget_bytes: u64,
+    zero_copy_cuda_vmm: bool,
+) -> u32 {
+    if max_blocks == 0 {
+        return 0;
+    }
+    const GIB: u64 = 1u64 << 30;
+    if zero_copy_cuda_vmm && dynamic_budget_bytes >= 4 * GIB {
+        max_blocks
+    } else {
+        runway_blocks.min(max_blocks).max(1)
+    }
 }
 
 /// Conservative transient activation scratch (in bytes) for one prefill chunk of up to `max_chunk`
@@ -553,11 +630,33 @@ pub fn evaluate_inkling2_plan(
         })
         .max(block_size);
 
+    let zero_copy_cuda_vmm = !crate::accelerator::host_has_metal()
+        && crate::accelerator::cuda_ops_available()
+        && unsafe { mlx_sys::mlx_cuda_kv_vmm_is_supported() };
+    let global_runway_blocks = pool.runway_blocks.max(1);
+    let global_max_blocks = pool.max_blocks.max(global_runway_blocks).max(1);
+    let global_initial_blocks = clamp_global_initial_blocks_for_zero_copy_cuda_vmm(
+        pool.initial_blocks,
+        global_runway_blocks,
+        global_max_blocks,
+        global_bpb,
+        memory_plan.dynamic_budget_bytes,
+        zero_copy_cuda_vmm,
+    );
+    let swa_initial_blocks = clamp_swa_initial_blocks_for_zero_copy_cuda_vmm(
+        swa_runway_blocks,
+        swa_max_blocks,
+        memory_plan.dynamic_budget_bytes,
+        zero_copy_cuda_vmm,
+    );
+
     Ok(Inkling2PoolPlan {
-        global_runway_blocks: pool.runway_blocks.max(1),
-        global_max_blocks: pool.max_blocks.max(pool.runway_blocks).max(1),
-        global_extent_blocks: extent_growth_blocks(global_bpb),
+        global_initial_blocks,
+        global_runway_blocks,
+        global_max_blocks,
+        global_extent_blocks: extent_growth_blocks_aligned(global_bpb, 256),
         global_bytes_per_block: global_bpb,
+        swa_initial_blocks,
         swa_runway_blocks,
         swa_max_blocks,
         swa_extent_blocks: extent_growth_blocks(swa_bpb).min(swa_max_blocks.max(1)),

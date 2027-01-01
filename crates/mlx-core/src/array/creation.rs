@@ -74,8 +74,29 @@ impl MxArray {
 
     /// Create an MxArray with MLX `bool_` dtype directly from a host `&[bool]`
     /// slice (1 byte per element, zero GPU dispatches).
+    ///
+    /// On CUDA GPUs, payloads `>= 16 KiB` route through the persistent pinned
+    /// staging ring (`mlx_array_from_host_bytes_cuda_pooled(..., sync_after_copy = false)`)
+    /// so MLX's 16 KiB `move_to_device_memory` `encoder.synchronize()` cliff
+    /// never stalls the CPU on attention masks.
     pub fn from_bool(data: &[bool], shape: &[i64]) -> Result<Self> {
         validate_data_shape(data.len(), shape, "from_bool")?;
+        const CUDA_BOOL_DTYPE_CODE: i32 = 7;
+        if data.len() >= 16_384 && crate::accelerator::cuda_ops_available() {
+            let handle = unsafe {
+                sys::mlx_array_from_host_bytes_cuda_pooled(
+                    data.as_ptr().cast(),
+                    data.len(),
+                    shape.as_ptr(),
+                    shape.len(),
+                    CUDA_BOOL_DTYPE_CODE,
+                    false,
+                )
+            };
+            if !handle.is_null() {
+                return MxArray::from_handle(handle, "array_from_bool");
+            }
+        }
         let handle =
             unsafe { sys::mlx_array_from_bool(data.as_ptr(), shape.as_ptr(), shape.len()) };
         MxArray::from_handle(handle, "array_from_bool")
@@ -271,5 +292,41 @@ impl MxArray {
     pub fn buffer_ptr(&self) -> *const c_void {
         // SAFETY: the handle is a live array.
         unsafe { sys::mlx_array_buffer_ptr(self.handle.0) }
+    }
+}
+
+#[cfg(test)]
+mod creation_tests {
+    use super::*;
+
+    #[test]
+    fn from_bool_large_cuda_pooled_matches_exact_values() {
+        // Exercises the >= 16 KiB CUDA pinned-ring upload path (e.g. DFlash2
+        // `[1, 1, 8, 2056]` = 16_448-byte ring attention mask) as well as a
+        // slightly larger odd-shaped payload and verifies exact round-trip values.
+        let rows = 8i64;
+        let cols = 2056i64;
+        let len = (rows * cols) as usize;
+        assert!(len >= 16_384);
+        let data: Vec<bool> = (0..len)
+            .map(|i| ((i.wrapping_mul(37) ^ (i >> 3)) & 3) != 0)
+            .collect();
+
+        let arr = MxArray::from_bool(&data, &[1, 1, rows, cols]).expect("from_bool >= 16 KiB");
+        assert_eq!(arr.shape().unwrap().as_ref(), &[1, 1, rows, cols]);
+
+        // Cast to uint8 on the default device (validating GPU-side
+        // `cudaStreamWaitEvent` ordering on CUDA without any manual sync) and
+        // check every single element.
+        let as_u8 = arr.astype(DType::Uint8).expect("astype uint8");
+        let got = as_u8.to_uint8().expect("to_uint8");
+        assert_eq!(got.len(), len);
+        for (i, (&expected, &actual)) in data.iter().zip(got.iter()).enumerate() {
+            assert_eq!(
+                actual,
+                u8::from(expected),
+                "from_bool mismatch at index {i}: expected {expected}, got {actual}"
+            );
+        }
     }
 }

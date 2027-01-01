@@ -62,6 +62,46 @@ pub const INKLING2_DEFAULT_MAX_CONCURRENT_SEQS: u32 = 4;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 const MIN_POOL_MEMORY_MB: u64 = mlx_paged_attn::MIN_GPU_MEMORY_MB as u64;
 
+/// Geometric KV pool growth step cap scaled to the planned pool budget.
+#[inline]
+fn geometric_max_step_blocks(extent: u32, max_blocks: u32, bytes_per_block: u64) -> u32 {
+    const GIB: u64 = 1u64 << 30;
+    let max_pool_bytes = u64::from(max_blocks).saturating_mul(bytes_per_block);
+    let mult = if max_pool_bytes >= 32 * GIB {
+        32
+    } else if max_pool_bytes >= 16 * GIB {
+        16
+    } else {
+        8
+    };
+    extent.saturating_mul(mult)
+}
+
+/// Compute the effective geometric VMM growth `max_step` in blocks.
+///
+/// On Windows (`is_windows == true`), caps `max_step` to at most `512 MiB` worth of blocks
+/// (floored at `extent_blocks`) so any rare mid-run VMM grow stays small and avoids multi-second
+/// WDDM `D3DKMTMakeResident` stalls.
+#[inline]
+pub fn effective_vmm_growth_max_step_blocks(
+    extent_blocks: u32,
+    max_blocks: u32,
+    bytes_per_block: u64,
+    zero_copy_resizable: bool,
+    is_windows: bool,
+) -> u32 {
+    let mut max_step = geometric_max_step_blocks(extent_blocks, max_blocks, bytes_per_block);
+    if is_windows {
+        const WINDOWS_MAX_GROW_BYTES: u64 = 512u64 << 20;
+        let bpb = bytes_per_block.max(1);
+        let cap_blocks = (WINDOWS_MAX_GROW_BYTES / bpb).min(u64::from(u32::MAX)) as u32;
+        max_step = max_step.min(cap_blocks).max(extent_blocks);
+    } else if max_blocks >= 4096 && zero_copy_resizable {
+        max_step = max_step.max(extent_blocks.saturating_mul(16));
+    }
+    max_step.min(max_blocks.max(1)).max(1)
+}
+
 /// Default KV format for Inkling-2-Mini: **INT8 32-token KTM** on Metal and CUDA GPU, BF16 elsewhere.
 pub fn default_inkling2_kv_format() -> KvFormat {
     let gpu_paged = crate::engine::persistence::paged_kv_backend_available()
@@ -397,6 +437,9 @@ impl Inkling2KVCacheCoordinator {
                     group.group_id
                 ))
             })?;
+            // Every Inkling2 paged attention reader strictly clamps reads to `seq_lens` and
+            // `sliding_window`, and null sentinel block 0 is zero-initialized at plane creation.
+            pool.set_zero_on_vmm_grow(false);
             let adapter = match group.attention_kind {
                 AttentionKind::Full => {
                     PagedKVCacheAdapter::new(allocator, Arc::new(pool), block_size)
@@ -497,6 +540,7 @@ impl Inkling2KVCacheCoordinator {
                 page_layout,
             )
             .map_err(Error::from_reason)?;
+            pool.set_zero_on_vmm_grow(false);
             let mut adapter = match group.attention_kind {
                 AttentionKind::Full => {
                     PagedKVCacheAdapter::new(allocator, Arc::new(pool), block_size)
@@ -593,54 +637,6 @@ impl Inkling2KVCacheCoordinator {
         .map_err(Error::from_reason)?;
 
         let (metal_dtype, page_layout, kv_dtype) = kv_format_metal_layout(plan.kv_format);
-        // Compute each group's pool config up front so the governor admission
-        // reserves the actual projected physical bytes (including CUDA VMM
-        // per-plane granularity rounding on growable pools) rather than logical
-        // bytes alone.
-        let mut group_configs = Vec::with_capacity(groups.len());
-        let mut runway_bytes = 0u64;
-        for group in &groups {
-            let num_layers = u32::try_from(group.physical_layer_indices.len())
-                .map_err(|_| Error::from_reason("Inkling2 KV group layer count overflows u32"))?;
-            let (initial_blocks, max_blocks, bpb, extent_blocks) = match group.attention_kind {
-                AttentionKind::Full => (
-                    plan.global_runway_blocks,
-                    plan.global_max_blocks,
-                    plan.global_bytes_per_block,
-                    plan.global_extent_blocks,
-                ),
-                AttentionKind::SlidingWindow { .. } => (
-                    plan.swa_runway_blocks,
-                    plan.swa_max_blocks,
-                    plan.swa_bytes_per_block,
-                    plan.swa_extent_blocks,
-                ),
-            };
-            let group_memory_mb = bpb
-                .saturating_mul(u64::from(max_blocks))
-                .div_ceil(BYTES_PER_MIB)
-                .max(MIN_POOL_MEMORY_MB);
-            let group_memory_mb = u32::try_from(group_memory_mb).unwrap_or(u32::MAX);
-            let pa_config = PagedAttentionConfig {
-                block_size,
-                gpu_memory_mb: group_memory_mb,
-                head_size: group.physical_layout.head_size,
-                num_kv_heads: group.physical_layout.num_kv_heads,
-                num_layers,
-                max_seq_len: Some(max_model_len),
-                max_batch_size: Some(plan.lanes.max(1)),
-            };
-            let group_runway_bytes = LayerKVPool::projected_initial_resident_bytes_with_layout(
-                &pa_config,
-                initial_blocks,
-                max_blocks,
-                metal_dtype,
-                page_layout,
-            )
-            .unwrap_or_else(|_| u64::from(initial_blocks).saturating_mul(bpb));
-            runway_bytes = runway_bytes.saturating_add(group_runway_bytes);
-            group_configs.push((pa_config, initial_blocks, max_blocks, extent_blocks));
-        }
         let registration = ModelRegistration {
             model_id,
             hard_budget: plan.memory_plan.hard_budget_bytes,
@@ -648,87 +644,215 @@ impl Inkling2KVCacheCoordinator {
             page_bytes: plan.global_bytes_per_block,
         };
         let ceiling_bytes = plan.memory_plan.ceiling_bytes();
-        let recency_clone = Arc::clone(&cache_recency);
 
-        let (guard, mut coordinator) = governor
-            .load_pool(registration, runway_bytes, || {
-                let mut adapters = Vec::with_capacity(groups.len());
-                for (group, (pa_config, initial_blocks, max_blocks, extent_blocks)) in
-                    groups.iter().zip(group_configs)
-                {
-                    let allocator = match group.attention_kind {
-                        AttentionKind::Full => Arc::new(Mutex::new(BlockAllocator::with_recency(
+        let global_runway_blocks = plan.global_runway_blocks.min(plan.global_max_blocks).max(1);
+        let target_global_initial = plan
+            .global_initial_blocks
+            .max(global_runway_blocks)
+            .min(plan.global_max_blocks)
+            .max(1);
+        let swa_runway_blocks = if plan.swa_max_blocks == 0 {
+            0
+        } else {
+            plan.swa_runway_blocks.min(plan.swa_max_blocks).max(1)
+        };
+        let target_swa_initial = if plan.swa_max_blocks == 0 {
+            0
+        } else {
+            plan.swa_initial_blocks
+                .max(swa_runway_blocks)
+                .min(plan.swa_max_blocks)
+                .max(1)
+        };
+
+        let build_for_initial =
+            |global_initial_blocks: u32,
+             swa_initial_blocks: u32|
+             -> std::result::Result<(ModelGuard<'static>, Self), String> {
+                // Compute each group's pool config up front so the governor admission
+                // reserves the actual projected physical bytes (including CUDA VMM
+                // per-plane granularity rounding on growable pools) rather than logical
+                // bytes alone.
+                let mut group_configs = Vec::with_capacity(groups.len());
+                let mut runway_bytes = 0u64;
+                for group in &groups {
+                    let num_layers = u32::try_from(group.physical_layer_indices.len())
+                        .map_err(|_| "Inkling2 KV group layer count overflows u32".to_string())?;
+                    let (initial_blocks, runway_blocks, max_blocks, bpb, extent_blocks) =
+                        match group.attention_kind {
+                            AttentionKind::Full => (
+                                global_initial_blocks
+                                    .max(global_runway_blocks)
+                                    .min(plan.global_max_blocks)
+                                    .max(1),
+                                global_runway_blocks,
+                                plan.global_max_blocks,
+                                plan.global_bytes_per_block,
+                                plan.global_extent_blocks,
+                            ),
+                            AttentionKind::SlidingWindow { .. } => (
+                                swa_initial_blocks
+                                    .max(swa_runway_blocks)
+                                    .min(plan.swa_max_blocks),
+                                swa_runway_blocks,
+                                plan.swa_max_blocks,
+                                plan.swa_bytes_per_block,
+                                plan.swa_extent_blocks,
+                            ),
+                        };
+                    let group_memory_mb = bpb
+                        .saturating_mul(u64::from(max_blocks))
+                        .div_ceil(BYTES_PER_MIB)
+                        .max(MIN_POOL_MEMORY_MB);
+                    let group_memory_mb = u32::try_from(group_memory_mb).unwrap_or(u32::MAX);
+                    let pa_config = PagedAttentionConfig {
+                        block_size,
+                        gpu_memory_mb: group_memory_mb,
+                        head_size: group.physical_layout.head_size,
+                        num_kv_heads: group.physical_layout.num_kv_heads,
+                        num_layers,
+                        max_seq_len: Some(max_model_len),
+                        max_batch_size: Some(plan.lanes.max(1)),
+                    };
+                    let group_runway_bytes =
+                        LayerKVPool::projected_initial_resident_bytes_with_layout(
+                            &pa_config,
                             initial_blocks,
                             max_blocks,
-                            block_size,
-                            Arc::clone(&recency_clone),
-                        ))),
-                        AttentionKind::SlidingWindow { .. } => Arc::new(Mutex::new(
-                            BlockAllocator::new(initial_blocks, max_blocks, block_size),
-                        )),
-                    };
-                    let pool = LayerKVPool::new_with_layout(
+                            metal_dtype,
+                            page_layout,
+                        )
+                        .unwrap_or_else(|_| u64::from(initial_blocks).saturating_mul(bpb));
+                    runway_bytes = runway_bytes.saturating_add(group_runway_bytes);
+                    group_configs.push((
                         pa_config,
                         initial_blocks,
+                        runway_blocks,
                         max_blocks,
-                        metal_dtype,
-                        page_layout,
-                    )
-                    .map_err(|e| {
-                        format!(
-                            "Failed to construct Inkling2 KV group {} pool: {e}",
-                            group.group_id
-                        )
-                    })?;
-                    let mut adapter = match group.attention_kind {
-                        AttentionKind::Full => {
-                            PagedKVCacheAdapter::new(allocator, Arc::new(pool), block_size)
-                        }
-                        AttentionKind::SlidingWindow { sliding_window } => {
-                            PagedKVCacheAdapter::new_sliding(
-                                allocator,
-                                Arc::new(pool),
-                                block_size,
-                                sliding_window,
-                                max_model_len,
-                            )
-                        }
-                    }
-                    .map_err(|e| {
-                        format!(
-                            "Failed to construct Inkling2 KV group {} adapter: {e}",
-                            group.group_id
-                        )
-                    })?;
-                    adapter.set_admission(Arc::new(governor));
-                    if initial_blocks < max_blocks {
-                        match group.attention_kind {
-                            AttentionKind::Full => {
-                                let extent = extent_blocks.max(1);
-                                adapter
-                                    .set_extent_growth_geometric(extent, extent.saturating_mul(8));
-                            }
-                            AttentionKind::SlidingWindow { .. } => {
-                                adapter.set_extent_growth(extent_blocks.max(1));
-                            }
-                        }
-                    }
-                    adapter.set_memory_ceiling(ceiling_bytes);
-                    adapter.set_activations(activations);
-                    adapters.push(adapter);
+                        bpb,
+                        extent_blocks,
+                    ));
                 }
+                let recency_clone = Arc::clone(&cache_recency);
+                governor.load_pool(registration, runway_bytes, || {
+                    let mut adapters = Vec::with_capacity(groups.len());
+                    for (
+                        group,
+                        (pa_config, initial_blocks, runway_blocks, max_blocks, bpb, extent_blocks),
+                    ) in groups.iter().zip(group_configs)
+                    {
+                        let allocator = match group.attention_kind {
+                            AttentionKind::Full => {
+                                Arc::new(Mutex::new(BlockAllocator::with_recency(
+                                    initial_blocks,
+                                    max_blocks,
+                                    block_size,
+                                    Arc::clone(&recency_clone),
+                                )))
+                            }
+                            AttentionKind::SlidingWindow { .. } => Arc::new(Mutex::new(
+                                BlockAllocator::new(initial_blocks, max_blocks, block_size),
+                            )),
+                        };
+                        let pool = LayerKVPool::new_with_layout(
+                            pa_config,
+                            initial_blocks,
+                            max_blocks,
+                            metal_dtype,
+                            page_layout,
+                        )
+                        .map_err(|e| {
+                            format!(
+                                "Failed to construct Inkling2 KV group {} pool: {e}",
+                                group.group_id
+                            )
+                        })?;
+                        // Every Inkling2 paged attention reader strictly clamps reads to `seq_lens`
+                        // and `sliding_window`, and null sentinel block 0 is zero-initialized at plane
+                        // creation; skip redundant VMM grow memset & alloc-stream sync on both groups.
+                        pool.set_zero_on_vmm_grow(false);
+                        let mut adapter = match group.attention_kind {
+                            AttentionKind::Full => {
+                                PagedKVCacheAdapter::new(allocator, Arc::new(pool), block_size)
+                            }
+                            AttentionKind::SlidingWindow { sliding_window } => {
+                                PagedKVCacheAdapter::new_sliding(
+                                    allocator,
+                                    Arc::new(pool),
+                                    block_size,
+                                    sliding_window,
+                                    max_model_len,
+                                )
+                            }
+                        }
+                        .map_err(|e| {
+                            format!(
+                                "Failed to construct Inkling2 KV group {} adapter: {e}",
+                                group.group_id
+                            )
+                        })?;
+                        adapter.set_admission(Arc::new(governor));
+                        if runway_blocks < max_blocks {
+                            match group.attention_kind {
+                                AttentionKind::Full => {
+                                    let extent = extent_blocks.max(1);
+                                    let max_step = effective_vmm_growth_max_step_blocks(
+                                        extent,
+                                        max_blocks,
+                                        bpb,
+                                        adapter.layer_kv_pool().is_zero_copy_resizable(),
+                                        cfg!(target_os = "windows"),
+                                    );
+                                    adapter.set_extent_growth_geometric(extent, max_step);
+                                    adapter.set_extent_runway_blocks(
+                                        runway_blocks.min(initial_blocks),
+                                    );
+                                }
+                                AttentionKind::SlidingWindow { .. } => {
+                                    adapter.set_extent_growth(extent_blocks.max(1));
+                                    adapter.set_extent_runway_blocks(
+                                        runway_blocks.min(initial_blocks),
+                                    );
+                                }
+                            }
+                        }
+                        adapter.set_memory_ceiling(ceiling_bytes);
+                        adapter.set_activations(activations);
+                        adapters.push(adapter);
+                    }
 
-                Self::from_adapters(
-                    &specs,
-                    groups,
-                    adapters,
-                    plan.kv_format,
-                    kv_dtype,
-                    block_size,
-                    plan.lanes.max(1),
-                )
-            })
-            .map_err(Error::from_reason)?;
+                    Self::from_adapters(
+                        &specs,
+                        groups.clone(),
+                        adapters,
+                        plan.kv_format,
+                        kv_dtype,
+                        block_size,
+                        plan.lanes.max(1),
+                    )
+                })
+            };
+
+        let (guard, mut coordinator) =
+            match build_for_initial(target_global_initial, target_swa_initial) {
+                Ok(loaded) => loaded,
+                Err(first_err)
+                    if target_global_initial > global_runway_blocks
+                        || target_swa_initial > swa_runway_blocks =>
+                {
+                    tracing::warn!(
+                        target_global_initial,
+                        global_runway_blocks,
+                        target_swa_initial,
+                        swa_runway_blocks,
+                        error = %first_err,
+                        "Inkling2 upfront KV pool allocation fell back to compact runways"
+                    );
+                    build_for_initial(global_runway_blocks, swa_runway_blocks)
+                        .map_err(Error::from_reason)?
+                }
+                Err(err) => return Err(Error::from_reason(err)),
+            };
 
         coordinator.hold_resident_all()?;
         Ok((guard, coordinator))
@@ -1053,6 +1177,15 @@ impl Inkling2KVCacheCoordinator {
             .compact_kv_path_all(seq_id, anchor, accepted_rows)
     }
 
+    /// Compact accepted speculative verify-tree KV slots across multiple distinct sequences in
+    /// ONE batched GPU launch per KV group (Global + SWA).
+    pub fn compact_kv_paths_batch_all(
+        &mut self,
+        lanes: &[(u32, u32, &[usize])],
+    ) -> std::result::Result<(), String> {
+        self.inner.compact_kv_paths_batch_all(lanes)
+    }
+
     /// Compact the trailing `tree_len` recorded token IDs along `accepted_rows` across both KV
     /// groups without truncating (call immediately before `commit_cycle`).
     pub fn compact_recorded_tree_tokens_all(
@@ -1072,6 +1205,25 @@ impl Inkling2KVCacheCoordinator {
 
     pub fn eval_pending_pool_writes_all(&mut self) -> std::result::Result<(), String> {
         self.inner.eval_pending_pool_writes_all()
+    }
+
+    pub(crate) fn snapshot_pending_pool_writes_all(
+        &self,
+    ) -> Vec<(
+        usize,
+        crate::transformer::paged_kv_cache_adapter::PendingPoolWritesSnapshot,
+    )> {
+        self.inner.snapshot_pending_pool_writes_all()
+    }
+
+    pub(crate) fn restore_pending_pool_writes_all(
+        &mut self,
+        snapshots: Vec<(
+            usize,
+            crate::transformer::paged_kv_cache_adapter::PendingPoolWritesSnapshot,
+        )>,
+    ) {
+        self.inner.restore_pending_pool_writes_all(snapshots);
     }
 
     /// Prune expired SWA blocks beyond `sliding_window = 1024` (replaces with null sentinel while

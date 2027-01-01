@@ -2975,35 +2975,35 @@ impl DFlash2Model {
             && gpu_compile;
         let compile = (compile_embedded || compile_body) && gpu_compile;
         let embedded = self.embed_query_blocks(target, &[anchor], max_len)?;
-        let compiled_pair =
-            if compile_embedded && gpu_compile && self.compiled.prepared.load(Ordering::Relaxed) {
-                if let Some(head) = EmbeddedLmHead::from_target(target) {
-                    match self.propose_tree_lattice_compiled_embedded_with_mode(
-                        &embedded,
-                        anchor,
-                        head,
-                        draft_head.as_ref(),
-                        context,
-                        project_proposals_only,
-                    ) {
-                        Ok(pair) => pair,
-                        Err(error) => {
-                            self.compiled.disabled.store(true, Ordering::Relaxed);
-                            return Err(error);
-                        }
+        let weights_ready =
+            self.compiled.prepared.load(Ordering::Relaxed) || self.body_weights_materialized();
+        let compiled_pair = if compile_embedded && gpu_compile && weights_ready {
+            if let Some(head) = EmbeddedLmHead::from_target(target) {
+                match self.propose_tree_lattice_compiled_embedded_with_mode(
+                    &embedded,
+                    anchor,
+                    head,
+                    draft_head.as_ref(),
+                    context,
+                    project_proposals_only,
+                ) {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        self.compiled.disabled.store(true, Ordering::Relaxed);
+                        return Err(error);
                     }
-                } else {
-                    None
                 }
             } else {
                 None
-            };
+            }
+        } else {
+            None
+        };
         let (candidates, scores) = if let Some(pair) = compiled_pair {
             pair
         } else {
             let query_base = context.logical_len;
-            let compiled_hidden = if compile_body && self.compiled.prepared.load(Ordering::Relaxed)
-            {
+            let compiled_hidden = if compile_body && weights_ready {
                 match self.forward_embedded_compiled(&embedded, context) {
                     Ok(hidden) => hidden,
                     Err(error) => {

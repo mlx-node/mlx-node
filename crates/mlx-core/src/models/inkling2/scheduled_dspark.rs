@@ -7,35 +7,49 @@
 //! expert projection while running ShortConv (with per-lane [`Inkling2ShortConvTape`]) and
 //! paged attention — delivering high-throughput batched verification.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use napi::bindgen_prelude::{Error, Result};
+use rand::RngExt;
 
 use crate::array::MxArray;
 use crate::engine::backend::{DsparkProposal, DsparkTreeGreedyResult, SpecFrontier};
 use crate::engine::hybrid_scheduler::{
-    ScheduledProposalRequest, ScheduledSoloTreeVerifyRequest, ScheduledSoloTreeVerifyResult,
-    ScheduledVerifyCommit, ScheduledVerifyRow,
+    ScheduledMultiLaneTreeCommit, ScheduledMultiLaneTreeLaneRequest, ScheduledProposalRequest,
+    ScheduledSoloTreeVerifyRequest, ScheduledSoloTreeVerifyResult, ScheduledVerifyCommit,
+    ScheduledVerifyRow,
 };
 use crate::engine::params::ChatParams;
 use crate::engine::penalties::mask_suppressed_token;
 use crate::engine::scheduled_verify::{ScheduledDraftVerify, ScheduledVerifyBatch};
 use crate::engine::spec_paged::{SpecPagedCache, VerifyTicket};
-use crate::models::qwen3_5::verify_tree::MAX_TREE_NODES;
+use crate::models::qwen3_5::verify_tree::cuda::{TreeLookupSource, finalize_tree_greedy_walk};
+use crate::models::qwen3_5::verify_tree::{
+    DraftLattice, GreedyTreePlan, LookupAgreement, LookupIndex, MAX_LOOKUP_CHAIN_32,
+    MAX_TREE_NODES, TreeCostModel, VerifyTree, build_verify_tree, build_verify_tree_cost_aware,
+    plan_greedy_tree,
+};
+use crate::sampling::{SamplingConfig, is_greedy_temperature};
 use crate::transformer::paged_kv_cache_adapter::{PagedRaggedRow, SeqId};
 
 use super::dflash2::{
     BatchedDflash2Lane, Inkling2Dflash2Context, Inkling2DraftContext, Inkling2TargetView,
-    Inkling2VerifyTreePolicy, empty_proposal, is_strict_linear_chain, verify_tree_to_inkling2_rows,
+    Inkling2VerifyTreePolicy, TOOL_SAM_SENTINEL, empty_proposal, is_strict_linear_chain,
+    verify_tree_to_inkling2_rows, verify_trees_to_inkling2_rows,
 };
 use super::dspark::{AdaptiveDraftDepth, BatchedDsparkLane, Inkling2DsparkContext};
 use super::kv_cache::Inkling2KVCacheCoordinator;
 use super::model::Inkling2Inner;
 use super::paged_forward::Inkling2VerifyTreeInput;
 use super::sampled_tree::{
-    Inkling2CostCurveOverrides, build_sampled_verify_tree_with_budget,
-    finalize_sampled_tree_walk_deferred, plan_sampled_verify_tree_size,
-    sampled_tree_params_supported, submit_sampled_tree_rows,
+    Inkling2CostCurveOverrides, SAMPLED_TREE_MAX_CHILDREN, SAMPLED_TREE_NO_DRAW, SampledChainRates,
+    SampledVerifyTree, build_sampled_verify_tree_with_budget,
+    build_sampled_verify_tree_with_budget_and_rates, finalize_sampled_tree_walk_deferred,
+    plan_sampled_tree_chances_with_rates, plan_sampled_verify_tree_size,
+    precompute_sampled_chain_rates, sampled_tree_params_supported,
+    submit_sampled_point_mass_chain_rows, submit_sampled_tree_rows,
+    submit_sampled_tree_rows_batched, submit_sampled_tree_rows_with_uniforms, walk_sampled_chain,
 };
 use super::short_conv::Inkling2ShortConvTape;
 
@@ -296,6 +310,883 @@ impl Dflash2AdaptiveDepth {
     }
 }
 
+/// Maximum total rows across a scheduled multi-lane VerifyTree or Chain-32 wave.
+pub const INKLING2_MAX_WAVE_ROWS: usize = 32;
+
+/// Minimum SAM continuation length (`16..=31`, giving `T = 17..=32` total verify
+/// rows including the anchor) to promote a solo CUDA cycle from `<= 16`-node
+/// VerifyTree to a 1D Chain-32 verify pass with zero DFlash2 proposal overhead.
+pub const INKLING2_CHAIN32_MIN_CONTINUATION: usize = 16;
+
+/// Number of context-length buckets in [`Inkling2WaveCostModel`]:
+/// `0: <= 2K`, `1: 2K..16K`, `2: 16K..64K`, `3: 64K..96K`, `4: 96K..128K`, `5: > 128K`.
+pub const INKLING2_COST_CTX_BUCKETS: usize = 6;
+
+const INKLING2_MOE_EXPERTS: usize = 128;
+const INKLING2_MOE_TOP_K: usize = 8;
+const INKLING2_COST_EMA_ALPHA: f64 = 0.15;
+const INKLING2_COST_MIN_SAMPLE_MS: f64 = 0.05;
+const INKLING2_COST_MAX_SAMPLE_MS: f64 = 60_000.0;
+const INKLING2_COST_SHIFT_RESET_FRAC: f64 = 0.35;
+const INKLING2_COST_STALENESS_GRACE: u64 = 24;
+const INKLING2_COST_STALENESS_HALF_LIFE: f64 = 32.0;
+const INKLING2_COST_STALENESS_MIN_WEIGHT: f64 = 0.10;
+const INKLING2_COST_OUTLIER_REJECT_RATIO: f64 = 4.0;
+const INKLING2_COST_OUTLIER_CLAMP_RATIO: f64 = 2.5;
+const INKLING2_PROPOSE_OUTLIER_REJECT_RATIO: f64 = 8.0;
+const INKLING2_PROPOSE_FIRST_CLAMP_RATIO: f64 = 3.0;
+const INKLING2_PROPOSE_OUTLIER_CLAMP_RATIO: f64 = 2.5;
+const INKLING2_PROPAGATE_MIN_RATIO: f64 = 0.20;
+const INKLING2_PROPAGATE_MAX_RATIO: f64 = 8.0;
+const INKLING2_MIN_WAVE_SLOPE_SPAN: usize = 3;
+const INKLING2_MIN_WAVE_FULL_SLOPE_SPAN: usize = 6;
+const INKLING2_MIN_TREE_SLOPE_SPAN: usize = 4;
+const INKLING2_MIN_AR_OBS_FOR_UNANCHORED_SLOPE: u32 = 3;
+
+/// Whether solo CUDA Chain-32 (`T = 17..=32`) is enabled (`MLX_INKLING2_CHAIN32`, default ON on CUDA).
+#[inline]
+pub fn inkling2_chain32_enabled() -> bool {
+    crate::accelerator::cuda_ops_available()
+        && std::env::var("MLX_INKLING2_CHAIN32")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+}
+
+/// Zero-training 3-condition gate for solo CUDA Chain-32 verify (`T = 17..=32`):
+/// 1. Previous solo cycle accepted its full offered chain (`prev_full_accept`).
+/// 2. Best SAM suffix match across `(primary_lookup, tool_sam)` reached
+///    [`LookupIndex::MAX_MATCH`] (`>= 64`).
+/// 3. At least [`INKLING2_CHAIN32_MIN_CONTINUATION`] (`16`) valid non-stop
+///    continuation tokens are available (`chain_len in 16..=31`, giving
+///    `T in 17..=32` total rows including `anchor`).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_solo_chain32(
+    chain32_enabled: bool,
+    lookup_enabled: bool,
+    fixed_rows: Option<usize>,
+    prev_full_accept: bool,
+    primary_lookup: &LookupIndex,
+    tool_sam: Option<&LookupIndex>,
+    anchor: u32,
+    req_max_nodes: usize,
+    max_depth: usize,
+    avail_window: usize,
+    vocab_size: usize,
+    stop_tokens: &[u32],
+) -> Option<(usize, Vec<u32>)> {
+    if !chain32_enabled || !lookup_enabled || fixed_rows.is_some() || !prev_full_accept {
+        return None;
+    }
+    let max_chain_tokens = req_max_nodes
+        .min(INKLING2_MAX_WAVE_ROWS)
+        .min(avail_window)
+        .saturating_sub(1)
+        .min(max_depth)
+        .min(MAX_LOOKUP_CHAIN_32);
+    if max_chain_tokens < INKLING2_CHAIN32_MIN_CONTINUATION {
+        return None;
+    }
+    let (mut match_len, mut proposals) = primary_lookup.propose_chain(max_chain_tokens);
+    if let Some(tsam) = tool_sam
+        && !tsam.is_empty()
+    {
+        let (t_match, mut t_props) = tsam.propose_chain(max_chain_tokens);
+        if let Some(pos) = t_props.iter().position(|&t| t == TOOL_SAM_SENTINEL) {
+            t_props.truncate(pos);
+        }
+        if !t_props.is_empty() && t_match > match_len {
+            match_len = t_match;
+            proposals = t_props;
+        }
+    }
+    if match_len < LookupIndex::MAX_MATCH {
+        return None;
+    }
+    if let Some(pos) = proposals.iter().position(|&t| t == TOOL_SAM_SENTINEL) {
+        proposals.truncate(pos);
+    }
+    if !stop_tokens.is_empty()
+        && let Some(eos_idx) = proposals.iter().position(|t| stop_tokens.contains(t))
+    {
+        proposals.truncate(eos_idx);
+    }
+    if let Some(bad_idx) = proposals
+        .iter()
+        .position(|&t| (t as usize) >= vocab_size || i32::try_from(t).is_err())
+    {
+        proposals.truncate(bad_idx);
+    }
+    if proposals.len() < INKLING2_CHAIN32_MIN_CONTINUATION {
+        return None;
+    }
+    let mut chain_tokens = Vec::with_capacity(proposals.len() + 1);
+    chain_tokens.push(anchor);
+    chain_tokens.extend_from_slice(&proposals);
+    Some((match_len, chain_tokens))
+}
+
+#[inline]
+pub const fn inkling2_wave_ctx_bucket(ctx_len: usize) -> usize {
+    if ctx_len <= 2_048 {
+        0
+    } else if ctx_len <= 16_384 {
+        1
+    } else if ctx_len <= 65_536 {
+        2
+    } else if ctx_len <= 98_304 {
+        3
+    } else if ctx_len <= 131_072 {
+        4
+    } else {
+        5
+    }
+}
+
+#[inline]
+fn inkling2_staleness_factor(wave_step: u64, obs_step: u64) -> f64 {
+    let age = wave_step.saturating_sub(obs_step);
+    if age <= INKLING2_COST_STALENESS_GRACE {
+        return 1.0;
+    }
+    let excess = (age - INKLING2_COST_STALENESS_GRACE) as f64;
+    (-excess / INKLING2_COST_STALENESS_HALF_LIFE)
+        .exp2()
+        .max(INKLING2_COST_STALENESS_MIN_WEIGHT)
+}
+
+/// Expected unique active experts touched by `total_tokens` tokens under
+/// Inkling-2-Mini's 128-expert top-8 routing: `U(M, 128, 8) = 128 * (1 - (120/128)^M)`.
+#[inline]
+pub fn inkling2_expected_unique_experts(total_tokens: usize) -> f64 {
+    if total_tokens == 0 {
+        return 0.0;
+    }
+    let e = INKLING2_MOE_EXPERTS as f64;
+    let p_miss = ((INKLING2_MOE_EXPERTS - INKLING2_MOE_TOP_K) as f64) / e;
+    e * (1.0 - p_miss.powi(total_tokens as i32))
+}
+
+/// Cold-start analytical verify cost prior (ms) for Inkling-2-Mini (`128` experts,
+/// `top-8`, `lanes in 1..=4`, `total_rows in 1..=32`).
+#[inline]
+pub fn inkling2_prior_verify_ms(lanes: usize, total_rows: usize, cuda: bool) -> f64 {
+    if lanes == 0 || total_rows == 0 {
+        return 0.0;
+    }
+    let extra_lanes = lanes.saturating_sub(1).min(INKLING2_WAVE_LANES - 1) as f64;
+    if cuda {
+        let u = inkling2_expected_unique_experts(total_rows);
+        let excess = total_rows.saturating_sub(8) as f64;
+        36.0 + 3.0 * extra_lanes + 0.28 * u + 0.68 * excess
+    } else {
+        14.0 + 2.5 * extra_lanes + 2.3 * (total_rows as f64)
+    }
+}
+
+/// Cold-start analytical DFlash2 proposal cost prior (ms) for `lanes in 1..=4`.
+#[inline]
+pub fn inkling2_prior_propose_ms(lanes: usize, cuda: bool) -> f64 {
+    if lanes == 0 {
+        return 0.0;
+    }
+    let extra_lanes = lanes.saturating_sub(1).min(INKLING2_WAVE_LANES - 1) as f64;
+    if cuda {
+        6.0 + 0.8 * extra_lanes
+    } else {
+        2.5 + 0.55 * extra_lanes
+    }
+}
+
+/// Result of joint multi-lane survival-probability ragged VerifyTree allocation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Inkling2JointTreeAllocation {
+    pub lane_nodes: Vec<usize>,
+    pub total_rows: usize,
+    pub expected_accepted: f64,
+    pub spec_rate: f64,
+    pub ar_rate: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Inkling2WaveCtxBucket {
+    verify_ms: [[f64; INKLING2_MAX_WAVE_ROWS + 1]; INKLING2_WAVE_LANES + 1],
+    observed: [[bool; INKLING2_MAX_WAVE_ROWS + 1]; INKLING2_WAVE_LANES + 1],
+    obs_ema_ms: [[f64; INKLING2_MAX_WAVE_ROWS + 1]; INKLING2_WAVE_LANES + 1],
+    shift_ref_ms: [[f64; INKLING2_MAX_WAVE_ROWS + 1]; INKLING2_WAVE_LANES + 1],
+    shift_ref_count: [[u32; INKLING2_MAX_WAVE_ROWS + 1]; INKLING2_WAVE_LANES + 1],
+    obs_count: [[u32; INKLING2_MAX_WAVE_ROWS + 1]; INKLING2_WAVE_LANES + 1],
+    wave_step: [u64; INKLING2_WAVE_LANES + 1],
+    obs_step: [[u64; INKLING2_MAX_WAVE_ROWS + 1]; INKLING2_WAVE_LANES + 1],
+    /// One-shot cold-spike guard per `(L, T)` when `cell_count == 0`: skips the
+    /// first cold-capture/JIT outlier spike without permanently locking out a
+    /// genuinely slower host/context if a second slow sample arrives.
+    cold_spike_skipped: [[bool; INKLING2_MAX_WAVE_ROWS + 1]; INKLING2_WAVE_LANES + 1],
+}
+
+/// Online OLS + concave unique-expert prior (`128` experts, `top-8`, `6` ctx
+/// buckets) wave verification cost model for Inkling-2-Mini scheduled VerifyTree.
+#[derive(Clone, Debug)]
+pub struct Inkling2WaveCostModel {
+    cuda: bool,
+    buckets: Box<[Inkling2WaveCtxBucket]>,
+    propose_ms: [f64; INKLING2_WAVE_LANES + 1],
+    propose_count: [u32; INKLING2_WAVE_LANES + 1],
+}
+
+impl Default for Inkling2WaveCostModel {
+    fn default() -> Self {
+        Self::new_for_backend(
+            crate::accelerator::cuda_ops_available() && !crate::accelerator::host_has_metal(),
+        )
+    }
+}
+
+impl Inkling2WaveCostModel {
+    #[cfg(test)]
+    pub fn new_cuda() -> Self {
+        Self::new_for_backend(true)
+    }
+
+    pub fn new_for_backend(cuda: bool) -> Self {
+        let mut verify_ms = [[0.0f64; INKLING2_MAX_WAVE_ROWS + 1]; INKLING2_WAVE_LANES + 1];
+        let mut propose_ms = [0.0f64; INKLING2_WAVE_LANES + 1];
+        for (l, (propose_slot, row_table)) in propose_ms
+            .iter_mut()
+            .zip(verify_ms.iter_mut())
+            .enumerate()
+            .skip(1)
+        {
+            *propose_slot = inkling2_prior_propose_ms(l, cuda);
+            for (t, cell) in row_table.iter_mut().enumerate().skip(1) {
+                *cell = inkling2_prior_verify_ms(l, t, cuda);
+            }
+        }
+        let init_bucket = Inkling2WaveCtxBucket {
+            verify_ms,
+            observed: [[false; INKLING2_MAX_WAVE_ROWS + 1]; INKLING2_WAVE_LANES + 1],
+            obs_ema_ms: [[0.0; INKLING2_MAX_WAVE_ROWS + 1]; INKLING2_WAVE_LANES + 1],
+            shift_ref_ms: [[0.0; INKLING2_MAX_WAVE_ROWS + 1]; INKLING2_WAVE_LANES + 1],
+            shift_ref_count: [[0; INKLING2_MAX_WAVE_ROWS + 1]; INKLING2_WAVE_LANES + 1],
+            obs_count: [[0; INKLING2_MAX_WAVE_ROWS + 1]; INKLING2_WAVE_LANES + 1],
+            wave_step: [0; INKLING2_WAVE_LANES + 1],
+            obs_step: [[0; INKLING2_MAX_WAVE_ROWS + 1]; INKLING2_WAVE_LANES + 1],
+            cold_spike_skipped: [[false; INKLING2_MAX_WAVE_ROWS + 1]; INKLING2_WAVE_LANES + 1],
+        };
+        Self {
+            cuda,
+            buckets: vec![init_bucket; INKLING2_COST_CTX_BUCKETS].into_boxed_slice(),
+            propose_ms,
+            propose_count: [0; INKLING2_WAVE_LANES + 1],
+        }
+    }
+
+    pub fn propose_cost(&self, lanes: usize) -> f64 {
+        let l = lanes.clamp(1, INKLING2_WAVE_LANES);
+        self.propose_ms[l]
+    }
+
+    #[cfg(test)]
+    pub fn verify_cost_for_ctx(&self, lanes: usize, total_rows: usize, ctx_len: usize) -> f64 {
+        if !(1..=INKLING2_WAVE_LANES).contains(&lanes)
+            || !(1..=INKLING2_MAX_WAVE_ROWS).contains(&total_rows)
+        {
+            return 0.0;
+        }
+        self.buckets[inkling2_wave_ctx_bucket(ctx_len)].verify_ms[lanes][total_rows]
+    }
+
+    #[cfg(test)]
+    pub fn obs_count_for_ctx(&self, lanes: usize, total_rows: usize, ctx_len: usize) -> u32 {
+        if !(1..=INKLING2_WAVE_LANES).contains(&lanes)
+            || !(1..=INKLING2_MAX_WAVE_ROWS).contains(&total_rows)
+        {
+            return 0;
+        }
+        self.buckets[inkling2_wave_ctx_bucket(ctx_len)].obs_count[lanes][total_rows]
+    }
+
+    /// Observe batched or solo DFlash2 proposal wall-time (ms) around an existing sync boundary.
+    pub fn observe_propose(&mut self, lanes: usize, elapsed_ms: f64) {
+        if !(1..=INKLING2_WAVE_LANES).contains(&lanes)
+            || !elapsed_ms.is_finite()
+            || !(INKLING2_COST_MIN_SAMPLE_MS..=INKLING2_COST_MAX_SAMPLE_MS).contains(&elapsed_ms)
+        {
+            return;
+        }
+        let prior = inkling2_prior_propose_ms(lanes, self.cuda);
+        let current = self.propose_ms[lanes];
+        let count = self.propose_count[lanes];
+        let ref_ms = current.max(prior).max(INKLING2_COST_MIN_SAMPLE_MS);
+        if elapsed_ms > INKLING2_PROPOSE_OUTLIER_REJECT_RATIO * ref_ms {
+            return;
+        }
+        let clamp_cap = if count == 0 {
+            INKLING2_PROPOSE_FIRST_CLAMP_RATIO * prior
+        } else {
+            INKLING2_PROPOSE_OUTLIER_CLAMP_RATIO * ref_ms
+        };
+        let sample = elapsed_ms.min(clamp_cap);
+        let alpha = (1.0 / f64::from(count.saturating_add(1))).max(INKLING2_COST_EMA_ALPHA);
+        self.propose_ms[lanes] = if count == 0 {
+            sample
+        } else {
+            (1.0 - alpha) * current + alpha * sample
+        };
+        self.propose_count[lanes] = count.saturating_add(1);
+    }
+
+    /// Observe verify wall-time (ms) for `(lanes, total_rows)` at `ctx_len`
+    /// around an existing GPU acceptance sync boundary (zero extra syncs).
+    pub fn observe_verify_ctx(
+        &mut self,
+        lanes: usize,
+        total_rows: usize,
+        elapsed_ms: f64,
+        ctx_len: usize,
+    ) {
+        if !(1..=INKLING2_WAVE_LANES).contains(&lanes)
+            || !(1..=INKLING2_MAX_WAVE_ROWS).contains(&total_rows)
+            || !elapsed_ms.is_finite()
+            || !(INKLING2_COST_MIN_SAMPLE_MS..=INKLING2_COST_MAX_SAMPLE_MS).contains(&elapsed_ms)
+        {
+            return;
+        }
+        let bucket_idx = inkling2_wave_ctx_bucket(ctx_len);
+        let prior_obs = inkling2_prior_verify_ms(lanes, total_rows, self.cuda);
+        let (cell_count, cell_ema, expected_from_bucket, any_peer_observed, already_skipped) = {
+            let b = &self.buckets[bucket_idx];
+            let count = b.obs_count[lanes][total_rows];
+            let ema = b.obs_ema_ms[lanes][total_rows];
+            let expected = b.verify_ms[lanes][total_rows];
+            let any_peer =
+                (1..=INKLING2_MAX_WAVE_ROWS).any(|t| t != total_rows && b.obs_count[lanes][t] > 0);
+            let skipped = b.cold_spike_skipped[lanes][total_rows];
+            (count, ema, expected, any_peer, skipped)
+        };
+
+        // Outlier rejection + one-shot `cell_count == 0` cold-spike guard.
+        let (elapsed_ms, outlier_clamped) = if cell_count >= 1 {
+            let ref_ms = if cell_count >= 3 {
+                cell_ema
+            } else {
+                cell_ema.max(prior_obs)
+            }
+            .max(INKLING2_COST_MIN_SAMPLE_MS);
+            if elapsed_ms > INKLING2_COST_OUTLIER_REJECT_RATIO * ref_ms {
+                return;
+            }
+            let clamp_cap = INKLING2_COST_OUTLIER_CLAMP_RATIO * ref_ms;
+            if elapsed_ms > clamp_cap {
+                (clamp_cap, true)
+            } else {
+                (elapsed_ms, false)
+            }
+        } else {
+            let ref_ms = if any_peer_observed {
+                expected_from_bucket.max(INKLING2_COST_MIN_SAMPLE_MS)
+            } else {
+                prior_obs.max(INKLING2_COST_MIN_SAMPLE_MS)
+            };
+            let reject_ratio = if any_peer_observed {
+                INKLING2_COST_OUTLIER_REJECT_RATIO
+            } else {
+                INKLING2_PROPAGATE_MAX_RATIO
+            };
+            if elapsed_ms > reject_ratio * ref_ms {
+                return;
+            }
+            let cold_spike = elapsed_ms > INKLING2_COST_OUTLIER_CLAMP_RATIO * ref_ms;
+            if cold_spike && !already_skipped {
+                self.buckets[bucket_idx].cold_spike_skipped[lanes][total_rows] = true;
+                return;
+            }
+            if cold_spike && any_peer_observed {
+                (INKLING2_COST_OUTLIER_CLAMP_RATIO * ref_ms, true)
+            } else {
+                (elapsed_ms, false)
+            }
+        };
+
+        let updated = {
+            let b = &mut self.buckets[bucket_idx];
+            let step = b.wave_step[lanes].saturating_add(1);
+            b.wave_step[lanes] = step;
+            let count = b.obs_count[lanes][total_rows];
+            let prev_ema = b.obs_ema_ms[lanes][total_rows];
+            let prev_shift_ref = b.shift_ref_ms[lanes][total_rows];
+            let prev_shift_count = b.shift_ref_count[lanes][total_rows];
+
+            // >= 35% shift reset on an established clean baseline (`>= 2` clean samples),
+            // preserving the triggering `elapsed_ms` sample as the fresh seed (`count = 1`).
+            let shifted = !outlier_clamped
+                && prev_shift_count >= 2
+                && prev_shift_ref > INKLING2_COST_MIN_SAMPLE_MS
+                && ((elapsed_ms - prev_shift_ref).abs() / prev_shift_ref)
+                    >= INKLING2_COST_SHIFT_RESET_FRAC;
+            if shifted {
+                for t in 1..=INKLING2_MAX_WAVE_ROWS {
+                    b.observed[lanes][t] = false;
+                    b.obs_count[lanes][t] = 0;
+                    b.obs_ema_ms[lanes][t] = 0.0;
+                    b.shift_ref_ms[lanes][t] = 0.0;
+                    b.shift_ref_count[lanes][t] = 0;
+                    b.obs_step[lanes][t] = 0;
+                    b.cold_spike_skipped[lanes][t] = false;
+                }
+            }
+
+            let eff_count = if shifted { 0 } else { count };
+            let alpha = (1.0 / f64::from(eff_count.saturating_add(1))).max(INKLING2_COST_EMA_ALPHA);
+            let next_val = if eff_count == 0 {
+                elapsed_ms
+            } else {
+                (1.0 - alpha) * b.verify_ms[lanes][total_rows] + alpha * elapsed_ms
+            };
+            let next_ema = if eff_count == 0 {
+                elapsed_ms
+            } else {
+                (1.0 - alpha) * prev_ema + alpha * elapsed_ms
+            };
+            b.obs_ema_ms[lanes][total_rows] = next_ema;
+            b.verify_ms[lanes][total_rows] = next_val;
+            b.observed[lanes][total_rows] = true;
+            b.obs_count[lanes][total_rows] = eff_count.saturating_add(1);
+            b.obs_step[lanes][total_rows] = step;
+            b.cold_spike_skipped[lanes][total_rows] = false;
+
+            if !outlier_clamped {
+                let clean_eff_count = if shifted { 0 } else { prev_shift_count };
+                let clean_alpha = (1.0 / f64::from(clean_eff_count.saturating_add(1)))
+                    .max(INKLING2_COST_EMA_ALPHA);
+                b.shift_ref_ms[lanes][total_rows] =
+                    if clean_eff_count == 0 || prev_shift_ref <= INKLING2_COST_MIN_SAMPLE_MS {
+                        elapsed_ms
+                    } else {
+                        (1.0 - clean_alpha) * prev_shift_ref + clean_alpha * elapsed_ms
+                    };
+                b.shift_ref_count[lanes][total_rows] = clean_eff_count.saturating_add(1);
+            }
+            next_val
+        };
+
+        let load_ratio = if prior_obs > INKLING2_COST_MIN_SAMPLE_MS {
+            (updated / prior_obs).clamp(INKLING2_PROPAGATE_MIN_RATIO, INKLING2_PROPAGATE_MAX_RATIO)
+        } else {
+            1.0
+        };
+        let live_fit = self.fit_wave_line_for_bucket(bucket_idx, lanes);
+        for t in 1..=INKLING2_MAX_WAVE_ROWS {
+            if t == total_rows || self.buckets[bucket_idx].observed[lanes][t] {
+                continue;
+            }
+            let prior_t = inkling2_prior_verify_ms(lanes, t, self.cuda);
+            self.buckets[bucket_idx].verify_ms[lanes][t] =
+                if let Some((obs_base, slope, fit_weight, mean_ratio, _)) = live_fit {
+                    let fitted = obs_base + slope * (t as f64);
+                    let prior_scaled = prior_t * mean_ratio;
+                    (fit_weight * fitted + (1.0 - fit_weight) * prior_scaled)
+                        .clamp(INKLING2_COST_MIN_SAMPLE_MS, INKLING2_COST_MAX_SAMPLE_MS)
+                } else {
+                    (prior_t * load_ratio)
+                        .clamp(INKLING2_COST_MIN_SAMPLE_MS, INKLING2_COST_MAX_SAMPLE_MS)
+                };
+        }
+        let row = &mut self.buckets[bucket_idx].verify_ms[lanes];
+        for t in (total_rows + 1)..=INKLING2_MAX_WAVE_ROWS {
+            if row[t] < row[t - 1] {
+                row[t] = row[t - 1];
+            }
+        }
+        for t in (1..total_rows).rev() {
+            if row[t] > row[t + 1] {
+                row[t] = row[t + 1];
+            }
+        }
+    }
+
+    fn fit_wave_line_for_bucket(
+        &self,
+        bucket_idx: usize,
+        lanes: usize,
+    ) -> Option<(f64, f64, f64, f64, f64)> {
+        if !(1..=INKLING2_WAVE_LANES).contains(&lanes) {
+            return None;
+        }
+        let b = &self.buckets[bucket_idx];
+        let step = b.wave_step[lanes];
+        let mut min_t = usize::MAX;
+        let mut max_t = 0usize;
+        let mut w_sum = 0.0f64;
+        let mut wt_sum = 0.0f64;
+        let mut wv_sum = 0.0f64;
+        let mut wp_sum = 0.0f64;
+        for t in 1..=INKLING2_MAX_WAVE_ROWS {
+            let count = b.obs_count[lanes][t];
+            if count == 0 {
+                continue;
+            }
+            min_t = min_t.min(t);
+            max_t = max_t.max(t);
+            let w = f64::from(count.min(8)) * inkling2_staleness_factor(step, b.obs_step[lanes][t]);
+            w_sum += w;
+            wt_sum += w * (t as f64);
+            wv_sum += w * b.obs_ema_ms[lanes][t];
+            wp_sum += w * inkling2_prior_verify_ms(lanes, t, self.cuda);
+        }
+        let span = max_t.saturating_sub(min_t);
+        if w_sum == 0.0 || span < INKLING2_MIN_WAVE_SLOPE_SPAN {
+            return None;
+        }
+        let t_bar = wt_sum / w_sum;
+        let obs_v_bar = wv_sum / w_sum;
+        let prior_bar = wp_sum / w_sum;
+        let mean_ratio = if prior_bar > INKLING2_COST_MIN_SAMPLE_MS {
+            (obs_v_bar / prior_bar)
+                .clamp(INKLING2_PROPAGATE_MIN_RATIO, INKLING2_PROPAGATE_MAX_RATIO)
+        } else {
+            1.0
+        };
+        let mut s_tt = 0.0f64;
+        let mut s_tv = 0.0f64;
+        for t in min_t..=max_t {
+            let count = b.obs_count[lanes][t];
+            if count == 0 {
+                continue;
+            }
+            let w = f64::from(count.min(8)) * inkling2_staleness_factor(step, b.obs_step[lanes][t]);
+            let dt = (t as f64) - t_bar;
+            let dv = b.obs_ema_ms[lanes][t] - obs_v_bar;
+            s_tt += w * dt * dt;
+            s_tv += w * dt * dv;
+        }
+        let prior_min = inkling2_prior_verify_ms(lanes, min_t, self.cuda);
+        let prior_max = inkling2_prior_verify_ms(lanes, max_t, self.cuda);
+        let scaled_prior_slope = (((prior_max - prior_min) / (span as f64)) * mean_ratio).max(0.05);
+        let fitted_slope = if s_tt > 0.0 {
+            s_tv / s_tt
+        } else {
+            scaled_prior_slope
+        };
+        let min_slope = if bucket_idx >= 3 {
+            (0.20 * scaled_prior_slope).max(0.05)
+        } else {
+            (0.25 * scaled_prior_slope).max(0.05)
+        };
+        let mut max_slope = (3.0 * scaled_prior_slope)
+            .min((0.75 * obs_v_bar / t_bar.max(1.0)).max(min_slope))
+            .max(min_slope);
+        let ar_observed = b.obs_count[lanes][lanes] >= INKLING2_MIN_AR_OBS_FOR_UNANCHORED_SLOPE;
+        if !ar_observed && t_bar > (lanes as f64) && prior_bar > INKLING2_COST_MIN_SAMPLE_MS {
+            let prior_ar = inkling2_prior_verify_ms(lanes, lanes, self.cuda);
+            let ar_floor = (obs_v_bar * (prior_ar / prior_bar) * 0.80)
+                .max(0.25 * obs_v_bar)
+                .max(INKLING2_COST_MIN_SAMPLE_MS);
+            if obs_v_bar > ar_floor {
+                let ar_max_slope =
+                    ((obs_v_bar - ar_floor) / (t_bar - (lanes as f64))).max(min_slope);
+                max_slope = max_slope.min(ar_max_slope);
+            }
+        }
+        let clamped_fitted = fitted_slope.clamp(min_slope, max_slope);
+        let min_end_count = b.obs_count[lanes][min_t].min(b.obs_count[lanes][max_t]);
+        let fit_weight = f64::from(min_end_count.min(2)) / 2.0;
+        let span_weight = if !ar_observed && span < INKLING2_MIN_WAVE_FULL_SLOPE_SPAN {
+            (span as f64) / (INKLING2_MIN_WAVE_FULL_SLOPE_SPAN as f64)
+        } else {
+            1.0
+        };
+        let slope_weight = fit_weight * span_weight;
+        let slope = (slope_weight * clamped_fitted
+            + (1.0 - slope_weight) * scaled_prior_slope.min(max_slope))
+        .max(min_slope);
+        let obs_base = (obs_v_bar - slope * t_bar)
+            .max(0.25 * obs_v_bar)
+            .max(INKLING2_COST_MIN_SAMPLE_MS);
+        Some((obs_base, slope, fit_weight, mean_ratio, min_slope))
+    }
+
+    pub fn effective_verify_row_for_ctx(
+        &self,
+        lanes: usize,
+        max_rows: usize,
+        ctx_len: usize,
+    ) -> [f64; INKLING2_MAX_WAVE_ROWS + 1] {
+        let bucket_idx = inkling2_wave_ctx_bucket(ctx_len);
+        let l = lanes.clamp(1, INKLING2_WAVE_LANES);
+        let max_rows = max_rows.clamp(1, INKLING2_MAX_WAVE_ROWS);
+        let b = &self.buckets[bucket_idx];
+        let Some((obs_base, slope, fit_weight, mean_ratio, min_slope)) =
+            self.fit_wave_line_for_bucket(bucket_idx, l)
+        else {
+            let mut row = b.verify_ms[l];
+            for t in (l + 1).max(2)..=max_rows {
+                if row[t] < row[t - 1] + 0.05 {
+                    row[t] = (row[t - 1] + 0.05).min(INKLING2_COST_MAX_SAMPLE_MS);
+                }
+            }
+            for t in (1..l.min(max_rows)).rev() {
+                if row[t] > row[t + 1] {
+                    row[t] = row[t + 1];
+                }
+            }
+            return row;
+        };
+        let step = b.wave_step[l];
+        let mut row = [0.0f64; INKLING2_MAX_WAVE_ROWS + 1];
+        for t in 1..=max_rows {
+            let fitted = obs_base + slope * (t as f64);
+            let prior_scaled = inkling2_prior_verify_ms(l, t, self.cuda) * mean_ratio;
+            let line_val = fit_weight * fitted + (1.0 - fit_weight) * prior_scaled;
+            let count = b.obs_count[l][t];
+            let val = if count > 0 {
+                let staleness = inkling2_staleness_factor(step, b.obs_step[l][t]);
+                let cell_w =
+                    (f64::from(count.saturating_sub(1).min(2)) / 2.0).min(fit_weight) * staleness;
+                cell_w * b.obs_ema_ms[l][t] + (1.0 - cell_w) * line_val
+            } else {
+                line_val
+            };
+            row[t] = val.clamp(INKLING2_COST_MIN_SAMPLE_MS, INKLING2_COST_MAX_SAMPLE_MS);
+        }
+        let invert_step = slope.max(min_slope).max(0.05);
+        let floor_step = min_slope.max(0.05);
+        for t in (l + 1).max(2)..=max_rows {
+            if row[t] <= row[t - 1] {
+                row[t] = (row[t - 1] + invert_step).min(INKLING2_COST_MAX_SAMPLE_MS);
+            } else if row[t] < row[t - 1] + floor_step {
+                row[t] = (row[t - 1] + floor_step).min(INKLING2_COST_MAX_SAMPLE_MS);
+            }
+        }
+        for t in (1..l.min(max_rows)).rev() {
+            if row[t] > row[t + 1] {
+                row[t] = row[t + 1];
+            }
+        }
+        row
+    }
+
+    /// Fit a live-calibrated solo [`TreeCostModel`] at `ctx_len`, respecting explicit
+    /// user overrides in `overrides`.
+    pub fn fit_solo_tree_cost_model(
+        &self,
+        ctx_len: usize,
+        max_tree_rows: usize,
+        overrides: Inkling2CostCurveOverrides,
+    ) -> TreeCostModel {
+        let mut fallback = overrides.calibrated_cost_model_for_backend(
+            ctx_len.min(u32::MAX as usize) as u32,
+            max_tree_rows,
+            self.cuda,
+        );
+        if overrides.custom_base_ms.is_some() || overrides.custom_slope_ms.is_some() {
+            return fallback;
+        }
+        let bucket_idx = inkling2_wave_ctx_bucket(ctx_len);
+        let b = &self.buckets[bucket_idx];
+        let step = b.wave_step[1];
+        let mut min_t = usize::MAX;
+        let mut max_t = 0usize;
+        let mut w_sum = 0.0f64;
+        let mut wt_sum = 0.0f64;
+        let mut wv_sum = 0.0f64;
+        for t in 1..=INKLING2_MAX_WAVE_ROWS {
+            let count = b.obs_count[1][t];
+            if count == 0 {
+                continue;
+            }
+            min_t = min_t.min(t);
+            max_t = max_t.max(t);
+            let w = f64::from(count.min(8)) * inkling2_staleness_factor(step, b.obs_step[1][t]);
+            w_sum += w;
+            wt_sum += w * (t as f64);
+            wv_sum += w * b.obs_ema_ms[1][t];
+        }
+        if w_sum == 0.0 {
+            return fallback;
+        }
+        let p1 = self.propose_ms[1];
+        let t_bar = wt_sum / w_sum;
+        let v_bar = wv_sum / w_sum;
+        let prior_ratio = (fallback.slope_ms / fallback.base_ms.max(1.0)).clamp(0.01, 0.25);
+        let prior_base = ((v_bar + p1) / (1.0 + prior_ratio * t_bar)).max(1.0);
+        let prior_slope = (prior_base * prior_ratio).max(0.05);
+        let (base, slope) = if max_t.saturating_sub(min_t) < INKLING2_MIN_TREE_SLOPE_SPAN {
+            (prior_base, prior_slope)
+        } else {
+            let mut s_tt = 0.0f64;
+            let mut s_tv = 0.0f64;
+            for t in min_t..=max_t {
+                let count = b.obs_count[1][t];
+                if count == 0 {
+                    continue;
+                }
+                let w = f64::from(count.min(8)) * inkling2_staleness_factor(step, b.obs_step[1][t]);
+                let dt = (t as f64) - t_bar;
+                let dv = b.obs_ema_ms[1][t] - v_bar;
+                s_tt += w * dt * dt;
+                s_tv += w * dt * dv;
+            }
+            let fitted_slope = if s_tt > 0.0 { s_tv / s_tt } else { prior_slope };
+            let min_slope = (prior_slope * if bucket_idx >= 3 { 0.25 } else { 0.40 }).max(0.05);
+            let max_slope = (prior_slope * 3.0).max(min_slope);
+            let min_end_count = b.obs_count[1][min_t].min(b.obs_count[1][max_t]);
+            let fit_weight = f64::from(min_end_count.min(2)) / 2.0;
+            let clamped = fitted_slope.clamp(min_slope, max_slope);
+            let slope = (fit_weight * clamped + (1.0 - fit_weight) * prior_slope).max(0.05);
+            let base = (v_bar + p1 - slope * t_bar).max(p1.max(1.0));
+            (base, slope)
+        };
+        fallback.base_ms = base;
+        fallback.slope_ms = slope;
+        fallback
+    }
+
+    /// Jointly allocate ragged verify-tree node counts `[T_0, ..., T_{L-1}]`
+    /// across `L in 1..=4` lanes (`1..=MAX_TREE_NODES` each, `sum <= max_total_rows <= 32`).
+    pub fn choose_joint_tree_allocation(
+        &self,
+        lane_chances: &[&[f32]],
+        max_total_rows: usize,
+        max_ctx_len: usize,
+        propose_sunk: bool,
+    ) -> Inkling2JointTreeAllocation {
+        let num_lanes = lane_chances.len();
+        if num_lanes == 0 {
+            return Inkling2JointTreeAllocation {
+                lane_nodes: Vec::new(),
+                total_rows: 0,
+                expected_accepted: 0.0,
+                spec_rate: 0.0,
+                ar_rate: 0.0,
+            };
+        }
+        let l_cost = num_lanes.clamp(1, INKLING2_WAVE_LANES);
+        let max_t = max_total_rows.min(INKLING2_MAX_WAVE_ROWS);
+        let verify_row = self.effective_verify_row_for_ctx(l_cost, max_t.max(l_cost), max_ctx_len);
+        let ar_ms = verify_row[l_cost].max(INKLING2_COST_MIN_SAMPLE_MS);
+        let ar_rate = (num_lanes as f64) / ar_ms;
+
+        if max_t <= num_lanes {
+            return Inkling2JointTreeAllocation {
+                lane_nodes: vec![1; num_lanes],
+                total_rows: num_lanes,
+                expected_accepted: num_lanes as f64,
+                spec_rate: 0.0,
+                ar_rate,
+            };
+        }
+
+        let spec_lanes = lane_chances.iter().filter(|c| !c.is_empty()).count();
+        let propose_ms = if propose_sunk || spec_lanes == 0 {
+            0.0
+        } else {
+            self.propose_cost(spec_lanes)
+        };
+
+        let mut held = vec![1usize; num_lanes];
+        let mut total_t = num_lanes;
+        let mut expected = num_lanes as f64;
+        let mut alloc_at: Vec<Vec<usize>> = Vec::with_capacity(max_t - num_lanes + 1);
+        let mut expected_at: Vec<f64> = Vec::with_capacity(max_t - num_lanes + 1);
+        alloc_at.push(held.clone());
+        expected_at.push(expected);
+
+        while total_t < max_t {
+            let next = (0..num_lanes)
+                .filter_map(|l| {
+                    let h = held[l];
+                    if h >= MAX_TREE_NODES {
+                        return None;
+                    }
+                    let &raw_p = lane_chances[l].get(h - 1)?;
+                    if !raw_p.is_finite() || raw_p <= 0.0 {
+                        return None;
+                    }
+                    Some((l, f64::from(raw_p.clamp(0.0, 1.0)), h))
+                })
+                .max_by(|(la, pa, ha), (lb, pb, hb)| {
+                    pa.total_cmp(pb)
+                        .then_with(|| hb.cmp(ha))
+                        .then_with(|| lb.cmp(la))
+                });
+            let Some((lane_idx, prob, _)) = next else {
+                break;
+            };
+            held[lane_idx] += 1;
+            total_t += 1;
+            expected += prob;
+            alloc_at.push(held.clone());
+            expected_at.push(expected);
+        }
+
+        let mut best_offset = 0usize;
+        let mut best_rate = ar_rate;
+        let mut best_spec_rate = 0.0f64;
+        let mut has_spec = false;
+        for (offset, &exp_t) in expected_at.iter().enumerate().skip(1) {
+            let t = num_lanes + offset;
+            let verify_ms = verify_row[t];
+            if !verify_ms.is_finite() || verify_ms <= 0.0 {
+                continue;
+            }
+            let denom = propose_ms + verify_ms;
+            if !denom.is_finite() || denom <= 0.0 {
+                continue;
+            }
+            let rate = exp_t / denom;
+            if !has_spec || rate > best_spec_rate {
+                best_spec_rate = rate;
+                has_spec = true;
+            }
+            if rate > best_rate {
+                best_rate = rate;
+                best_offset = offset;
+            }
+        }
+
+        Inkling2JointTreeAllocation {
+            lane_nodes: alloc_at[best_offset].clone(),
+            total_rows: num_lanes + best_offset,
+            expected_accepted: expected_at[best_offset],
+            spec_rate: if has_spec { best_spec_rate } else { 0.0 },
+            ar_rate,
+        }
+    }
+}
+
+/// Prefetched next-cycle solo DFlash2 lattice (`[1, L, K]` candidates + `[L, K, K]`
+/// scores) queued asynchronously in Eval B (with CUDA Graphs ON) after Eval A commit.
+pub struct Inkling2TreeDecodeAhead {
+    pub anchor: u32,
+    pub committed: u32,
+    pub draft_slots: usize,
+    pub cands: MxArray,
+    pub scores: MxArray,
+    pub cache_salt: u64,
+    pub lookup_synced_len: Option<usize>,
+    pub lookup_tail_len: usize,
+    pub build_elapsed: Duration,
+}
+
+/// One lane's prefetched next-cycle lattice inside [`Inkling2MultiLaneTreeDecodeAhead`].
+pub struct Inkling2MultiLaneTreeDecodeAheadEntry {
+    pub anchor: u32,
+    pub committed: u32,
+    pub cands: MxArray,
+    pub scores: MxArray,
+    pub cache_salt: u64,
+    pub lookup_synced_len: Option<usize>,
+    pub lookup_tail_len: usize,
+}
+
+/// Prefetched next-cycle multi-lane DFlash2 lattices queued asynchronously in
+/// Eval B (with CUDA Graphs ON) after a multi-lane VerifyTree Eval A commit.
+pub struct Inkling2MultiLaneTreeDecodeAhead {
+    pub draft_slots: usize,
+    pub build_elapsed: Duration,
+    pub entries: HashMap<SeqId, Inkling2MultiLaneTreeDecodeAheadEntry>,
+}
+
 /// Open verify state held between `run_scheduled_verify` and `commit_scheduled_verify`.
 pub struct OpenInkling2Verify {
     pub tape: Inkling2ShortConvTape,
@@ -305,15 +1196,37 @@ pub struct OpenInkling2Verify {
     pub drafted: usize,
 }
 
-/// Open solo verify-tree cycle held between `try_verify_scheduled_solo_tree` and
-/// `commit_scheduled_solo_verify_tree` / `abort_scheduled_solo_verify_tree`.
+/// Open solo verify-tree (or Chain-32) cycle held between
+/// `try_verify_scheduled_solo_tree` and `commit_scheduled_solo_verify_tree` /
+/// `abort_scheduled_solo_verify_tree`.
 pub struct OpenScheduledTreeCycle {
     pub ticket: VerifyTicket,
     pub anchor_pos: u32,
     pub tree_len: usize,
+    pub is_linear_chain: bool,
     pub tree_tokens: Vec<u32>,
     pub tape: Inkling2ShortConvTape,
     pub taps: Vec<MxArray>,
+}
+
+/// Open per-lane state inside [`OpenMultiLaneTreeWave`].
+pub struct OpenMultiLaneTreeLane {
+    pub speculative: bool,
+    pub ticket: VerifyTicket,
+    pub anchor_pos: u32,
+    pub tree_len: usize,
+    pub is_linear_chain: bool,
+    pub tree_tokens: Vec<u32>,
+    pub tape: Inkling2ShortConvTape,
+    pub taps: Vec<MxArray>,
+}
+
+/// Open multi-lane VerifyTree wave held between `try_verify_scheduled_multi_lane_tree`
+/// and `commit_scheduled_multi_lane_verify_tree[_with_continue]` /
+/// `abort_scheduled_multi_lane_verify_tree`.
+pub struct OpenMultiLaneTreeWave {
+    pub wave_lanes: usize,
+    pub lanes: HashMap<SeqId, OpenMultiLaneTreeLane>,
 }
 
 /// Per-sequence scheduled speculative lane state (DSpark or DFlash2).
@@ -325,6 +1238,11 @@ pub struct Inkling2ScheduledDsparkLane {
     pub cost_overrides: Inkling2CostCurveOverrides,
     pub open: Option<OpenInkling2Verify>,
     pub open_tree: Option<OpenScheduledTreeCycle>,
+    pub lookup_cache_salt: u64,
+    pub lookup_synced_len: Option<usize>,
+    pub lookup_tail_len: usize,
+    pub last_full_accept: bool,
+    pub tree_decode_ahead: Option<Inkling2TreeDecodeAhead>,
     pub total_verifies: u64,
     pub multi_lane_wave_verifies: u64,
 }
@@ -339,9 +1257,21 @@ impl Inkling2ScheduledDsparkLane {
             cost_overrides: Inkling2CostCurveOverrides::from_env(),
             open: None,
             open_tree: None,
+            lookup_cache_salt: 0,
+            lookup_synced_len: None,
+            lookup_tail_len: 0,
+            last_full_accept: false,
+            tree_decode_ahead: None,
             total_verifies: 0,
             multi_lane_wave_verifies: 0,
         }
+    }
+
+    pub fn invalidate_lookup_sync(&mut self) {
+        self.lookup_synced_len = None;
+        self.lookup_tail_len = 0;
+        self.last_full_accept = false;
+        self.tree_decode_ahead = None;
     }
 }
 
@@ -353,6 +1283,12 @@ pub struct Inkling2ScheduledDsparkStates {
     /// peer rows verified alongside DSpark/DFlash2 lanes.
     pub peer_tapes: HashMap<SeqId, (Inkling2ShortConvTape, Vec<MxArray>)>,
     pub lane_batch: Option<ScheduledVerifyBatch>,
+    /// Open multi-lane VerifyTree wave (CUDA `L = 2..=4`, `sum(T_i) <= 32`).
+    pub open_multi_tree: Option<OpenMultiLaneTreeWave>,
+    /// Prefetched next-cycle multi-lane DFlash2 Decode-Ahead lattices.
+    pub multi_lane_tree_decode_ahead: Option<Inkling2MultiLaneTreeDecodeAhead>,
+    /// Online OLS + concave unique-expert cost model for solo & multi-lane VerifyTree.
+    pub wave_cost_model: Inkling2WaveCostModel,
     /// Turn-scoped MLX allocator free-pool cap held while speculative verify lanes are active.
     pub lane_decode_limit: Option<crate::cache_limit::DecodeCacheLimitGuard>,
     /// Diagnostic counters for tests & telemetry.
@@ -367,12 +1303,115 @@ impl Inkling2ScheduledDsparkStates {
         self.seq_lanes.clear();
         self.peer_tapes.clear();
         self.lane_batch = None;
+        self.open_multi_tree = None;
+        self.multi_lane_tree_decode_ahead = None;
         self.lane_decode_limit = None;
     }
 
     pub fn sync_decode_limit(&mut self) {
         if self.seq_lanes.is_empty() {
             self.lane_decode_limit = None;
+        }
+    }
+}
+
+/// O(1) SAM sync helper: skips full `sync_history` when `salt`, `total_len`,
+/// `lookup_synced_len`, and trailing `tail` tokens match; performs a 1-token
+/// O(1) bonus-token catchup after 1D fallback commits (`total_len + 1 == history.len()`);
+/// falls back to full `sync_history` otherwise. Also runs incremental `sync_tool_sam`.
+fn sync_lane_lookup_o1(
+    lane: &mut Inkling2ScheduledDsparkLane,
+    token_history: &[u32],
+    seq_salt: u64,
+    ahead_meta: Option<(u64, Option<usize>, usize)>,
+    tokenizer: Option<&crate::tokenizer::Qwen3Tokenizer>,
+) {
+    let Inkling2DraftContext::Dflash2(dctx) = &mut lane.ctx else {
+        return;
+    };
+    let ht = token_history;
+    let lt = dctx.lookup.tokens();
+    let matches_exact_o1 = |salt: u64, synced: Option<usize>, tail_hint: usize| -> bool {
+        salt == seq_salt
+            && dctx.lookup.total_len() == ht.len()
+            && synced == Some(ht.len())
+            && !lt.is_empty()
+            && !ht.is_empty()
+            && {
+                let tail = tail_hint.max(1).min(lt.len()).min(ht.len());
+                lt[lt.len() - tail..] == ht[ht.len() - tail..]
+            }
+    };
+    let exact_skip = matches_exact_o1(
+        lane.lookup_cache_salt,
+        lane.lookup_synced_len,
+        lane.lookup_tail_len,
+    ) || ahead_meta.is_some_and(|(s, sl, tl)| matches_exact_o1(s, sl, tl));
+
+    if exact_skip {
+        lane.lookup_cache_salt = seq_salt;
+        lane.lookup_synced_len = Some(ht.len());
+    } else if lane.lookup_cache_salt == seq_salt
+        && ht.len() >= 2
+        && dctx.lookup.total_len().saturating_add(1) == ht.len()
+        && lane.lookup_synced_len == Some(dctx.lookup.total_len())
+        && !lt.is_empty()
+        && {
+            let prefix_len = ht.len() - 1;
+            let tail = lane.lookup_tail_len.max(1).min(lt.len()).min(prefix_len);
+            lt[lt.len() - tail..] == ht[prefix_len - tail..prefix_len]
+        }
+    {
+        // O(1) 1-token bonus catchup after a 1D fallback commit!
+        dctx.observe_tokens(&ht[ht.len() - 1..]);
+        lane.lookup_synced_len = Some(dctx.lookup.total_len());
+        lane.lookup_tail_len = 1;
+    } else {
+        dctx.lookup.sync_history(ht);
+        lane.lookup_cache_salt = seq_salt;
+        lane.lookup_synced_len = Some(dctx.lookup.total_len());
+        lane.lookup_tail_len = ht.len().clamp(1, 8);
+    }
+    dctx.sync_tool_sam(ht, tokenizer);
+}
+
+#[inline]
+fn push_unique_unevaluated<'a>(
+    arr: &'a MxArray,
+    out: &mut Vec<&'a MxArray>,
+    seen: &mut HashSet<usize>,
+) {
+    let ptr = arr.as_raw_ptr() as usize;
+    if seen.insert(ptr) && !arr.is_available() {
+        out.push(arr);
+    }
+}
+
+/// Collect unevaluated pending KV pool writes across all coordinator groups
+/// without clearing their dirty marks (call `mark_pending_pool_writes_submitted_all`
+/// after `async_eval` succeeds).
+fn collect_pending_pool_writes_all(coord: &Inkling2KVCacheCoordinator) -> Vec<MxArray> {
+    let mut out = Vec::new();
+    for gid in 0..coord.groups().len() {
+        if let Ok(adapter) = coord.adapter(gid) {
+            out.extend(adapter.pending_pool_write_arrays_for_eval());
+        }
+    }
+    out
+}
+
+fn mark_pending_pool_writes_submitted_all(coord: &mut Inkling2KVCacheCoordinator) {
+    for gid in 0..coord.groups().len() {
+        if let Ok(adapter) = coord.adapter_mut(gid) {
+            adapter.mark_pending_pool_writes_submitted();
+        }
+    }
+}
+
+fn discard_pending_pool_writes_all(coord: &mut Inkling2KVCacheCoordinator) {
+    for gid in 0..coord.groups().len() {
+        if let Ok(adapter) = coord.adapter_mut(gid) {
+            adapter.discard_pending_pool_writes();
         }
     }
 }
@@ -452,10 +1491,18 @@ impl Inkling2Inner {
     }
 
     fn begin_scheduled_dspark_inner(&mut self, seq_id: SeqId, position: u32) -> Result<bool> {
-        if self.scheduled_dspark.lane_batch.is_some() {
+        if self.scheduled_dspark.lane_batch.is_some()
+            || self.scheduled_dspark.open_multi_tree.is_some()
+        {
             return Err(Error::from_reason(
                 "cannot begin scheduled Inkling2 speculation during an open verify batch",
             ));
+        }
+        if let Some(ref mut multi) = self.scheduled_dspark.multi_lane_tree_decode_ahead {
+            multi.entries.remove(&seq_id);
+            if multi.entries.is_empty() {
+                self.scheduled_dspark.multi_lane_tree_decode_ahead = None;
+            }
         }
         let Some(max_spec) = self.active_draft_block_size() else {
             return Ok(false);
@@ -486,6 +1533,7 @@ impl Inkling2Inner {
             if let Inkling2DraftContext::Dflash2(dctx) = &mut lane.ctx {
                 dctx.reset_lookup_for_turn();
             }
+            lane.invalidate_lookup_sync();
             lane.tree_policy = Inkling2VerifyTreePolicy::from_env();
             lane.cost_overrides = Inkling2CostCurveOverrides::from_env();
             lane.dflash2_adaptive_depth.refresh_enabled_from_env();
@@ -882,6 +1930,17 @@ impl Inkling2Inner {
         rng: &mut dyn rand::Rng,
         confidence: bool,
     ) -> Result<DsparkProposal> {
+        if self.scheduled_dspark.open_multi_tree.is_some() {
+            return Err(Error::from_reason(
+                "scheduled Inkling2 propose: prior multi-lane verify tree was not committed",
+            ));
+        }
+        if let Some(ref mut multi) = self.scheduled_dspark.multi_lane_tree_decode_ahead {
+            multi.entries.remove(&seq_id);
+            if multi.entries.is_empty() {
+                self.scheduled_dspark.multi_lane_tree_decode_ahead = None;
+            }
+        }
         let (is_dflash2, res) = {
             let lane = self
                 .scheduled_dspark
@@ -893,6 +1952,7 @@ impl Inkling2Inner {
                     "scheduled Inkling2 propose: prior verify was not committed",
                 ));
             }
+            lane.tree_decode_ahead = None;
             let Inkling2ScheduledDsparkLane {
                 ctx,
                 adaptive_depth,
@@ -1035,6 +2095,17 @@ impl Inkling2Inner {
                 })
                 .collect();
         }
+        if self.scheduled_dspark.open_multi_tree.is_some() {
+            return requests
+                .iter()
+                .map(|_| {
+                    Err(Error::from_reason(
+                        "scheduled Inkling2 propose: prior multi-lane verify tree was not committed",
+                    ))
+                })
+                .collect();
+        }
+        self.scheduled_dspark.multi_lane_tree_decode_ahead = None;
         if self.dflash2.is_some() {
             let mut results: Vec<Option<Result<DsparkProposal>>> =
                 (0..requests.len()).map(|_| None).collect();
@@ -1056,11 +2127,15 @@ impl Inkling2Inner {
                             "scheduled Inkling2 DFlash2 batch encountered DSpark lane",
                         )));
                     }
-                    Some(lane) if req.max_drafts == 0 => {
+                    Some(mut lane) if req.max_drafts == 0 => {
+                        lane.tree_decode_ahead = None;
                         self.scheduled_dspark.seq_lanes.insert(req.seq_id, lane);
                         results[i] = Some(Ok(empty_proposal()));
                     }
-                    Some(lane) => extracted.push((i, req.seq_id, lane)),
+                    Some(mut lane) => {
+                        lane.tree_decode_ahead = None;
+                        extracted.push((i, req.seq_id, lane));
+                    }
                 }
             }
 
@@ -1666,6 +2741,9 @@ impl Inkling2Inner {
         }
         arrays.retain(|arr| !arr.is_available());
         if !arrays.is_empty() {
+            let _no_graphs = (crate::accelerator::cuda_ops_available()
+                && (active_spec_commits >= 2 || any_failed_keep))
+                .then(crate::accelerator::CudaGraphsGuard::disable_for_dynamic_batch);
             flush_scheduled_graph_with_context(&arrays, "inkling2_scheduled_commit")?;
         }
         Ok(results)
@@ -1701,13 +2779,21 @@ impl Inkling2Inner {
         let Some(draft_block_size) = self.dflash2.as_ref().map(|d| d.config.block_size) else {
             return Ok(None);
         };
-        if !sampled_tree_params_supported(req.params) {
+        let sampling_cfg = req.params.sampling_config.unwrap_or_default();
+        let temperature_f64 = sampling_cfg.temperature.unwrap_or(1.0);
+        let neutral_penalties = req.params.repetition_penalty == 1.0
+            && req.params.presence_penalty == 0.0
+            && req.params.frequency_penalty == 0.0;
+        let greedy = neutral_penalties && is_greedy_temperature(temperature_f64);
+        if !greedy && !sampled_tree_params_supported(req.params) {
             return Ok(None);
         }
         if req.params.mtp_depth < draft_block_size.max(1) {
             return Ok(None);
         }
-        if self.scheduled_dspark.lane_batch.is_some() {
+        if self.scheduled_dspark.lane_batch.is_some()
+            || self.scheduled_dspark.open_multi_tree.is_some()
+        {
             return Ok(None);
         }
         if req.max_nodes < 2 || req.max_depth < 1 {
@@ -1735,14 +2821,22 @@ impl Inkling2Inner {
         if !frontier_ok {
             return Ok(None);
         }
-        let anchor_pos = {
+        let (anchor_pos, max_cap_tokens, seq_salt) = {
             let Some(rt) = self.paged.as_mut() else {
                 return Ok(None);
             };
             rt.ensure_conv_state(req.seq_id, &self.config)?;
-            rt.coordinator
+            let pos = rt
+                .coordinator
                 .request_token_count_all(req.seq_id)
-                .map_err(Error::from_reason)?
+                .map_err(Error::from_reason)?;
+            let cap_toks = rt.coordinator.max_capacity_tokens();
+            let salt = rt
+                .seq_cache_salt
+                .get(&req.seq_id)
+                .copied()
+                .unwrap_or(req.params.cache_salt);
+            (pos, cap_toks, salt)
         };
         if anchor_pos != req.first_position {
             return Ok(None);
@@ -1763,16 +2857,402 @@ impl Inkling2Inner {
             );
         }
 
-        // 2. Lazy O(1) SAM sync from `req.token_history`.
-        if tree_policy.lookup_enabled
-            && let Some(lane) = self.scheduled_dspark.seq_lanes.get_mut(&req.seq_id)
-            && let Inkling2DraftContext::Dflash2(dctx) = &mut lane.ctx
-        {
-            dctx.lookup.sync_history(req.token_history);
+        // 2. Multi -> Solo Decode-Ahead handoff (when L >= 2 drops to L = 1)
+        //    + O(1) SAM sync skip + incremental `tool_sam` scan.
+        if self.scheduled_dspark.seq_lanes.contains_key(&req.seq_id) {
+            let promoted = self
+                .scheduled_dspark
+                .multi_lane_tree_decode_ahead
+                .as_mut()
+                .and_then(|ahead| {
+                    let remaining_before = ahead.entries.len() as u32;
+                    let entry = ahead.entries.remove(&req.seq_id)?;
+                    let empty_after = ahead.entries.is_empty();
+                    let share = if empty_after || remaining_before <= 1 {
+                        std::mem::take(&mut ahead.build_elapsed)
+                    } else {
+                        let s = ahead.build_elapsed / remaining_before;
+                        ahead.build_elapsed = ahead.build_elapsed.saturating_sub(s);
+                        s
+                    };
+                    Some((
+                        Inkling2TreeDecodeAhead {
+                            anchor: entry.anchor,
+                            committed: entry.committed,
+                            draft_slots: ahead.draft_slots,
+                            cands: entry.cands,
+                            scores: entry.scores,
+                            cache_salt: entry.cache_salt,
+                            lookup_synced_len: entry.lookup_synced_len,
+                            lookup_tail_len: entry.lookup_tail_len,
+                            build_elapsed: share,
+                        },
+                        empty_after,
+                    ))
+                });
+            if let Some((promoted, empty_after)) = promoted {
+                if empty_after {
+                    self.scheduled_dspark.multi_lane_tree_decode_ahead = None;
+                }
+                if let Some(lane) = self.scheduled_dspark.seq_lanes.get_mut(&req.seq_id) {
+                    lane.tree_decode_ahead = Some(promoted);
+                }
+            }
         }
 
-        // 3. Propose 7-slot DFlash2 transition lattice (with post-edge softcap=30.0).
-        let lattice_res = {
+        let chain32_plan = {
+            let tokenizer = self.tokenizer.as_deref();
+            let avail_window = max_cap_tokens.saturating_sub(anchor_pos) as usize;
+            let vocab_size = self.config.effective_unpadded_vocab_size();
+            let lane = self
+                .scheduled_dspark
+                .seq_lanes
+                .get_mut(&req.seq_id)
+                .ok_or_else(|| missing_lane(req.seq_id))?;
+            if tree_policy.lookup_enabled {
+                let ahead_meta = lane.tree_decode_ahead.as_ref().and_then(|a| {
+                    (a.anchor == req.anchor && a.committed == anchor_pos).then_some((
+                        a.cache_salt,
+                        a.lookup_synced_len,
+                        a.lookup_tail_len,
+                    ))
+                });
+                sync_lane_lookup_o1(lane, req.token_history, seq_salt, ahead_meta, tokenizer);
+            }
+            if let Inkling2DraftContext::Dflash2(ref dctx) = lane.ctx {
+                plan_solo_chain32(
+                    inkling2_chain32_enabled(),
+                    tree_policy.lookup_enabled,
+                    tree_policy.fixed_rows,
+                    lane.last_full_accept,
+                    &dctx.lookup,
+                    Some(&dctx.tool_sam),
+                    req.anchor,
+                    req.max_nodes,
+                    req.max_depth,
+                    avail_window,
+                    vocab_size,
+                    req.stop_tokens,
+                )
+            } else {
+                None
+            }
+        };
+
+        // 2b. Zero-training Solo Chain-32 SAM verify (`T = 17..=32`) on CUDA:
+        //     skips DFlash2 propose completely (`propose_ms = 0`) when the
+        //     3-condition gate triggers and paged KV reserves headroom; falls
+        //     through to `<= 16`-node VerifyTree without consuming RNG on `Ok(false)`.
+        if let Some((match_len, chain_tokens)) = chain32_plan {
+            match self.try_reserve_scheduled_solo_tree_lookahead(req.seq_id, chain_tokens.len()) {
+                Ok(true) => {
+                    if let Some(lane) = self.scheduled_dspark.seq_lanes.get_mut(&req.seq_id) {
+                        lane.tree_decode_ahead = None;
+                    }
+                    let chain_len = chain_tokens.len();
+                    let draft_count = chain_len.saturating_sub(1);
+                    let ticket = {
+                        let rt = self.paged.as_mut().ok_or_else(|| {
+                            Error::from_reason(
+                                "Inkling2 scheduled solo Chain-32: paged runtime missing",
+                            )
+                        })?;
+                        rt.coordinator
+                            .record_verify(req.seq_id, &chain_tokens)
+                            .map_err(Error::from_reason)?
+                    };
+                    let tap_visits = match self.active_draft_tap_visits() {
+                        Some(visits) => visits.to_vec(),
+                        None => {
+                            if let Some(rt) = self.paged.as_mut() {
+                                let _ = rt.coordinator.commit_cycle(req.seq_id, ticket, 0);
+                            }
+                            return Err(missing_draft());
+                        }
+                    };
+                    let row = PagedRaggedRow {
+                        seq_id: req.seq_id,
+                        first_logical_position: anchor_pos,
+                        query_len: chain_len as u32,
+                    };
+                    let use_fused_greedy = greedy && req.suppressed_open_token.is_none();
+                    let pending_writes_snapshot = self
+                        .paged
+                        .as_ref()
+                        .map(|rt| rt.coordinator.snapshot_pending_pool_writes_all());
+                    let verify_started = Instant::now();
+                    let (out, taps, mut tapes) = match self.paged_verify_ragged_taped_tree(
+                        &[(row, chain_tokens.clone())],
+                        None,
+                        &tap_visits,
+                        use_fused_greedy,
+                    ) {
+                        Ok(res) => res,
+                        Err(err) => {
+                            crate::array::synchronize();
+                            if let Some(rt) = self.paged.as_mut() {
+                                if let Some(snapshot) = pending_writes_snapshot {
+                                    rt.coordinator.restore_pending_pool_writes_all(snapshot);
+                                }
+                                let _ = rt.coordinator.commit_cycle(req.seq_id, ticket, 0);
+                            }
+                            if let Some(lane) = self.scheduled_dspark.seq_lanes.get_mut(&req.seq_id)
+                            {
+                                lane.last_full_accept = false;
+                            }
+                            return Err(err);
+                        }
+                    };
+                    let tape = match tapes.pop() {
+                        Some(t) => t,
+                        None => {
+                            crate::array::synchronize();
+                            if let Some(rt) = self.paged.as_mut() {
+                                if let Some(snapshot) = pending_writes_snapshot {
+                                    rt.coordinator.restore_pending_pool_writes_all(snapshot);
+                                }
+                                let _ = rt.coordinator.commit_cycle(req.seq_id, ticket, 0);
+                            }
+                            return Err(Error::from_reason(
+                                "Inkling2 scheduled solo Chain-32 did not produce a ShortConvTape",
+                            ));
+                        }
+                    };
+
+                    let walk_res: Result<(Vec<usize>, Vec<u32>, Option<String>)> = if greedy {
+                        (|| -> Result<(Vec<usize>, Vec<u32>, Option<String>)> {
+                            let argmax = if use_fused_greedy {
+                                if out.dtype()? == crate::array::DType::Int32 {
+                                    out
+                                } else {
+                                    out.astype(crate::array::DType::Int32)?
+                                }
+                            } else {
+                                let logits_2d = out.reshape(&[chain_len as i64, -1])?;
+                                let masked = if let Some(open_id) = req.suppressed_open_token {
+                                    mask_suppressed_token(&logits_2d, open_id)?
+                                } else {
+                                    logits_2d
+                                };
+                                masked
+                                    .argmax(-1, None)?
+                                    .astype(crate::array::DType::Int32)?
+                            };
+                            MxArray::eval_arrays_with_context(
+                                &[&argmax],
+                                "inkling2_scheduled_solo_chain32_greedy",
+                            )?;
+                            let raw = argmax.to_int32()?;
+                            if raw.len() != chain_len {
+                                return Err(Error::from_reason(format!(
+                                    "Inkling2 scheduled solo Chain-32 argmax len {} != chain_len {chain_len}",
+                                    raw.len()
+                                )));
+                            }
+                            let mut accepted_nodes = Vec::with_capacity(chain_len);
+                            let mut emitted_tokens = Vec::with_capacity(chain_len);
+                            accepted_nodes.push(0);
+                            for r in 0..chain_len {
+                                let tok = raw[r] as u32;
+                                emitted_tokens.push(tok);
+                                if req.stop_tokens.contains(&tok) {
+                                    break;
+                                }
+                                if r + 1 < chain_len && tok == chain_tokens[r + 1] {
+                                    accepted_nodes.push(r + 1);
+                                } else {
+                                    break;
+                                }
+                            }
+                            Ok((accepted_nodes, emitted_tokens, None))
+                        })()
+                    } else {
+                        (|| -> Result<(Vec<usize>, Vec<u32>, Option<String>)> {
+                            let logits_2d = out.reshape(&[chain_len as i64, -1])?;
+                            let masked = if let Some(open_id) = req.suppressed_open_token {
+                                mask_suppressed_token(&logits_2d, open_id)?
+                            } else {
+                                logits_2d
+                            };
+                            let drawn_arr = submit_sampled_point_mass_chain_rows(
+                                &masked,
+                                &chain_tokens,
+                                sampling_cfg,
+                                req.rng,
+                            )?;
+                            MxArray::eval_arrays_with_context(
+                                &[&drawn_arr],
+                                "inkling2_scheduled_solo_chain32_sampled",
+                            )?;
+                            let raw = drawn_arr.to_int32()?;
+                            if raw.len() != chain_len {
+                                return Err(Error::from_reason(format!(
+                                    "Inkling2 scheduled solo Chain-32 sampled len {} != chain_len {chain_len}",
+                                    raw.len()
+                                )));
+                            }
+                            let walked =
+                                walk_sampled_chain(&chain_tokens, raw.as_ref(), req.stop_tokens)?;
+                            Ok((
+                                walked.walk.accepted_nodes,
+                                walked.walk.emitted_tokens,
+                                walked.trailing_empty_row_error,
+                            ))
+                        })()
+                    };
+
+                    let (accepted_nodes, emitted_tokens, trailing_empty_row_error) = match walk_res
+                    {
+                        Ok(tuple) => tuple,
+                        Err(err) => {
+                            crate::array::synchronize();
+                            if let Some(rt) = self.paged.as_mut() {
+                                if let Some(snapshot) = pending_writes_snapshot {
+                                    rt.coordinator.restore_pending_pool_writes_all(snapshot);
+                                }
+                                let _ = rt.coordinator.commit_cycle(req.seq_id, ticket, 0);
+                                if let Some(conv) = rt.conv_states.get_mut(&req.seq_id) {
+                                    let _ = tape.commit_prefix(0, conv);
+                                }
+                            }
+                            if let Some(lane) = self.scheduled_dspark.seq_lanes.get_mut(&req.seq_id)
+                            {
+                                lane.last_full_accept = false;
+                            }
+                            return Err(err);
+                        }
+                    };
+                    let verify_ms = verify_started.elapsed().as_secs_f64() * 1e3;
+                    self.scheduled_dspark.wave_cost_model.observe_verify_ctx(
+                        1,
+                        chain_len,
+                        verify_ms,
+                        anchor_pos as usize,
+                    );
+                    let accepted_draft_count = accepted_nodes.len().saturating_sub(1);
+                    if let Some(lane) = self.scheduled_dspark.seq_lanes.get_mut(&req.seq_id) {
+                        if trailing_empty_row_error.is_none()
+                            && draft_count > 0
+                            && let Inkling2DraftContext::Dflash2(dctx) = &mut lane.ctx
+                        {
+                            let agreements = vec![LookupAgreement::Unknown; draft_count];
+                            dctx.lookup_acc.observe(
+                                !greedy,
+                                match_len,
+                                &agreements,
+                                accepted_draft_count,
+                            );
+                        }
+                        lane.open_tree = Some(OpenScheduledTreeCycle {
+                            ticket,
+                            anchor_pos,
+                            tree_len: chain_len,
+                            is_linear_chain: true,
+                            tree_tokens: chain_tokens,
+                            tape,
+                            taps,
+                        });
+                    } else {
+                        crate::array::synchronize();
+                        if let Some(rt) = self.paged.as_mut() {
+                            if let Some(snapshot) = pending_writes_snapshot {
+                                rt.coordinator.restore_pending_pool_writes_all(snapshot);
+                            }
+                            let _ = rt.coordinator.commit_cycle(req.seq_id, ticket, 0);
+                            if let Some(conv) = rt.conv_states.get_mut(&req.seq_id) {
+                                let _ = tape.commit_prefix(0, conv);
+                            }
+                        }
+                        return Err(missing_lane(req.seq_id));
+                    }
+                    if tree_policy.log_stats {
+                        eprintln!(
+                            "[inkling2-tree] mode=scheduled_solo_chain32 greedy={greedy} T={chain_len} match={match_len} acc={accepted_draft_count}"
+                        );
+                    }
+                    self.scheduled_dspark.total_verify_waves += 1;
+                    self.scheduled_dspark.solo_tree_verifies += 1;
+                    self.scheduled_dspark.max_verify_wave_lanes =
+                        self.scheduled_dspark.max_verify_wave_lanes.max(1);
+                    return Ok(Some(ScheduledSoloTreeVerifyResult {
+                        tree: DsparkTreeGreedyResult {
+                            emitted_tokens,
+                            accepted_nodes,
+                            is_contiguous_prefix: true,
+                            draft_count,
+                            tree_nodes: chain_len,
+                            accepted_draft_count,
+                        },
+                        trailing_empty_row_error,
+                    }));
+                }
+                Ok(false) => {
+                    // Fall straight through to `<= 16`-node VerifyTree without consuming RNG.
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        // 3. Consume prefetched Decode-Ahead lattice or propose 7-slot DFlash2 transition lattice.
+        let propose_started = Instant::now();
+        let matched_ahead = self
+            .scheduled_dspark
+            .seq_lanes
+            .get_mut(&req.seq_id)
+            .and_then(|lane| {
+                lane.tree_decode_ahead.take().filter(|ahead| {
+                    ahead.anchor == req.anchor
+                        && ahead.committed == anchor_pos
+                        && ahead.draft_slots == draft_block_size
+                })
+            });
+        let (lattice_res, ahead_build_elapsed) = if let Some(ahead) = matched_ahead {
+            let draft = self.dflash2.as_ref().ok_or_else(missing_draft)?;
+            let wait_refs: Vec<&MxArray> = [&ahead.cands, &ahead.scores]
+                .into_iter()
+                .filter(|a| !a.is_available())
+                .collect();
+            let res = if wait_refs.is_empty() {
+                Ok(())
+            } else {
+                MxArray::eval_arrays_with_context(
+                    &wait_refs,
+                    "inkling2_solo_tree_decode_ahead_wait",
+                )
+            }
+            .and_then(|()| {
+                draft.lattice_from_arrays(&ahead.cands, &ahead.scores, draft_block_size)
+            });
+            match res {
+                Ok(lat) => (Ok(lat), ahead.build_elapsed),
+                Err(_) => {
+                    // Decode-Ahead wait failed; fall back cleanly to fresh synchronous propose.
+                    let lane = self
+                        .scheduled_dspark
+                        .seq_lanes
+                        .get_mut(&req.seq_id)
+                        .ok_or_else(|| missing_lane(req.seq_id))?;
+                    let Inkling2DraftContext::Dflash2(dctx) = &mut lane.ctx else {
+                        return Ok(None);
+                    };
+                    let mut view = Inkling2TargetView {
+                        embed_tokens: &self.embed_tokens,
+                        embed_norm: &self.embed_norm,
+                        lm_head: &self.lm_head,
+                        lm_head_bf16_unpadded: self.lm_head_bf16_unpadded.as_ref(),
+                        rms_norm_eps: self.config.rms_norm_eps as f32,
+                        unpadded_vocab_size: self.config.effective_unpadded_vocab_size(),
+                    };
+                    dctx.cache.save_pre_propose_handles();
+                    let fallback_res = dctx
+                        .propose_tree_lattice(draft, &mut view, req.anchor, draft_block_size)
+                        .and_then(|(candidates, scores)| {
+                            draft.lattice_from_arrays(&candidates, &scores, draft_block_size)
+                        });
+                    (fallback_res, Duration::ZERO)
+                }
+            }
+        } else {
             let lane = self
                 .scheduled_dspark
                 .seq_lanes
@@ -1791,10 +3271,12 @@ impl Inkling2Inner {
                 unpadded_vocab_size: self.config.effective_unpadded_vocab_size(),
             };
             dctx.cache.save_pre_propose_handles();
-            dctx.propose_tree_lattice(draft, &mut view, req.anchor, draft_block_size)
+            let res = dctx
+                .propose_tree_lattice(draft, &mut view, req.anchor, draft_block_size)
                 .and_then(|(candidates, scores)| {
                     draft.lattice_from_arrays(&candidates, &scores, draft_block_size)
-                })
+                });
+            (res, Duration::ZERO)
         };
         let lattice = match lattice_res {
             Ok(lattice) => {
@@ -1817,6 +3299,11 @@ impl Inkling2Inner {
                 return Err(err);
             }
         };
+        let propose_ms = (ahead_build_elapsed + propose_started.elapsed()).as_secs_f64() * 1e3;
+        self.scheduled_dspark
+            .wave_cost_model
+            .observe_propose(1, propose_ms);
+
         // `lattice_from_arrays` materialized any deferred solo commit `fused_kept` + draft
         // ring updates; kick any unevaluated optional `draft_window` non-blocking now so
         // consecutive solo tree cycles never accumulate unbounded lazy graph depth.
@@ -1846,16 +3333,15 @@ impl Inkling2Inner {
             }
         }
 
-        // 4. Deterministic tree size planning (ZERO RNG!) + strict lookahead reservation
-        //    against `free + evictable` without growing outside the governor.
-        let cost_model =
-            cost_overrides.calibrated_cost_model(anchor_pos, tree_policy.max_tree_rows);
-        let sampling_cfg = req.params.sampling_config.unwrap_or_default();
-        let temperature = sampling_cfg.temperature.unwrap_or(1.0) as f32;
-        // Bound `cap` by `req.max_depth + 1` so `tree.len() <= remaining` ALWAYS holds:
-        // that guarantees `walk.emitted_tokens.len() <= remaining` (zero contract
-        // violations on tail cycles) and `accepted_drafts_k <= remaining - 1` (exact AR
-        // KV-cache parity on `CycleStop::Length`).
+        // 4. Live-fitted MoE cost curve + deterministic tree sizing + lookahead reservation.
+        let cost_model = self
+            .scheduled_dspark
+            .wave_cost_model
+            .fit_solo_tree_cost_model(
+                anchor_pos as usize,
+                tree_policy.max_tree_rows,
+                cost_overrides,
+            );
         let cap = req
             .max_nodes
             .min(tree_policy.max_tree_rows)
@@ -1865,6 +3351,326 @@ impl Inkling2Inner {
             Some(fixed) => (cap.min(fixed).max(1), None),
             None => (cap, Some(&cost_model)),
         };
+
+        if greedy {
+            let (lookup, mut tree) = {
+                let lane = self
+                    .scheduled_dspark
+                    .seq_lanes
+                    .get(&req.seq_id)
+                    .ok_or_else(|| missing_lane(req.seq_id))?;
+                let Inkling2DraftContext::Dflash2(dctx) = &lane.ctx else {
+                    return Ok(None);
+                };
+                let lookup = dctx.prepare_lookup(tree_policy.lookup_enabled, req.max_depth);
+                let tree = match cost_opt {
+                    Some(cm) => build_verify_tree_cost_aware(
+                        req.anchor,
+                        &lattice,
+                        &lookup.proposals,
+                        lookup.match_len,
+                        effective_cap,
+                        Some(lookup.eff_max_depth),
+                        false,
+                        &dctx.verify_budget,
+                        &dctx.lookup_acc,
+                        cm,
+                    ),
+                    None => build_verify_tree(
+                        req.anchor,
+                        &lattice,
+                        &lookup.proposals,
+                        lookup.match_len,
+                        effective_cap,
+                        Some(lookup.eff_max_depth),
+                        false,
+                        &dctx.verify_budget,
+                        &dctx.lookup_acc,
+                    ),
+                };
+                (lookup, tree)
+            };
+
+            let mut reserved =
+                self.try_reserve_scheduled_solo_tree_lookahead(req.seq_id, tree.len())?;
+            if !reserved && tree.len() > 1 {
+                for fallback_cap in [8usize, 4, 1] {
+                    if fallback_cap >= tree.len() {
+                        continue;
+                    }
+                    let rebuilt = {
+                        let lane = self
+                            .scheduled_dspark
+                            .seq_lanes
+                            .get(&req.seq_id)
+                            .ok_or_else(|| missing_lane(req.seq_id))?;
+                        let Inkling2DraftContext::Dflash2(dctx) = &lane.ctx else {
+                            return Ok(None);
+                        };
+                        match cost_opt {
+                            Some(cm) => build_verify_tree_cost_aware(
+                                req.anchor,
+                                &lattice,
+                                &lookup.proposals,
+                                lookup.match_len,
+                                effective_cap.min(fallback_cap),
+                                Some(lookup.eff_max_depth),
+                                false,
+                                &dctx.verify_budget,
+                                &dctx.lookup_acc,
+                                cm,
+                            ),
+                            None => build_verify_tree(
+                                req.anchor,
+                                &lattice,
+                                &lookup.proposals,
+                                lookup.match_len,
+                                effective_cap.min(fallback_cap),
+                                Some(lookup.eff_max_depth),
+                                false,
+                                &dctx.verify_budget,
+                                &dctx.lookup_acc,
+                            ),
+                        }
+                    };
+                    if rebuilt.len() >= tree.len() {
+                        continue;
+                    }
+                    tree = rebuilt;
+                    reserved =
+                        self.try_reserve_scheduled_solo_tree_lookahead(req.seq_id, tree.len())?;
+                    if reserved {
+                        break;
+                    }
+                }
+            }
+            if !reserved {
+                return Ok(None);
+            }
+
+            let tree_len = tree.len();
+            let ticket = {
+                let rt = self.paged.as_mut().ok_or_else(|| {
+                    Error::from_reason(
+                        "Inkling2 scheduled solo greedy verify_tree: paged runtime missing",
+                    )
+                })?;
+                rt.coordinator
+                    .record_verify(req.seq_id, &tree.tokens)
+                    .map_err(Error::from_reason)?
+            };
+            let is_chain = is_strict_linear_chain(&tree);
+            let encoded_tree = if is_chain {
+                None
+            } else {
+                match verify_tree_to_inkling2_rows(&tree) {
+                    Ok(pair) => Some(pair),
+                    Err(err) => {
+                        if let Some(rt) = self.paged.as_mut() {
+                            let _ = rt.coordinator.commit_cycle(req.seq_id, ticket, 0);
+                        }
+                        return Err(err);
+                    }
+                }
+            };
+            let tree_input = encoded_tree
+                .as_ref()
+                .map(|(tree_rows, depths)| Inkling2VerifyTreeInput { tree_rows, depths });
+            let tap_visits = match self.active_draft_tap_visits() {
+                Some(visits) => visits.to_vec(),
+                None => {
+                    if let Some(rt) = self.paged.as_mut() {
+                        let _ = rt.coordinator.commit_cycle(req.seq_id, ticket, 0);
+                    }
+                    return Err(missing_draft());
+                }
+            };
+            let row = PagedRaggedRow {
+                seq_id: req.seq_id,
+                first_logical_position: anchor_pos,
+                query_len: tree_len as u32,
+            };
+            let use_fused_greedy = req.suppressed_open_token.is_none();
+            let pending_writes_snapshot = self
+                .paged
+                .as_ref()
+                .map(|rt| rt.coordinator.snapshot_pending_pool_writes_all());
+            let verify_started = Instant::now();
+            let (out, taps, mut tapes) = match self.paged_verify_ragged_taped_tree(
+                &[(row, tree.tokens.clone())],
+                tree_input,
+                &tap_visits,
+                use_fused_greedy,
+            ) {
+                Ok(res) => res,
+                Err(err) => {
+                    crate::array::synchronize();
+                    if let Some(rt) = self.paged.as_mut() {
+                        if let Some(snapshot) = pending_writes_snapshot {
+                            rt.coordinator.restore_pending_pool_writes_all(snapshot);
+                        }
+                        let _ = rt.coordinator.commit_cycle(req.seq_id, ticket, 0);
+                    }
+                    return Err(err);
+                }
+            };
+            let tape = match tapes.pop() {
+                Some(t) => t,
+                None => {
+                    crate::array::synchronize();
+                    if let Some(rt) = self.paged.as_mut() {
+                        if let Some(snapshot) = pending_writes_snapshot {
+                            rt.coordinator.restore_pending_pool_writes_all(snapshot);
+                        }
+                        let _ = rt.coordinator.commit_cycle(req.seq_id, ticket, 0);
+                    }
+                    return Err(Error::from_reason(
+                        "Inkling2 scheduled solo greedy verify_tree did not produce a ShortConvTape",
+                    ));
+                }
+            };
+
+            let target_argmax: Vec<u32> = match (|| -> Result<Vec<u32>> {
+                let argmax = if use_fused_greedy {
+                    if out.dtype()? == crate::array::DType::Int32 {
+                        out
+                    } else {
+                        out.astype(crate::array::DType::Int32)?
+                    }
+                } else {
+                    let masked = if let Some(open_id) = req.suppressed_open_token {
+                        mask_suppressed_token(&out, open_id)?
+                    } else {
+                        out
+                    };
+                    masked
+                        .argmax(-1, None)?
+                        .astype(crate::array::DType::Int32)?
+                };
+                MxArray::eval_arrays_with_context(
+                    &[&argmax],
+                    "inkling2_scheduled_solo_greedy_tree_accept",
+                )?;
+                let raw = argmax.to_int32()?;
+                if raw.len() != tree_len {
+                    return Err(Error::from_reason(format!(
+                        "Inkling2 scheduled solo greedy verify_tree argmax len {} != tree_len {tree_len}",
+                        raw.len()
+                    )));
+                }
+                Ok(raw.as_ref().iter().map(|&v| v as u32).collect())
+            })() {
+                Ok(ids) => ids,
+                Err(err) => {
+                    crate::array::synchronize();
+                    if let Some(rt) = self.paged.as_mut() {
+                        if let Some(snapshot) = pending_writes_snapshot {
+                            rt.coordinator.restore_pending_pool_writes_all(snapshot);
+                        }
+                        let _ = rt.coordinator.commit_cycle(req.seq_id, ticket, 0);
+                        if let Some(conv) = rt.conv_states.get_mut(&req.seq_id) {
+                            let _ = tape.commit_prefix(0, conv);
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+            let verify_ms = verify_started.elapsed().as_secs_f64() * 1e3;
+            self.scheduled_dspark.wave_cost_model.observe_verify_ctx(
+                1,
+                tree_len,
+                verify_ms,
+                anchor_pos as usize,
+            );
+
+            let walk_res = match self
+                .scheduled_dspark
+                .seq_lanes
+                .get_mut(&req.seq_id)
+                .map(|l| &mut l.ctx)
+            {
+                Some(Inkling2DraftContext::Dflash2(dctx)) => Ok(finalize_tree_greedy_walk(
+                    &tree,
+                    &target_argmax,
+                    &lookup,
+                    TreeLookupSource::Lattice(&lattice),
+                    &mut dctx.verify_budget,
+                    &mut dctx.lookup_acc,
+                )),
+                Some(_) => Err(Error::from_reason(
+                    "Inkling2 scheduled solo greedy verify_tree lost DFlash2 context",
+                )),
+                None => Err(missing_lane(req.seq_id)),
+            };
+            let (walk, lookup_accepted) = match walk_res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    crate::array::synchronize();
+                    if let Some(rt) = self.paged.as_mut() {
+                        if let Some(snapshot) = pending_writes_snapshot {
+                            rt.coordinator.restore_pending_pool_writes_all(snapshot);
+                        }
+                        let _ = rt.coordinator.commit_cycle(req.seq_id, ticket, 0);
+                        if let Some(conv) = rt.conv_states.get_mut(&req.seq_id) {
+                            let _ = tape.commit_prefix(0, conv);
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+
+            let tree_depth = tree.depth.iter().copied().max().unwrap_or(0).max(0) as usize;
+            let accepted_draft_count = walk.accepted_nodes.len().saturating_sub(1);
+            if tree_policy.log_stats {
+                eprintln!(
+                    "[inkling2-tree] mode=scheduled_solo_greedy T={tree_len} chain={is_chain} depth={tree_depth} match={} acc={accepted_draft_count} lookup_acc={lookup_accepted} contig={}",
+                    lookup.match_len, walk.is_contiguous_prefix,
+                );
+            }
+
+            if let Some(lane) = self.scheduled_dspark.seq_lanes.get_mut(&req.seq_id) {
+                lane.open_tree = Some(OpenScheduledTreeCycle {
+                    ticket,
+                    anchor_pos,
+                    tree_len,
+                    is_linear_chain: is_chain,
+                    tree_tokens: tree.tokens,
+                    tape,
+                    taps,
+                });
+            } else {
+                crate::array::synchronize();
+                if let Some(rt) = self.paged.as_mut() {
+                    if let Some(snapshot) = pending_writes_snapshot {
+                        rt.coordinator.restore_pending_pool_writes_all(snapshot);
+                    }
+                    let _ = rt.coordinator.commit_cycle(req.seq_id, ticket, 0);
+                    if let Some(conv) = rt.conv_states.get_mut(&req.seq_id) {
+                        let _ = tape.commit_prefix(0, conv);
+                    }
+                }
+                return Err(missing_lane(req.seq_id));
+            }
+            self.scheduled_dspark.total_verify_waves += 1;
+            self.scheduled_dspark.solo_tree_verifies += 1;
+            self.scheduled_dspark.max_verify_wave_lanes =
+                self.scheduled_dspark.max_verify_wave_lanes.max(1);
+
+            return Ok(Some(ScheduledSoloTreeVerifyResult {
+                tree: DsparkTreeGreedyResult {
+                    emitted_tokens: walk.emitted_tokens,
+                    accepted_nodes: walk.accepted_nodes,
+                    is_contiguous_prefix: walk.is_contiguous_prefix,
+                    draft_count: tree_depth,
+                    tree_nodes: tree_len,
+                    accepted_draft_count,
+                },
+                trailing_empty_row_error: None,
+            }));
+        }
+
+        // Sampled solo VerifyTree path (temp > 0):
+        let temperature = temperature_f64 as f32;
         let (lookup, mut planned_nodes) = {
             let lane = self
                 .scheduled_dspark
@@ -2006,6 +3812,11 @@ impl Inkling2Inner {
             first_logical_position: anchor_pos,
             query_len: tree_len as u32,
         };
+        let pending_writes_snapshot = self
+            .paged
+            .as_ref()
+            .map(|rt| rt.coordinator.snapshot_pending_pool_writes_all());
+        let verify_started = Instant::now();
         let (logits, taps, mut tapes) = match self.paged_verify_ragged_taped_tree(
             &[(row, sampled_tree.tree.tokens.clone())],
             tree_input,
@@ -2016,6 +3827,9 @@ impl Inkling2Inner {
             Err(err) => {
                 crate::array::synchronize();
                 if let Some(rt) = self.paged.as_mut() {
+                    if let Some(snapshot) = pending_writes_snapshot {
+                        rt.coordinator.restore_pending_pool_writes_all(snapshot);
+                    }
                     let _ = rt.coordinator.commit_cycle(req.seq_id, ticket, 0);
                 }
                 return Err(err);
@@ -2026,6 +3840,9 @@ impl Inkling2Inner {
             None => {
                 crate::array::synchronize();
                 if let Some(rt) = self.paged.as_mut() {
+                    if let Some(snapshot) = pending_writes_snapshot {
+                        rt.coordinator.restore_pending_pool_writes_all(snapshot);
+                    }
                     let _ = rt.coordinator.commit_cycle(req.seq_id, ticket, 0);
                 }
                 return Err(Error::from_reason(
@@ -2060,6 +3877,9 @@ impl Inkling2Inner {
             Err(err) => {
                 crate::array::synchronize();
                 if let Some(rt) = self.paged.as_mut() {
+                    if let Some(snapshot) = pending_writes_snapshot {
+                        rt.coordinator.restore_pending_pool_writes_all(snapshot);
+                    }
                     let _ = rt.coordinator.commit_cycle(req.seq_id, ticket, 0);
                     if let Some(conv) = rt.conv_states.get_mut(&req.seq_id) {
                         let _ = tape.commit_prefix(0, conv);
@@ -2068,6 +3888,13 @@ impl Inkling2Inner {
                 return Err(err);
             }
         };
+        let verify_ms = verify_started.elapsed().as_secs_f64() * 1e3;
+        self.scheduled_dspark.wave_cost_model.observe_verify_ctx(
+            1,
+            tree_len,
+            verify_ms,
+            anchor_pos as usize,
+        );
 
         // 8. Exact sampled tree walk + VerifyBudget / LookupAcceptance calibration update.
         let walk_res = {
@@ -2092,6 +3919,9 @@ impl Inkling2Inner {
             Err(err) => {
                 crate::array::synchronize();
                 if let Some(rt) = self.paged.as_mut() {
+                    if let Some(snapshot) = pending_writes_snapshot {
+                        rt.coordinator.restore_pending_pool_writes_all(snapshot);
+                    }
                     let _ = rt.coordinator.commit_cycle(req.seq_id, ticket, 0);
                     if let Some(conv) = rt.conv_states.get_mut(&req.seq_id) {
                         let _ = tape.commit_prefix(0, conv);
@@ -2124,12 +3954,17 @@ impl Inkling2Inner {
                 ticket,
                 anchor_pos,
                 tree_len,
+                is_linear_chain: is_chain,
                 tree_tokens: sampled_tree.tree.tokens,
                 tape,
                 taps,
             });
         } else {
+            crate::array::synchronize();
             if let Some(rt) = self.paged.as_mut() {
+                if let Some(snapshot) = pending_writes_snapshot {
+                    rt.coordinator.restore_pending_pool_writes_all(snapshot);
+                }
                 let _ = rt.coordinator.commit_cycle(req.seq_id, ticket, 0);
                 if let Some(conv) = rt.conv_states.get_mut(&req.seq_id) {
                     let _ = tape.commit_prefix(0, conv);
@@ -2169,6 +4004,7 @@ impl Inkling2Inner {
             keep_nodes,
             is_contiguous_prefix,
             emitted_tokens,
+            false,
         )
     }
 
@@ -2186,6 +4022,47 @@ impl Inkling2Inner {
             keep_nodes,
             is_contiguous_prefix,
             emitted_tokens,
+            false,
+        )
+    }
+
+    /// Commit the clamped accepted path from [`Self::try_verify_scheduled_solo_tree_dflash2`],
+    /// launching fixed-topology Eval B Decode-Ahead on CUDA when `will_continue` is true
+    /// and the next cycle will not jump straight to Chain-32.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn commit_scheduled_solo_verify_tree_dflash2_with_continue(
+        &mut self,
+        seq_id: SeqId,
+        keep_nodes: &[usize],
+        is_contiguous_prefix: bool,
+        emitted_tokens: &[u32],
+        will_continue: bool,
+    ) -> Result<()> {
+        self.commit_scheduled_solo_verify_tree_dflash2_inner(
+            seq_id,
+            keep_nodes,
+            is_contiguous_prefix,
+            emitted_tokens,
+            will_continue,
+        )
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn commit_scheduled_solo_verify_tree_dflash2_with_continue(
+        &mut self,
+        seq_id: SeqId,
+        keep_nodes: &[usize],
+        is_contiguous_prefix: bool,
+        emitted_tokens: &[u32],
+        will_continue: bool,
+    ) -> Result<()> {
+        self.commit_scheduled_solo_verify_tree_dflash2_inner(
+            seq_id,
+            keep_nodes,
+            is_contiguous_prefix,
+            emitted_tokens,
+            will_continue,
         )
     }
 
@@ -2195,18 +4072,28 @@ impl Inkling2Inner {
         keep_nodes: &[usize],
         is_contiguous_prefix: bool,
         emitted_tokens: &[u32],
+        will_continue: bool,
     ) -> Result<()> {
-        // 1. Take open tree cycle.
+        // 1. Take open tree cycle and clear any stale Decode-Ahead handle.
         let open = self
             .scheduled_dspark
             .seq_lanes
             .get_mut(&seq_id)
-            .and_then(|lane| lane.open_tree.take())
+            .and_then(|lane| {
+                lane.tree_decode_ahead = None;
+                lane.open_tree.take()
+            })
             .ok_or_else(|| {
                 Error::from_reason(format!(
                     "Inkling2 scheduled solo commit_tree without open verify tree for seq {seq_id}"
                 ))
             })?;
+        if let Some(ref mut multi) = self.scheduled_dspark.multi_lane_tree_decode_ahead {
+            multi.entries.remove(&seq_id);
+            if multi.entries.is_empty() {
+                self.scheduled_dspark.multi_lane_tree_decode_ahead = None;
+            }
+        }
         let keep = keep_nodes.len();
         let valid_path = keep >= 1
             && keep <= open.tree_len
@@ -2220,6 +4107,9 @@ impl Inkling2Inner {
                     let _ = open.tape.commit_prefix(0, conv);
                 }
             }
+            if let Some(lane) = self.scheduled_dspark.seq_lanes.get_mut(&seq_id) {
+                lane.invalidate_lookup_sync();
+            }
             return Err(Error::from_reason(format!(
                 "Inkling2 scheduled solo invalid tree commit keep_nodes={keep_nodes:?}, tree_len={}",
                 open.tree_len
@@ -2230,7 +4120,7 @@ impl Inkling2Inner {
         let keep_u32: Vec<u32> = keep_nodes.iter().map(|&n| n as u32).collect();
 
         // 2..5. Compact KV/recorded tokens -> commit_cycle -> batched 2-dispatch GPU ShortConv
-        //       commit -> record block-boundary ShortConv snapshot (all BEFORE settle_committed!).
+        //       commit -> record block-boundary ShortConv snapshot (all BEFORE settle/prune!).
         let committed = {
             let rt = self.paged.as_mut().ok_or_else(|| {
                 Error::from_reason("Inkling2 scheduled solo commit_tree: paged runtime missing")
@@ -2265,7 +4155,11 @@ impl Inkling2Inner {
             let conv = rt.conv_states.get_mut(&seq_id).ok_or_else(|| {
                 Error::from_reason("Inkling2 scheduled solo commit_tree: missing ShortConv state")
             })?;
-            open.tape.commit_tree(&keep_u32, contiguous, conv)?;
+            if contiguous && keep == open.tree_len && (open.is_linear_chain || open.tree_len == 1) {
+                open.tape.commit_prefix_after_linear_forward(keep, conv)?;
+            } else {
+                open.tape.commit_tree(&keep_u32, contiguous, conv)?;
+            }
 
             let committed = rt
                 .coordinator
@@ -2310,21 +4204,32 @@ impl Inkling2Inner {
                 "Inkling2 scheduled solo commit_tree encountered DSpark lane",
             )),
         };
-        let fused_kept = match append_res {
+        let (fused_kept, next_may_chain32) = match append_res {
             Ok(fused) => {
                 lane.total_verifies += 1;
-                // 10. Feed emitted tokens into SAM lookup index for O(1) next-cycle sync.
-                //     Do NOT feed solo tree / SAM acceptances into `dflash2_adaptive_depth`:
-                //     the 1D adaptive depth estimator must train exclusively on actual 1D
-                //     linear proposals and acceptances (`append_committed_taps*`).
+                lane.last_full_accept = open.tree_len >= 4 && keep == open.tree_len;
+                let mut may_chain32 = false;
                 if lane.tree_policy.lookup_enabled
                     && !emitted_tokens.is_empty()
                     && let Inkling2DraftContext::Dflash2(dctx) = &mut lane.ctx
                 {
                     dctx.observe_tokens(emitted_tokens);
+                    lane.lookup_synced_len = Some(dctx.lookup.total_len());
+                    lane.lookup_tail_len = emitted_tokens.len().max(1);
+                    if lane.last_full_accept
+                        && inkling2_chain32_enabled()
+                        && lane.tree_policy.fixed_rows.is_none()
+                    {
+                        let (best_match, best_chain) = dctx.propose_best_chain(MAX_LOOKUP_CHAIN_32);
+                        if best_match >= LookupIndex::MAX_MATCH
+                            && best_chain.len() >= INKLING2_CHAIN32_MIN_CONTINUATION
+                        {
+                            may_chain32 = true;
+                        }
+                    }
                 }
                 self.scheduled_dspark.seq_lanes.insert(seq_id, lane);
-                fused
+                (fused, may_chain32)
             }
             Err(err) => {
                 self.dspark_turn_contexts.remove(&seq_id);
@@ -2349,19 +4254,214 @@ impl Inkling2Inner {
             self.record_fused_to_draft_window_best_effort(seq_id, open.anchor_pos, &fused_kept);
         }
 
-        // 8. Capture rolling checkpoint (4096-token boundary) BEFORE settle_committed prunes SWA!
+        // 8. Capture rolling checkpoint (4096-token boundary) BEFORE pruning SWA!
         self.maybe_capture_decode_rolling_checkpoint_best_effort(seq_id, open.anchor_pos);
 
-        // 9. Settle committed frontier (eval pending pool writes + prune expired SWA blocks).
+        // 9. Split Eval A (target KV compaction + ShortConv + append_taps + draft_window +
+        //    pending pool writes) -> Eval B (fixed-topology DFlash2 Decode-Ahead, CUDA Graphs ON).
+        if crate::accelerator::cuda_ops_available() {
+            let pool_writes = self
+                .paged
+                .as_ref()
+                .map(|rt| collect_pending_pool_writes_all(&rt.coordinator))
+                .unwrap_or_default();
+            let mut had_draft_work = false;
+            let eval_a_res = {
+                let mut eval_a_refs: Vec<&MxArray> = Vec::with_capacity(256);
+                let mut seen: HashSet<usize> = HashSet::with_capacity(256);
+                for arr in &pool_writes {
+                    push_unique_unevaluated(arr, &mut eval_a_refs, &mut seen);
+                }
+                if let Some(ref rt) = self.paged {
+                    if let Some(conv) = rt.conv_states.get(&seq_id) {
+                        for v in &conv.visits {
+                            push_unique_unevaluated(&v.k, &mut eval_a_refs, &mut seen);
+                            push_unique_unevaluated(&v.v, &mut eval_a_refs, &mut seen);
+                            push_unique_unevaluated(&v.attn_post, &mut eval_a_refs, &mut seen);
+                            push_unique_unevaluated(&v.mlp_post, &mut eval_a_refs, &mut seen);
+                        }
+                    }
+                    if let Some(dw) = rt.draft_windows.get(&seq_id) {
+                        let mut dw_refs = Vec::with_capacity(2);
+                        dw.collect_arrays(&mut dw_refs);
+                        for arr in dw_refs {
+                            let before = eval_a_refs.len();
+                            push_unique_unevaluated(arr, &mut eval_a_refs, &mut seen);
+                            if eval_a_refs.len() > before {
+                                had_draft_work = true;
+                            }
+                        }
+                    }
+                }
+                if let Some(lane) = self.scheduled_dspark.seq_lanes.get(&seq_id) {
+                    let mut draft_refs = Vec::new();
+                    lane.ctx.collect_arrays(&mut draft_refs);
+                    for arr in draft_refs {
+                        let before = eval_a_refs.len();
+                        push_unique_unevaluated(arr, &mut eval_a_refs, &mut seen);
+                        if eval_a_refs.len() > before {
+                            had_draft_work = true;
+                        }
+                    }
+                }
+                if eval_a_refs.is_empty() {
+                    Ok(())
+                } else {
+                    // Keep CUDA Graphs ON across Eval A -> Eval B: toggling `set_use_cuda_graphs`
+                    // calls `mlx::core::synchronize()` twice per commit, stalling the CPU for the
+                    // entire GPU duration of Eval A.
+                    MxArray::async_eval_arrays_with_context(
+                        &eval_a_refs,
+                        "inkling2_scheduled_solo_tree_eval_a",
+                    )
+                }
+            };
+            match eval_a_res {
+                Ok(()) => {
+                    if let Some(rt) = self.paged.as_mut() {
+                        mark_pending_pool_writes_submitted_all(&mut rt.coordinator);
+                        rt.coordinator
+                            .prune_sliding_all_committed(seq_id, committed)
+                            .map_err(Error::from_reason)?;
+                    }
+                }
+                Err(err) => {
+                    self.scheduled_dspark.seq_lanes.remove(&seq_id);
+                    self.dspark_turn_contexts.remove(&seq_id);
+                    self.scheduled_dspark.sync_decode_limit();
+                    if let Some(rt) = self.paged.as_mut() {
+                        rt.invalidate_draft_window(seq_id);
+                    }
+                    if !had_draft_work {
+                        crate::array::synchronize();
+                        if let Some(rt) = self.paged.as_mut() {
+                            discard_pending_pool_writes_all(&mut rt.coordinator);
+                        }
+                        return Err(err);
+                    }
+                    tracing::warn!(
+                        target: "mlx_core::inkling2::paged",
+                        seq_id,
+                        error = %err,
+                        "Inkling2 scheduled solo CUDA Eval A failed; dropping draft lane and retrying target-only flush"
+                    );
+                    let mut target_only: Vec<&MxArray> = Vec::with_capacity(256);
+                    let mut seen: HashSet<usize> = HashSet::with_capacity(256);
+                    for arr in &pool_writes {
+                        push_unique_unevaluated(arr, &mut target_only, &mut seen);
+                    }
+                    if let Some(ref rt) = self.paged
+                        && let Some(conv) = rt.conv_states.get(&seq_id)
+                    {
+                        for v in &conv.visits {
+                            push_unique_unevaluated(&v.k, &mut target_only, &mut seen);
+                            push_unique_unevaluated(&v.v, &mut target_only, &mut seen);
+                            push_unique_unevaluated(&v.attn_post, &mut target_only, &mut seen);
+                            push_unique_unevaluated(&v.mlp_post, &mut target_only, &mut seen);
+                        }
+                    }
+                    if !target_only.is_empty() {
+                        let _no_graphs =
+                            crate::accelerator::CudaGraphsGuard::disable_for_dynamic_batch();
+                        MxArray::async_eval_arrays_with_context(
+                            &target_only,
+                            "inkling2_scheduled_solo_tree_target_fallback",
+                        )?;
+                    }
+                    if let Some(rt) = self.paged.as_mut() {
+                        mark_pending_pool_writes_submitted_all(&mut rt.coordinator);
+                        rt.coordinator
+                            .prune_sliding_all_committed(seq_id, committed)
+                            .map_err(Error::from_reason)?;
+                    }
+                    return Ok(());
+                }
+            }
+
+            // Eval B: Fixed-topology solo DFlash2 Decode-Ahead with CUDA Graphs ON!
+            if will_continue
+                && !next_may_chain32
+                && let Some(&next_anchor) = emitted_tokens.last()
+                && let Some(ref draft) = self.dflash2
+                && let Some(lane) = self.scheduled_dspark.seq_lanes.get_mut(&seq_id)
+                && let Inkling2DraftContext::Dflash2(dctx) = &mut lane.ctx
+            {
+                let draft_slots = draft.config.block_size;
+                let ahead_started = Instant::now();
+                let mut view = Inkling2TargetView {
+                    embed_tokens: &self.embed_tokens,
+                    embed_norm: &self.embed_norm,
+                    lm_head: &self.lm_head,
+                    lm_head_bf16_unpadded: self.lm_head_bf16_unpadded.as_ref(),
+                    rms_norm_eps: self.config.rms_norm_eps as f32,
+                    unpadded_vocab_size: self.config.effective_unpadded_vocab_size(),
+                };
+                dctx.cache.save_pre_propose_handles();
+                match draft.propose_tree_lattice_arrays_embedded_graph_only(
+                    &mut view,
+                    &mut dctx.cache,
+                    next_anchor,
+                    draft_slots,
+                ) {
+                    Ok((cands, scores)) => {
+                        let mut ahead_refs: Vec<&MxArray> = Vec::with_capacity(2);
+                        ahead_refs.push(&cands);
+                        if scores.as_raw_ptr() != cands.as_raw_ptr() {
+                            ahead_refs.push(&scores);
+                        }
+                        match MxArray::async_eval_arrays_with_context(
+                            &ahead_refs,
+                            "inkling2_scheduled_solo_tree_eval_b",
+                        ) {
+                            Ok(()) => {
+                                let build_elapsed = ahead_started.elapsed();
+                                dctx.cache.clear_pre_propose_handles();
+                                lane.tree_decode_ahead = Some(Inkling2TreeDecodeAhead {
+                                    anchor: next_anchor,
+                                    committed,
+                                    draft_slots,
+                                    cands,
+                                    scores,
+                                    cache_salt: lane.lookup_cache_salt,
+                                    lookup_synced_len: lane.lookup_synced_len,
+                                    lookup_tail_len: lane.lookup_tail_len,
+                                    build_elapsed,
+                                });
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    target: "mlx_core::inkling2::paged",
+                                    seq_id,
+                                    error = %err,
+                                    "Inkling2 scheduled solo CUDA Decode-Ahead Eval B async_eval failed; restoring pre-propose handles"
+                                );
+                                dctx.cache.restore_pre_propose_handles();
+                                lane.tree_decode_ahead = None;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "mlx_core::inkling2::paged",
+                            seq_id,
+                            error = %err,
+                            "Inkling2 scheduled solo CUDA Decode-Ahead Eval B propose build failed; restoring pre-propose handles"
+                        );
+                        dctx.cache.restore_pre_propose_handles();
+                        lane.tree_decode_ahead = None;
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        // Non-CUDA (Metal / CPU): settle committed frontier + optional CPU eval.
         if let Some(rt) = self.paged.as_mut() {
             rt.coordinator
                 .settle_committed(seq_id, u64::from(committed))
                 .map_err(Error::from_reason)?;
         }
 
-        // 12. Async overlap: leave solo continuing lane's dctx + draft_window lazy on Metal
-        //     and single-stream CUDA (`scheduled_async_overlap_available()`) just like
-        //     `commit_scheduled_dspark`; flush on CPU-only hosts to bound lazy graph depth.
         if !scheduled_async_overlap_available() {
             let mut arrays: Vec<&MxArray> = Vec::new();
             if let Some(ref rt) = self.paged
@@ -2393,16 +4493,2249 @@ impl Inkling2Inner {
     }
 
     fn abort_scheduled_solo_verify_tree_dflash2_inner(&mut self, seq_id: SeqId) {
-        if let Some(open) = self
-            .scheduled_dspark
-            .seq_lanes
-            .get_mut(&seq_id)
-            .and_then(|lane| lane.open_tree.take())
+        if let Some(ref mut multi) = self.scheduled_dspark.multi_lane_tree_decode_ahead {
+            multi.entries.remove(&seq_id);
+            if multi.entries.is_empty() {
+                self.scheduled_dspark.multi_lane_tree_decode_ahead = None;
+            }
+        }
+        if let Some(lane) = self.scheduled_dspark.seq_lanes.get_mut(&seq_id) {
+            lane.invalidate_lookup_sync();
+            if let Some(open) = lane.open_tree.take()
+                && let Some(rt) = self.paged.as_mut()
+            {
+                let _ = rt.coordinator.commit_cycle(seq_id, open.ticket, 0);
+                if let Some(conv) = rt.conv_states.get_mut(&seq_id) {
+                    let _ = open.tape.commit_prefix(0, conv);
+                }
+            }
+        }
+    }
+
+    /// Transactional all-or-none lookahead reservation across `L >= 2` lanes and all
+    /// KV groups (with growth held across every group so optional speculation never
+    /// grows pools outside the governor). Rolls back ALL earlier lanes' unrecorded
+    /// tail blocks and restores every lane's prior refusal entry if ANY lane fails.
+    fn try_reserve_scheduled_multi_lane_tree_lookahead(
+        &mut self,
+        seq_ids: &[SeqId],
+        queries: &[usize],
+    ) -> Result<bool> {
+        if seq_ids.len() != queries.len() || seq_ids.is_empty() {
+            return Ok(false);
+        }
+        let rt = self.paged.as_mut().ok_or_else(|| {
+            Error::from_reason(
+                "scheduled Inkling2 multi-lane tree reservation has no paged runtime",
+            )
+        })?;
+        let num_groups = rt.coordinator.groups().len();
+        let mut prior_blocks: Vec<Vec<usize>> = Vec::with_capacity(seq_ids.len());
+        let mut prior_refusals = Vec::with_capacity(seq_ids.len());
+        let mut group_total_needed = vec![0u32; num_groups];
+        let mut any_widening = false;
+
+        for (&seq_id, &q) in seq_ids.iter().zip(queries.iter()) {
+            let Some(rows_u32) = u32::try_from(q).ok() else {
+                return Ok(false);
+            };
+            if q > 8 {
+                any_widening = true;
+            }
+            let mut lane_blocks = Vec::with_capacity(num_groups);
+            let mut lane_refusals = Vec::with_capacity(num_groups);
+            for gid in 0..num_groups {
+                let adapter = rt.coordinator.adapter(gid).map_err(Error::from_reason)?;
+                let Some(current_tokens) = adapter
+                    .request_tokens_for(seq_id)
+                    .map(|tokens| tokens.len() as u32)
+                else {
+                    return Ok(false);
+                };
+                let Some(new_total) = current_tokens.checked_add(rows_u32) else {
+                    return Ok(false);
+                };
+                if new_total > adapter.max_capacity_tokens() {
+                    return Ok(false);
+                }
+                let bs = adapter.block_size();
+                if bs == 0 {
+                    return Ok(false);
+                }
+                let Some(current_blocks) = adapter
+                    .block_table_for(seq_id)
+                    .map(|table| table.num_blocks())
+                else {
+                    return Ok(false);
+                };
+                lane_blocks.push(current_blocks);
+                lane_refusals.push(adapter.block_refusal_for(seq_id));
+                let cur_u32 = u32::try_from(current_blocks).unwrap_or(u32::MAX);
+                let needed = new_total.div_ceil(bs).saturating_sub(cur_u32);
+                group_total_needed[gid] = group_total_needed[gid].saturating_add(needed);
+            }
+            prior_blocks.push(lane_blocks);
+            prior_refusals.push(lane_refusals);
+        }
+
+        for (gid, &needed) in group_total_needed.iter().enumerate() {
+            if needed == 0 {
+                continue;
+            }
+            let adapter = rt.coordinator.adapter(gid).map_err(Error::from_reason)?;
+            let tel = adapter.block_telemetry().map_err(Error::from_reason)?;
+            let available = if any_widening {
+                tel.free_blocks
+            } else {
+                tel.free_blocks.saturating_add(tel.evictable_blocks)
+            };
+            if needed > available.saturating_sub(adapter.held_blocks()) {
+                return Ok(false);
+            }
+        }
+
+        let mut prior_growth_holds = Vec::with_capacity(num_groups);
+        for gid in 0..num_groups {
+            let adapter = rt
+                .coordinator
+                .adapter_mut(gid)
+                .map_err(Error::from_reason)?;
+            prior_growth_holds.push(adapter.growth_hold());
+            adapter.set_growth_hold(true);
+        }
+
+        let mut failed_err: Option<std::result::Result<bool, String>> = None;
+        for (&seq_id, &q) in seq_ids.iter().zip(queries.iter()) {
+            match rt.coordinator.reserve_lookahead(seq_id, q) {
+                Ok(true) => {}
+                other => {
+                    failed_err = Some(other);
+                    break;
+                }
+            }
+        }
+
+        for (gid, prior_hold) in prior_growth_holds.into_iter().enumerate() {
+            if let Ok(adapter) = rt.coordinator.adapter_mut(gid) {
+                adapter.set_growth_hold(prior_hold);
+            }
+        }
+
+        let Some(failure) = failed_err else {
+            return Ok(true);
+        };
+
+        let mut first_rb_err: Option<String> = None;
+        for (lane_idx, &seq_id) in seq_ids.iter().enumerate() {
+            for gid in 0..num_groups {
+                match rt.coordinator.adapter_mut(gid) {
+                    Ok(adapter) => {
+                        if let Err(err) = adapter
+                            .release_unrecorded_tail_blocks_for(seq_id, prior_blocks[lane_idx][gid])
+                            && first_rb_err.is_none()
+                        {
+                            first_rb_err = Some(err);
+                        }
+                        adapter.restore_block_refusal_for(seq_id, prior_refusals[lane_idx][gid]);
+                    }
+                    Err(err) if first_rb_err.is_none() => first_rb_err = Some(err),
+                    Err(_) => {}
+                }
+            }
+        }
+
+        match failure {
+            Ok(false) => {
+                if let Some(err) = first_rb_err {
+                    return Err(Error::from_reason(err));
+                }
+                Ok(false)
+            }
+            Err(err)
+                if err.contains("context_length_exceeded:")
+                    || err.contains("could not reserve") =>
+            {
+                if let Some(rb_err) = first_rb_err {
+                    return Err(Error::from_reason(rb_err));
+                }
+                Ok(false)
+            }
+            Err(err) => Err(Error::from_reason(err)),
+            Ok(true) => Ok(true),
+        }
+    }
+
+    /// Attempt one scheduled CUDA multi-lane VerifyTree wave (`L in 2..=4`,
+    /// `sum(T_i) <= 32`, `per_lane <= 16`, mixed greedy/sampled/AR peers).
+    ///
+    /// Returns `Ok(None)` cleanly BEFORE consuming any lane's RNG or mutating
+    /// KV/ShortConv state whenever any precondition misses so the scheduler
+    /// falls back seamlessly to the 1D speculative wave.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn try_verify_scheduled_multi_lane_tree_dflash2(
+        &mut self,
+        lanes: &mut [ScheduledMultiLaneTreeLaneRequest<'_>],
+    ) -> Result<Option<Vec<Result<ScheduledSoloTreeVerifyResult>>>> {
+        self.try_verify_scheduled_multi_lane_tree_dflash2_inner(lanes)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn try_verify_scheduled_multi_lane_tree_dflash2(
+        &mut self,
+        lanes: &mut [ScheduledMultiLaneTreeLaneRequest<'_>],
+    ) -> Result<Option<Vec<Result<ScheduledSoloTreeVerifyResult>>>> {
+        self.try_verify_scheduled_multi_lane_tree_dflash2_inner(lanes)
+    }
+
+    fn try_verify_scheduled_multi_lane_tree_dflash2_inner(
+        &mut self,
+        lanes: &mut [ScheduledMultiLaneTreeLaneRequest<'_>],
+    ) -> Result<Option<Vec<Result<ScheduledSoloTreeVerifyResult>>>> {
+        // 1. Pre-flight eligibility across ALL lanes BEFORE touching RNG or KV.
+        if !crate::accelerator::cuda_ops_available() {
+            return Ok(None);
+        }
+        let Some(draft_block_size) = self.dflash2.as_ref().map(|d| d.config.block_size) else {
+            return Ok(None);
+        };
+        let num_lanes = lanes.len();
+        if !(2..=INKLING2_WAVE_LANES).contains(&num_lanes) {
+            return Ok(None);
+        }
+        if self.scheduled_dspark.lane_batch.is_some()
+            || self.scheduled_dspark.open_multi_tree.is_some()
+        {
+            return Ok(None);
+        }
+        let mut seen_seqs = HashSet::with_capacity(num_lanes);
+        let mut per_lane_greedy = Vec::with_capacity(num_lanes);
+        let mut lane_speculative = Vec::with_capacity(num_lanes);
+        let mut lane_policies = Vec::with_capacity(num_lanes);
+        let mut spec_count = 0usize;
+        for req in lanes.iter() {
+            if !seen_seqs.insert(req.seq_id) {
+                return Ok(None);
+            }
+            let neutral_penalties = req.params.repetition_penalty == 1.0
+                && req.params.presence_penalty == 0.0
+                && req.params.frequency_penalty == 0.0;
+            if !neutral_penalties {
+                return Ok(None);
+            }
+            let sampling_cfg = req.params.sampling_config.unwrap_or_default();
+            let temp = sampling_cfg.temperature.unwrap_or(1.0);
+            let greedy = is_greedy_temperature(temp);
+            if !greedy {
+                let temp_f32 = temp as f32;
+                let top_p_f32 = sampling_cfg.top_p.unwrap_or(1.0) as f32;
+                let min_p_f32 = sampling_cfg.min_p.unwrap_or(0.0) as f32;
+                if !temp_f32.is_finite()
+                    || is_greedy_temperature(f64::from(temp_f32))
+                    || !top_p_f32.is_finite()
+                    || !min_p_f32.is_finite()
+                    || !sampled_tree_params_supported(req.params)
+                {
+                    return Ok(None);
+                }
+            }
+            let is_spec = req.speculative && req.max_nodes >= 2 && req.max_depth >= 1;
+            if is_spec {
+                if req.params.mtp_depth < draft_block_size.max(1) || req.rng.is_none() {
+                    return Ok(None);
+                }
+                let Some(lane) = self.scheduled_dspark.seq_lanes.get(&req.seq_id) else {
+                    return Ok(None);
+                };
+                if !lane.tree_policy.tree_path_active()
+                    || lane.open.is_some()
+                    || lane.open_tree.is_some()
+                    || !matches!(lane.ctx, Inkling2DraftContext::Dflash2(_))
+                    || lane.ctx.committed_len() as u32 != req.first_position
+                {
+                    return Ok(None);
+                }
+                lane_policies.push(Some(lane.tree_policy));
+                spec_count += 1;
+            } else {
+                if req.max_nodes < 1 {
+                    return Ok(None);
+                }
+                lane_policies.push(None);
+            }
+            per_lane_greedy.push(greedy);
+            lane_speculative.push(is_spec);
+        }
+        if spec_count == 0 {
+            return Ok(None);
+        }
+
+        let (lane_salts, max_cap_tokens) = {
+            let Some(rt) = self.paged.as_mut() else {
+                return Ok(None);
+            };
+            let mut salts = Vec::with_capacity(num_lanes);
+            for req in lanes.iter() {
+                let frontier_ok = rt
+                    .coordinator
+                    .frontier(req.seq_id)
+                    .is_some_and(|f| f.attn_tokens == u64::from(req.first_position));
+                if !frontier_ok {
+                    return Ok(None);
+                }
+                rt.ensure_conv_state(req.seq_id, &self.config)?;
+                let pos = rt
+                    .coordinator
+                    .request_token_count_all(req.seq_id)
+                    .map_err(Error::from_reason)?;
+                if pos != req.first_position {
+                    return Ok(None);
+                }
+                salts.push(
+                    rt.seq_cache_salt
+                        .get(&req.seq_id)
+                        .copied()
+                        .unwrap_or(req.params.cache_salt),
+                );
+            }
+            (salts, rt.coordinator.max_capacity_tokens())
+        };
+
+        if self.scheduled_dspark.lane_decode_limit.is_none() {
+            self.scheduled_dspark.lane_decode_limit = Some(
+                crate::cache_limit::coordinator().push_decode_limit(
+                    crate::cache_limit::decode_cache_limit(
+                        super::memory::decode_transient_bytes(
+                            &self.config,
+                            INKLING2_WAVE_LANES as u32,
+                        )
+                        .max(64 << 20),
+                    ),
+                ),
+            );
+        }
+
+        // 2. O(1) SAM sync + incremental `tool_sam` scan + Decode-Ahead handoff.
+        let mut prefetched_multi = self.scheduled_dspark.multi_lane_tree_decode_ahead.take();
+        let mut solo_ahead_map: HashMap<SeqId, Inkling2TreeDecodeAhead> = HashMap::new();
+        {
+            let tokenizer = self.tokenizer.as_deref();
+            for (idx, req) in lanes.iter().enumerate() {
+                if !lane_speculative[idx] {
+                    continue;
+                }
+                let Some(lane) = self.scheduled_dspark.seq_lanes.get_mut(&req.seq_id) else {
+                    return Ok(None);
+                };
+                if let Some(ahead) = lane.tree_decode_ahead.take() {
+                    solo_ahead_map.insert(req.seq_id, ahead);
+                }
+                if lane.tree_policy.lookup_enabled {
+                    let ahead_meta = prefetched_multi
+                        .as_ref()
+                        .and_then(|m| {
+                            m.entries.get(&req.seq_id).and_then(|e| {
+                                (e.anchor == req.anchor && e.committed == req.first_position)
+                                    .then_some((
+                                        e.cache_salt,
+                                        e.lookup_synced_len,
+                                        e.lookup_tail_len,
+                                    ))
+                            })
+                        })
+                        .or_else(|| {
+                            solo_ahead_map.get(&req.seq_id).and_then(|e| {
+                                (e.anchor == req.anchor && e.committed == req.first_position)
+                                    .then_some((
+                                        e.cache_salt,
+                                        e.lookup_synced_len,
+                                        e.lookup_tail_len,
+                                    ))
+                            })
+                        });
+                    sync_lane_lookup_o1(
+                        lane,
+                        req.token_history,
+                        lane_salts[idx],
+                        ahead_meta,
+                        tokenizer,
+                    );
+                }
+            }
+        }
+
+        // 3. Consume prefetched Multi/Solo Decode-Ahead lattices or run ONE batched
+        //    `propose_tree_lattice_batched` for any missing speculative lanes.
+        let propose_started = Instant::now();
+        let mut ahead_build_elapsed = Duration::ZERO;
+        let mut hit_entries: Vec<(usize, MxArray, MxArray)> = Vec::new();
+        let mut missing_spec_indices: Vec<usize> = Vec::new();
+        let mut used_multi_ahead = false;
+        for (idx, req) in lanes.iter().enumerate() {
+            if !lane_speculative[idx] {
+                continue;
+            }
+            let from_multi = prefetched_multi.as_mut().and_then(|ahead| {
+                if ahead.draft_slots != draft_block_size {
+                    return None;
+                }
+                let matched = ahead
+                    .entries
+                    .get(&req.seq_id)
+                    .is_some_and(|e| e.anchor == req.anchor && e.committed == req.first_position);
+                matched.then(|| ahead.entries.remove(&req.seq_id)).flatten()
+            });
+            if let Some(entry) = from_multi {
+                used_multi_ahead = true;
+                hit_entries.push((idx, entry.cands, entry.scores));
+            } else if solo_ahead_map.get(&req.seq_id).is_some_and(|e| {
+                e.draft_slots == draft_block_size
+                    && e.anchor == req.anchor
+                    && e.committed == req.first_position
+            }) && let Some(solo) = solo_ahead_map.remove(&req.seq_id)
+            {
+                ahead_build_elapsed += solo.build_elapsed;
+                hit_entries.push((idx, solo.cands, solo.scores));
+            } else {
+                missing_spec_indices.push(idx);
+            }
+        }
+        if used_multi_ahead && let Some(ref ahead) = prefetched_multi {
+            ahead_build_elapsed += ahead.build_elapsed;
+        }
+        drop(prefetched_multi);
+        drop(solo_ahead_map);
+
+        let mut lattices: Vec<Option<DraftLattice>> = (0..num_lanes).map(|_| None).collect();
+        if !hit_entries.is_empty() {
+            let draft = self.dflash2.as_ref().ok_or_else(missing_draft)?;
+            let wait_refs: Vec<&MxArray> = hit_entries
+                .iter()
+                .flat_map(|(_, c, s)| [c, s])
+                .filter(|a| !a.is_available())
+                .collect();
+            let wait_res = if wait_refs.is_empty() {
+                Ok(())
+            } else {
+                MxArray::eval_arrays_with_context(
+                    &wait_refs,
+                    "inkling2_multi_lane_tree_decode_ahead_wait",
+                )
+            };
+            if wait_res.is_err() {
+                for (idx, ..) in hit_entries {
+                    missing_spec_indices.push(idx);
+                }
+            } else {
+                for (idx, cands, scores) in hit_entries {
+                    match draft.lattice_from_arrays(&cands, &scores, draft_block_size) {
+                        Ok(lat) => lattices[idx] = Some(lat),
+                        Err(_) => missing_spec_indices.push(idx),
+                    }
+                }
+            }
+        }
+
+        if !missing_spec_indices.is_empty() {
+            missing_spec_indices.sort_unstable();
+            let mut extracted: Vec<(usize, SeqId, Inkling2ScheduledDsparkLane)> =
+                Vec::with_capacity(missing_spec_indices.len());
+            let mut anchors: Vec<u32> = Vec::with_capacity(missing_spec_indices.len());
+            for &idx in &missing_spec_indices {
+                let seq = lanes[idx].seq_id;
+                if let Some(lane) = self.scheduled_dspark.seq_lanes.remove(&seq) {
+                    extracted.push((idx, seq, lane));
+                    anchors.push(lanes[idx].anchor);
+                } else {
+                    for (_, s, l) in extracted {
+                        self.scheduled_dspark.seq_lanes.insert(s, l);
+                    }
+                    return Ok(None);
+                }
+            }
+            let batch_lattices = {
+                let draft = self.dflash2.as_ref().ok_or_else(missing_draft)?;
+                let mut view = Inkling2TargetView {
+                    embed_tokens: &self.embed_tokens,
+                    embed_norm: &self.embed_norm,
+                    lm_head: &self.lm_head,
+                    lm_head_bf16_unpadded: self.lm_head_bf16_unpadded.as_ref(),
+                    rms_norm_eps: self.config.rms_norm_eps as f32,
+                    unpadded_vocab_size: self.config.effective_unpadded_vocab_size(),
+                };
+                let mut ctx_refs: Vec<&mut crate::models::qwen3_5::dflash2::DFlash2ContextCache> =
+                    Vec::with_capacity(extracted.len());
+                for (_, _, lane) in &mut extracted {
+                    if let Inkling2DraftContext::Dflash2(dctx) = &mut lane.ctx {
+                        dctx.cache.save_pre_propose_handles();
+                        ctx_refs.push(&mut dctx.cache);
+                    }
+                }
+                draft.propose_tree_lattice_batched(
+                    &mut view,
+                    &mut ctx_refs,
+                    &anchors,
+                    draft_block_size,
+                )
+            };
+            let mut res_iter = batch_lattices.into_iter();
+            for (idx, seq, mut lane) in extracted {
+                match res_iter.next() {
+                    Some(Ok(lat)) => {
+                        if let Inkling2DraftContext::Dflash2(dctx) = &mut lane.ctx {
+                            dctx.cache.clear_pre_propose_handles();
+                        }
+                        lattices[idx] = Some(lat);
+                        self.scheduled_dspark.seq_lanes.insert(seq, lane);
+                    }
+                    Some(Err(_)) | None => {
+                        // Isolate single-lane propose failure before reserving KV or touching RNG.
+                        if let Inkling2DraftContext::Dflash2(dctx) = &mut lane.ctx {
+                            dctx.cache.restore_pre_propose_handles();
+                        }
+                        lane.invalidate_lookup_sync();
+                        lane_speculative[idx] = false;
+                        self.scheduled_dspark.seq_lanes.insert(seq, lane);
+                    }
+                }
+            }
+        }
+        if !lane_speculative.iter().any(|&s| s) {
+            return Ok(None);
+        }
+        let active_spec_count = lane_speculative.iter().filter(|&&s| s).count();
+        let propose_ms = (ahead_build_elapsed + propose_started.elapsed()).as_secs_f64() * 1e3;
+        self.scheduled_dspark
+            .wave_cost_model
+            .observe_propose(active_spec_count, propose_ms);
+
+        // 4. Joint survival-probability ragged tree allocation via `Inkling2WaveCostModel`
+        //    (100% deterministic, ZERO RNG!).
+        enum MultiLanePlan {
+            ArPeer,
+            Greedy {
+                plan: GreedyTreePlan,
+            },
+            Sampled {
+                chances: Vec<f32>,
+                chain_rates: SampledChainRates,
+                temp: f32,
+            },
+        }
+        impl MultiLanePlan {
+            fn chances(&self) -> &[f32] {
+                match self {
+                    Self::ArPeer => &[],
+                    Self::Greedy { plan } => plan.chances(),
+                    Self::Sampled { chances, .. } => chances.as_slice(),
+                }
+            }
+        }
+
+        let max_ctx_len = lanes
+            .iter()
+            .map(|r| r.first_position as usize)
+            .max()
+            .unwrap_or(0);
+        let mut effective_caps = Vec::with_capacity(num_lanes);
+        let mut lookups: Vec<Option<crate::models::qwen3_5::verify_tree::cuda::TreeLookupQuery>> =
+            Vec::with_capacity(num_lanes);
+        let mut lane_plans: Vec<MultiLanePlan> = Vec::with_capacity(num_lanes);
+        let mut any_fixed_rows = false;
+        for (idx, req) in lanes.iter().enumerate() {
+            if !lane_speculative[idx] {
+                effective_caps.push(1);
+                lookups.push(None);
+                lane_plans.push(MultiLanePlan::ArPeer);
+                continue;
+            }
+            let policy = lane_policies[idx].unwrap_or_default();
+            let avail_window = max_cap_tokens.saturating_sub(req.first_position) as usize;
+            let raw_cap = req
+                .max_nodes
+                .min(policy.max_tree_rows)
+                .min(req.max_depth.saturating_add(1))
+                .min(avail_window)
+                .clamp(1, MAX_TREE_NODES);
+            let cap = match policy.fixed_rows {
+                Some(f) => {
+                    any_fixed_rows = true;
+                    raw_cap.min(f).max(1)
+                }
+                None => raw_cap,
+            };
+            effective_caps.push(cap);
+            if cap <= 1 {
+                lookups.push(None);
+                lane_plans.push(MultiLanePlan::ArPeer);
+                continue;
+            }
+            let lane = self
+                .scheduled_dspark
+                .seq_lanes
+                .get(&req.seq_id)
+                .ok_or_else(|| missing_lane(req.seq_id))?;
+            let Inkling2DraftContext::Dflash2(dctx) = &lane.ctx else {
+                return Ok(None);
+            };
+            let lookup = dctx.prepare_lookup(policy.lookup_enabled, req.max_depth);
+            let lattice = lattices[idx].as_ref().ok_or_else(|| {
+                Error::from_reason("Inkling2 multi-lane verify_tree missing lattice")
+            })?;
+            if per_lane_greedy[idx] {
+                let plan = plan_greedy_tree(
+                    req.anchor,
+                    lattice,
+                    &lookup.proposals,
+                    lookup.match_len,
+                    cap,
+                    Some(lookup.eff_max_depth.min(req.max_depth)),
+                    false,
+                    &dctx.verify_budget,
+                    &dctx.lookup_acc,
+                );
+                lane_plans.push(MultiLanePlan::Greedy { plan });
+            } else {
+                let temp = req
+                    .params
+                    .sampling_config
+                    .unwrap_or_default()
+                    .temperature
+                    .unwrap_or(1.0) as f32;
+                let chain_rates =
+                    precompute_sampled_chain_rates(lattice, &lookup, cap, &dctx.lookup_acc);
+                let chances = plan_sampled_tree_chances_with_rates(
+                    req.anchor,
+                    lattice,
+                    &lookup,
+                    cap,
+                    temp,
+                    &dctx.verify_budget,
+                    &dctx.lookup_acc,
+                    &chain_rates,
+                );
+                lane_plans.push(MultiLanePlan::Sampled {
+                    chances,
+                    chain_rates,
+                    temp,
+                });
+            }
+            lookups.push(Some(lookup));
+        }
+
+        let mut planned_nodes: Vec<usize> = if any_fixed_rows {
+            let mut held = vec![1usize; num_lanes];
+            let mut total_t = num_lanes;
+            while total_t < INKLING2_MAX_WAVE_ROWS {
+                let next = (0..num_lanes)
+                    .filter_map(|l| {
+                        let h = held[l];
+                        if h >= effective_caps[l] {
+                            return None;
+                        }
+                        let &p = lane_plans[l].chances().get(h - 1)?;
+                        let score = if p.is_finite() { p } else { 0.0 };
+                        Some((l, score, h))
+                    })
+                    .max_by(|(la, pa, ha), (lb, pb, hb)| {
+                        pa.total_cmp(pb)
+                            .then_with(|| hb.cmp(ha))
+                            .then_with(|| lb.cmp(la))
+                    });
+                let Some((l_idx, _, _)) = next else {
+                    break;
+                };
+                held[l_idx] += 1;
+                total_t += 1;
+            }
+            held
+        } else {
+            let chance_refs: Vec<&[f32]> = lane_plans.iter().map(MultiLanePlan::chances).collect();
+            let alloc = self
+                .scheduled_dspark
+                .wave_cost_model
+                .choose_joint_tree_allocation(
+                    &chance_refs,
+                    INKLING2_MAX_WAVE_ROWS,
+                    max_ctx_len,
+                    false,
+                );
+            alloc
+                .lane_nodes
+                .into_iter()
+                .zip(&effective_caps)
+                .map(|(n, &cap)| n.clamp(1, cap))
+                .collect()
+        };
+
+        if planned_nodes.iter().all(|&n| n <= 1) {
+            return Ok(None);
+        }
+
+        // 5. Transactional lookahead reservation across ALL lanes BEFORE touching RNG!
+        let seq_ids: Vec<SeqId> = lanes.iter().map(|r| r.seq_id).collect();
+        let mut reserved =
+            self.try_reserve_scheduled_multi_lane_tree_lookahead(&seq_ids, &planned_nodes)?;
+        if !reserved {
+            for shrink_cap in [8usize, 4, 2] {
+                let candidate: Vec<usize> = planned_nodes
+                    .iter()
+                    .map(|&n| if n > 1 { n.min(shrink_cap) } else { 1 })
+                    .collect();
+                if candidate == planned_nodes {
+                    continue;
+                }
+                planned_nodes = candidate;
+                reserved =
+                    self.try_reserve_scheduled_multi_lane_tree_lookahead(&seq_ids, &planned_nodes)?;
+                if reserved {
+                    break;
+                }
+            }
+        }
+        if !reserved {
+            return Ok(None);
+        }
+
+        // 6. Build per-lane trees (consuming RNG ONLY after reservation succeeds!)
+        //    and pack concatenated lane-local `Inkling2TreeRow`s (`sum(T_i) <= 32`).
+        let mut final_trees: Vec<VerifyTree> = Vec::with_capacity(num_lanes);
+        let mut sampled_trees: Vec<Option<SampledVerifyTree>> = Vec::with_capacity(num_lanes);
+        for (idx, req) in lanes.iter_mut().enumerate() {
+            let budget = planned_nodes[idx];
+            if !lane_speculative[idx] || budget <= 1 {
+                let ar_tree = VerifyTree {
+                    tokens: vec![req.anchor],
+                    parent: vec![-1],
+                    depth: vec![0],
+                    ancestors_mask: vec![1],
+                    conv_taps: vec![[-3, -2, -1, 0]],
+                    draft_probs: vec![1.0],
+                    estimates: vec![1.0],
+                    caps: vec![1.0],
+                    on_chain: vec![false],
+                };
+                if !per_lane_greedy[idx] {
+                    sampled_trees.push(Some(SampledVerifyTree {
+                        tree: ar_tree.clone(),
+                        candidates_width: 1,
+                        candidate_ids: vec![-1],
+                        candidate_probs: vec![0.0],
+                        child_draws: vec![SAMPLED_TREE_NO_DRAW; SAMPLED_TREE_MAX_CHILDREN],
+                    }));
+                } else {
+                    sampled_trees.push(None);
+                }
+                final_trees.push(ar_tree);
+                continue;
+            }
+            match &lane_plans[idx] {
+                MultiLanePlan::Greedy { plan } => {
+                    let tree = plan.build(budget);
+                    sampled_trees.push(None);
+                    final_trees.push(tree);
+                }
+                MultiLanePlan::Sampled {
+                    chain_rates, temp, ..
+                } => {
+                    let lane = self
+                        .scheduled_dspark
+                        .seq_lanes
+                        .get(&req.seq_id)
+                        .ok_or_else(|| missing_lane(req.seq_id))?;
+                    let Inkling2DraftContext::Dflash2(dctx) = &lane.ctx else {
+                        return Err(Error::from_reason(
+                            "Inkling2 multi-lane verify_tree lost DFlash2 context",
+                        ));
+                    };
+                    let lattice = lattices[idx].as_ref().ok_or_else(|| {
+                        Error::from_reason("Inkling2 multi-lane verify_tree missing lattice")
+                    })?;
+                    let lookup = lookups[idx].as_ref().ok_or_else(|| {
+                        Error::from_reason("Inkling2 multi-lane verify_tree missing lookup")
+                    })?;
+                    let rng = req.rng.as_deref_mut().ok_or_else(|| {
+                        Error::from_reason("Inkling2 multi-lane sampled verify_tree missing RNG")
+                    })?;
+                    let st = build_sampled_verify_tree_with_budget_and_rates(
+                        req.anchor,
+                        lattice,
+                        lookup,
+                        budget,
+                        *temp,
+                        &dctx.verify_budget,
+                        &dctx.lookup_acc,
+                        chain_rates,
+                        rng,
+                    );
+                    if st.tree.len() > budget {
+                        return Err(Error::from_reason(format!(
+                            "Inkling2 multi-lane sampled verify_tree exceeded reserved budget: {} > {budget}",
+                            st.tree.len()
+                        )));
+                    }
+                    final_trees.push(st.tree.clone());
+                    sampled_trees.push(Some(st));
+                }
+                MultiLanePlan::ArPeer => {
+                    let ar_tree = VerifyTree {
+                        tokens: vec![req.anchor],
+                        parent: vec![-1],
+                        depth: vec![0],
+                        ancestors_mask: vec![1],
+                        conv_taps: vec![[-3, -2, -1, 0]],
+                        draft_probs: vec![1.0],
+                        estimates: vec![1.0],
+                        caps: vec![1.0],
+                        on_chain: vec![false],
+                    };
+                    sampled_trees.push((!per_lane_greedy[idx]).then(|| SampledVerifyTree {
+                        tree: ar_tree.clone(),
+                        candidates_width: 1,
+                        candidate_ids: vec![-1],
+                        candidate_probs: vec![0.0],
+                        child_draws: vec![SAMPLED_TREE_NO_DRAW; SAMPLED_TREE_MAX_CHILDREN],
+                    }));
+                    final_trees.push(ar_tree);
+                }
+            }
+        }
+
+        let total_rows: usize = final_trees.iter().map(VerifyTree::len).sum();
+        let all_chains = final_trees.iter().all(is_strict_linear_chain);
+        let packed_tree = if all_chains {
+            None
+        } else {
+            let tree_opts: Vec<Option<&VerifyTree>> = final_trees
+                .iter()
+                .map(|t| (t.len() > 1).then_some(t))
+                .collect();
+            Some(verify_trees_to_inkling2_rows(&tree_opts)?)
+        };
+        let tree_input = packed_tree
+            .as_ref()
+            .map(|(tree_rows, depths)| Inkling2VerifyTreeInput { tree_rows, depths });
+
+        // 7. Record verify rows atomically across all lanes + run ONE target forward wave.
+        let mut tickets: Vec<(SeqId, VerifyTicket)> = Vec::with_capacity(num_lanes);
+        {
+            let rt = self.paged.as_mut().ok_or_else(|| {
+                Error::from_reason("Inkling2 multi-lane verify_tree: paged runtime missing")
+            })?;
+            for (idx, req) in lanes.iter().enumerate() {
+                match rt
+                    .coordinator
+                    .record_verify(req.seq_id, &final_trees[idx].tokens)
+                {
+                    Ok(ticket) => tickets.push((req.seq_id, ticket)),
+                    Err(err) => {
+                        for (prev_seq, prev_ticket) in tickets {
+                            let _ = rt.coordinator.commit_cycle(prev_seq, prev_ticket, 0);
+                        }
+                        return Err(Error::from_reason(err));
+                    }
+                }
+            }
+        }
+
+        let tap_visits = match self.active_draft_tap_visits() {
+            Some(visits) => visits.to_vec(),
+            None => {
+                if let Some(rt) = self.paged.as_mut() {
+                    for (seq, ticket) in tickets {
+                        let _ = rt.coordinator.commit_cycle(seq, ticket, 0);
+                    }
+                }
+                return Err(missing_draft());
+            }
+        };
+
+        let ragged_wave_rows: Vec<(PagedRaggedRow, Vec<u32>)> = lanes
+            .iter()
+            .zip(&final_trees)
+            .map(|(req, tree)| {
+                (
+                    PagedRaggedRow {
+                        seq_id: req.seq_id,
+                        first_logical_position: req.first_position,
+                        query_len: tree.len() as u32,
+                    },
+                    tree.tokens.clone(),
+                )
+            })
+            .collect();
+        let all_greedy_unmasked = lanes
+            .iter()
+            .enumerate()
+            .all(|(i, r)| per_lane_greedy[i] && r.suppressed_open_token.is_none());
+
+        let pending_writes_snapshot = self
+            .paged
+            .as_ref()
+            .map(|rt| rt.coordinator.snapshot_pending_pool_writes_all());
+        let verify_started = Instant::now();
+        let (out, wave_taps, wave_tapes) = match self.paged_verify_ragged_taped_tree(
+            &ragged_wave_rows,
+            tree_input,
+            &tap_visits,
+            all_greedy_unmasked,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                crate::array::synchronize();
+                if let Some(rt) = self.paged.as_mut() {
+                    if let Some(snapshot) = pending_writes_snapshot {
+                        rt.coordinator.restore_pending_pool_writes_all(snapshot);
+                    }
+                    for (seq, ticket) in tickets {
+                        let _ = rt.coordinator.commit_cycle(seq, ticket, 0);
+                    }
+                }
+                return Err(err);
+            }
+        };
+        if wave_tapes.len() != num_lanes {
+            crate::array::synchronize();
+            if let Some(rt) = self.paged.as_mut() {
+                if let Some(snapshot) = pending_writes_snapshot {
+                    rt.coordinator.restore_pending_pool_writes_all(snapshot);
+                }
+                for (seq, ticket) in tickets {
+                    let _ = rt.coordinator.commit_cycle(seq, ticket, 0);
+                }
+            }
+            return Err(Error::from_reason(format!(
+                "Inkling2 multi-lane verify_tree tape count {} != {num_lanes}",
+                wave_tapes.len()
+            )));
+        }
+
+        // Slice per-lane taps BEFORE acceptance eval so error rollback has all tapes ready.
+        let d = self.config.hidden_size as i64;
+        let mut per_lane_taps: Vec<Vec<MxArray>> = Vec::with_capacity(num_lanes);
+        let mut row_off = 0i64;
+        for tree in &final_trees {
+            let len = tree.len() as i64;
+            let mut lane_taps = Vec::with_capacity(wave_taps.len());
+            for tap in &wave_taps {
+                match tap.slice(&[row_off, 0], &[row_off + len, d]) {
+                    Ok(s) => lane_taps.push(s),
+                    Err(err) => {
+                        crate::array::synchronize();
+                        if let Some(rt) = self.paged.as_mut() {
+                            if let Some(snapshot) = pending_writes_snapshot {
+                                rt.coordinator.restore_pending_pool_writes_all(snapshot);
+                            }
+                            for ((seq, ticket), tape) in tickets.into_iter().zip(wave_tapes) {
+                                let _ = rt.coordinator.commit_cycle(seq, ticket, 0);
+                                if let Some(conv) = rt.conv_states.get_mut(&seq) {
+                                    let _ = tape.commit_prefix(0, conv);
+                                }
+                            }
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            per_lane_taps.push(lane_taps);
+            row_off += len;
+        }
+
+        // 8. ONE batched GPU acceptance eval across all lanes (greedy argmax + sampled
+        //    `submit_sampled_tree_rows_batched` for same-config sampled lanes).
+        let drawn_per_lane: Vec<Result<Vec<i32>>> = if all_greedy_unmasked {
+            let eval_res = (|| -> Result<Vec<i32>> {
+                let argmax = if out.dtype()? == crate::array::DType::Int32 {
+                    out
+                } else {
+                    out.astype(crate::array::DType::Int32)?
+                };
+                MxArray::eval_arrays_with_context(
+                    &[&argmax],
+                    "inkling2_multi_lane_tree_greedy_accept",
+                )?;
+                let raw = argmax.to_int32()?;
+                if raw.len() != total_rows {
+                    return Err(Error::from_reason(format!(
+                        "Inkling2 multi-lane greedy argmax len {} != total_rows {total_rows}",
+                        raw.len()
+                    )));
+                }
+                Ok(raw.as_ref().to_vec())
+            })();
+            match eval_res {
+                Ok(all_ids) => {
+                    let mut out_vecs = Vec::with_capacity(num_lanes);
+                    let mut off = 0usize;
+                    for tree in &final_trees {
+                        let t_l = tree.len();
+                        out_vecs.push(Ok(all_ids[off..off + t_l].to_vec()));
+                        off += t_l;
+                    }
+                    out_vecs
+                }
+                Err(err) => {
+                    crate::array::synchronize();
+                    if let Some(rt) = self.paged.as_mut() {
+                        if let Some(snapshot) = pending_writes_snapshot {
+                            rt.coordinator.restore_pending_pool_writes_all(snapshot);
+                        }
+                        for ((seq, ticket), tape) in tickets.into_iter().zip(wave_tapes) {
+                            let _ = rt.coordinator.commit_cycle(seq, ticket, 0);
+                            if let Some(conv) = rt.conv_states.get_mut(&seq) {
+                                let _ = tape.commit_prefix(0, conv);
+                            }
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            let cfg_key = |cfg: SamplingConfig| -> (u32, i32, u32, u32) {
+                (
+                    (cfg.temperature.unwrap_or(1.0) as f32).to_bits(),
+                    cfg.top_k.unwrap_or(0),
+                    (cfg.top_p.unwrap_or(1.0) as f32).to_bits(),
+                    (cfg.min_p.unwrap_or(0.0) as f32).to_bits(),
+                )
+            };
+            let all_sampled_same_cfg = per_lane_greedy.iter().all(|&g| !g) && {
+                let first_key = cfg_key(lanes[0].params.sampling_config.unwrap_or_default());
+                lanes[1..]
+                    .iter()
+                    .all(|r| cfg_key(r.params.sampling_config.unwrap_or_default()) == first_key)
+            };
+            let mut saved_uniforms: Vec<Option<(Vec<f32>, Vec<f32>)>> = vec![None; num_lanes];
+            let mut fallback_rng = rand::rng();
+
+            let batched_sampled_opt = if all_sampled_same_cfg {
+                let shared_cfg = lanes[0].params.sampling_config.unwrap_or_default();
+                let maybe_masked: Result<MxArray> =
+                    if lanes.iter().any(|r| r.suppressed_open_token.is_some()) {
+                        let mut parts = Vec::with_capacity(num_lanes);
+                        let mut off = 0i64;
+                        for (idx, req) in lanes.iter().enumerate() {
+                            let t_l = final_trees[idx].len() as i64;
+                            let slice = out.slice_axis(0, off, off + t_l)?;
+                            off += t_l;
+                            if let Some(open_id) = req.suppressed_open_token {
+                                parts.push(mask_suppressed_token(&slice, open_id)?);
+                            } else {
+                                parts.push(slice);
+                            }
+                        }
+                        let refs: Vec<&MxArray> = parts.iter().collect();
+                        MxArray::concatenate_many(refs, Some(0))
+                    } else {
+                        Ok(out.clone())
+                    };
+                match maybe_masked.and_then(|batched_logits| {
+                    let st_refs: Vec<&SampledVerifyTree> = sampled_trees
+                        .iter()
+                        .map(|opt| {
+                            opt.as_ref().ok_or_else(|| {
+                                Error::from_reason("Inkling2 multi-lane sampled tree missing entry")
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    submit_sampled_tree_rows_batched(
+                        &batched_logits,
+                        &st_refs,
+                        shared_cfg,
+                        |idx, t_l| {
+                            let rng: &mut dyn rand::Rng = match lanes[idx].rng.as_deref_mut() {
+                                Some(r) => r,
+                                None => &mut fallback_rng,
+                            };
+                            let cu: Vec<f32> = (0..t_l * SAMPLED_TREE_MAX_CHILDREN)
+                                .map(|_| rng.random::<f32>())
+                                .collect();
+                            let ru: Vec<f32> = (0..t_l).map(|_| rng.random::<f32>()).collect();
+                            saved_uniforms[idx] = Some((cu.clone(), ru.clone()));
+                            Ok((cu, ru))
+                        },
+                    )
+                }) {
+                    Ok(drawn) => Some(drawn),
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "mlx_core::inkling2::paged",
+                            error = %err,
+                            "Inkling2 multi-lane batched sampled submit failed; falling back per-lane"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            if let Some(drawn) = batched_sampled_opt {
+                let eval_res = (|| -> Result<Vec<i32>> {
+                    MxArray::eval_arrays_with_context(
+                        &[&drawn],
+                        "inkling2_multi_lane_tree_sampled_accept",
+                    )?;
+                    let raw = drawn.to_int32()?;
+                    if raw.len() != total_rows {
+                        return Err(Error::from_reason(format!(
+                            "Inkling2 multi-lane batched sampled len {} != total_rows {total_rows}",
+                            raw.len()
+                        )));
+                    }
+                    Ok(raw.as_ref().to_vec())
+                })();
+                match eval_res {
+                    Ok(all_ids) => {
+                        let mut out_vecs = Vec::with_capacity(num_lanes);
+                        let mut off = 0usize;
+                        for tree in &final_trees {
+                            let t_l = tree.len();
+                            out_vecs.push(Ok(all_ids[off..off + t_l].to_vec()));
+                            off += t_l;
+                        }
+                        out_vecs
+                    }
+                    Err(err) => {
+                        crate::array::synchronize();
+                        if let Some(rt) = self.paged.as_mut() {
+                            if let Some(snapshot) = pending_writes_snapshot {
+                                rt.coordinator.restore_pending_pool_writes_all(snapshot);
+                            }
+                            for ((seq, ticket), tape) in tickets.into_iter().zip(wave_tapes) {
+                                let _ = rt.coordinator.commit_cycle(seq, ticket, 0);
+                                if let Some(conv) = rt.conv_states.get_mut(&seq) {
+                                    let _ = tape.commit_prefix(0, conv);
+                                }
+                            }
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                // Mixed greedy/sampled or heterogeneous SamplingConfig wave: submit every
+                // lane's lazy acceptance array and evaluate ALL of them in ONE GPU sync!
+                let mut lazy_per_lane: Vec<(usize, MxArray)> = Vec::with_capacity(num_lanes);
+                let mut lane_outcomes: Vec<Option<Result<Vec<i32>>>> =
+                    (0..num_lanes).map(|_| None).collect();
+                let mut off = 0i64;
+                for (idx, req) in lanes.iter_mut().enumerate() {
+                    let t_l = final_trees[idx].len() as i64;
+                    let lane_off = off;
+                    off += t_l;
+                    let submit_res = (|| -> Result<MxArray> {
+                        let lane_logits = out.slice_axis(0, lane_off, lane_off + t_l)?;
+                        let masked = if let Some(open_id) = req.suppressed_open_token {
+                            mask_suppressed_token(&lane_logits, open_id)?
+                        } else {
+                            lane_logits
+                        };
+                        if per_lane_greedy[idx] {
+                            masked.argmax(-1, None)?.astype(crate::array::DType::Int32)
+                        } else {
+                            let st = sampled_trees[idx].as_ref().ok_or_else(|| {
+                                Error::from_reason("Inkling2 multi-lane missing sampled tree")
+                            })?;
+                            let scfg = req.params.sampling_config.unwrap_or_default();
+                            if let Some((cu, ru)) = saved_uniforms[idx].take() {
+                                submit_sampled_tree_rows_with_uniforms(&masked, st, scfg, &cu, &ru)
+                            } else {
+                                let rng: &mut dyn rand::Rng = match req.rng.as_deref_mut() {
+                                    Some(r) => r,
+                                    None => &mut fallback_rng,
+                                };
+                                submit_sampled_tree_rows(&masked, st, scfg, rng)
+                            }
+                        }
+                    })();
+                    match submit_res {
+                        Ok(arr) => lazy_per_lane.push((idx, arr)),
+                        Err(err) => lane_outcomes[idx] = Some(Err(err)),
+                    }
+                }
+                if !lazy_per_lane.is_empty() {
+                    let eval_refs: Vec<&MxArray> = lazy_per_lane.iter().map(|(_, a)| a).collect();
+                    if let Err(err) = MxArray::eval_arrays_with_context(
+                        &eval_refs,
+                        "inkling2_multi_lane_tree_mixed_accept",
+                    ) {
+                        crate::array::synchronize();
+                        if let Some(rt) = self.paged.as_mut() {
+                            if let Some(snapshot) = pending_writes_snapshot {
+                                rt.coordinator.restore_pending_pool_writes_all(snapshot);
+                            }
+                            for ((seq, ticket), tape) in tickets.into_iter().zip(wave_tapes) {
+                                let _ = rt.coordinator.commit_cycle(seq, ticket, 0);
+                                if let Some(conv) = rt.conv_states.get_mut(&seq) {
+                                    let _ = tape.commit_prefix(0, conv);
+                                }
+                            }
+                        }
+                        return Err(err);
+                    }
+                    for (idx, arr) in lazy_per_lane {
+                        let expected_len = final_trees[idx].len();
+                        lane_outcomes[idx] = Some(arr.to_int32().and_then(|raw| {
+                            if raw.len() != expected_len {
+                                Err(Error::from_reason(format!(
+                                    "Inkling2 multi-lane accept len {} != {expected_len}",
+                                    raw.len()
+                                )))
+                            } else {
+                                Ok(raw.as_ref().to_vec())
+                            }
+                        }));
+                    }
+                }
+                lane_outcomes
+                    .into_iter()
+                    .map(|opt| {
+                        opt.unwrap_or_else(|| {
+                            Err(Error::from_reason("Inkling2 multi-lane missing outcome"))
+                        })
+                    })
+                    .collect()
+            }
+        };
+
+        let verify_ms = verify_started.elapsed().as_secs_f64() * 1e3;
+        self.scheduled_dspark.wave_cost_model.observe_verify_ctx(
+            num_lanes,
+            total_rows,
+            verify_ms,
+            max_ctx_len,
+        );
+
+        // 9. Per-lane walk + VerifyBudget/LookupAcceptance update; roll back ONLY any
+        //    individual lane that errored while keeping healthy peers open for commit.
+        let mut results: Vec<Result<ScheduledSoloTreeVerifyResult>> = Vec::with_capacity(num_lanes);
+        let mut open_lanes: HashMap<SeqId, OpenMultiLaneTreeLane> =
+            HashMap::with_capacity(num_lanes);
+
+        for ((((idx, req), drawn_res), ((_, ticket), tape)), (tree, taps)) in lanes
+            .iter()
+            .enumerate()
+            .zip(drawn_per_lane)
+            .zip(tickets.into_iter().zip(wave_tapes))
+            .zip(final_trees.into_iter().zip(per_lane_taps))
+        {
+            let seq_id = req.seq_id;
+            let tree_len = tree.len();
+            let walk_outcome: Result<ScheduledSoloTreeVerifyResult> = drawn_res.and_then(|drawn| {
+                if tree_len == 1 {
+                    let raw_tok = drawn[0];
+                    if raw_tok < 0 {
+                        return Err(Error::from_reason(
+                            "speculative target distribution has no positive probability mass",
+                        ));
+                    }
+                    return Ok(ScheduledSoloTreeVerifyResult {
+                        tree: DsparkTreeGreedyResult {
+                            emitted_tokens: vec![raw_tok as u32],
+                            accepted_nodes: vec![0],
+                            is_contiguous_prefix: true,
+                            draft_count: 0,
+                            tree_nodes: 1,
+                            accepted_draft_count: 0,
+                        },
+                        trailing_empty_row_error: None,
+                    });
+                }
+                let tree_depth = tree.depth.iter().copied().max().unwrap_or(0).max(0) as usize;
+                let lookup = lookups[idx].as_ref().ok_or_else(|| {
+                    Error::from_reason("Inkling2 multi-lane verify_tree missing lookup")
+                })?;
+                let lattice = lattices[idx].as_ref().ok_or_else(|| {
+                    Error::from_reason("Inkling2 multi-lane verify_tree missing lattice")
+                })?;
+                let lane = self
+                    .scheduled_dspark
+                    .seq_lanes
+                    .get_mut(&seq_id)
+                    .ok_or_else(|| missing_lane(seq_id))?;
+                let Inkling2DraftContext::Dflash2(dctx) = &mut lane.ctx else {
+                    return Err(Error::from_reason(
+                        "Inkling2 multi-lane verify_tree lost DFlash2 context",
+                    ));
+                };
+                if per_lane_greedy[idx] {
+                    let target_argmax: Vec<u32> = drawn.iter().map(|&v| v as u32).collect();
+                    let (walk, _) = finalize_tree_greedy_walk(
+                        &tree,
+                        &target_argmax,
+                        lookup,
+                        TreeLookupSource::Lattice(lattice),
+                        &mut dctx.verify_budget,
+                        &mut dctx.lookup_acc,
+                    );
+                    let accepted_draft_count = walk.accepted_nodes.len().saturating_sub(1);
+                    Ok(ScheduledSoloTreeVerifyResult {
+                        tree: DsparkTreeGreedyResult {
+                            emitted_tokens: walk.emitted_tokens,
+                            accepted_nodes: walk.accepted_nodes,
+                            is_contiguous_prefix: walk.is_contiguous_prefix,
+                            draft_count: tree_depth,
+                            tree_nodes: tree_len,
+                            accepted_draft_count,
+                        },
+                        trailing_empty_row_error: None,
+                    })
+                } else {
+                    let (walked, _) = finalize_sampled_tree_walk_deferred(
+                        &tree,
+                        &drawn,
+                        req.stop_tokens,
+                        lookup,
+                        lattice,
+                        &mut dctx.verify_budget,
+                        &mut dctx.lookup_acc,
+                    )?;
+                    let accepted_draft_count = walked.walk.accepted_nodes.len().saturating_sub(1);
+                    Ok(ScheduledSoloTreeVerifyResult {
+                        tree: DsparkTreeGreedyResult {
+                            emitted_tokens: walked.walk.emitted_tokens,
+                            accepted_nodes: walked.walk.accepted_nodes,
+                            is_contiguous_prefix: walked.walk.is_contiguous_prefix,
+                            draft_count: tree_depth,
+                            tree_nodes: tree_len,
+                            accepted_draft_count,
+                        },
+                        trailing_empty_row_error: walked.trailing_empty_row_error,
+                    })
+                }
+            });
+
+            match walk_outcome {
+                Ok(res) => {
+                    if let Some(lane) = self.scheduled_dspark.seq_lanes.get_mut(&seq_id) {
+                        lane.last_full_accept = false;
+                    }
+                    let is_linear_chain = is_strict_linear_chain(&tree);
+                    open_lanes.insert(
+                        seq_id,
+                        OpenMultiLaneTreeLane {
+                            // Decouple commit-stage draft advancement from the planning hint:
+                            // if a speculative lane degraded to a 1-row AR tree after a per-lane
+                            // proposal failure, it still owns a `seq_lanes` entry and MUST append
+                            // its 1 accepted anchor row so `dctx.committed_len()` stays aligned
+                            // with the target frontier on the next step.
+                            speculative: self.scheduled_dspark.seq_lanes.contains_key(&seq_id),
+                            ticket,
+                            anchor_pos: req.first_position,
+                            tree_len,
+                            is_linear_chain,
+                            tree_tokens: tree.tokens,
+                            tape,
+                            taps,
+                        },
+                    );
+                    results.push(Ok(res));
+                }
+                Err(err) => {
+                    if let Some(rt) = self.paged.as_mut() {
+                        let _ = rt.coordinator.commit_cycle(seq_id, ticket, 0);
+                        if let Some(conv) = rt.conv_states.get_mut(&seq_id) {
+                            let _ = tape.commit_prefix(0, conv);
+                        }
+                    }
+                    if let Some(lane) = self.scheduled_dspark.seq_lanes.get_mut(&seq_id) {
+                        lane.invalidate_lookup_sync();
+                    }
+                    results.push(Err(err));
+                }
+            }
+        }
+
+        if !open_lanes.is_empty() {
+            self.scheduled_dspark.open_multi_tree = Some(OpenMultiLaneTreeWave {
+                wave_lanes: num_lanes,
+                lanes: open_lanes,
+            });
+        } else if let Some(snapshot) = pending_writes_snapshot {
+            crate::array::synchronize();
+            if let Some(rt) = self.paged.as_mut() {
+                rt.coordinator.restore_pending_pool_writes_all(snapshot);
+            }
+        }
+        self.scheduled_dspark.total_verify_waves += 1;
+        self.scheduled_dspark.multi_lane_verify_waves += 1;
+        self.scheduled_dspark.max_verify_wave_lanes =
+            self.scheduled_dspark.max_verify_wave_lanes.max(num_lanes);
+
+        Ok(Some(results))
+    }
+
+    /// Commit clamped accepted paths from [`Self::try_verify_scheduled_multi_lane_tree_dflash2`].
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn commit_scheduled_multi_lane_verify_tree_dflash2(
+        &mut self,
+        commits: &[ScheduledMultiLaneTreeCommit<'_>],
+    ) -> Result<Vec<Result<()>>> {
+        let all_false = vec![false; commits.len()];
+        self.commit_scheduled_multi_lane_verify_tree_dflash2_with_continue(commits, &all_false)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn commit_scheduled_multi_lane_verify_tree_dflash2(
+        &mut self,
+        commits: &[ScheduledMultiLaneTreeCommit<'_>],
+    ) -> Result<Vec<Result<()>>> {
+        let all_false = vec![false; commits.len()];
+        self.commit_scheduled_multi_lane_verify_tree_dflash2_with_continue(commits, &all_false)
+    }
+
+    /// Commit clamped accepted paths from [`Self::try_verify_scheduled_multi_lane_tree_dflash2`]
+    /// using Split Eval A -> Eval B (fixed-topology multi-lane or promoted solo Decode-Ahead,
+    /// keeping CUDA Graphs ON across both waves).
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn commit_scheduled_multi_lane_verify_tree_dflash2_with_continue(
+        &mut self,
+        commits: &[ScheduledMultiLaneTreeCommit<'_>],
+        will_continue: &[bool],
+    ) -> Result<Vec<Result<()>>> {
+        self.commit_scheduled_multi_lane_verify_tree_dflash2_inner(commits, will_continue)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn commit_scheduled_multi_lane_verify_tree_dflash2_with_continue(
+        &mut self,
+        commits: &[ScheduledMultiLaneTreeCommit<'_>],
+        will_continue: &[bool],
+    ) -> Result<Vec<Result<()>>> {
+        self.commit_scheduled_multi_lane_verify_tree_dflash2_inner(commits, will_continue)
+    }
+
+    fn commit_scheduled_multi_lane_verify_tree_dflash2_inner(
+        &mut self,
+        commits: &[ScheduledMultiLaneTreeCommit<'_>],
+        will_continue: &[bool],
+    ) -> Result<Vec<Result<()>>> {
+        self.scheduled_dspark.multi_lane_tree_decode_ahead = None;
+        let Some(mut open_wave) = self.scheduled_dspark.open_multi_tree.take() else {
+            return Ok(commits
+                .iter()
+                .map(|c| {
+                    Err(Error::from_reason(format!(
+                        "Inkling2 multi-lane commit_tree without open wave for seq {}",
+                        c.seq_id
+                    )))
+                })
+                .collect());
+        };
+
+        struct CommittedSpecStage {
+            orig_idx: usize,
+            seq_id: SeqId,
+            anchor_pos: u32,
+            committed: u32,
+            keep_nodes: Vec<usize>,
+            kept_tokens: Vec<u32>,
+            emitted_tokens: Vec<u32>,
+            taps: Vec<MxArray>,
+            will_continue: bool,
+        }
+
+        let mut results: Vec<Option<Result<()>>> = (0..commits.len()).map(|_| None).collect();
+        let mut committed_seqs: Vec<(SeqId, u32)> = Vec::with_capacity(commits.len());
+        let mut spec_stages: Vec<CommittedSpecStage> = Vec::with_capacity(commits.len());
+
+        struct PreparedCommitLane {
+            orig_idx: usize,
+            seq_id: SeqId,
+            will_cont: bool,
+            open: OpenMultiLaneTreeLane,
+            contiguous: bool,
+            keep: usize,
+            kv_compacted: bool,
+        }
+
+        // 1A. Extract and validate every lane from `open_wave` before scheduling batched KV
+        //     compaction so invalid or missing lanes never enter the shared compaction kernel.
+        let mut prepared_lanes: Vec<PreparedCommitLane> = Vec::with_capacity(commits.len());
+        for (orig_idx, commit) in commits.iter().enumerate() {
+            let seq_id = commit.seq_id;
+            let will_cont = will_continue.get(orig_idx).copied().unwrap_or(false);
+            let Some(open) = open_wave.lanes.remove(&seq_id) else {
+                results[orig_idx] = Some(Err(Error::from_reason(format!(
+                    "Inkling2 multi-lane commit_tree missing open lane for seq {seq_id}"
+                ))));
+                continue;
+            };
+            let keep = commit.keep_nodes.len();
+            let valid_path = keep >= 1
+                && keep <= open.tree_len
+                && commit.keep_nodes[0] == 0
+                && commit.keep_nodes.iter().all(|&row| row < open.tree_len)
+                && commit.keep_nodes.windows(2).all(|w| w[0] < w[1]);
+            if !valid_path {
+                if let Some(rt) = self.paged.as_mut() {
+                    let _ = rt.coordinator.commit_cycle(seq_id, open.ticket, 0);
+                    if let Some(conv) = rt.conv_states.get_mut(&seq_id) {
+                        let _ = open.tape.commit_prefix(0, conv);
+                    }
+                }
+                if let Some(lane) = self.scheduled_dspark.seq_lanes.get_mut(&seq_id) {
+                    lane.invalidate_lookup_sync();
+                }
+                results[orig_idx] = Some(Err(Error::from_reason(format!(
+                    "Inkling2 multi-lane invalid tree commit keep_nodes={:?}, tree_len={}",
+                    commit.keep_nodes, open.tree_len
+                ))));
+                continue;
+            }
+            let contiguous = commit.is_contiguous_prefix
+                && commit
+                    .keep_nodes
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &row)| row == i);
+            prepared_lanes.push(PreparedCommitLane {
+                orig_idx,
+                seq_id,
+                will_cont,
+                open,
+                contiguous,
+                keep,
+                kv_compacted: false,
+            });
+        }
+
+        // 1B. Batch all valid non-contiguous lanes into ONE cross-lane KV compaction call per KV
+        //     group (2 launches total instead of 2L). `compact_kv_paths_batch_all` atomically
+        //     restores `pending_pool_writes` on failure so per-lane fallback stays isolated.
+        {
+            let non_contig_batch: Vec<(SeqId, u32, &[usize])> = prepared_lanes
+                .iter()
+                .filter(|lane| !lane.contiguous)
+                .map(|lane| {
+                    (
+                        lane.seq_id,
+                        lane.open.anchor_pos,
+                        commits[lane.orig_idx].keep_nodes,
+                    )
+                })
+                .collect();
+            if !non_contig_batch.is_empty()
+                && let Some(rt) = self.paged.as_mut()
+                && rt
+                    .coordinator
+                    .compact_kv_paths_batch_all(&non_contig_batch)
+                    .is_ok()
+            {
+                for lane in &mut prepared_lanes {
+                    if !lane.contiguous {
+                        lane.kv_compacted = true;
+                    }
+                }
+            }
+        }
+
+        // 1C. Per-lane token compaction + commit_cycle + ShortConv commit + block-boundary snap.
+        let mut prepared_iter = prepared_lanes.into_iter();
+        while let Some(PreparedCommitLane {
+            orig_idx,
+            seq_id,
+            will_cont,
+            open,
+            contiguous,
+            keep,
+            kv_compacted,
+        }) = prepared_iter.next()
+        {
+            let commit = &commits[orig_idx];
+            let keep_u32: Vec<u32> = commit.keep_nodes.iter().map(|&n| n as u32).collect();
+
+            let mut fatal_flush_err: Option<Error> = None;
+            let target_res = (|| -> Result<u32> {
+                let rt = self.paged.as_mut().ok_or_else(|| {
+                    Error::from_reason("Inkling2 multi-lane commit_tree: paged runtime missing")
+                })?;
+                if !contiguous {
+                    if !kv_compacted
+                        && let Err(err) = rt.coordinator.compact_kv_path_all(
+                            seq_id,
+                            open.anchor_pos,
+                            commit.keep_nodes,
+                        )
+                    {
+                        let _ = rt.coordinator.commit_cycle(seq_id, open.ticket, 0);
+                        if let Some(conv) = rt.conv_states.get_mut(&seq_id) {
+                            let _ = open.tape.commit_prefix(0, conv);
+                        }
+                        return Err(Error::from_reason(err));
+                    }
+                    if let Err(err) = rt.coordinator.compact_recorded_tree_tokens_all(
+                        seq_id,
+                        open.tree_len,
+                        commit.keep_nodes,
+                    ) {
+                        // Safety: if this lane already entered the shared lazy batched KV
+                        // compaction op, flush + sync pending pool writes BEFORE releasing
+                        // blocks via `commit_cycle(..., 0)` so a later Eval A cannot write
+                        // into freed/reallocated blocks!
+                        if kv_compacted {
+                            let flush_res = rt.coordinator.eval_pending_pool_writes_all();
+                            crate::array::synchronize();
+                            if let Err(flush_err) = flush_res {
+                                discard_pending_pool_writes_all(&mut rt.coordinator);
+                                fatal_flush_err = Some(Error::from_reason(flush_err));
+                            }
+                        }
+                        let _ = rt.coordinator.commit_cycle(seq_id, open.ticket, 0);
+                        if let Some(conv) = rt.conv_states.get_mut(&seq_id) {
+                            let _ = open.tape.commit_prefix(0, conv);
+                        }
+                        return Err(Error::from_reason(err));
+                    }
+                }
+                if let Err(err) = rt.coordinator.commit_cycle(seq_id, open.ticket, keep) {
+                    // `commit_cycle` consumes `open.ticket` on error without releasing blocks;
+                    // flush + sync pending pool writes if this lane entered the shared batch
+                    // compaction op before rolling back its ShortConv state.
+                    if kv_compacted {
+                        let flush_res = rt.coordinator.eval_pending_pool_writes_all();
+                        crate::array::synchronize();
+                        if let Err(flush_err) = flush_res {
+                            discard_pending_pool_writes_all(&mut rt.coordinator);
+                            fatal_flush_err = Some(Error::from_reason(flush_err));
+                        }
+                    }
+                    if let Some(conv) = rt.conv_states.get_mut(&seq_id) {
+                        let _ = open.tape.commit_prefix(0, conv);
+                    }
+                    return Err(Error::from_reason(err));
+                }
+                let conv = rt.conv_states.get_mut(&seq_id).ok_or_else(|| {
+                    Error::from_reason("Inkling2 multi-lane commit_tree: missing ShortConv state")
+                })?;
+                if contiguous
+                    && keep == open.tree_len
+                    && (open.is_linear_chain || open.tree_len == 1)
+                {
+                    open.tape.commit_prefix_after_linear_forward(keep, conv)?;
+                } else {
+                    open.tape.commit_tree(&keep_u32, contiguous, conv)?;
+                }
+                let committed = rt
+                    .coordinator
+                    .request_token_count_all(seq_id)
+                    .map_err(Error::from_reason)?;
+                if contiguous {
+                    rt.record_block_boundary_conv_from_tape(seq_id, committed, keep, &open.tape)?;
+                } else {
+                    rt.record_block_boundary_conv_from_tape_path(
+                        seq_id,
+                        committed,
+                        commit.keep_nodes,
+                        &open.tape,
+                    )?;
+                }
+                Ok(committed)
+            })();
+
+            if let Some(flush_err) = fatal_flush_err {
+                for rem in prepared_iter {
+                    if let Some(rt) = self.paged.as_mut() {
+                        let _ = rt.coordinator.commit_cycle(rem.seq_id, rem.open.ticket, 0);
+                        if let Some(conv) = rt.conv_states.get_mut(&rem.seq_id) {
+                            let _ = rem.open.tape.commit_prefix(0, conv);
+                        }
+                    }
+                    if let Some(lane) = self.scheduled_dspark.seq_lanes.get_mut(&rem.seq_id) {
+                        lane.invalidate_lookup_sync();
+                    }
+                }
+                if !open_wave.lanes.is_empty()
+                    && let Some(rt) = self.paged.as_mut()
+                {
+                    for (rem_seq, rem_open) in open_wave.lanes {
+                        let _ = rt.coordinator.commit_cycle(rem_seq, rem_open.ticket, 0);
+                        if let Some(conv) = rt.conv_states.get_mut(&rem_seq) {
+                            let _ = rem_open.tape.commit_prefix(0, conv);
+                        }
+                        if let Some(lane) = self.scheduled_dspark.seq_lanes.get_mut(&rem_seq) {
+                            lane.invalidate_lookup_sync();
+                        }
+                    }
+                }
+                return Err(flush_err);
+            }
+
+            let committed = match target_res {
+                Ok(c) => c,
+                Err(err) => {
+                    if let Some(lane) = self.scheduled_dspark.seq_lanes.get_mut(&seq_id) {
+                        lane.invalidate_lookup_sync();
+                    }
+                    results[orig_idx] = Some(Err(err));
+                    continue;
+                }
+            };
+            committed_seqs.push((seq_id, committed));
+
+            if open.speculative && self.scheduled_dspark.seq_lanes.contains_key(&seq_id) {
+                let kept_tokens: Vec<u32> = if contiguous {
+                    open.tree_tokens[..keep].to_vec()
+                } else {
+                    commit
+                        .keep_nodes
+                        .iter()
+                        .map(|&row| open.tree_tokens[row])
+                        .collect()
+                };
+                spec_stages.push(CommittedSpecStage {
+                    orig_idx,
+                    seq_id,
+                    anchor_pos: open.anchor_pos,
+                    committed,
+                    keep_nodes: commit.keep_nodes.to_vec(),
+                    kept_tokens,
+                    emitted_tokens: commit.emitted_tokens.to_vec(),
+                    taps: open.taps,
+                    will_continue: will_cont,
+                });
+            } else {
+                // Non-speculative AR peer row committed cleanly.
+                if !open.taps.is_empty()
+                    && self
+                        .paged
+                        .as_ref()
+                        .is_some_and(|rt| rt.seq_reuse_cache(seq_id))
+                {
+                    self.record_taps_to_draft_window_best_effort(
+                        seq_id,
+                        open.anchor_pos,
+                        &open.taps,
+                        keep,
+                        "scheduled multi-lane tree AR peer",
+                    );
+                }
+                self.maybe_capture_decode_rolling_checkpoint_best_effort(seq_id, open.anchor_pos);
+                results[orig_idx] = Some(Ok(()));
+            }
+        }
+
+        // Retract any leftover open lane that was omitted from `commits`.
+        if !open_wave.lanes.is_empty()
             && let Some(rt) = self.paged.as_mut()
         {
-            let _ = rt.coordinator.commit_cycle(seq_id, open.ticket, 0);
-            if let Some(conv) = rt.conv_states.get_mut(&seq_id) {
-                let _ = open.tape.commit_prefix(0, conv);
+            for (seq_id, open) in open_wave.lanes {
+                let _ = rt.coordinator.commit_cycle(seq_id, open.ticket, 0);
+                if let Some(conv) = rt.conv_states.get_mut(&seq_id) {
+                    let _ = open.tape.commit_prefix(0, conv);
+                }
+                if let Some(lane) = self.scheduled_dspark.seq_lanes.get_mut(&seq_id) {
+                    lane.invalidate_lookup_sync();
+                }
+            }
+        }
+
+        // 2. ONE batched DFlash2 `append_taps_paths_batched` across all healthy speculative lanes.
+        let mut continuing_ahead: Vec<(SeqId, u32, u32)> = Vec::new();
+        let mut spec_committed_seqs: Vec<SeqId> = Vec::new();
+        if !spec_stages.is_empty() {
+            let mut extracted: Vec<(CommittedSpecStage, Inkling2ScheduledDsparkLane)> =
+                Vec::with_capacity(spec_stages.len());
+            for stage in spec_stages {
+                if let Some(lane) = self.scheduled_dspark.seq_lanes.remove(&stage.seq_id) {
+                    extracted.push((stage, lane));
+                } else {
+                    results[stage.orig_idx] = Some(Err(missing_lane(stage.seq_id)));
+                }
+            }
+            let append_results: Vec<Result<Option<MxArray>>> = if let Some(ref draft) = self.dflash2
+            {
+                let mut call_args: Vec<(
+                    &mut Inkling2Dflash2Context,
+                    &[MxArray],
+                    &[usize],
+                    &[u32],
+                )> = Vec::with_capacity(extracted.len());
+                let mut dflash_indices: Vec<usize> = Vec::with_capacity(extracted.len());
+                for (i, (stage, lane)) in extracted.iter_mut().enumerate() {
+                    if let Inkling2DraftContext::Dflash2(dctx) = &mut lane.ctx {
+                        dflash_indices.push(i);
+                        call_args.push((
+                            dctx,
+                            stage.taps.as_slice(),
+                            stage.keep_nodes.as_slice(),
+                            stage.kept_tokens.as_slice(),
+                        ));
+                    }
+                }
+                let batch_res =
+                    Inkling2Dflash2Context::append_taps_paths_batched(draft, &mut call_args);
+                let mut mapped: Vec<Option<Result<Option<MxArray>>>> =
+                    (0..extracted.len()).map(|_| None).collect();
+                for (i, res) in dflash_indices.into_iter().zip(batch_res) {
+                    mapped[i] = Some(res);
+                }
+                mapped
+                    .into_iter()
+                    .map(|opt| {
+                        opt.unwrap_or_else(|| {
+                            Err(Error::from_reason(
+                                "Inkling2 multi-lane commit_tree encountered non-DFlash2 lane",
+                            ))
+                        })
+                    })
+                    .collect()
+            } else {
+                (0..extracted.len()).map(|_| Err(missing_draft())).collect()
+            };
+
+            let mut captured_windows: Vec<(SeqId, u32, Option<MxArray>)> =
+                Vec::with_capacity(extracted.len());
+            let mut discarded_seqs: Vec<SeqId> = Vec::new();
+            for ((stage, mut lane), res) in extracted.into_iter().zip(append_results) {
+                match res {
+                    Ok(fused_opt) => {
+                        lane.total_verifies += 1;
+                        if open_wave.wave_lanes >= 2 {
+                            lane.multi_lane_wave_verifies += 1;
+                        }
+                        lane.last_full_accept = false;
+                        lane.tree_decode_ahead = None;
+                        if lane.tree_policy.lookup_enabled
+                            && !stage.emitted_tokens.is_empty()
+                            && let Inkling2DraftContext::Dflash2(dctx) = &mut lane.ctx
+                        {
+                            dctx.observe_tokens(&stage.emitted_tokens);
+                            lane.lookup_synced_len = Some(dctx.lookup.total_len());
+                            lane.lookup_tail_len = stage.emitted_tokens.len().max(1);
+                        }
+                        if stage.will_continue
+                            && let Some(&next_anchor) = stage.emitted_tokens.last()
+                        {
+                            continuing_ahead.push((stage.seq_id, next_anchor, stage.committed));
+                        }
+                        spec_committed_seqs.push(stage.seq_id);
+                        self.scheduled_dspark.seq_lanes.insert(stage.seq_id, lane);
+                        results[stage.orig_idx] = Some(Ok(()));
+                        captured_windows.push((stage.seq_id, stage.anchor_pos, fused_opt));
+                    }
+                    Err(err) => {
+                        self.dspark_turn_contexts.remove(&stage.seq_id);
+                        discarded_seqs.push(stage.seq_id);
+                        results[stage.orig_idx] = Some(Err(err));
+                    }
+                }
+            }
+            if !discarded_seqs.is_empty() {
+                if let Some(rt) = self.paged.as_mut() {
+                    for seq in discarded_seqs {
+                        rt.invalidate_draft_window(seq);
+                    }
+                }
+                self.scheduled_dspark.sync_decode_limit();
+            }
+            for (seq, anchor_pos, fused_opt) in captured_windows {
+                if let Some(fused_kept) = fused_opt
+                    && self
+                        .paged
+                        .as_ref()
+                        .is_some_and(|rt| rt.seq_reuse_cache(seq))
+                {
+                    self.record_fused_to_draft_window_best_effort(seq, anchor_pos, &fused_kept);
+                }
+                self.maybe_capture_decode_rolling_checkpoint_best_effort(seq, anchor_pos);
+            }
+        }
+
+        // 3. Split Eval A (target KV compaction + ShortConv + append_taps + draft_window +
+        //    pending pool writes) -> Eval B (fixed-topology multi-lane OR promoted solo
+        //    Decode-Ahead), keeping CUDA Graphs ON across both waves to avoid double
+        //    `mlx::core::synchronize()` CPU stalls per commit.
+        let pool_writes = self
+            .paged
+            .as_ref()
+            .map(|rt| collect_pending_pool_writes_all(&rt.coordinator))
+            .unwrap_or_default();
+        let mut had_draft_work = false;
+        let eval_a_res = {
+            let mut eval_a_refs: Vec<&MxArray> = Vec::with_capacity(256 * committed_seqs.len());
+            let mut seen: HashSet<usize> = HashSet::with_capacity(256 * committed_seqs.len());
+            for arr in &pool_writes {
+                push_unique_unevaluated(arr, &mut eval_a_refs, &mut seen);
+            }
+            if let Some(ref rt) = self.paged {
+                for &(seq_id, _) in &committed_seqs {
+                    if let Some(conv) = rt.conv_states.get(&seq_id) {
+                        for v in &conv.visits {
+                            push_unique_unevaluated(&v.k, &mut eval_a_refs, &mut seen);
+                            push_unique_unevaluated(&v.v, &mut eval_a_refs, &mut seen);
+                            push_unique_unevaluated(&v.attn_post, &mut eval_a_refs, &mut seen);
+                            push_unique_unevaluated(&v.mlp_post, &mut eval_a_refs, &mut seen);
+                        }
+                    }
+                    if let Some(dw) = rt.draft_windows.get(&seq_id) {
+                        let mut dw_refs = Vec::with_capacity(2);
+                        dw.collect_arrays(&mut dw_refs);
+                        for arr in dw_refs {
+                            let before = eval_a_refs.len();
+                            push_unique_unevaluated(arr, &mut eval_a_refs, &mut seen);
+                            if eval_a_refs.len() > before {
+                                had_draft_work = true;
+                            }
+                        }
+                    }
+                }
+            }
+            for &seq_id in &spec_committed_seqs {
+                if let Some(lane) = self.scheduled_dspark.seq_lanes.get(&seq_id) {
+                    let mut draft_refs = Vec::new();
+                    lane.ctx.collect_arrays(&mut draft_refs);
+                    for arr in draft_refs {
+                        let before = eval_a_refs.len();
+                        push_unique_unevaluated(arr, &mut eval_a_refs, &mut seen);
+                        if eval_a_refs.len() > before {
+                            had_draft_work = true;
+                        }
+                    }
+                }
+            }
+            if eval_a_refs.is_empty() {
+                Ok(())
+            } else {
+                MxArray::async_eval_arrays_with_context(
+                    &eval_a_refs,
+                    "inkling2_scheduled_multi_tree_eval_a",
+                )
+            }
+        };
+
+        match eval_a_res {
+            Ok(()) => {
+                if let Some(rt) = self.paged.as_mut() {
+                    mark_pending_pool_writes_submitted_all(&mut rt.coordinator);
+                    for &(seq_id, committed) in &committed_seqs {
+                        rt.coordinator
+                            .prune_sliding_all_committed(seq_id, committed)
+                            .map_err(Error::from_reason)?;
+                    }
+                }
+            }
+            Err(err) => {
+                for &seq_id in &spec_committed_seqs {
+                    self.scheduled_dspark.seq_lanes.remove(&seq_id);
+                    self.dspark_turn_contexts.remove(&seq_id);
+                    if let Some(rt) = self.paged.as_mut() {
+                        rt.invalidate_draft_window(seq_id);
+                    }
+                }
+                self.scheduled_dspark.sync_decode_limit();
+                continuing_ahead.clear();
+                if !had_draft_work {
+                    crate::array::synchronize();
+                    if let Some(rt) = self.paged.as_mut() {
+                        discard_pending_pool_writes_all(&mut rt.coordinator);
+                    }
+                    return Err(err);
+                }
+                tracing::warn!(
+                    target: "mlx_core::inkling2::paged",
+                    error = %err,
+                    "Inkling2 scheduled multi-lane CUDA Eval A failed; dropping draft lanes and retrying target-only flush"
+                );
+                let mut target_only: Vec<&MxArray> = Vec::with_capacity(256 * committed_seqs.len());
+                let mut seen: HashSet<usize> = HashSet::with_capacity(256 * committed_seqs.len());
+                for arr in &pool_writes {
+                    push_unique_unevaluated(arr, &mut target_only, &mut seen);
+                }
+                if let Some(ref rt) = self.paged {
+                    for &(seq_id, _) in &committed_seqs {
+                        if let Some(conv) = rt.conv_states.get(&seq_id) {
+                            for v in &conv.visits {
+                                push_unique_unevaluated(&v.k, &mut target_only, &mut seen);
+                                push_unique_unevaluated(&v.v, &mut target_only, &mut seen);
+                                push_unique_unevaluated(&v.attn_post, &mut target_only, &mut seen);
+                                push_unique_unevaluated(&v.mlp_post, &mut target_only, &mut seen);
+                            }
+                        }
+                    }
+                }
+                if !target_only.is_empty() {
+                    let _no_graphs =
+                        crate::accelerator::CudaGraphsGuard::disable_for_dynamic_batch();
+                    MxArray::async_eval_arrays_with_context(
+                        &target_only,
+                        "inkling2_scheduled_multi_tree_target_fallback",
+                    )?;
+                }
+                if let Some(rt) = self.paged.as_mut() {
+                    mark_pending_pool_writes_submitted_all(&mut rt.coordinator);
+                    for &(seq_id, committed) in &committed_seqs {
+                        rt.coordinator
+                            .prune_sliding_all_committed(seq_id, committed)
+                            .map_err(Error::from_reason)?;
+                    }
+                }
+            }
+        }
+
+        // 4. Eval B: Fixed-topology DFlash2 Decode-Ahead with CUDA Graphs ON!
+        if !continuing_ahead.is_empty()
+            && let Some(ref draft) = self.dflash2
+        {
+            let draft_slots = draft.config.block_size;
+            if continuing_ahead.len() == 1 {
+                // Multi -> Solo handoff: 1 surviving lane gets a solo Decode-Ahead entry!
+                let (seq_id, next_anchor, committed) = continuing_ahead[0];
+                if let Some(lane) = self.scheduled_dspark.seq_lanes.get_mut(&seq_id)
+                    && let Inkling2DraftContext::Dflash2(dctx) = &mut lane.ctx
+                {
+                    let ahead_started = Instant::now();
+                    let mut view = Inkling2TargetView {
+                        embed_tokens: &self.embed_tokens,
+                        embed_norm: &self.embed_norm,
+                        lm_head: &self.lm_head,
+                        lm_head_bf16_unpadded: self.lm_head_bf16_unpadded.as_ref(),
+                        rms_norm_eps: self.config.rms_norm_eps as f32,
+                        unpadded_vocab_size: self.config.effective_unpadded_vocab_size(),
+                    };
+                    dctx.cache.save_pre_propose_handles();
+                    match draft.propose_tree_lattice_arrays_embedded_graph_only(
+                        &mut view,
+                        &mut dctx.cache,
+                        next_anchor,
+                        draft_slots,
+                    ) {
+                        Ok((cands, scores)) => {
+                            let mut ahead_refs: Vec<&MxArray> = Vec::with_capacity(2);
+                            ahead_refs.push(&cands);
+                            if scores.as_raw_ptr() != cands.as_raw_ptr() {
+                                ahead_refs.push(&scores);
+                            }
+                            match MxArray::async_eval_arrays_with_context(
+                                &ahead_refs,
+                                "inkling2_scheduled_multi_to_solo_eval_b",
+                            ) {
+                                Ok(()) => {
+                                    let build_elapsed = ahead_started.elapsed();
+                                    dctx.cache.clear_pre_propose_handles();
+                                    lane.tree_decode_ahead = Some(Inkling2TreeDecodeAhead {
+                                        anchor: next_anchor,
+                                        committed,
+                                        draft_slots,
+                                        cands,
+                                        scores,
+                                        cache_salt: lane.lookup_cache_salt,
+                                        lookup_synced_len: lane.lookup_synced_len,
+                                        lookup_tail_len: lane.lookup_tail_len,
+                                        build_elapsed,
+                                    });
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        target: "mlx_core::inkling2::paged",
+                                        seq_id,
+                                        error = %err,
+                                        "Inkling2 multi->solo Decode-Ahead Eval B async_eval failed; restoring pre-propose handles"
+                                    );
+                                    dctx.cache.restore_pre_propose_handles();
+                                    lane.tree_decode_ahead = None;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "mlx_core::inkling2::paged",
+                                seq_id,
+                                error = %err,
+                                "Inkling2 multi->solo Decode-Ahead Eval B build failed; restoring pre-propose handles"
+                            );
+                            dctx.cache.restore_pre_propose_handles();
+                            lane.tree_decode_ahead = None;
+                        }
+                    }
+                }
+            } else {
+                // Multi-lane Eval B: ONE batched `propose_tree_lattice_arrays_batched_graph_only`!
+                let mut extracted: Vec<(SeqId, u32, u32, Inkling2ScheduledDsparkLane)> =
+                    Vec::with_capacity(continuing_ahead.len());
+                for (seq_id, next_anchor, committed) in continuing_ahead {
+                    if let Some(lane) = self.scheduled_dspark.seq_lanes.remove(&seq_id) {
+                        if matches!(lane.ctx, Inkling2DraftContext::Dflash2(_)) {
+                            extracted.push((seq_id, next_anchor, committed, lane));
+                        } else {
+                            self.scheduled_dspark.seq_lanes.insert(seq_id, lane);
+                        }
+                    }
+                }
+                if extracted.len() >= 2 {
+                    let ahead_started = Instant::now();
+                    let anchors: Vec<u32> = extracted.iter().map(|(_, a, _, _)| *a).collect();
+                    let pairs = {
+                        let mut view = Inkling2TargetView {
+                            embed_tokens: &self.embed_tokens,
+                            embed_norm: &self.embed_norm,
+                            lm_head: &self.lm_head,
+                            lm_head_bf16_unpadded: self.lm_head_bf16_unpadded.as_ref(),
+                            rms_norm_eps: self.config.rms_norm_eps as f32,
+                            unpadded_vocab_size: self.config.effective_unpadded_vocab_size(),
+                        };
+                        let mut ctx_refs: Vec<
+                            &mut crate::models::qwen3_5::dflash2::DFlash2ContextCache,
+                        > = Vec::with_capacity(extracted.len());
+                        for (_, _, _, lane) in &mut extracted {
+                            if let Inkling2DraftContext::Dflash2(dctx) = &mut lane.ctx {
+                                dctx.cache.save_pre_propose_handles();
+                                ctx_refs.push(&mut dctx.cache);
+                            }
+                        }
+                        draft.propose_tree_lattice_arrays_batched_graph_only(
+                            &mut view,
+                            &mut ctx_refs,
+                            &anchors,
+                            draft_slots,
+                        )
+                    };
+                    let mut ahead_pairs: Vec<(SeqId, u32, u32, MxArray, MxArray)> = Vec::new();
+                    let mut propose_ok =
+                        pairs.len() == extracted.len() && pairs.iter().all(Result::is_ok);
+                    if propose_ok {
+                        ahead_pairs.reserve(extracted.len());
+                        for ((seq_id, anchor, committed, _), pair_res) in
+                            extracted.iter().zip(pairs)
+                        {
+                            if let Ok((cands, scores)) = pair_res {
+                                ahead_pairs.push((*seq_id, *anchor, *committed, cands, scores));
+                            } else {
+                                propose_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if propose_ok && !ahead_pairs.is_empty() {
+                        let mut ahead_refs: Vec<&MxArray> =
+                            Vec::with_capacity(ahead_pairs.len() * 2);
+                        let mut seen: HashSet<usize> =
+                            HashSet::with_capacity(ahead_pairs.len() * 2);
+                        for (_, _, _, cands, scores) in &ahead_pairs {
+                            if seen.insert(cands.as_raw_ptr() as usize) {
+                                ahead_refs.push(cands);
+                            }
+                            if seen.insert(scores.as_raw_ptr() as usize) {
+                                ahead_refs.push(scores);
+                            }
+                        }
+                        let eval_b_res = MxArray::async_eval_arrays_with_context(
+                            &ahead_refs,
+                            "inkling2_scheduled_multi_tree_eval_b",
+                        );
+                        drop(ahead_refs);
+                        match eval_b_res {
+                            Ok(()) => {
+                                let build_elapsed = ahead_started.elapsed();
+                                let mut entries = HashMap::with_capacity(ahead_pairs.len());
+                                for ((_, _, _, lane), (seq_id, anchor, committed, cands, scores)) in
+                                    extracted.iter_mut().zip(ahead_pairs)
+                                {
+                                    if let Inkling2DraftContext::Dflash2(dctx) = &mut lane.ctx {
+                                        dctx.cache.clear_pre_propose_handles();
+                                    }
+                                    entries.insert(
+                                        seq_id,
+                                        Inkling2MultiLaneTreeDecodeAheadEntry {
+                                            anchor,
+                                            committed,
+                                            cands,
+                                            scores,
+                                            cache_salt: lane.lookup_cache_salt,
+                                            lookup_synced_len: lane.lookup_synced_len,
+                                            lookup_tail_len: lane.lookup_tail_len,
+                                        },
+                                    );
+                                }
+                                self.scheduled_dspark.multi_lane_tree_decode_ahead =
+                                    Some(Inkling2MultiLaneTreeDecodeAhead {
+                                        draft_slots,
+                                        build_elapsed,
+                                        entries,
+                                    });
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    target: "mlx_core::inkling2::paged",
+                                    error = %err,
+                                    "Inkling2 multi-lane Decode-Ahead Eval B async_eval failed; restoring pre-propose handles"
+                                );
+                                for (_, _, _, lane) in &mut extracted {
+                                    if let Inkling2DraftContext::Dflash2(dctx) = &mut lane.ctx {
+                                        dctx.cache.restore_pre_propose_handles();
+                                    }
+                                }
+                                self.scheduled_dspark.multi_lane_tree_decode_ahead = None;
+                            }
+                        }
+                    } else {
+                        tracing::warn!(
+                            target: "mlx_core::inkling2::paged",
+                            "Inkling2 multi-lane Decode-Ahead Eval B propose build failed; restoring pre-propose handles"
+                        );
+                        for (_, _, _, lane) in &mut extracted {
+                            if let Inkling2DraftContext::Dflash2(dctx) = &mut lane.ctx {
+                                dctx.cache.restore_pre_propose_handles();
+                            }
+                        }
+                    }
+                }
+                for (seq_id, _, _, lane) in extracted {
+                    self.scheduled_dspark.seq_lanes.insert(seq_id, lane);
+                }
+            }
+        }
+
+        Ok(results
+            .into_iter()
+            .map(|opt| {
+                opt.unwrap_or_else(|| {
+                    Err(Error::from_reason(
+                        "Inkling2 multi-lane commit_tree missing result slot",
+                    ))
+                })
+            })
+            .collect())
+    }
+
+    /// Abort and retract uncommitted multi-lane verify-tree cycles for `seq_ids`.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn abort_scheduled_multi_lane_verify_tree_dflash2(&mut self, seq_ids: &[SeqId]) {
+        self.abort_scheduled_multi_lane_verify_tree_dflash2_inner(seq_ids);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn abort_scheduled_multi_lane_verify_tree_dflash2(&mut self, seq_ids: &[SeqId]) {
+        self.abort_scheduled_multi_lane_verify_tree_dflash2_inner(seq_ids);
+    }
+
+    fn abort_scheduled_multi_lane_verify_tree_dflash2_inner(&mut self, seq_ids: &[SeqId]) {
+        self.scheduled_dspark.multi_lane_tree_decode_ahead = None;
+        if let Some(ref mut open_wave) = self.scheduled_dspark.open_multi_tree {
+            for &seq_id in seq_ids {
+                if let Some(open) = open_wave.lanes.remove(&seq_id)
+                    && let Some(rt) = self.paged.as_mut()
+                {
+                    let _ = rt.coordinator.commit_cycle(seq_id, open.ticket, 0);
+                    if let Some(conv) = rt.conv_states.get_mut(&seq_id) {
+                        let _ = open.tape.commit_prefix(0, conv);
+                    }
+                }
+                if let Some(lane) = self.scheduled_dspark.seq_lanes.get_mut(&seq_id) {
+                    lane.invalidate_lookup_sync();
+                }
+            }
+            if open_wave.lanes.is_empty() {
+                self.scheduled_dspark.open_multi_tree = None;
+            }
+        } else {
+            for &seq_id in seq_ids {
+                if let Some(lane) = self.scheduled_dspark.seq_lanes.get_mut(&seq_id) {
+                    lane.invalidate_lookup_sync();
+                }
             }
         }
     }
@@ -2421,6 +6754,11 @@ impl Inkling2Inner {
     }
 
     fn retract_open_dspark_wave_inner(&mut self) -> Result<()> {
+        self.scheduled_dspark.multi_lane_tree_decode_ahead = None;
+        if let Some(ref open_wave) = self.scheduled_dspark.open_multi_tree {
+            let seq_ids: Vec<SeqId> = open_wave.lanes.keys().copied().collect();
+            self.abort_scheduled_multi_lane_verify_tree_dflash2(&seq_ids);
+        }
         let open_tree_seqs: Vec<SeqId> = self
             .scheduled_dspark
             .seq_lanes
@@ -2498,6 +6836,25 @@ impl Inkling2Inner {
     }
 
     fn park_scheduled_dspark_inner(&mut self, seq_id: SeqId) {
+        if let Some(ref mut multi) = self.scheduled_dspark.multi_lane_tree_decode_ahead {
+            multi.entries.remove(&seq_id);
+            if multi.entries.is_empty() {
+                self.scheduled_dspark.multi_lane_tree_decode_ahead = None;
+            }
+        }
+        if self
+            .scheduled_dspark
+            .open_multi_tree
+            .as_ref()
+            .is_some_and(|w| w.lanes.contains_key(&seq_id))
+        {
+            self.abort_scheduled_multi_lane_verify_tree_dflash2(&[seq_id]);
+            self.scheduled_dspark.seq_lanes.remove(&seq_id);
+            self.scheduled_dspark.peer_tapes.remove(&seq_id);
+            self.dspark_turn_contexts.remove(&seq_id);
+            self.scheduled_dspark.sync_decode_limit();
+            return;
+        }
         let had_open_tree = self
             .scheduled_dspark
             .seq_lanes
@@ -2522,7 +6879,8 @@ impl Inkling2Inner {
             self.scheduled_dspark.sync_decode_limit();
             return;
         }
-        if let Some(lane) = self.scheduled_dspark.seq_lanes.remove(&seq_id) {
+        if let Some(mut lane) = self.scheduled_dspark.seq_lanes.remove(&seq_id) {
+            lane.invalidate_lookup_sync();
             if lane.open.is_none() && lane.open_tree.is_none() {
                 // Flush any deferred commit work (draft context + live DraftContextWindow)
                 // before parking so an idle turn never retains unevaluated target verify
@@ -2567,6 +6925,14 @@ impl Inkling2Inner {
 
     /// Release scheduled DSpark lane state for `seq_id`.
     pub(crate) fn release_scheduled_dspark(&mut self, seq_id: SeqId) {
+        if self
+            .scheduled_dspark
+            .open_multi_tree
+            .as_ref()
+            .is_some_and(|w| w.lanes.contains_key(&seq_id))
+        {
+            self.abort_scheduled_multi_lane_verify_tree_dflash2(&[seq_id]);
+        }
         self.abort_scheduled_solo_verify_tree_dflash2(seq_id);
         if self.scheduled_dspark.lane_batch.is_some()
             && (self.scheduled_dspark.seq_lanes.contains_key(&seq_id)
@@ -2904,6 +7270,11 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
     }
 
     fn validate_draft_owner(&self, row: &ScheduledVerifyRow) -> Result<()> {
+        if self.0.scheduled_dspark.open_multi_tree.is_some() {
+            return Err(Error::from_reason(
+                "scheduled Inkling2 verify: open multi-lane verify tree was not committed",
+            ));
+        }
         if !row.speculative {
             if row.tokens.len() != 1 || self.0.scheduled_dspark.seq_lanes.contains_key(&row.seq_id)
             {
@@ -3260,6 +7631,8 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
                     match res {
                         Ok(fused_opt) => {
                             e.lane.total_verifies += 1;
+                            e.lane.last_full_accept = false;
+                            e.lane.tree_decode_ahead = None;
                             if e.open.lanes_in_wave >= 2 {
                                 e.lane.multi_lane_wave_verifies += 1;
                             }
@@ -3267,6 +7640,24 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
                                 let acc = e.keep.saturating_sub(1);
                                 e.lane.adaptive_depth.observe(e.open.drafted, acc);
                                 e.lane.dflash2_adaptive_depth.observe(e.open.drafted, acc);
+                            }
+                            // Feed committed accepted tokens on 1D fallback commits into SAM so
+                            // `L=2 -> L=1` VerifyTree transitions stay O(1) synced!
+                            if e.lane.tree_policy.lookup_enabled
+                                && e.keep > 0
+                                && let Inkling2DraftContext::Dflash2(dctx) = &mut e.lane.ctx
+                                && e.lane.lookup_synced_len == Some(e.prev_pos as usize + 1)
+                                && dctx.lookup.total_len() == e.prev_pos as usize + 1
+                                && dctx.lookup.tokens().last().copied()
+                                    == e.open.verify_tokens.first().copied()
+                            {
+                                if e.keep > 1 {
+                                    dctx.observe_tokens(&e.open.verify_tokens[1..e.keep]);
+                                }
+                                e.lane.lookup_synced_len = Some(dctx.lookup.total_len());
+                                e.lane.lookup_tail_len = e.keep.max(1);
+                            } else {
+                                e.lane.lookup_synced_len = None;
                             }
                             self.0.scheduled_dspark.seq_lanes.insert(e.seq, e.lane);
                             results[e.orig_idx] = Some(Ok(()));
@@ -3447,6 +7838,8 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
         let fused_kept = match fused_res {
             Ok(fused) => {
                 lane.total_verifies += 1;
+                lane.last_full_accept = false;
+                lane.tree_decode_ahead = None;
                 if open.lanes_in_wave >= 2 {
                     lane.multi_lane_wave_verifies += 1;
                 }
@@ -3456,6 +7849,22 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
                     if is_dflash2 {
                         lane.dflash2_adaptive_depth.observe(open.drafted, acc);
                     }
+                }
+                if is_dflash2
+                    && lane.tree_policy.lookup_enabled
+                    && keep > 0
+                    && let Inkling2DraftContext::Dflash2(dctx) = &mut lane.ctx
+                    && lane.lookup_synced_len == Some(prev_pos as usize + 1)
+                    && dctx.lookup.total_len() == prev_pos as usize + 1
+                    && dctx.lookup.tokens().last().copied() == open.verify_tokens.first().copied()
+                {
+                    if keep > 1 {
+                        dctx.observe_tokens(&open.verify_tokens[1..keep]);
+                    }
+                    lane.lookup_synced_len = Some(dctx.lookup.total_len());
+                    lane.lookup_tail_len = keep.max(1);
+                } else {
+                    lane.lookup_synced_len = None;
                 }
                 self.0.scheduled_dspark.seq_lanes.insert(seq, lane);
                 fused
@@ -3489,9 +7898,368 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
     }
 
     fn discard_draft_owner(&mut self, seq: u32) {
+        if self
+            .0
+            .scheduled_dspark
+            .open_multi_tree
+            .as_ref()
+            .is_some_and(|w| w.lanes.contains_key(&seq))
+        {
+            self.0
+                .abort_scheduled_multi_lane_verify_tree_dflash2(&[seq]);
+        }
         self.0.abort_scheduled_solo_verify_tree_dflash2(seq);
         self.0.scheduled_dspark.seq_lanes.remove(&seq);
         self.0.scheduled_dspark.peer_tapes.remove(&seq);
         self.0.scheduled_dspark.sync_decode_limit();
+    }
+}
+
+#[cfg(test)]
+mod track_c_tests {
+    use super::*;
+    use crate::models::inkling2::dflash2::{
+        Inkling2Dflash2Context, TOOL_SAM_COMPACT_THRESHOLD, TOOL_SAM_MAX_TOKENS, TOOL_SAM_SENTINEL,
+        json_escape_inner, strip_line_number_prefixes,
+    };
+    use crate::models::qwen3_5::dflash2::tiny_dflash2_config;
+    use crate::tools::inkling::{
+        CONTENT_INVOKE_TOOL_JSON_ID, CONTENT_MODEL_END_SAMPLING_ID, CONTENT_TEXT_ID,
+        END_MESSAGE_ID, MESSAGE_MODEL_ID, MESSAGE_TOOL_ID,
+    };
+
+    #[test]
+    fn wave_cost_model_prior_concave_unique_experts_and_ols_bounds() {
+        let mut model = Inkling2WaveCostModel::new_cuda();
+        // Concave unique-expert prior U(M, 128, 8) is strictly increasing with diminishing slope.
+        let u1 = inkling2_expected_unique_experts(1);
+        let u8 = inkling2_expected_unique_experts(8);
+        let u16 = inkling2_expected_unique_experts(16);
+        assert!((u1 - 8.0).abs() < 1e-9);
+        assert!(u8 > u1 && u16 > u8);
+        assert!((u16 - u8) < (u8 - u1) * 8.0 / 7.0);
+
+        // One-shot `cell_count == 0` cold-spike guard ignores a single cold CUDA Graph capture
+        // spike without seeding the cell, while allowing a second genuine slow sample through.
+        let ctx = 4096;
+        let prior_1_8 = inkling2_prior_verify_ms(1, 8, true);
+        model.observe_verify_ctx(1, 8, prior_1_8 * 3.0, ctx);
+        assert_eq!(
+            model.obs_count_for_ctx(1, 8, ctx),
+            0,
+            "first cold spike at cell_count==0 must be ignored"
+        );
+        model.observe_verify_ctx(1, 8, prior_1_8 * 3.0, ctx);
+        assert_eq!(
+            model.obs_count_for_ctx(1, 8, ctx),
+            1,
+            "second sustained slow sample must be admitted"
+        );
+
+        // >= 35% shift reset preserves the triggering sample as fresh count == 1.
+        let mut shift_model = Inkling2WaveCostModel::new_cuda();
+        for _ in 0..3 {
+            shift_model.observe_verify_ctx(2, 8, 50.0, ctx);
+            shift_model.observe_verify_ctx(2, 16, 66.0, ctx);
+        }
+        assert_eq!(shift_model.obs_count_for_ctx(2, 8, ctx), 3);
+        assert_eq!(shift_model.obs_count_for_ctx(2, 16, ctx), 3);
+        // Trigger a +40% shift at T=8 (50ms -> 70ms): wipes stale sibling T=16 and keeps 70ms!
+        shift_model.observe_verify_ctx(2, 8, 70.0, ctx);
+        assert_eq!(shift_model.obs_count_for_ctx(2, 16, ctx), 0);
+        assert_eq!(shift_model.obs_count_for_ctx(2, 8, ctx), 1);
+        assert!((shift_model.verify_cost_for_ctx(2, 8, ctx) - 70.0).abs() < 1e-6);
+
+        // Joint ragged allocation favors hot lane over cold lane while respecting total <= 32.
+        let hot = [0.95f32; 15];
+        let cold = [0.10f32; 15];
+        let alloc = model.choose_joint_tree_allocation(
+            &[hot.as_slice(), cold.as_slice(), &[]],
+            32,
+            ctx,
+            false,
+        );
+        assert_eq!(alloc.lane_nodes.len(), 3);
+        assert_eq!(alloc.lane_nodes[2], 1, "AR peer must remain pinned at 1");
+        assert!(alloc.lane_nodes[0] > alloc.lane_nodes[1]);
+        assert!(alloc.total_rows <= 32);
+    }
+
+    #[test]
+    fn wave_cost_model_staleness_decay_and_six_ctx_buckets() {
+        assert_eq!(inkling2_wave_ctx_bucket(512), 0);
+        assert_eq!(inkling2_wave_ctx_bucket(4_096), 1);
+        assert_eq!(inkling2_wave_ctx_bucket(32_768), 2);
+        assert_eq!(inkling2_wave_ctx_bucket(80_000), 3);
+        assert_eq!(inkling2_wave_ctx_bucket(110_000), 4);
+        assert_eq!(inkling2_wave_ctx_bucket(160_000), 5);
+        assert!((inkling2_staleness_factor(24, 0) - 1.0).abs() < 1e-9);
+        let decayed = inkling2_staleness_factor(24 + 32, 0);
+        assert!((decayed - 0.5).abs() < 1e-6);
+        assert!(inkling2_staleness_factor(10_000, 0) >= INKLING2_COST_STALENESS_MIN_WEIGHT);
+    }
+
+    #[test]
+    fn plan_solo_chain32_gates_and_tool_sam_sentinel_truncation() {
+        // Build a primary SAM with a 64-token repeated suffix followed by 24 continuations.
+        let mut primary = LookupIndex::new();
+        let prefix: Vec<u32> = (100..164).collect();
+        let cont: Vec<u32> = (200..224).collect();
+        primary.append(&prefix);
+        primary.append(&cont);
+        primary.append(&prefix);
+
+        let anchor = *prefix.last().unwrap();
+        // Gate off when prev_full_accept == false or fixed_rows is Some.
+        assert!(
+            plan_solo_chain32(
+                true,
+                true,
+                None,
+                false,
+                &primary,
+                None,
+                anchor,
+                32,
+                31,
+                1024,
+                1000,
+                &[],
+            )
+            .is_none()
+        );
+        assert!(
+            plan_solo_chain32(
+                true,
+                true,
+                Some(12),
+                true,
+                &primary,
+                None,
+                anchor,
+                32,
+                31,
+                1024,
+                1000,
+                &[],
+            )
+            .is_none()
+        );
+
+        // Triggers cleanly with T = 1 + 24 = 25 tokens when all 3 conditions hold.
+        let (mlen, chain) = plan_solo_chain32(
+            true,
+            true,
+            None,
+            true,
+            &primary,
+            None,
+            anchor,
+            32,
+            31,
+            1024,
+            1000,
+            &[],
+        )
+        .expect("Chain-32 should trigger");
+        assert_eq!(mlen, 64);
+        assert_eq!(chain.len(), 32);
+        assert_eq!(chain[0], anchor);
+        assert_eq!(&chain[1..25], &cont[..]);
+
+        // Stop token at index 18 truncates chain to 1 + 18 = 19 (>= 17).
+        let (_, chain_stop) = plan_solo_chain32(
+            true,
+            true,
+            None,
+            true,
+            &primary,
+            None,
+            anchor,
+            32,
+            31,
+            1024,
+            1000,
+            &[cont[18]],
+        )
+        .expect("Chain-32 should truncate cleanly at stop token");
+        assert_eq!(chain_stop.len(), 19);
+
+        // Tool SAM with strictly longer match truncates at TOOL_SAM_SENTINEL.
+        let mut short_primary = LookupIndex::new();
+        short_primary.append(&prefix[56..64]);
+        short_primary.append(&cont[..4]);
+        short_primary.append(&prefix[56..64]);
+
+        let mut tool_sam = LookupIndex::new();
+        tool_sam.append(&prefix);
+        let mut tool_cont: Vec<u32> = (300..318).collect();
+        tool_cont.push(TOOL_SAM_SENTINEL);
+        tool_cont.extend(400..410);
+        tool_sam.append(&tool_cont);
+        tool_sam.append(&prefix);
+
+        let (tmlen, tchain) = plan_solo_chain32(
+            true,
+            true,
+            None,
+            true,
+            &short_primary,
+            Some(&tool_sam),
+            anchor,
+            32,
+            31,
+            1024,
+            1000,
+            &[],
+        )
+        .expect("tool_sam should win Chain-32 and truncate at sentinel");
+        assert_eq!(tmlen, 64);
+        assert_eq!(tchain.len(), 1 + 18);
+        assert!(!tchain.contains(&TOOL_SAM_SENTINEL));
+    }
+
+    #[test]
+    fn tool_sam_line_number_stripping_json_escape_and_lookup() {
+        // Fewer than 3 numbered lines -> must NOT strip.
+        let two_lines = "1\talpha\n2\tbeta";
+        let (out2, stripped2) = strip_line_number_prefixes(two_lines);
+        assert!(!stripped2);
+        assert_eq!(out2, two_lines);
+
+        // 3+ numbered lines across all 4 delimiters (\t, ": ", "| ", "→") -> strip!
+        let numbered = "  1\tfn a() {\n  2: let x = \"hi\";\n  3| return x;\n  4→}";
+        let (stripped, was_stripped) = strip_line_number_prefixes(numbered);
+        assert!(was_stripped);
+        assert_eq!(stripped, "fn a() {\nlet x = \"hi\";\nreturn x;\n}");
+
+        let escaped = json_escape_inner(&stripped).expect("json_escape_inner");
+        assert_eq!(escaped, "fn a() {\\nlet x = \\\"hi\\\";\\nreturn x;\\n}");
+
+        // End-to-end `Inkling2Dflash2Context::sync_tool_sam` with a round-trip Fuse char tokenizer:
+        let mut vocab = serde_json::Map::new();
+        for (i, ch) in (32u8..=126u8).enumerate() {
+            vocab.insert((ch as char).to_string(), serde_json::json!(i));
+        }
+        vocab.insert("\n".to_string(), serde_json::json!(95));
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": {
+                "type": "Split",
+                "pattern": { "Regex": "[\\s\\S]" },
+                "behavior": "Isolated",
+                "invert": false
+            },
+            "post_processor": null,
+            "decoder": { "type": "Fuse" },
+            "model": {
+                "type": "WordLevel",
+                "vocab": vocab,
+                "unk_token": "?"
+            }
+        });
+        let added: Vec<mlx_tokenizer::AddedToken> = crate::tools::inkling::INKLING2_CONTROL_TOKENS
+            .iter()
+            .map(|&s| mlx_tokenizer::AddedToken::from(s, true))
+            .collect();
+        let tok_inner = mlx_tokenizer::TokenizerSpec::from_bytes(tok_json.to_string())
+            .expect("parse char tokenizer")
+            .added_tokens(added)
+            .build()
+            .expect("build char tokenizer");
+        let tok = crate::tokenizer::Qwen3Tokenizer::from_tokenizer(tok_inner, None)
+            .expect("wrap Qwen3Tokenizer");
+        let cfg = tiny_dflash2_config();
+        let mut dctx = Inkling2Dflash2Context::new(&cfg);
+
+        // Synthetic tokenizer maps printable ASCII (32..=126) + `\n` + Inkling2 control tokens.
+        let payload_text = "1: alpha = \"one\"\n2: beta = \"two\"\n3: gamma = \"three\"";
+        let payload_ids = tok.encode_ordinary_sync(payload_text).unwrap();
+        let mut history = vec![MESSAGE_TOOL_ID, CONTENT_TEXT_ID];
+        history.extend_from_slice(&payload_ids);
+        history.push(END_MESSAGE_ID);
+        history.push(MESSAGE_MODEL_ID);
+        history.push(CONTENT_INVOKE_TOOL_JSON_ID);
+
+        // Model starts emitting JSON-escaped stripped payload inside tool args:
+        let json_prefix = "alpha = \\\"one\\\"\\nbeta = ";
+        let json_prefix_ids = tok.encode_ordinary_sync(json_prefix).unwrap();
+        history.extend_from_slice(&json_prefix_ids);
+
+        dctx.lookup.sync_history(&history);
+        dctx.sync_tool_sam(&history, Some(&tok));
+        assert!(dctx.in_tool_json);
+        assert!(!dctx.tool_sam.is_empty());
+        assert!(dctx.tool_sam.len() <= TOOL_SAM_COMPACT_THRESHOLD);
+
+        let query = dctx.prepare_lookup(true, 15);
+        assert!(
+            query.match_len >= json_prefix_ids.len(),
+            "tool_sam should match JSON-escaped stripped payload (got match_len={})",
+            query.match_len
+        );
+        assert!(!query.proposals.is_empty());
+        assert!(!query.proposals.contains(&TOOL_SAM_SENTINEL));
+        let proposed_text = tok.decode_sync(&query.proposals, true).unwrap();
+        assert!(
+            proposed_text.starts_with("\\\"two\\\"\\ngamma"),
+            "expected JSON-escaped continuation, got {proposed_text:?}"
+        );
+
+        // Closing marker clears `in_tool_json`, and `reset_lookup_for_turn()` clears `tool_sam`.
+        dctx.observe_tokens(&[CONTENT_MODEL_END_SAMPLING_ID]);
+        assert!(!dctx.in_tool_json);
+        dctx.reset_lookup_for_turn();
+        assert!(dctx.tool_sam.is_empty());
+        assert_eq!(dctx.last_scanned_tool_end, 0);
+    }
+
+    #[test]
+    fn tool_sam_hysteresis_avoids_per_step_compaction_past_max_tokens() {
+        let cfg = tiny_dflash2_config();
+        let mut dctx = Inkling2Dflash2Context::new(&cfg);
+
+        // Seed `tool_sam` right at `TOOL_SAM_MAX_TOKENS` (32,768).
+        let seed: Vec<u32> = (0..TOOL_SAM_MAX_TOKENS as u32)
+            .map(|i| 100 + (i % 1024))
+            .collect();
+        dctx.tool_sam.append(&seed);
+        assert_eq!(dctx.tool_sam.len(), TOOL_SAM_MAX_TOKENS);
+
+        // Appending 100 small decode chunks past `TOOL_SAM_MAX_TOKENS` must grow
+        // monotonically without triggering compaction until `TOOL_SAM_COMPACT_THRESHOLD`.
+        let chunk_len = 16usize;
+        for step in 0..100u32 {
+            let base = 10_000 + step * chunk_len as u32;
+            let chunk: Vec<u32> = (0..chunk_len as u32).map(|k| base + k).collect();
+            dctx.observe_tokens(&chunk);
+            assert_eq!(
+                dctx.tool_sam.len(),
+                TOOL_SAM_MAX_TOKENS + (step as usize + 1) * chunk_len,
+                "step {step} should append without compacting below TOOL_SAM_COMPACT_THRESHOLD"
+            );
+        }
+
+        // Fill right up to `TOOL_SAM_COMPACT_THRESHOLD` — still no compaction.
+        let to_threshold = TOOL_SAM_COMPACT_THRESHOLD - dctx.tool_sam.len();
+        let filler: Vec<u32> = (0..to_threshold as u32)
+            .map(|k| 50_000 + (k % 4096))
+            .collect();
+        dctx.observe_tokens(&filler);
+        assert_eq!(dctx.tool_sam.len(), TOOL_SAM_COMPACT_THRESHOLD);
+
+        // One more chunk crosses `TOOL_SAM_COMPACT_THRESHOLD` and compacts back to
+        // `TOOL_SAM_MAX_TOKENS`, preserving the exact trailing tokens.
+        let trigger: Vec<u32> = (90_000..90_008).collect();
+        dctx.observe_tokens(&trigger);
+        assert_eq!(dctx.tool_sam.len(), TOOL_SAM_MAX_TOKENS);
+        assert_eq!(
+            &dctx.tool_sam.tokens()[TOOL_SAM_MAX_TOKENS - trigger.len()..],
+            trigger.as_slice()
+        );
     }
 }

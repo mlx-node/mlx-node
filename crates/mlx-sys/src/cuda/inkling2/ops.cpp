@@ -35,6 +35,128 @@ static const char inkling2_lm_head_source[] =
 #include "cuda/inkling2_lm_head.cu.inc"
     ;
 
+inline std::string_view ops_src_view() {
+  return std::string_view(inkling2_ops_source, sizeof(inkling2_ops_source) - 1);
+}
+
+inline std::string_view lm_head_src_view() {
+  return std::string_view(
+      inkling2_lm_head_source, sizeof(inkling2_lm_head_source) - 1);
+}
+
+inline CUfunction ops_core_kernel(cu::Device& device, std::string_view entry) {
+  static const std::vector<const char*> kEntriesSm80 = {
+      "ink2_block_attn_res_norm_u8_cuda<false, false>",
+      "ink2_block_attn_res_norm_u8_cuda<false, true>",
+      "ink2_block_attn_res_norm_u8_cuda<true, false>",
+      "ink2_block_attn_res_norm_u8_cuda<true, true>",
+      "ink2_block_attn_res_norm_cuda<false, false>",
+      "ink2_block_attn_res_norm_cuda<false, true>",
+      "ink2_block_attn_res_norm_cuda<true, false>",
+      "ink2_block_attn_res_norm_cuda<true, true>",
+      "ink2_loop_down_fused_cuda<true, true, 1, 3>",
+      "ink2_loop_down_fused_cuda<true, true, 4, 3>",
+      "ink2_loop_down_fused_cuda<true, true, 8, 3>",
+      "ink2_loop_up_blend_f32_cuda<true>",
+      "ink2_loop_up_blend_f32_cuda<false>",
+      "ink2_rms_norm_f32_to_bf16_cuda",
+      "ink2_kv_conv_prep_store_cuda<false>",
+      "ink2_kv_conv_prep_store_cuda<true>",
+      "ink2_sconv_k4_residual_cuda",
+      "ink2_small_bf16_proj_cuda<1, 9>",
+      "ink2_small_bf16_proj_cuda<2, 9>",
+      "ink2_small_bf16_proj_cuda<4, 9>",
+      "ink2_small_bf16_proj_cuda<8, 9>",
+      "ink2_small_bf16_proj_cuda<16, 9>",
+      "ink2_commit_short_conv_tapes_cuda",
+      "ink2_embed_rmsnorm_cuda<0, 0>",
+      "ink2_embed_rmsnorm_cuda<1, 1>",
+      "ink2_embed_rmsnorm_cuda<1, 2>",
+      "ink2_embed_rmsnorm_cuda<2, 1>",
+      "ink2_embed_rmsnorm_cuda<2, 2>",
+      "ink2_compact_kv_batch_cuda",
+      "ink2_loop_pair_rms_norm_u8_cuda<false>",
+      "ink2_loop_pair_rms_norm_u8_cuda<true>",
+      "ink2_loop_blend_rms_norm_cuda<true>",
+      "ink2_loop_pair_norm_down_mma_cuda",
+      "ink2_loop_up_blend_rms_norm_cuda",
+      "ink2_loop_up48_mma_cuda",
+  };
+  static const std::vector<const char*> kEntriesBase(
+      kEntriesSm80.begin(), kEntriesSm80.end() - 3);
+  const auto& entries =
+      (device.compute_capability_major() >= 8) ? kEntriesSm80 : kEntriesBase;
+  return ink2_jit_bundled_kernel(
+      device, "ops_core", ops_src_view(), entries, entry);
+}
+
+inline CUfunction lm_head_bf16_kernel(
+    cu::Device& device, std::string_view entry) {
+  if (device.compute_capability_major() < 8) {
+    return cu::jit_kernel(device, lm_head_src_view(), entry);
+  }
+  static const std::vector<const char*> kEntries = {
+      "ink2_lm_head_bf16_mma<1, 0>",
+      "ink2_lm_head_bf16_mma<1, 1>",
+      "ink2_lm_head_bf16_mma<1, 2>",
+      "ink2_lm_head_bf16_mma<2, 0>",
+      "ink2_lm_head_bf16_mma<2, 1>",
+      "ink2_lm_head_bf16_mma<2, 2>",
+      "ink2_lm_head_bf16_mma<3, 0>",
+      "ink2_lm_head_bf16_mma<3, 1>",
+      "ink2_lm_head_bf16_mma<3, 2>",
+      "ink2_lm_head_bf16_mma<4, 0>",
+      "ink2_lm_head_bf16_mma<4, 1>",
+      "ink2_lm_head_bf16_mma<4, 2>",
+      "ink2_lm_head_argmax_stage2",
+  };
+  return ink2_jit_bundled_kernel(
+      device, "lm_head_bf16", lm_head_src_view(), kEntries, entry);
+}
+
+inline CUfunction lm_head_q8_kernel(
+    cu::Device& device, bool symmetric, int sb_dtype, std::string_view entry) {
+  if (device.compute_capability_major() < 8 || (sb_dtype != 1 && sb_dtype != 2)) {
+    return cu::jit_kernel(device, lm_head_src_view(), entry);
+  }
+  static const std::vector<const char*> kSymBf16 = {
+      "ink2_lm_head_q8_mma<1, 1, true, 0>", "ink2_lm_head_q8_mma<1, 1, true, 1>", "ink2_lm_head_q8_mma<1, 1, true, 2>",
+      "ink2_lm_head_q8_mma<1, 2, true, 0>", "ink2_lm_head_q8_mma<1, 2, true, 1>", "ink2_lm_head_q8_mma<1, 2, true, 2>",
+      "ink2_lm_head_q8_mma<1, 3, true, 0>", "ink2_lm_head_q8_mma<1, 3, true, 1>", "ink2_lm_head_q8_mma<1, 3, true, 2>",
+      "ink2_lm_head_q8_mma<1, 4, true, 0>", "ink2_lm_head_q8_mma<1, 4, true, 1>", "ink2_lm_head_q8_mma<1, 4, true, 2>",
+      "ink2_lm_head_argmax_stage2",
+  };
+  static const std::vector<const char*> kSymF16 = {
+      "ink2_lm_head_q8_mma<2, 1, true, 0>", "ink2_lm_head_q8_mma<2, 1, true, 1>", "ink2_lm_head_q8_mma<2, 1, true, 2>",
+      "ink2_lm_head_q8_mma<2, 2, true, 0>", "ink2_lm_head_q8_mma<2, 2, true, 1>", "ink2_lm_head_q8_mma<2, 2, true, 2>",
+      "ink2_lm_head_q8_mma<2, 3, true, 0>", "ink2_lm_head_q8_mma<2, 3, true, 1>", "ink2_lm_head_q8_mma<2, 3, true, 2>",
+      "ink2_lm_head_q8_mma<2, 4, true, 0>", "ink2_lm_head_q8_mma<2, 4, true, 1>", "ink2_lm_head_q8_mma<2, 4, true, 2>",
+      "ink2_lm_head_argmax_stage2",
+  };
+  static const std::vector<const char*> kAffBf16 = {
+      "ink2_lm_head_q8_mma<1, 1, false, 0>", "ink2_lm_head_q8_mma<1, 1, false, 1>", "ink2_lm_head_q8_mma<1, 1, false, 2>",
+      "ink2_lm_head_q8_mma<1, 2, false, 0>", "ink2_lm_head_q8_mma<1, 2, false, 1>", "ink2_lm_head_q8_mma<1, 2, false, 2>",
+      "ink2_lm_head_q8_mma<1, 3, false, 0>", "ink2_lm_head_q8_mma<1, 3, false, 1>", "ink2_lm_head_q8_mma<1, 3, false, 2>",
+      "ink2_lm_head_q8_mma<1, 4, false, 0>", "ink2_lm_head_q8_mma<1, 4, false, 1>", "ink2_lm_head_q8_mma<1, 4, false, 2>",
+      "ink2_lm_head_argmax_stage2",
+  };
+  static const std::vector<const char*> kAffF16 = {
+      "ink2_lm_head_q8_mma<2, 1, false, 0>", "ink2_lm_head_q8_mma<2, 1, false, 1>", "ink2_lm_head_q8_mma<2, 1, false, 2>",
+      "ink2_lm_head_q8_mma<2, 2, false, 0>", "ink2_lm_head_q8_mma<2, 2, false, 1>", "ink2_lm_head_q8_mma<2, 2, false, 2>",
+      "ink2_lm_head_q8_mma<2, 3, false, 0>", "ink2_lm_head_q8_mma<2, 3, false, 1>", "ink2_lm_head_q8_mma<2, 3, false, 2>",
+      "ink2_lm_head_q8_mma<2, 4, false, 0>", "ink2_lm_head_q8_mma<2, 4, false, 1>", "ink2_lm_head_q8_mma<2, 4, false, 2>",
+      "ink2_lm_head_argmax_stage2",
+  };
+  const char* tag = symmetric
+      ? (sb_dtype == 1 ? "lm_head_q8_sym_bf16" : "lm_head_q8_sym_f16")
+      : (sb_dtype == 1 ? "lm_head_q8_aff_bf16" : "lm_head_q8_aff_f16");
+  const auto& entries = symmetric
+      ? (sb_dtype == 1 ? kSymBf16 : kSymF16)
+      : (sb_dtype == 1 ? kAffBf16 : kAffF16);
+  return ink2_jit_bundled_kernel(
+      device, tag, lm_head_src_view(), entries, entry);
+}
+
 int sidecar_dtype_code(Dtype dt) noexcept {
   if (dt == float32) {
     return 0;
@@ -293,7 +415,7 @@ class Inkling2BlockAttnResNormCuda final : public UnaryPrimitive {
     const char* entry = use_u8
         ? kU8Entries[has_norm_ ? 1 : 0][all_bf16 ? 1 : 0]
         : kEntries[has_norm_ ? 1 : 0][vec4 ? 1 : 0];
-    auto fn = cu::jit_kernel(encoder.device(), inkling2_ops_source, entry);
+    auto fn = ops_core_kernel(encoder.device(), entry);
 
     cu::KernelArgs args;
     for (int i = 0; i < 8; ++i) {
@@ -400,9 +522,8 @@ class Inkling2LoopCtrlNormCuda final : public UnaryPrimitive {
         encoder.set_input_array(msg);
         encoder.set_input_array(down_w);
         encoder.set_output_array(h_bf16);
-        auto fn = cu::jit_kernel(
-            encoder.device(), inkling2_ops_source,
-            "ink2_loop_pair_norm_down_mma_cuda");
+        auto fn = ops_core_kernel(
+            encoder.device(), "ink2_loop_pair_norm_down_mma_cuda");
         cu::KernelArgs args;
         args.append(dest);
         args.append(msg);
@@ -429,9 +550,8 @@ class Inkling2LoopCtrlNormCuda final : public UnaryPrimitive {
         encoder.set_input_array(gf_w);
         encoder.set_input_array(norm_w);
         encoder.set_output_array(out);
-        auto fn = cu::jit_kernel(
-            encoder.device(), inkling2_ops_source,
-            "ink2_loop_up_blend_rms_norm_cuda");
+        auto fn = ops_core_kernel(
+            encoder.device(), "ink2_loop_up_blend_rms_norm_cuda");
         ops_ensure_smem_carveout(fn, 100);
         cu::KernelArgs args;
         args.append(dest);
@@ -509,8 +629,8 @@ class Inkling2LoopCtrlNormCuda final : public UnaryPrimitive {
       const int tile_t = (bucket == 0) ? 1 : (bucket == 1 ? 4 : 8);
       const uint32_t block_threads = 96u;
       const bool vec8 = down_bf16 && ((D & 7) == 0);
-      auto fn = cu::jit_kernel(
-          encoder.device(), inkling2_ops_source,
+      auto fn = ops_core_kernel(
+          encoder.device(),
           kDownEntries[down_bf16 ? 1 : 0][vec8 ? 1 : 0][bucket]);
       cu::KernelArgs args;
       args.append(dest);
@@ -554,16 +674,15 @@ class Inkling2LoopCtrlNormCuda final : public UnaryPrimitive {
       args.append<int32_t>(dest_is_f32);
       args.append<int32_t>(msg_is_f32);
       if (use_mma) {
-        auto fn = cu::jit_kernel(
-            encoder.device(), inkling2_ops_source, "ink2_loop_up48_mma_cuda");
+        auto fn = ops_core_kernel(encoder.device(), "ink2_loop_up48_mma_cuda");
         const uint32_t grid_x = static_cast<uint32_t>((D + 47) / 48);
         const uint32_t grid_z = static_cast<uint32_t>((T + 7) / 8);
         encoder.add_kernel_node_raw(
             fn, dim3(grid_x, static_cast<uint32_t>(g_count_), grid_z),
             dim3(192, 1, 1), {}, 0, args.args());
       } else {
-        auto fn = cu::jit_kernel(
-            encoder.device(), inkling2_ops_source,
+        auto fn = ops_core_kernel(
+            encoder.device(),
             gf_bf16 ? "ink2_loop_up_blend_f32_cuda<true>"
                     : "ink2_loop_up_blend_f32_cuda<false>");
         const uint32_t grid_x = static_cast<uint32_t>((D + 31) / 32);
@@ -579,8 +698,8 @@ class Inkling2LoopCtrlNormCuda final : public UnaryPrimitive {
       encoder.set_input_array(scratch);
       encoder.set_input_array(norm_w);
       encoder.set_output_array(out);
-      auto fn = cu::jit_kernel(
-          encoder.device(), inkling2_ops_source, "ink2_rms_norm_f32_to_bf16_cuda");
+      auto fn =
+          ops_core_kernel(encoder.device(), "ink2_rms_norm_f32_to_bf16_cuda");
       cu::KernelArgs args;
       args.append<CUdeviceptr>(blended_ptr);
       args.append(norm_w);
@@ -823,8 +942,8 @@ class Inkling2KvConvPrepStoreCuda final : public Primitive {
     if (is_global_) flags |= (1u << 5);
     if (update_hist_) flags |= (1u << 6);
 
-    auto fn = cu::jit_kernel(
-        encoder.device(), inkling2_ops_source,
+    auto fn = ops_core_kernel(
+        encoder.device(),
         is_int8_ ? "ink2_kv_conv_prep_store_cuda<true>"
                  : "ink2_kv_conv_prep_store_cuda<false>");
 
@@ -1006,8 +1125,7 @@ class Inkling2SconvK4ResidualCuda final : public Primitive {
     if (has_taps_) flags |= (1u << 2);
     if (update_hist_) flags |= (1u << 3);
 
-    auto fn = cu::jit_kernel(
-        encoder.device(), inkling2_ops_source, "ink2_sconv_k4_residual_cuda");
+    auto fn = ops_core_kernel(encoder.device(), "ink2_sconv_k4_residual_cuda");
     cu::KernelArgs args;
     args.append(x);
     args.append(weight);
@@ -1112,6 +1230,7 @@ class Inkling2LmHeadSoftcapCuda final : public UnaryPrimitive {
 
     std::optional<array> partial_vals;
     std::optional<array> partial_idxs;
+    int q8_sb_dtype = -1;
 
     if (is_q8_) {
       if (out_mode_ == 1) {
@@ -1119,6 +1238,7 @@ class Inkling2LmHeadSoftcapCuda final : public UnaryPrimitive {
         partial_idxs = alloc_temp({M, num_ctas}, int32, encoder);
       }
       const int sb_dtype = sidecar_dtype_code(inputs[2].dtype());
+      q8_sb_dtype = sb_dtype;
       if (sb_dtype < 0 || (!symmetric_ && inputs[3].dtype() != inputs[2].dtype())) {
         throw std::invalid_argument("Inkling2LmHeadSoftcapCuda: unsupported sidecar dtype");
       }
@@ -1199,7 +1319,7 @@ class Inkling2LmHeadSoftcapCuda final : public UnaryPrimitive {
         entry = kQ8Mma[sym_idx][sb_dtype][(M - 1) >> 3][out_mode_];
       }
 
-      auto fn = cu::jit_kernel(encoder.device(), inkling2_lm_head_source, entry);
+      auto fn = lm_head_q8_kernel(encoder.device(), symmetric_, sb_dtype, entry);
       cu::KernelArgs args;
       args.append(x);
       args.append(w);
@@ -1241,7 +1361,7 @@ class Inkling2LmHeadSoftcapCuda final : public UnaryPrimitive {
         entry = kBf16Mma[(M - 1) >> 3][out_mode_];
       }
 
-      auto fn = cu::jit_kernel(encoder.device(), inkling2_lm_head_source, entry);
+      auto fn = lm_head_bf16_kernel(encoder.device(), entry);
       // Carveout tuning for BF16 LM head:
       // - u4: 0% SMEM (full 128 KB L1 for x)
       // - MMA M<=8 (x <= 37 KB): 50% (64 KB SMEM -> 4 CTAs/SM, 64 KB L1)
@@ -1289,8 +1409,12 @@ class Inkling2LmHeadSoftcapCuda final : public UnaryPrimitive {
       encoder.set_input_array(*partial_vals);
       encoder.set_input_array(*partial_idxs);
       encoder.set_output_array(out);
-      auto fn2 = cu::jit_kernel(
-          encoder.device(), inkling2_lm_head_source, "ink2_lm_head_argmax_stage2");
+      auto fn2 = is_q8_
+          ? lm_head_q8_kernel(
+                encoder.device(), symmetric_, q8_sb_dtype,
+                "ink2_lm_head_argmax_stage2")
+          : lm_head_bf16_kernel(
+                encoder.device(), "ink2_lm_head_argmax_stage2");
       cu::KernelArgs args2;
       args2.append(*partial_vals);
       args2.append(*partial_idxs);
@@ -1909,8 +2033,7 @@ class Inkling2SmallBf16ProjCuda final : public UnaryPrimitive {
         num_warps = 6;
       }
 
-      auto fn = cu::jit_kernel(
-          encoder.device(), inkling2_ops_source, kEntries[m_bucket][nw_idx]);
+      auto fn = ops_core_kernel(encoder.device(), kEntries[m_bucket][nw_idx]);
       cu::KernelArgs args;
       args.append(x);
       args.append(w);
@@ -2238,8 +2361,8 @@ class Inkling2CommitShortConvTapesCuda final : public Primitive {
       outputs[s].set_data(cu::malloc_async(outputs[s].nbytes(), encoder));
     }
 
-    auto fn = cu::jit_kernel(
-        encoder.device(), inkling2_ops_source, "ink2_commit_short_conv_tapes_cuda");
+    auto fn =
+        ops_core_kernel(encoder.device(), "ink2_commit_short_conv_tapes_cuda");
     const size_t num_chunks = (n_streams_ + 95) / 96;
     std::vector<Ink2CommitTapeBatchHost> batches(num_chunks);
     const uint32_t grid_y = static_cast<uint32_t>((C + 255) / 256);
@@ -2386,8 +2509,7 @@ class Inkling2EmbedRmsNormCuda final : public UnaryPrimitive {
          "ink2_embed_rmsnorm_cuda<2, 1>",
          "ink2_embed_rmsnorm_cuda<2, 2>"},
     };
-    auto fn = cu::jit_kernel(
-        encoder.device(), inkling2_ops_source, kEntries[mode_][sb_dtype]);
+    auto fn = ops_core_kernel(encoder.device(), kEntries[mode_][sb_dtype]);
     cu::KernelArgs args;
     args.append(token_ids);
     args.append(weight);
@@ -2541,8 +2663,7 @@ class Inkling2CompactKvBatchCuda final : public Primitive {
       outputs[i].copy_shared_buffer(inputs[i]);
     }
 
-    auto fn = cu::jit_kernel(
-        encoder.device(), inkling2_ops_source, "ink2_compact_kv_batch_cuda");
+    auto fn = ops_core_kernel(encoder.device(), "ink2_compact_kv_batch_cuda");
     const size_t num_chunks = (n_caches_ + 95u) / 96u;
     std::vector<Ink2CompactKvBatchHost> batches(num_chunks);
     const uint32_t block_threads = (max_D <= 32) ? 32u : 128u;
@@ -2663,8 +2784,8 @@ class Inkling2LoopPairRmsNormCuda final : public UnaryPrimitive {
     encoder.set_output_array(out);
 
     if (use_u8) {
-      auto fn = cu::jit_kernel(
-          encoder.device(), inkling2_ops_source,
+      auto fn = ops_core_kernel(
+          encoder.device(),
           out_is_bf16_ ? "ink2_loop_pair_rms_norm_u8_cuda<true>"
                        : "ink2_loop_pair_rms_norm_u8_cuda<false>");
       cu::KernelArgs args;
@@ -2694,8 +2815,8 @@ class Inkling2LoopPairRmsNormCuda final : public UnaryPrimitive {
         {"ink2_loop_pair_rms_norm_cuda<true, false>",
          "ink2_loop_pair_rms_norm_cuda<true, true>"},
     };
-    auto fn = cu::jit_kernel(
-        encoder.device(), inkling2_ops_source,
+    auto fn = ops_core_kernel(
+        encoder.device(),
         kEntries[out_is_bf16_ ? 1 : 0][vec4 ? 1 : 0]);
     cu::KernelArgs args;
     args.append(dest);
@@ -2784,8 +2905,8 @@ class Inkling2LoopBlendRmsNormCuda final : public UnaryPrimitive {
     encoder.set_input_array(norm_w);
     encoder.set_output_array(out);
 
-    auto fn = cu::jit_kernel(
-        encoder.device(), inkling2_ops_source,
+    auto fn = ops_core_kernel(
+        encoder.device(),
         vec4 ? "ink2_loop_blend_rms_norm_cuda<true>"
              : "ink2_loop_blend_rms_norm_cuda<false>");
     cu::KernelArgs args;
@@ -2874,8 +2995,8 @@ class Inkling2LoopUpBlendRmsNormCuda final : public UnaryPrimitive {
     encoder.set_input_array(norm_w);
     encoder.set_output_array(out);
 
-    auto fn = cu::jit_kernel(
-        encoder.device(), inkling2_ops_source, "ink2_loop_up_blend_rms_norm_cuda");
+    auto fn =
+        ops_core_kernel(encoder.device(), "ink2_loop_up_blend_rms_norm_cuda");
     ops_ensure_smem_carveout(fn, 100);
 
     cu::KernelArgs args;

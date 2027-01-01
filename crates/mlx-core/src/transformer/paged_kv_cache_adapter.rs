@@ -8650,6 +8650,119 @@ impl PagedKVCacheAdapter {
         )
     }
 
+    /// Compact accepted speculative tree KV slots across multiple distinct sequences in ONE
+    /// batched GPU launch across all layers of this KV group.
+    ///
+    /// Validates every lane upfront (no duplicate `seq_id`, strictly increasing `accepted_rows`,
+    /// physical slot bounds) before scheduling any pool mutation, then concatenates every
+    /// non-contiguous `(src_slot, dst_slot)` copy pair across all lanes into a single
+    /// `compact_kv_path_batched` call (sequential within each `(layer, kv_head)` CTA).
+    pub fn compact_kv_paths_batch(
+        &mut self,
+        lanes: &[(SeqId, u32, &[usize])],
+    ) -> Result<(), String> {
+        if lanes.is_empty() {
+            return Ok(());
+        }
+        let mut seen_seqs: Vec<SeqId> = Vec::with_capacity(lanes.len());
+        let mut src_slots: Vec<i64> = Vec::new();
+        let mut dst_slots: Vec<i64> = Vec::new();
+        for &(seq_id, anchor, accepted_rows) in lanes {
+            if seen_seqs.contains(&seq_id) {
+                return Err(format!("compact_kv_paths_batch: duplicate seq_id {seq_id}"));
+            }
+            seen_seqs.push(seq_id);
+            for (d, &row) in accepted_rows.iter().enumerate() {
+                if d > 0 && row <= accepted_rows[d - 1] {
+                    return Err(format!(
+                        "compact_kv_paths_batch: accepted_rows must be strictly increasing for seq {seq_id} (got {} then {row})",
+                        accepted_rows[d - 1]
+                    ));
+                }
+            }
+            if accepted_rows.iter().enumerate().all(|(d, &row)| row == d) {
+                continue;
+            }
+            self.activate_request(seq_id)?;
+            let table = self.block_table.as_ref().ok_or_else(|| {
+                format!("compact_kv_paths_batch: missing block table for seq {seq_id}")
+            })?;
+            let recorded = table.num_tokens();
+            for (d, &row) in accepted_rows.iter().enumerate() {
+                if row == d {
+                    continue;
+                }
+                let row_u32 = u32::try_from(row).map_err(|_| {
+                    format!("compact_kv_paths_batch: row {row} exceeds u32 for seq {seq_id}")
+                })?;
+                let d_u32 = u32::try_from(d).map_err(|_| {
+                    format!("compact_kv_paths_batch: depth {d} exceeds u32 for seq {seq_id}")
+                })?;
+                let src_pos = anchor.checked_add(row_u32).ok_or_else(|| {
+                    format!("compact_kv_paths_batch: src_pos overflow for seq {seq_id}")
+                })?;
+                let dst_pos = anchor.checked_add(d_u32).ok_or_else(|| {
+                    format!("compact_kv_paths_batch: dst_pos overflow for seq {seq_id}")
+                })?;
+                if src_pos >= recorded || dst_pos >= recorded {
+                    return Err(format!(
+                        "compact_kv_paths_batch: positions ({src_pos} -> {dst_pos}) exceed recorded tokens {recorded} for seq {seq_id}"
+                    ));
+                }
+                let src_slot = table.absolute_slot_index(src_pos).ok_or_else(|| {
+                    format!(
+                        "compact_kv_paths_batch: missing physical slot for src_pos {src_pos} (seq {seq_id})"
+                    )
+                })?;
+                let dst_slot = table.absolute_slot_index(dst_pos).ok_or_else(|| {
+                    format!(
+                        "compact_kv_paths_batch: missing physical slot for dst_pos {dst_pos} (seq {seq_id})"
+                    )
+                })?;
+                src_slots.push(src_slot);
+                dst_slots.push(dst_slot);
+            }
+        }
+        if src_slots.is_empty() {
+            return Ok(());
+        }
+        require_paged_gpu_backend("compact_kv_paths_batch")?;
+        let n_copies = src_slots.len() as i64;
+        let src_arr = MxArray::from_int64(&src_slots, &[n_copies])
+            .map_err(|e| format!("compact_kv_paths_batch src_slots: {e}"))?;
+        let dst_arr = MxArray::from_int64(&dst_slots, &[n_copies])
+            .map_err(|e| format!("compact_kv_paths_batch dst_slots: {e}"))?;
+        let num_layers = self.layer_kv_pool.num_layers();
+        let num_kv_heads = self.layer_kv_pool.config().num_kv_heads;
+        let head_size = self.layer_kv_pool.config().head_size;
+        let block_size = self.block_size;
+        let batched_kv_mode_ok = matches!(
+            self.layer_kv_pool.cache_dtype(),
+            mlx_paged_attn::metal::MetalDtype::BFloat16 | mlx_paged_attn::metal::MetalDtype::Int8
+        );
+        if num_layers > 1
+            && batched_kv_mode_ok
+            && (crate::accelerator::host_has_metal() || crate::accelerator::cuda_ops_available())
+        {
+            return self.compact_kv_path_batched(
+                &src_arr,
+                &dst_arr,
+                num_layers,
+                num_kv_heads,
+                head_size,
+                block_size,
+            );
+        }
+        self.compact_kv_path_single_layer(
+            &src_arr,
+            &dst_arr,
+            num_layers,
+            num_kv_heads,
+            head_size,
+            block_size,
+        )
+    }
+
     fn compact_kv_path_batched(
         &mut self,
         src_arr: &MxArray,

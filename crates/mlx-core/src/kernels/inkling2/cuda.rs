@@ -226,7 +226,62 @@ pub struct MoeForwardParams<'a> {
     pub emit_pre_conv: bool,
 }
 
-/// Outputs of [`moe_forward_cuda`].
+/// Parameters for [`moe_forward_ragged_cuda`].
+pub struct MoeForwardRaggedParams<'a> {
+    /// `[M, 2304]` (or `[..., 2304]`) BF16 normalized MLP input (`M in 1..=65535`).
+    pub x: &'a MxArray,
+    /// `[128, 2304]` FP32 row-major router weight.
+    pub router_w: &'a MxArray,
+    /// Optional `[128]` FP32 router selection bias (`e_score_correction_bias`).
+    pub router_bias: Option<&'a MxArray>,
+    /// `[128, 2304, ...]` Uint32 packed `gate_up_proj` expert weights.
+    pub gu_w: &'a MxArray,
+    /// `[128, 2304, ...]` `gate_up_proj` group scales.
+    pub gu_scales: &'a MxArray,
+    /// Optional `[128, 2304, ...]` `gate_up_proj` group biases (`AffineQ8` / `Q5K`).
+    pub gu_biases: Option<&'a MxArray>,
+    /// Optional `[128]` FP32 per-expert `gate_up_proj` outer scale (NVFP4).
+    pub gu_outer_scale: Option<&'a MxArray>,
+    /// Quantization format of `gate_up_proj`.
+    pub gu_mode: MoeQuantMode,
+    /// `true` for interleaved `(g0, u0, g1, u1, ...)` (HF/SafeTensors); `false` for split `[gate, up]` (GGUF).
+    pub gu_interleaved: bool,
+    /// `[128, 2304, ...]` Uint32 packed `down_proj` expert weights.
+    pub dn_w: &'a MxArray,
+    /// `[128, 2304, ...]` `down_proj` group scales.
+    pub dn_scales: &'a MxArray,
+    /// Optional `[128, 2304, ...]` `down_proj` group biases (`AffineQ8`).
+    pub dn_biases: Option<&'a MxArray>,
+    /// Optional `[128]` FP32 per-expert `down_proj` outer scale (folded into router gamma).
+    pub dn_outer_scale: Option<&'a MxArray>,
+    /// Quantization format of `down_proj` (`Q5K` is not supported for `down_proj`).
+    pub dn_mode: MoeQuantMode,
+    /// Router scaling multiplier (`8.0` for Inkling-2-Mini).
+    pub route_scale: f32,
+    /// Optional `[2304, 4]` FP32 static `ffn_post_conv` weights (fuses ShortConv into combine).
+    pub post_conv_w: Option<&'a MxArray>,
+    /// Rolling pre-conv histories: `num_seqs` `[3, 2304]` BF16 arrays when `!packed_hist`, or 1
+    /// `[num_seqs, 3, 2304]` BF16 array when `packed_hist` (required when `post_conv_w` is `Some`).
+    pub post_conv_hists: &'a [&'a MxArray],
+    /// Number of packed sequences (`1..=4` when fused ragged/tree post-conv is active).
+    pub num_seqs: u32,
+    /// `true` if `post_conv_hists` contains a single `[num_seqs, 3, 2304]` stacked tensor.
+    pub packed_hist: bool,
+    /// Optional `[num_seqs + 1]` Int32 cumulative sequence lengths (required when `num_seqs > 1`).
+    pub cu_seqlens: Option<&'a MxArray>,
+    /// Optional `[M, 2]` Uint32 verify-tree metadata (`tree_rows`) for fused tree post-conv.
+    pub tree_rows: Option<&'a MxArray>,
+    /// Optional `[M, 2304]` BF16 residual to add after `post_conv` (requires `post_conv_w` is `Some`).
+    pub residual: Option<&'a MxArray>,
+    /// Optional `[M, 4]` Int32 tree ShortConv tap indices (requires `post_conv_w` is `Some`).
+    pub conv_taps: Option<&'a MxArray>,
+    /// When `true` (and `post_conv_w` is `Some`), writes updated history to `out.hist`.
+    pub update_hist: bool,
+    /// When `true`, emits the pre-conv combined `[M, 2304]` BF16 rows in `out.pre_conv` (for rollback tape).
+    pub emit_pre_conv: bool,
+}
+
+/// Outputs of [`moe_forward_cuda`] and [`moe_forward_ragged_cuda`].
 pub struct MoeForwardOutput {
     /// `[M, 2304]` (same shape as `x`) BF16 MoE output (after optional `post_conv` + `residual`).
     pub y: MxArray,
@@ -922,7 +977,164 @@ pub fn moe_forward_cuda(params: &MoeForwardParams<'_>) -> Result<Option<MoeForwa
     }))
 }
 
-/// 9. High-occupancy small-N BF16 projection (`N in 1..=128`, `M in 1..=16`, `K % 8 == 0`, `K >= 8`).
+/// 8b. Inkling-2-Mini Ragged/Tree Fused MoE (`E=128, top_k=8, H=2304, I=1152`):
+///     supports multi-sequence (`num_seqs in 1..=4`) and speculative verify trees (`tree_rows`)
+///     with fused `ffn_post_conv` + residual + per-sequence history update + pre-conv tape.
+pub fn moe_forward_ragged_cuda(
+    params: &MoeForwardRaggedParams<'_>,
+) -> Result<Option<MoeForwardOutput>> {
+    if !sm80_available() {
+        return Ok(None);
+    }
+    if params.dn_mode == MoeQuantMode::Q5K {
+        return Ok(None);
+    }
+    // Prevent silent drop of `residual`, `tree_rows`, or `conv_taps` when `post_conv_w` is absent.
+    if params.post_conv_w.is_none()
+        && (!params.post_conv_hists.is_empty()
+            || params.residual.is_some()
+            || params.conv_taps.is_some()
+            || params.tree_rows.is_some()
+            || params.update_hist)
+    {
+        return Ok(None);
+    }
+    if params.post_conv_w.is_some() {
+        let expected_h = if params.packed_hist {
+            1usize
+        } else {
+            params.num_seqs as usize
+        };
+        if params.num_seqs == 0
+            || params.post_conv_hists.len() != expected_h
+            || (params.num_seqs > 1 && params.cu_seqlens.is_none())
+        {
+            return Ok(None);
+        }
+    }
+
+    let router_bias_ptr = params
+        .router_bias
+        .map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let gu_biases_ptr = params
+        .gu_biases
+        .map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let gu_outer_ptr = params
+        .gu_outer_scale
+        .map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let dn_biases_ptr = params
+        .dn_biases
+        .map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let dn_outer_ptr = params
+        .dn_outer_scale
+        .map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let post_conv_ptr = params
+        .post_conv_w
+        .map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let h_ptrs: Vec<*mut sys::mlx_array> = params
+        .post_conv_hists
+        .iter()
+        .map(|h| h.as_raw_ptr())
+        .collect();
+    let h_ptrs_ptr = if h_ptrs.is_empty() {
+        std::ptr::null()
+    } else {
+        h_ptrs.as_ptr()
+    };
+    let cu_seqlens_ptr = params
+        .cu_seqlens
+        .map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let tree_rows_ptr = params
+        .tree_rows
+        .map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let residual_ptr = params
+        .residual
+        .map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let taps_ptr = params
+        .conv_taps
+        .map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+
+    let want_hist = params.post_conv_w.is_some() && params.update_hist;
+    let mut out_y = std::ptr::null_mut();
+    let mut out_hist = std::ptr::null_mut();
+    let mut out_pre_conv = std::ptr::null_mut();
+
+    let ok = unsafe {
+        sys::mlx_inkling2_moe_forward_ragged_cuda(
+            params.x.as_raw_ptr(),
+            params.router_w.as_raw_ptr(),
+            router_bias_ptr,
+            params.gu_w.as_raw_ptr(),
+            params.gu_scales.as_raw_ptr(),
+            gu_biases_ptr,
+            gu_outer_ptr,
+            params.gu_mode as i32,
+            params.gu_interleaved,
+            params.dn_w.as_raw_ptr(),
+            params.dn_scales.as_raw_ptr(),
+            dn_biases_ptr,
+            dn_outer_ptr,
+            params.dn_mode as i32,
+            params.route_scale,
+            post_conv_ptr,
+            h_ptrs_ptr,
+            params.num_seqs,
+            params.packed_hist,
+            cu_seqlens_ptr,
+            tree_rows_ptr,
+            residual_ptr,
+            taps_ptr,
+            params.update_hist,
+            params.emit_pre_conv,
+            &mut out_y,
+            if want_hist {
+                &mut out_hist
+            } else {
+                std::ptr::null_mut()
+            },
+            if params.emit_pre_conv {
+                &mut out_pre_conv
+            } else {
+                std::ptr::null_mut()
+            },
+        )
+    };
+
+    if !ok
+        || out_y.is_null()
+        || (want_hist && out_hist.is_null())
+        || (params.emit_pre_conv && out_pre_conv.is_null())
+    {
+        unsafe {
+            delete_if_non_null(out_y);
+            delete_if_non_null(out_hist);
+            delete_if_non_null(out_pre_conv);
+        }
+        return Ok(None);
+    }
+
+    Ok(Some(MoeForwardOutput {
+        y: MxArray::from_handle(out_y, "inkling2_moe_forward_ragged_cuda:y")?,
+        hist: if want_hist {
+            Some(MxArray::from_handle(
+                out_hist,
+                "inkling2_moe_forward_ragged_cuda:hist",
+            )?)
+        } else {
+            None
+        },
+        pre_conv: if params.emit_pre_conv {
+            Some(MxArray::from_handle(
+                out_pre_conv,
+                "inkling2_moe_forward_ragged_cuda:pre_conv",
+            )?)
+        } else {
+            None
+        },
+    }))
+}
+
+/// 9. High-occupancy small-N BF16 projection (`N in 1..=128`, `M in 1..=32`, `K % 8 == 0`, `K >= 8`).
 ///
 /// Replaces under-occupied 3-CTA `bf16_gemm_few` on `sink_proj [24, 2304]` and Global
 /// `{k,v}_conv_proj [32, 2304]` with 1 CTA per output row, cache-streaming 128-bit weight

@@ -18,15 +18,20 @@ use crate::engine::params::ChatParams;
 use crate::models::quantized_linear::LinearProj;
 use crate::models::qwen3_5::dflash2::{
     DFlash2BatchProposalLane, DFlash2Config, DFlash2ContextCache, DFlash2Model, DFlash2TargetShape,
-    DFlash2TargetView, SelectorPath, read_dflash2_config,
+    DFlash2TargetView, DRAFT_RING_GUARD_SLOTS, SelectorPath, read_dflash2_config,
 };
 use crate::models::qwen3_5::verify_tree::{
-    DRAFT_SLOTS, DraftLattice, LookupAcceptance, LookupIndex, MAX_TREE_NODES, TreeCostModel,
-    VerifyBudget, VerifyTree, build_verify_tree, build_verify_tree_cost_aware,
+    DRAFT_SLOTS, DraftLattice, LookupAcceptance, LookupIndex, MAX_LOOKUP_CHAIN, MAX_TREE_NODES,
+    TreeCostModel, VerifyBudget, VerifyTree, build_verify_tree, build_verify_tree_cost_aware,
     cuda::{TreeLookupQuery, prepare_tree_lookup},
 };
 use crate::nn::Embedding;
 use crate::sampling::is_greedy_temperature;
+use crate::tokenizer::Qwen3Tokenizer;
+use crate::tools::inkling::{
+    CONTENT_INVOKE_TOOL_JSON_ID, CONTENT_MODEL_END_SAMPLING_ID, CONTENT_TEXT_ID, END_MESSAGE_ID,
+    MESSAGE_MODEL_ID, MESSAGE_TOOL_ID, MESSAGE_USER_ID,
+};
 use crate::transformer::paged_kv_cache_adapter::SeqId;
 
 use super::attn_res::apply_sublayer_rms_norm;
@@ -359,6 +364,86 @@ pub fn verify_tree_to_inkling2_rows(tree: &VerifyTree) -> Result<(MxArray, Vec<u
     Ok((encoded, depths))
 }
 
+/// Pack `1..=4` lane-local [`VerifyTree`]s (or `None` for 1-row AR peers) into
+/// ONE `[sum(T_i), 2]` `UInt32` MLX array + concatenated per-row `depths`
+/// (`sum(T_i) <= 32`, per-lane `1 <= T_i <= 16`) for multi-lane CUDA VerifyTree.
+pub fn verify_trees_to_inkling2_rows(trees: &[Option<&VerifyTree>]) -> Result<(MxArray, Vec<u16>)> {
+    if trees.is_empty() {
+        return Err(Error::from_reason(
+            "Inkling2 multi-lane verify_trees_to_inkling2_rows: empty lanes",
+        ));
+    }
+    let mut total_rows = 0usize;
+    for lane_tree in trees {
+        let len = lane_tree.map_or(1, VerifyTree::len);
+        if len == 0 || len > MAX_TREE_NODES {
+            return Err(Error::from_reason(format!(
+                "Inkling2 multi-lane verify tree length {len} outside 1..={MAX_TREE_NODES}"
+            )));
+        }
+        total_rows = total_rows.saturating_add(len);
+    }
+    if total_rows == 0 || total_rows > 32 {
+        return Err(Error::from_reason(format!(
+            "Inkling2 multi-lane verify tree total_rows {total_rows} outside 1..=32"
+        )));
+    }
+    let mut packed = Vec::with_capacity(total_rows * 2);
+    let mut depths = Vec::with_capacity(total_rows);
+    for lane_tree in trees {
+        match lane_tree {
+            None => {
+                // 1-row AR peer identity tree: root 0 with ancestors=1, parent=u16::MAX, depth=0.
+                packed.push(1u32);
+                packed.push(u32::from(u16::MAX));
+                depths.push(0u16);
+            }
+            Some(tree) => {
+                let t = tree.len();
+                for i in 0..t {
+                    let parent_i32 = tree.parent[i];
+                    let depth_i32 = tree.depth[i];
+                    let mask = tree.ancestors_mask[i];
+                    let parent = if i == 0 {
+                        if parent_i32 != -1 || depth_i32 != 0 || mask != 1 {
+                            return Err(Error::from_reason(format!(
+                                "Inkling2 multi-lane verify tree root invariant violated: parent={parent_i32} depth={depth_i32} mask={mask:#x}"
+                            )));
+                        }
+                        u16::MAX
+                    } else {
+                        if parent_i32 < 0 || (parent_i32 as usize) >= i {
+                            return Err(Error::from_reason(format!(
+                                "Inkling2 multi-lane verify tree non-topological parent[{i}]={parent_i32}"
+                            )));
+                        }
+                        let parent_idx = parent_i32 as usize;
+                        let expected_depth = tree.depth[parent_idx] + 1;
+                        if depth_i32 != expected_depth || depth_i32 > MAX_TREE_NODES as i32 {
+                            return Err(Error::from_reason(format!(
+                                "Inkling2 multi-lane verify tree invalid depth[{i}]={depth_i32} (expected {expected_depth})"
+                            )));
+                        }
+                        let parent_mask = tree.ancestors_mask[parent_idx];
+                        if (mask & (1u32 << i)) == 0 || (mask & parent_mask) != parent_mask {
+                            return Err(Error::from_reason(format!(
+                                "Inkling2 multi-lane verify tree ancestors[{i}]={mask:#x} inconsistent with self/parent {parent_mask:#x}"
+                            )));
+                        }
+                        parent_i32 as u16
+                    };
+                    let depth = depth_i32 as u16;
+                    packed.push(mask);
+                    packed.push((u32::from(depth) << 16) | u32::from(parent));
+                    depths.push(depth);
+                }
+            }
+        }
+    }
+    let encoded = MxArray::from_uint32(&packed, &[total_rows as i64, 2])?;
+    Ok((encoded, depths))
+}
+
 /// Inkling-2-Mini target view for [`DFlash2Model`]:
 /// - [`Self::embed`] runs `embed_tokens` followed by `embed_norm` in BF16 (matching
 ///   Splash `Inkling2LoopTarget::addDraftEmbedding`).
@@ -535,12 +620,142 @@ impl DFlash2TargetView for Inkling2TargetView<'_> {
     }
 }
 
+/// Maximum tokens retained inside the secondary JSON-escaped / line-number-stripped
+/// tool-call suffix automaton (`tool_sam`) after compaction.
+pub const TOOL_SAM_MAX_TOKENS: usize = 32_768;
+
+/// Compaction threshold for `tool_sam` (`1.5x` hysteresis, matching
+/// [`LookupIndex`]'s amortized rebuild window): `tool_sam` grows up to `49_152`
+/// tokens without rebuilding, then compacts back down to the trailing
+/// [`TOOL_SAM_MAX_TOKENS`] (`32_768`) once every `16_384` appended tokens.
+pub const TOOL_SAM_COMPACT_THRESHOLD: usize = TOOL_SAM_MAX_TOKENS + TOOL_SAM_MAX_TOKENS / 2;
+
+/// Sentinel token separating distinct ingested tool payloads inside `tool_sam` so
+/// lookup continuations never bleed across unrelated tool outputs.
+pub const TOOL_SAM_SENTINEL: u32 = u32::MAX - 1;
+
+/// Match leading line-number prefix `^\s*\d{1,7}(?:\t|: |\| |→)` on a single line
+/// and return the byte offset immediately after the delimiter when matched.
+fn match_line_number_prefix(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    let digit_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let digit_count = i - digit_start;
+    if !(1..=7).contains(&digit_count) {
+        return None;
+    }
+    let rest = &line[i..];
+    if rest.starts_with('\t') {
+        Some(i + 1)
+    } else if rest.starts_with(": ") || rest.starts_with("| ") {
+        Some(i + 2)
+    } else if rest.starts_with('→') {
+        Some(i + '→'.len_utf8())
+    } else {
+        None
+    }
+}
+
+/// Strip line-number prefixes (`^\s*\d{1,7}(?:\t|: |\| |→)`) from `text` when
+/// at least 3 lines match. Returns `(stripped_text, true)` when stripped, or
+/// `(text.to_string(), false)` otherwise.
+pub fn strip_line_number_prefixes(text: &str) -> (String, bool) {
+    let mut matched_lines = 0usize;
+    for line in text.split('\n') {
+        if match_line_number_prefix(line).is_some() {
+            matched_lines += 1;
+            if matched_lines >= 3 {
+                break;
+            }
+        }
+    }
+    if matched_lines < 3 {
+        return (text.to_string(), false);
+    }
+    let mut out = String::with_capacity(text.len());
+    for (idx, line) in text.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if let Some(after) = match_line_number_prefix(line) {
+            out.push_str(&line[after..]);
+        } else {
+            out.push_str(line);
+        }
+    }
+    (out, true)
+}
+
+/// JSON-escape `text` as a JSON string literal without its outer double quotes.
+pub fn json_escape_inner(text: &str) -> Option<String> {
+    let quoted = serde_json::to_string(text).ok()?;
+    if quoted.len() >= 2 && quoted.starts_with('"') && quoted.ends_with('"') {
+        Some(quoted[1..quoted.len() - 1].to_string())
+    } else {
+        None
+    }
+}
+
+/// Append `tokens` into `tool_sam` with `1.5x` hysteresis: appends directly
+/// while `tool_sam.len() + tokens.len() <= TOOL_SAM_COMPACT_THRESHOLD` (`49_152`),
+/// and only rebuilds back down to the trailing [`TOOL_SAM_MAX_TOKENS`] (`32_768`)
+/// tokens once the threshold is exceeded.
+fn append_capped_tool_sam(tool_sam: &mut LookupIndex, tokens: &[u32]) {
+    if tokens.is_empty() {
+        return;
+    }
+    if tool_sam.len().saturating_add(tokens.len()) <= TOOL_SAM_COMPACT_THRESHOLD {
+        tool_sam.append(tokens);
+        return;
+    }
+    let keep_new = tokens.len().min(TOOL_SAM_MAX_TOKENS);
+    let new_tail = &tokens[tokens.len() - keep_new..];
+    let keep_old = TOOL_SAM_MAX_TOKENS.saturating_sub(keep_new);
+    let mut combined = Vec::with_capacity(keep_old + keep_new);
+    if keep_old > 0 {
+        let old = tool_sam.tokens();
+        let old_start = old.len().saturating_sub(keep_old);
+        combined.extend_from_slice(&old[old_start..]);
+    }
+    combined.extend_from_slice(new_tail);
+    tool_sam.reset();
+    tool_sam.append(&combined);
+}
+
+#[inline]
+fn update_in_tool_json_flag(in_tool_json: &mut bool, token: u32) {
+    if token == CONTENT_INVOKE_TOOL_JSON_ID {
+        *in_tool_json = true;
+    } else if matches!(
+        token,
+        END_MESSAGE_ID
+            | CONTENT_MODEL_END_SAMPLING_ID
+            | CONTENT_TEXT_ID
+            | MESSAGE_TOOL_ID
+            | MESSAGE_MODEL_ID
+            | MESSAGE_USER_ID
+    ) {
+        *in_tool_json = false;
+    }
+}
+
 /// Per-sequence DFlash2 context wrapper for Inkling-2-Mini, holding the sliding
-/// draft KV cache plus per-sequence suffix-automaton prompt lookup and online
-/// verify-tree calibration state.
+/// draft KV cache plus per-sequence suffix-automaton prompt lookup, secondary
+/// JSON-escaped / line-number-stripped tool-output lookup (`tool_sam`), and
+/// online verify-tree calibration state.
 pub struct Inkling2Dflash2Context {
     pub cache: DFlash2ContextCache,
     pub lookup: LookupIndex,
+    pub tool_sam: LookupIndex,
+    pub last_scanned_tool_end: usize,
+    pub tool_sam_synced_history_len: usize,
+    pub in_tool_json: bool,
     pub lookup_acc: LookupAcceptance,
     pub verify_budget: VerifyBudget,
 }
@@ -557,8 +772,12 @@ pub struct BatchedDflash2Lane<'a> {
 impl Inkling2Dflash2Context {
     pub fn new(config: &DFlash2Config) -> Self {
         Self {
-            cache: DFlash2ContextCache::new(config),
+            cache: DFlash2ContextCache::new_with_guard_slots(config, DRAFT_RING_GUARD_SLOTS),
             lookup: LookupIndex::new(),
+            tool_sam: LookupIndex::new(),
+            last_scanned_tool_end: 0,
+            tool_sam_synced_history_len: 0,
+            in_tool_json: false,
             lookup_acc: LookupAcceptance::new(),
             verify_budget: VerifyBudget::with_prior(
                 INKLING2_BUDGET_SLOPE,
@@ -568,35 +787,221 @@ impl Inkling2Dflash2Context {
         }
     }
 
-    /// Reset the suffix-automaton index at the start of a whole-turn decode
-    /// (before `run_dspark_turn` feeds the full conversation prompt history),
-    /// while preserving calibrated `lookup_acc` and `verify_budget` across turns.
-    pub fn reset_lookup_for_turn(&mut self) {
-        self.lookup = LookupIndex::new();
+    /// Clear `tool_sam` and tool-span scan cursors (e.g. on reset, park, or history truncation).
+    pub fn clear_tool_sam(&mut self) {
+        self.tool_sam = LookupIndex::new();
+        self.last_scanned_tool_end = 0;
+        self.tool_sam_synced_history_len = 0;
+        self.in_tool_json = false;
     }
 
-    /// Feed prompt or newly emitted tokens into the suffix-automaton lookup index.
+    /// Reset the suffix-automaton index (and secondary `tool_sam`) at the start
+    /// of a whole-turn decode (before `run_dspark_turn` feeds the full
+    /// conversation prompt history), while preserving calibrated `lookup_acc`
+    /// and `verify_budget` across turns.
+    pub fn reset_lookup_for_turn(&mut self) {
+        self.lookup = LookupIndex::new();
+        self.clear_tool_sam();
+    }
+
+    /// Reset both the draft KV cache and SAM lookup indices cleanly.
+    #[allow(dead_code)]
+    pub fn reset(&mut self) {
+        self.cache.reset();
+        self.reset_lookup_for_turn();
+    }
+
+    /// Feed prompt or newly emitted tokens into the suffix-automaton lookup index
+    /// (and into `tool_sam` whenever `tool_sam` is non-empty or `in_tool_json`).
     pub fn observe_tokens(&mut self, tokens: &[u32]) {
-        if !tokens.is_empty() {
-            self.lookup.append(tokens);
+        if tokens.is_empty() {
+            return;
+        }
+        let mut saw_tool_start = false;
+        for &tok in tokens {
+            update_in_tool_json_flag(&mut self.in_tool_json, tok);
+            if tok == MESSAGE_TOOL_ID {
+                saw_tool_start = true;
+            }
+        }
+        self.lookup.append(tokens);
+        if !self.tool_sam.is_empty() {
+            append_capped_tool_sam(&mut self.tool_sam, tokens);
+            if self.tool_sam_synced_history_len > 0 {
+                self.tool_sam_synced_history_len = self
+                    .tool_sam_synced_history_len
+                    .saturating_add(tokens.len());
+            }
+        }
+        if !saw_tool_start
+            && self.last_scanned_tool_end > 0
+            && self.last_scanned_tool_end.saturating_add(tokens.len()) == self.lookup.total_len()
+        {
+            self.last_scanned_tool_end = self.lookup.total_len();
+        }
+    }
+
+    /// Incrementally scan ONLY newly added `<|message_tool|>...<|end_message|>`
+    /// spans in `token_history` (never running tokenizer decode/encode on hot
+    /// decode steps!), populating `tool_sam` with JSON-escaped and (when line
+    /// numbers were stripped) raw stripped payload tokens separated by
+    /// [`TOOL_SAM_SENTINEL`], and keeping `tool_sam`'s active suffix aligned
+    /// with `token_history`.
+    pub fn sync_tool_sam(&mut self, token_history: &[u32], tokenizer: Option<&Qwen3Tokenizer>) {
+        if token_history.len() < self.last_scanned_tool_end
+            || token_history.len() < self.tool_sam_synced_history_len
+        {
+            self.clear_tool_sam();
+        }
+        let scan_start = self.last_scanned_tool_end;
+        if scan_start < token_history.len() {
+            let mut i = scan_start;
+            let mut last_ingested_end: Option<usize> = None;
+            let mut unclosed_tool_start: Option<usize> = None;
+            while i < token_history.len() {
+                let tok = token_history[i];
+                update_in_tool_json_flag(&mut self.in_tool_json, tok);
+                if tok == MESSAGE_TOOL_ID {
+                    if let Some(rel_end) = token_history[i + 1..]
+                        .iter()
+                        .position(|&t| t == END_MESSAGE_ID)
+                    {
+                        let end_idx = i + 1 + rel_end;
+                        let body = &token_history[i + 1..end_idx];
+                        let payload = match body.iter().position(|&t| t == CONTENT_TEXT_ID) {
+                            Some(pos) => &body[pos + 1..],
+                            None => body,
+                        };
+                        if !payload.is_empty()
+                            && let Some(tok_ref) = tokenizer
+                            && let Ok(decoded) = tok_ref.decode_sync(payload, true)
+                            && !decoded.is_empty()
+                        {
+                            let (stripped, was_stripped) = strip_line_number_prefixes(&decoded);
+                            let mut ingested = false;
+                            if let Some(escaped) = json_escape_inner(&stripped)
+                                && !escaped.is_empty()
+                                && let Ok(mut esc_ids) = tok_ref.encode_ordinary_sync(&escaped)
+                                && !esc_ids.is_empty()
+                            {
+                                esc_ids.push(TOOL_SAM_SENTINEL);
+                                append_capped_tool_sam(&mut self.tool_sam, &esc_ids);
+                                ingested = true;
+                            }
+                            if was_stripped
+                                && !stripped.is_empty()
+                                && let Ok(mut raw_ids) = tok_ref.encode_ordinary_sync(&stripped)
+                                && !raw_ids.is_empty()
+                            {
+                                raw_ids.push(TOOL_SAM_SENTINEL);
+                                append_capped_tool_sam(&mut self.tool_sam, &raw_ids);
+                                ingested = true;
+                            }
+                            if ingested {
+                                last_ingested_end = Some(end_idx + 1);
+                            }
+                        }
+                        self.in_tool_json = false;
+                        i = end_idx + 1;
+                        continue;
+                    } else {
+                        unclosed_tool_start = Some(i);
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            self.last_scanned_tool_end = unclosed_tool_start.unwrap_or(token_history.len());
+            if let Some(after_span) = last_ingested_end {
+                let tail = &token_history[after_span..];
+                if !tail.is_empty() {
+                    let tail_start = tail.len().saturating_sub(LookupIndex::MAX_MATCH);
+                    append_capped_tool_sam(&mut self.tool_sam, &tail[tail_start..]);
+                }
+                self.tool_sam_synced_history_len = token_history.len();
+                return;
+            }
+        }
+        if !self.tool_sam.is_empty() && self.tool_sam_synced_history_len < token_history.len() {
+            let unseen = &token_history[self.tool_sam_synced_history_len..];
+            let start = unseen.len().saturating_sub(LookupIndex::MAX_MATCH);
+            append_capped_tool_sam(&mut self.tool_sam, &unseen[start..]);
+            self.tool_sam_synced_history_len = token_history.len();
         }
     }
 
     /// Non-mutating O(1) check returning the current suffix-automaton match length
-    /// (`0` when no usable continuation tokens follow the earlier occurrence).
+    /// across `(lookup, tool_sam)` (`0` when no usable continuation tokens follow
+    /// the earlier occurrence).
     #[inline]
     pub fn peek_lookup_match_len(&self) -> usize {
-        let info = self.lookup.match_info();
-        if info.match_len >= LookupIndex::MIN_MATCH && !self.lookup.proposal_slice(15).is_empty() {
-            info.match_len
+        let primary_info = self.lookup.match_info();
+        let primary_len = if primary_info.match_len >= LookupIndex::MIN_MATCH
+            && !self.lookup.proposal_slice(15).is_empty()
+        {
+            primary_info.match_len
         } else {
             0
+        };
+        let tool_len = if !self.tool_sam.is_empty() {
+            let tool_info = self.tool_sam.match_info();
+            if tool_info.match_len >= LookupIndex::MIN_MATCH {
+                let slice = self.tool_sam.proposal_slice(15);
+                if slice.first().is_some_and(|&t| t != TOOL_SAM_SENTINEL) {
+                    tool_info.match_len
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        primary_len.max(tool_len)
+    }
+
+    /// Query `(primary_lookup, tool_sam)` for Chain-32 continuations up to
+    /// `max_chain_tokens`, picking the strictly longer `match_len` between them
+    /// (truncating `tool_sam` proposals at [`TOOL_SAM_SENTINEL`]).
+    pub fn propose_best_chain(&self, max_chain_tokens: usize) -> (usize, Vec<u32>) {
+        let (p_match, p_props) = self.lookup.propose_chain(max_chain_tokens);
+        if self.tool_sam.is_empty() {
+            return (p_match, p_props);
+        }
+        let (t_match, mut t_props) = self.tool_sam.propose_chain(max_chain_tokens);
+        if let Some(pos) = t_props.iter().position(|&t| t == TOOL_SAM_SENTINEL) {
+            t_props.truncate(pos);
+        }
+        if !t_props.is_empty() && t_match > p_match {
+            (t_match, t_props)
+        } else {
+            (p_match, p_props)
         }
     }
 
-    /// Snapshot suffix-automaton prompt-lookup proposals for one verify-tree cycle.
+    /// Snapshot suffix-automaton prompt-lookup proposals for one verify-tree cycle,
+    /// picking the strictly longer `match_len` between `(primary_lookup, tool_sam)`
+    /// (truncating `tool_sam` continuations at [`TOOL_SAM_SENTINEL`]).
     pub fn prepare_lookup(&self, lookup_enabled: bool, max_depth: usize) -> TreeLookupQuery {
-        prepare_tree_lookup(&self.lookup, lookup_enabled, max_depth)
+        let primary = prepare_tree_lookup(&self.lookup, lookup_enabled, max_depth);
+        if !lookup_enabled || self.tool_sam.is_empty() {
+            return primary;
+        }
+        let mut tool = prepare_tree_lookup(&self.tool_sam, true, max_depth);
+        if let Some(pos) = tool.proposals.iter().position(|&t| t == TOOL_SAM_SENTINEL) {
+            tool.proposals.truncate(pos);
+        }
+        tool.lookup_len = if tool.match_len >= LookupIndex::MIN_MATCH {
+            tool.proposals.len().min(MAX_LOOKUP_CHAIN)
+        } else {
+            0
+        };
+        if tool.lookup_len > 0 && tool.match_len > primary.match_len {
+            tool
+        } else {
+            primary
+        }
     }
 
     pub fn committed_len(&self) -> i32 {
@@ -610,6 +1015,7 @@ impl Inkling2Dflash2Context {
             .buffer_bytes()
             .saturating_add(self.cache.host_bytes())
             .saturating_add(self.lookup.heap_bytes())
+            .saturating_add(self.tool_sam.heap_bytes())
     }
 
     pub fn buffer_bytes(&self) -> u64 {
@@ -993,6 +1399,244 @@ impl Inkling2Dflash2Context {
         let fused = draft.fuse_context(&taps_3d)?;
         self.cache.append(draft, &fused, base, accepted_tokens)?;
         Ok(Some(fused))
+    }
+
+    /// Batched multi-lane tree-path counterpart to [`Self::append_taps_batched`]:
+    /// gathers each healthy lane's accepted path rows (fast slice when contiguous,
+    /// else `take(axis=0)`), stacks along axis 0, and runs ONE `draft.fuse_context`
+    /// + ONE [`DFlash2ContextCache::append_batched`] across all healthy lanes with
+    /// full per-lane fault isolation.
+    #[allow(clippy::type_complexity)]
+    pub fn append_taps_paths_batched(
+        draft: &DFlash2Model,
+        items: &mut [(&mut Inkling2Dflash2Context, &[MxArray], &[usize], &[u32])],
+    ) -> Vec<Result<Option<MxArray>>> {
+        let mut results: Vec<Option<Result<Option<MxArray>>>> =
+            (0..items.len()).map(|_| None).collect();
+        let expected = draft.config.target_layers.len();
+        let hidden_size = draft.config.hidden_size;
+
+        let mut valid_indices = Vec::with_capacity(items.len());
+        for (idx, (ctx, taps, accepted_rows, token_ids)) in items.iter().enumerate() {
+            if accepted_rows.is_empty() && token_ids.is_empty() {
+                results[idx] = Some(Ok(None));
+                continue;
+            }
+            let check = (|| -> Result<()> {
+                if accepted_rows.len() != token_ids.len() {
+                    return Err(Error::from_reason(format!(
+                        "Inkling2 DFlash2 append_taps_paths_batched rows {} != tokens {}",
+                        accepted_rows.len(),
+                        token_ids.len()
+                    )));
+                }
+                if expected == 0 || taps.len() != expected {
+                    return Err(Error::from_reason(format!(
+                        "Inkling2 DFlash2 append_taps_paths_batched expected {expected} taps, got {}",
+                        taps.len()
+                    )));
+                }
+                for tap in *taps {
+                    if tap.ndim()? != 2 {
+                        return Err(Error::from_reason(format!(
+                            "Inkling2 DFlash2 append_taps_paths_batched expected 2D tap, got {}D",
+                            tap.ndim()?
+                        )));
+                    }
+                    let total_rows = tap.shape_at(0)? as usize;
+                    for &row in *accepted_rows {
+                        if row >= total_rows {
+                            return Err(Error::from_reason(format!(
+                                "Inkling2 DFlash2 append_taps_paths_batched row {row} >= {total_rows}"
+                            )));
+                        }
+                    }
+                    let cols = tap.shape_at(1)? as usize;
+                    if cols != hidden_size {
+                        return Err(Error::from_reason(format!(
+                            "Inkling2 DFlash2 append_taps_paths_batched tap hidden {cols} != {hidden_size}"
+                        )));
+                    }
+                }
+                draft.validate_context_for_append(&ctx.cache, token_ids.len())?;
+                Ok(())
+            })();
+            match check {
+                Ok(()) => valid_indices.push(idx),
+                Err(err) => results[idx] = Some(Err(err)),
+            }
+        }
+
+        let finish = |results: Vec<Option<Result<Option<MxArray>>>>| {
+            results
+                .into_iter()
+                .map(|slot| {
+                    slot.unwrap_or_else(|| {
+                        Err(Error::from_reason(
+                            "Inkling2 DFlash2 append_taps_paths_batched missing slot",
+                        ))
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+
+        if valid_indices.is_empty() {
+            return finish(results);
+        }
+        if valid_indices.len() == 1 {
+            let idx = valid_indices[0];
+            let (ctx, taps, accepted_rows, token_ids) = &mut items[idx];
+            results[idx] = Some(ctx.append_taps_path(draft, taps, accepted_rows, token_ids));
+            return finish(results);
+        }
+
+        let mut prepared_lanes: Vec<(usize, Vec<MxArray>)> =
+            Vec::with_capacity(valid_indices.len());
+        for &idx in &valid_indices {
+            let (_, taps, accepted_rows, _) = &items[idx];
+            let is_contig = accepted_rows
+                .iter()
+                .enumerate()
+                .all(|(pos, &row)| row == pos);
+            let lane_slices = (|| -> Result<Vec<MxArray>> {
+                let mut slices = Vec::with_capacity(expected);
+                if is_contig {
+                    let keep = accepted_rows.len() as i64;
+                    for tap in *taps {
+                        let rows = tap.shape_at(0)?;
+                        let sliced = if keep < rows {
+                            tap.slice_axis(0, 0, keep)?
+                        } else {
+                            tap.clone()
+                        };
+                        let bf16 = if sliced.dtype()? == DType::BFloat16 {
+                            sliced
+                        } else {
+                            sliced.astype(DType::BFloat16)?
+                        };
+                        slices.push(bf16);
+                    }
+                } else {
+                    let indices: Vec<i32> = accepted_rows.iter().map(|&r| r as i32).collect();
+                    let idx_arr = MxArray::from_int32(&indices, &[indices.len() as i64])?;
+                    for tap in *taps {
+                        let gathered = tap.take(&idx_arr, 0)?;
+                        let bf16 = if gathered.dtype()? == DType::BFloat16 {
+                            gathered
+                        } else {
+                            gathered.astype(DType::BFloat16)?
+                        };
+                        slices.push(bf16);
+                    }
+                }
+                Ok(slices)
+            })();
+            match lane_slices {
+                Ok(slices) => prepared_lanes.push((idx, slices)),
+                Err(err) => results[idx] = Some(Err(err)),
+            }
+        }
+
+        if prepared_lanes.is_empty() {
+            return finish(results);
+        }
+        if prepared_lanes.len() == 1 {
+            let idx = prepared_lanes[0].0;
+            let (ctx, taps, accepted_rows, token_ids) = &mut items[idx];
+            results[idx] = Some(ctx.append_taps_path(draft, taps, accepted_rows, token_ids));
+            return finish(results);
+        }
+
+        let fused_all_res = (|| -> Result<MxArray> {
+            let mut stacked_taps = Vec::with_capacity(expected);
+            for tap_idx in 0..expected {
+                let refs = prepared_lanes
+                    .iter()
+                    .map(|(_, slices)| &slices[tap_idx])
+                    .collect::<Vec<_>>();
+                stacked_taps.push(MxArray::concatenate_many(refs, Some(0))?.expand_dims(0)?);
+            }
+            draft.fuse_context(&stacked_taps)
+        })();
+        let fused_all = match fused_all_res {
+            Ok(fused) => fused,
+            Err(_) => {
+                for (idx, _) in prepared_lanes {
+                    let (ctx, taps, accepted_rows, token_ids) = &mut items[idx];
+                    results[idx] =
+                        Some(ctx.append_taps_path(draft, taps, accepted_rows, token_ids));
+                }
+                return finish(results);
+            }
+        };
+
+        let mut active_mask = vec![false; items.len()];
+        let mut before_lens = Vec::with_capacity(prepared_lanes.len());
+        let mut before_ends = Vec::with_capacity(prepared_lanes.len());
+        let mut active_keeps = Vec::with_capacity(prepared_lanes.len());
+        for &(idx, _) in &prepared_lanes {
+            active_mask[idx] = true;
+            before_lens.push(items[idx].0.cache.logical_len());
+            before_ends.push(DFlash2Model::context_window_ends(&items[idx].0.cache));
+            active_keeps.push(items[idx].3.len());
+        }
+
+        let batch_res = {
+            let mut cache_lanes: Vec<(&mut DFlash2ContextCache, &[u32])> = items
+                .iter_mut()
+                .enumerate()
+                .filter(|(idx, _)| active_mask[*idx])
+                .map(|(_, (ctx, _, _, token_ids))| (&mut ctx.cache, *token_ids))
+                .collect();
+            DFlash2ContextCache::append_batched(draft, &fused_all, &mut cache_lanes)
+        };
+
+        match batch_res {
+            Ok(()) => {
+                let mut off = 0i64;
+                for (&(idx, _), &keep) in prepared_lanes.iter().zip(&active_keeps) {
+                    let keep_i64 = keep as i64;
+                    results[idx] = Some(fused_all.slice_axis(1, off, off + keep_i64).map(Some));
+                    off += keep_i64;
+                }
+            }
+            Err(batch_err) => {
+                let mut off = 0i64;
+                let mut any_advanced = false;
+                let mut seen_failed = false;
+                for (((&(idx, _), &before_len), before_end), &keep) in prepared_lanes
+                    .iter()
+                    .zip(&before_lens)
+                    .zip(&before_ends)
+                    .zip(&active_keeps)
+                {
+                    let keep_i64 = keep as i64;
+                    let (ctx, _, _, token_ids) = &mut items[idx];
+                    if ctx.cache.logical_len() == before_len + keep as i32 {
+                        any_advanced = true;
+                        results[idx] = Some(fused_all.slice_axis(1, off, off + keep_i64).map(Some));
+                    } else if DFlash2Model::context_window_ends(&ctx.cache) != *before_end
+                        || (any_advanced && !seen_failed)
+                    {
+                        seen_failed = true;
+                        results[idx] = Some(Err(Error::from_reason(batch_err.reason.clone())));
+                    } else {
+                        let lane_res = (|| -> Result<Option<MxArray>> {
+                            let fused_i = fused_all.slice_axis(1, off, off + keep_i64)?;
+                            ctx.cache.append(draft, &fused_i, before_len, token_ids)?;
+                            Ok(Some(fused_i))
+                        })();
+                        if lane_res.is_err() {
+                            seen_failed = true;
+                        }
+                        results[idx] = Some(lane_res);
+                    }
+                    off += keep_i64;
+                }
+            }
+        }
+
+        finish(results)
     }
 
     /// Draft a greedy chain of up to `max_len` tokens, keeping the draft block at full

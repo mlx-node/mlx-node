@@ -12,8 +12,26 @@
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace mlx_node::inkling2_cuda {
+
+// Multi-entry NVRTC module bundler with thread-local zero-lock lookup,
+// `MLX_CUDA_DISK_CACHE` + `cu::jit_cache_signature(device)` caching, and
+// automatic fallback to `cu::jit_kernel` for entries outside the hot bundle.
+CUfunction ink2_jit_bundled_kernel(
+    mlx::core::cu::Device& device,
+    const char* tag,
+    std::string_view src,
+    const std::vector<const char*>& entries,
+    std::string_view entry);
+
+// Warm (compile or load from disk cache) a bundled NVRTC module upfront.
+void ink2_jit_warm_bundle(
+    mlx::core::cu::Device& device,
+    const char* tag,
+    std::string_view src,
+    const std::vector<const char*>& entries);
 
 constexpr int kHidden = 2304;
 constexpr int kNumHeads = 24;
@@ -264,6 +282,21 @@ bool sconv_k4_ragged_cuda(
     mlx_array* tree_rows_ptr,
     mlx_array** out_y,
     mlx_array** out_history);
+
+bool oproj_sconv_k4_ragged_cuda(
+    mlx_array* y_ptr,
+    mlx_array* weight_ptr,
+    mlx_array* scales_ptr,
+    mlx_array* conv_weight_ptr,
+    mlx_array* cu_seqlens_ptr,
+    mlx_array* res_a_ptr,
+    mlx_array* const* hists_ptr,
+    uint32_t num_seqs,
+    bool packed_hist,
+    mlx_array* tree_rows_ptr,
+    mlx_array** out_y,
+    mlx_array** out_history,
+    mlx_array** out_tape);
 
 mlx_array* lm_head_softcap_cuda_generic(
     mlx_array* logits_ptr,

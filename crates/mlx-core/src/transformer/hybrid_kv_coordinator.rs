@@ -552,6 +552,29 @@ impl HybridKVCacheCoordinator {
         Ok(())
     }
 
+    /// Compact accepted speculative verify-tree KV slots across multiple distinct sequences in
+    /// ONE batched GPU launch per KV group (Global + SWA). Restores `pending_pool_writes` across
+    /// all groups if any group fails validation or graph construction so no partial mutation leaks.
+    pub fn compact_kv_paths_batch_all(
+        &mut self,
+        lanes: &[(u32, u32, &[usize])],
+    ) -> std::result::Result<(), String> {
+        if lanes.is_empty() {
+            return Ok(());
+        }
+        let snapshot = self.snapshot_pending_pool_writes_all();
+        for group_id in 0..self.inner.groups().len() {
+            if let Err(err) = self
+                .adapter_mut(group_id)
+                .and_then(|adapter| adapter.compact_kv_paths_batch(lanes))
+            {
+                self.restore_pending_pool_writes_all(snapshot);
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
     /// Compact the trailing `tree_len` recorded token IDs along `accepted_rows` across every KV
     /// group without truncating (call immediately before `commit_cycle`).
     pub fn compact_recorded_tree_tokens_all(
