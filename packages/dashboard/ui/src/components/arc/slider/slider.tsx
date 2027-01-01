@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type FocusEvent, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type FocusEvent, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { AnimatePresence, animate, motion, useMotionValue, useReducedMotion, useTransform, type MotionStyle, type MotionValue, type Variants } from "motion/react";
 import { motionTokens } from "../lib/motion-tokens";
 import styles from "./slider.module.css";
@@ -96,8 +96,11 @@ function Glyph({ position, digit }: { position: MotionValue<number>; digit: numb
   return <motion.span className={styles.glyph} style={{ y, opacity, filter, visibility }}>{digit}</motion.span>;
 }
 
-/** An odometer wheel. It turns the way the value moved, wraps 9 → 0, and retargets mid spin while a drag keeps it busy. */
+const noSubscription = () => () => {};
+
+/** An odometer wheel. It turns the way the value moved, wraps 9 → 0, and retargets mid spin while a drag keeps it busy. Server markup holds the one digit that shows. */
 function Wheel({ digit, direction }: { digit: number; direction: number }) {
+  const hydrated = useSyncExternalStore(noSubscription, () => true, () => false);
   const reduced = useReducedMotion();
   const position = useMotionValue(digit);
   const wheel = useRef({ digit, target: digit });
@@ -109,7 +112,7 @@ function Wheel({ digit, direction }: { digit: number; direction: number }) {
     if (reduced) position.jump(state.target);
     else animate(position, state.target, thumbSpring);
   }, [digit, direction, position, reduced]);
-  return <><span className={styles.sizer}>0</span>{DIGITS.map(item => <Glyph key={item} position={position} digit={item} />)}</>;
+  return <><span className={styles.sizer}>0</span>{hydrated ? DIGITS.map(item => <Glyph key={item} position={position} digit={item} />) : <span className={styles.glyph}>{digit}</span>}</>;
 }
 
 /** A formatted value whose digits roll in the direction it moved and whose width follows new columns on a spring. */
