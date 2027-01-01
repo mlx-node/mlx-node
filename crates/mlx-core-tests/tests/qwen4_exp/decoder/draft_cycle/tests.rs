@@ -180,7 +180,7 @@ fn walk_sampled_chain_matches_prefix_stops_and_defers_empty_child() {
     let chain: Vec<u32> = (100..132).collect(); // T = 32 (anchor 100 + 31 drafts)
 
     // 1. Full 32-token accept (bonus token 999 at index 31).
-    let mut full_drawn: Vec<i32> = (101..132).map(|t| t as i32).collect();
+    let mut full_drawn: Vec<i32> = (101..132).collect();
     full_drawn.push(999);
     let full = walk_sampled_chain(&chain, &full_drawn, &[2]).unwrap();
     assert!(full.trailing_empty_row_error.is_none());
@@ -626,7 +626,7 @@ fn filter_archive_blocks_dedups_sorts_caps_and_keeps_virt_pos_non_negative() {
             "end={end}, recent_start={recent_start}, n_ret={n_ret}: virt_start={virt_start} must be >= 0"
         );
         assert!(
-            n_ret + ARCHIVE_RECENT_TAIL <= sliding_window - 1,
+            n_ret + ARCHIVE_RECENT_TAIL < sliding_window,
             "packed length {} exceeds sliding_window - 1 ({})",
             n_ret + ARCHIVE_RECENT_TAIL,
             sliding_window - 1

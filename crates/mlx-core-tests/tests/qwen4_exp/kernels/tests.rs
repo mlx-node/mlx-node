@@ -4788,7 +4788,7 @@ fn qwen4_moe_nvfp4_prefill_i512_lpt_and_oob_parity() {
 }
 
 /// Regime-2 LPT heavy-first sorting (`q4nv_plan_few` 512-thread adaptive bitonic sort)
-/// + unified intra-iter/cross-iter software prefetch (`q4nv_few_gu_fast_c1/c2` and
+/// and unified intra-iter/cross-iter software prefetch (`q4nv_few_gu_fast_c1/c2` and
 /// `q4nv_few_dn_fast_c1/c2`) parity test:
 /// 1) `(E=64, H=2048, I=512, K=4, M=16)`: exact Qwen4 `h_w_u4=64, i_w_u4=16` with
 ///    deliberately inverted expert counts (`e=60, 55` -> `cnt=10, 6` MMA; `e=40, 35` ->
@@ -14289,8 +14289,8 @@ fn qwen4_paged_qsa_batch_with_blocks_cuda_parity() {
     // -------------------------------------------------------------------------
     {
         let mut bt_flat = vec![-1i32; 2 * SPARSE_PAGES];
-        for p in 0..4 {
-            bt_flat[p] = p as i32;
+        for (p, slot) in bt_flat.iter_mut().enumerate().take(4) {
+            *slot = p as i32;
         }
         for p in 0..SPARSE_PAGES {
             bt_flat[SPARSE_PAGES + p] = p as i32;
