@@ -133,6 +133,8 @@ pub(super) fn routes<T>(f: impl FnOnce() -> Result<T>) -> Result<(T, impl Fn(&st
         "iq3s_matrix_nax_t64_swiglu_stacked",
         "iq3s_matrix_nax_t64_col_swiglu_stacked",
         "iq3s_matrix_nax_t64_swiglu_stacked_mat",
+        "a4g64_matrix_nax_t64",
+        "a4g64_matrix_nax_t64_col",
         "a4g64_matrix_nax_t64_swiglu_stacked",
         "a4g64_matrix_nax_t64_col_swiglu_stacked",
         "a4g64_matrix_nax_t64_swiglu_stacked_mat",
@@ -1475,14 +1477,13 @@ fn kquant_matrix_nax_swiglu_stacked_zero_ulp_and_lane_invariance() -> Result<()>
                 let xm = x_all.slice_axis(1, 0, m)?;
                 xm.eval();
 
-                // A4G64 default policy: M = 2..=7 declines to preserve DFlash2
-                // append-width equivalence classes (`qmv_wide_t64`).
-                if matches!(kind, Kind::A4G64) && (2..=7).contains(&m) {
+                // A4G64 default policy: M = 2..=32 requires `(N_full / 32) >= cores`.
+                if matches!(kind, Kind::A4G64) && m >= 2 && ((n_half * 2) / 32) < cores as i64 {
                     assert!(
                         merged
                             .try_metal_kquant_swiglu_stacked(&xm, n_half)?
                             .is_none(),
-                        "{tag} N_half={n_half} M={m}: A4G64 must decline M=2..=7 by default"
+                        "{tag} N_half={n_half} M={m}: A4G64 must decline when (N_full/32) < cores"
                     );
                     continue;
                 }
@@ -1572,7 +1573,8 @@ fn kquant_matrix_nax_swiglu_stacked_zero_ulp_and_lane_invariance() -> Result<()>
         for (ci, &(kind, tag, _, _, _)) in cases.iter().enumerate() {
             let merged = build_merged(kind, n_half, k, 0xE500 + ci as u64)?;
             for m in [1i64, 2, 16, 32] {
-                if (matches!(kind, Kind::A4G64) && m == 2) || (matches!(kind, Kind::IQ3S) && m > 16)
+                if (matches!(kind, Kind::A4G64) && m >= 2 && ((n_half * 2) / 32) < cores as i64)
+                    || (matches!(kind, Kind::IQ3S) && m > 16)
                 {
                     continue;
                 }
@@ -1754,8 +1756,8 @@ fn kquant_matrix_nax_swiglu_stacked_zero_ulp_and_lane_invariance() -> Result<()>
     }
 
     // 5. `DFlash2Mlp::gated` with merged `a4g64@t64` fuses stacked SwiGLU at
-    //    `M = 1, 8, 16, 32` (both Solo `[1, 8, K]` and 4-Lane `[4, 8, K]`) and
-    //    matches separate `gate_proj + up_proj` 0-ULP!
+    //    `M = 1, 2, 7, 8, 16, 32` (Solo and 4-Lane) and matches separate
+    //    `gate_proj + up_proj` 0-ULP!
     {
         let (h, inter) = (5120i64, 4096i64);
         let gate_p = a4g64_tiled_projection(inter, h, 0xEA00)?;
@@ -1771,7 +1773,7 @@ fn kquant_matrix_nax_swiglu_stacked_zero_ulp_and_lane_invariance() -> Result<()>
             gate_up: Some((LinearProj::Quantized(merged_p), inter)),
         };
 
-        for &(b, s) in &[(1i64, 1i64), (1, 8), (2, 8), (4, 8)] {
+        for &(b, s) in &[(1i64, 1i64), (1, 2), (1, 7), (1, 8), (2, 8), (4, 8)] {
             let x = bf16_input(&[b, s, h], 0xEA10 + (b * 32 + s) as u64)?;
             let want = Activations::swiglu_compiled(&gate_p.forward(&x)?, &up_p.forward(&x)?)?;
             let (got, cnt) = routes(|| bits(&mlp.gated(&x, 8)?))?;
@@ -1941,7 +1943,8 @@ fn kquant_matrix_nax_swiglu_stacked_zero_ulp_and_lane_invariance() -> Result<()>
             "iq3s_matrix_nax_t64_swiglu_stacked",
         )?;
 
-        // A4G64 (N_full=2560 >= 32*cores): trace M=8, replay M=4 & M=40.
+        // A4G64 (N_full=2560 >= 32*cores): trace M=8, replay M=40 (off-route),
+        // and verify M=2 & M=4 stay on-route in shapeless replay with 0-ULP parity.
         let a4g64_gu = a4g64_tiled_projection(2560, 512, 0xED20)?;
         check_shapeless(
             0x7F00_0000_0000_0003,
@@ -1950,9 +1953,41 @@ fn kquant_matrix_nax_swiglu_stacked_zero_ulp_and_lane_invariance() -> Result<()>
             1280,
             512,
             8,
-            &[4, 40],
+            &[40],
             "a4g64_matrix_nax_t64_swiglu_stacked",
         )?;
+        if 2560 / 32 >= cores as i64 {
+            let fn_id_a4 = 0x7F00_0000_0000_0005u64;
+            let run_a4_compiled = |x: &MxArray| -> Result<MxArray> {
+                let mut builder = |args: &[MxArray]| -> Result<Vec<MxArray>> {
+                    let y = a4g64_gu
+                        .try_metal_kquant_swiglu_stacked(&args[0], 1280)?
+                        .expect("traced a4g64 must emit KQuantMatmulSwigluStacked");
+                    Ok(vec![y])
+                };
+                let outs = invoke_compiled_graph(fn_id_a4, &[x], 1, true, &mut builder)?
+                    .expect("shapeless a4g64 graph must succeed");
+                Ok(outs.into_iter().next().unwrap())
+            };
+            let x8_a4 = bf16_input(&[1, 8, 512], 0xED21)?;
+            let _ = bits(&run_a4_compiled(&x8_a4)?)?;
+            for m in [2i64, 4] {
+                let xm_a4 = bf16_input(&[1, m, 512], 0xED22 + m as u64)?;
+                let want_m = Activations::swiglu_from_stacked(&a4g64_gu.forward(&xm_a4)?)?;
+                let (got_m, cnt_m) = routes(|| bits(&run_a4_compiled(&xm_a4)?))?;
+                assert_eq!(
+                    cnt_m("a4g64_matrix_nax_t64_swiglu_stacked"),
+                    1,
+                    "a4g64 shapeless replay M={m} must stay on fused stacked route"
+                );
+                assert_bf16_exact(
+                    &got_m,
+                    &bits(&want_m)?,
+                    &format!("a4g64 shapeless on-route replay M={m}"),
+                );
+            }
+            erase_compiled_graphs_matching(u64::MAX, fn_id_a4);
+        }
 
         // `MLPVariant::forward_lanes` shapeless replay with odd-offset 2-lane
         // input (`x=[2, 8, 4096], N_full=8192`) must preserve per-lane 0-ULP
@@ -2787,6 +2822,363 @@ fn q4k_and_q4ku_fused_topk64_and_sparse_sampled_tree_exact_parity() -> Result<()
             "{tag} cap=20 top_p=1.0: finite zero-tie row must draw valid token"
         );
     }
+    Ok(())
+}
+
+/// Regression test for zero-new-pipeline `skip_mass + ascending` flags in
+/// `q4k_matrix_nax_topk64` (`try_q4k_head_topk64_ascending_no_mass`):
+/// - Exact row-wise reverse of `try_q4k_head_topk64` (including tie-breaking
+///   and both `k_out <= 32` and `k_out > 32`) across `M = 1, 2, 7, 14, 21, 28`
+///   for both `Q4_K` and `Q4_KU`.
+/// - Deterministic zero `[M, 3]` uint32 `masses` (while `flags = 0` computes
+///   real non-zero full-vocab `admitted` mass).
+/// - `mx::compile` CSE isolation: calling `try_q4k_head_topk64` (`flags = 0`)
+///   and `try_q4k_head_topk64_ascending_no_mass` (`skip_mass | ascending`) on
+///   the exact same input inside ONE compiled graph dispatches both separately
+///   and never conflates their outputs.
+/// - Widened `a4g64@t64` `M = 2..=7` `a4g64_matrix_nax` dispatch with
+///   `q4k_matrix_splits` on `N = 1664, K = 6656` (`splits = 2` on 40 cores).
+#[test]
+fn q4k_and_q4ku_topk64_ascending_no_mass_parity_and_compile_cse() -> Result<()> {
+    use mlx_core::compiled_graph::{erase_compiled_graphs_matching, invoke_compiled_graph};
+
+    if !unsafe { mlx_sys::mlx_kquant_q4k_matrix_nax_supported() } {
+        eprintln!("skipping: Apple10+ Q4K MatmulLaneQuads kernels unavailable on this device");
+        return Ok(());
+    }
+
+    let (n, k) = (4096i64, 512i64);
+    let valid_vocab = 3000usize;
+    let tie_targets: Vec<(usize, usize)> = (1..=12).map(|i| (19usize, 19 + i * 179)).collect();
+
+    for &(uniform, tag, col_fam, mat_fam) in &[
+        (
+            false,
+            "Q4K",
+            "qmm_matrix_nax_t64_col_topk64_p1",
+            "qmm_matrix_nax_t64_topk64_p1",
+        ),
+        (
+            true,
+            "Q4KU",
+            "qmm_matrix_nax_t64_u_col_topk64_p1",
+            "qmm_matrix_nax_t64_u_topk64_p1",
+        ),
+    ] {
+        let ql = clean_q4k_head_fixture(
+            n,
+            k,
+            0xD100 + u64::from(uniform),
+            uniform,
+            &tie_targets,
+            Some(valid_vocab),
+        )?;
+        let x_all = bf16_input(&[28, k], 0xD200 + u64::from(uniform))?;
+
+        // 1. Exact reverse parity across `M = 1, 2, 7, 14, 21, 28`,
+        //    `top_k = 1, 16, 32, 33, 64`, `softcap = 0.0 / 20.0`, and
+        //    `suppressed = None / Some(row0_top)`.
+        let sweep: &[(usize, usize, f32, usize)] = &[
+            (1, 16, 0.0, valid_vocab),
+            (1, 64, 20.0, n as usize),
+            (2, 1, 0.0, valid_vocab),
+            (2, 16, 0.0, valid_vocab),
+            (2, 33, 20.0, valid_vocab),
+            (2, 64, 0.0, n as usize),
+            (7, 1, 20.0, valid_vocab),
+            (7, 16, 0.0, valid_vocab),
+            (7, 32, 0.0, valid_vocab),
+            (7, 33, 20.0, valid_vocab),
+            (7, 64, 20.0, n as usize),
+            (14, 16, 0.0, valid_vocab),
+            (14, 64, 20.0, valid_vocab),
+            (21, 16, 0.0, valid_vocab),
+            (21, 64, 0.0, n as usize),
+            (28, 16, 0.0, valid_vocab),
+            (28, 64, 20.0, valid_vocab),
+        ];
+
+        for &(m, top_k, softcap, eff_vocab) in sweep {
+            let xm = x_all.slice_axis(0, 0, m as i64)?;
+            xm.eval();
+
+            let (desc_ids0, _, _) = ql
+                .try_q4k_head_topk64(&xm, eff_vocab, top_k, softcap, None)?
+                .ok_or_else(|| Error::from_reason(format!("{tag} M={m} topk64 declined")))?;
+            let row0_top = desc_ids0.to_int32()?[0] as u32;
+
+            for suppressed in [None, Some(row0_top)] {
+                let (d_ids, d_vals, d_mass) = ql
+                    .try_q4k_head_topk64(&xm, eff_vocab, top_k, softcap, suppressed)?
+                    .expect("descending topk64");
+                MxArray::eval_arrays(&[&d_ids, &d_vals, &d_mass])?;
+
+                let ((a_ids, a_vals, a_mass), count) = routes(|| {
+                    let (ids, vals, ms) = ql
+                        .try_q4k_head_topk64_ascending_no_mass(
+                            &xm, eff_vocab, top_k, softcap, suppressed,
+                        )?
+                        .ok_or_else(|| {
+                            Error::from_reason(format!("{tag} M={m} asc topk64 declined"))
+                        })?;
+                    MxArray::eval_arrays(&[&ids, &vals, &ms])?;
+                    Ok((ids, vals, ms))
+                })?;
+
+                let expected_p1 = if m <= 2 { col_fam } else { mat_fam };
+                assert_eq!(
+                    count(expected_p1),
+                    1,
+                    "{tag} M={m} K={top_k}: expected {expected_p1}"
+                );
+                assert_eq!(
+                    count("qmm_matrix_nax_t64_topk64_p2"),
+                    1,
+                    "{tag} M={m} K={top_k}: expected p2"
+                );
+
+                assert_eq!(a_ids.shape()?.as_ref(), &[m as i64, top_k as i64]);
+                assert_eq!(a_vals.shape()?.as_ref(), &[m as i64, top_k as i64]);
+                assert_eq!(a_mass.shape()?.as_ref(), &[m as i64, 3]);
+                assert_eq!(a_mass.dtype()?, DType::Uint32);
+
+                let d_ids_h = d_ids.to_int32()?;
+                let d_vals_h = d_vals.to_float32()?;
+                let d_mass_h = d_mass.to_uint32()?;
+                let a_ids_h = a_ids.to_int32()?;
+                let a_vals_h = a_vals.to_float32()?;
+                let a_mass_h = a_mass.to_uint32()?;
+
+                assert!(
+                    a_mass_h.iter().all(|&v| v == 0u32),
+                    "{tag} M={m} K={top_k}: skip_mass must write deterministic zero masses, got {:?}",
+                    &a_mass_h[..a_mass_h.len().min(9)]
+                );
+                let expected_adm = (eff_vocab - usize::from(suppressed.is_some())) as u32;
+                for row in 0..m {
+                    assert_eq!(
+                        d_mass_h[row * 3 + 2],
+                        expected_adm,
+                        "{tag} M={m} row={row}: descending mass admitted mismatch"
+                    );
+                    let d_row_ids = &d_ids_h[row * top_k..(row + 1) * top_k];
+                    let d_row_vals = &d_vals_h[row * top_k..(row + 1) * top_k];
+                    let a_row_ids = &a_ids_h[row * top_k..(row + 1) * top_k];
+                    let a_row_vals = &a_vals_h[row * top_k..(row + 1) * top_k];
+                    for idx in 0..top_k {
+                        let rev = top_k - 1 - idx;
+                        assert_eq!(
+                            a_row_ids[idx], d_row_ids[rev],
+                            "{tag} M={m} K={top_k} cap={softcap} supp={suppressed:?} row={row} idx={idx}: id mismatch"
+                        );
+                        assert_eq!(
+                            a_row_vals[idx].to_bits(),
+                            d_row_vals[rev].to_bits(),
+                            "{tag} M={m} K={top_k} cap={softcap} supp={suppressed:?} row={row} idx={idx}: val bits mismatch"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Exact all-zero tie-breaking (smallest ID at `top_k - 1`) and
+        //    all-NaN row handling for `M = 2` (col) and `M = 7` (matrix).
+        for m in [2i64, 7] {
+            let x_zero = MxArray::zeros(&[m, k], Some(DType::BFloat16))?;
+            for top_k in [16usize, 64] {
+                let (z_ids, z_vals, z_mass) = ql
+                    .try_q4k_head_topk64_ascending_no_mass(&x_zero, valid_vocab, top_k, 0.0, None)?
+                    .expect("zero tie asc topk64");
+                MxArray::eval_arrays(&[&z_ids, &z_vals, &z_mass])?;
+                let z_ids_h = z_ids.to_int32()?;
+                let z_vals_h = z_vals.to_float32()?;
+                let z_mass_h = z_mass.to_uint32()?;
+                let want_tie: Vec<i32> = (0..top_k as i32).rev().collect();
+                assert!(z_vals_h.iter().all(|&v| v == 0.0));
+                assert!(z_mass_h.iter().all(|&v| v == 0u32));
+                for row in 0..m as usize {
+                    assert_eq!(
+                        &z_ids_h[row * top_k..(row + 1) * top_k],
+                        want_tie.as_slice(),
+                        "{tag} M={m} K={top_k} row={row}: zero tie order mismatch"
+                    );
+                }
+            }
+
+            let mut nan_host = vec![0.0f32; (m * k) as usize];
+            nan_host[0] = f32::NAN;
+            let x_nan = MxArray::from_float32(&nan_host, &[m, k])?.astype(DType::BFloat16)?;
+            let (n_ids, n_vals, n_mass) = ql
+                .try_q4k_head_topk64_ascending_no_mass(&x_nan, valid_vocab, 64, 20.0, None)?
+                .expect("nan asc topk64");
+            MxArray::eval_arrays(&[&n_ids, &n_vals, &n_mass])?;
+            let n_ids_h = n_ids.to_int32()?;
+            let n_vals_h = n_vals.to_float32()?;
+            let n_mass_h = n_mass.to_uint32()?;
+            assert!(
+                n_ids_h[..64].iter().all(|&id| id == -1),
+                "{tag} M={m}: all-NaN row must produce -1 ids"
+            );
+            assert!(
+                n_vals_h[..64].iter().all(|&v| v == f32::NEG_INFINITY),
+                "{tag} M={m}: all-NaN row must produce -inf vals"
+            );
+            assert!(n_mass_h.iter().all(|&v| v == 0u32));
+        }
+
+        // 3. `mx::compile` CSE isolation: calling `flags = 0` and
+        //    `skip_mass | ascending` on the exact same input in ONE compiled
+        //    graph must dispatch both separately and never conflate outputs.
+        let fn_id = 0x7F00_0000_0001_0000u64 + u64::from(uniform);
+        let x7 = x_all.slice_axis(0, 0, 7)?;
+        x7.eval();
+        let (outs, count) = routes(|| {
+            let mut builder = |args: &[MxArray]| -> Result<Vec<MxArray>> {
+                let (d_ids, d_vals, d_mass) = ql
+                    .try_q4k_head_topk64(&args[0], valid_vocab, 16, 0.0, None)?
+                    .expect("compiled desc topk64");
+                let (a_ids, a_vals, a_mass) = ql
+                    .try_q4k_head_topk64_ascending_no_mass(&args[0], valid_vocab, 16, 0.0, None)?
+                    .expect("compiled asc topk64");
+                Ok(vec![d_ids, d_vals, d_mass, a_ids, a_vals, a_mass])
+            };
+            let outs = invoke_compiled_graph(fn_id, &[&x7], 6, false, &mut builder)?
+                .expect("compiled CSE isolation graph must succeed");
+            let refs: Vec<&MxArray> = outs.iter().collect();
+            MxArray::eval_arrays(&refs)?;
+            Ok(outs)
+        })?;
+        erase_compiled_graphs_matching(u64::MAX, fn_id);
+
+        assert_eq!(
+            count("qmm_matrix_nax_t64_topk64_p2"),
+            2,
+            "{tag}: mx::compile CSE must NOT conflate flags=0 and skip_mass|ascending"
+        );
+        let d_ids_c = outs[0].to_int32()?;
+        let d_vals_c = outs[1].to_float32()?;
+        let d_mass_c = outs[2].to_uint32()?;
+        let a_ids_c = outs[3].to_int32()?;
+        let a_vals_c = outs[4].to_float32()?;
+        let a_mass_c = outs[5].to_uint32()?;
+        assert!(
+            a_mass_c.iter().all(|&v| v == 0u32),
+            "{tag}: compiled skip_mass output must have zero masses"
+        );
+        for row in 0..7usize {
+            assert_eq!(
+                d_mass_c[row * 3 + 2],
+                valid_vocab as u32,
+                "{tag}: compiled flags=0 output must retain full-vocab mass"
+            );
+            for idx in 0..16usize {
+                let rev = 15 - idx;
+                assert_eq!(a_ids_c[row * 16 + idx], d_ids_c[row * 16 + rev]);
+                assert_eq!(
+                    a_vals_c[row * 16 + idx].to_bits(),
+                    d_vals_c[row * 16 + rev].to_bits()
+                );
+            }
+        }
+    }
+
+    // 4. Widened `a4g64@t64` `M = 2..=7` with `q4k_matrix_splits` on
+    //    `conv_proj` shape (`N = 1664, K = 6656`, 52 tiles -> `splits = 2` on
+    //    40 cores): verify `col_m2` (M=2) and `m8` (M=3, 7) dispatch with
+    //    `splits = 2` and match FP32 reference.
+    let cores = unsafe { mlx_sys::mlx_gpu_core_count() };
+    if 1664 / 32 >= cores {
+        let ql = a4g64_tiled_projection(1664, 6656, 0xD464)?;
+        let w_f32 = ql
+            .dequantized_weight()?
+            .astype(DType::Float32)?
+            .transpose(None)?;
+        w_f32.eval();
+        let x7 = bf16_input(&[7, 6656], 0xD465)?;
+        let ref_all = x7.astype(DType::Float32)?.matmul(&w_f32)?.to_float32()?;
+        for m in [2i64, 3, 7] {
+            let xm = x7.slice_axis(0, 0, m)?;
+            xm.eval();
+            let (got, cnt) = routes(|| {
+                let y = ql.forward(&xm)?;
+                y.eval();
+                y.astype(DType::Float32)?.to_float32()
+            })?;
+            let expected_fam = if m == 2 {
+                "a4g64_matrix_nax_t64_col"
+            } else {
+                "a4g64_matrix_nax_t64"
+            };
+            assert_eq!(cnt(expected_fam), 1, "a4g64 N=1664 K=6656 M={m}");
+            if cores == 40 {
+                assert_eq!(
+                    cnt("qmm_m8_nax_splits2"),
+                    1,
+                    "a4g64 N=1664 K=6656 M={m} must use splits=2 on 40 cores"
+                );
+            }
+            let total = (m * 1664) as usize;
+            let (mut worst, mut peak) = (0.0f32, 0.0f32);
+            for i in 0..total {
+                assert!(got[i].is_finite(), "a4g64 M={m} idx={i} non-finite");
+                worst = worst.max((got[i] - ref_all[i]).abs());
+                peak = peak.max(ref_all[i].abs());
+            }
+            assert!(
+                worst <= 3e-2 * peak,
+                "a4g64 N=1664 K=6656 M={m}: worst={worst} > 3% of peak={peak}"
+            );
+        }
+    }
+
+    // 5. Widened `a4g64@t64` `M = 2..=7` on Muse-Glimmer `down_proj` shape
+    //    (`N = 6656, K = 19968`, 208 tiles, 624 groups -> `splits = 4` on 40
+    //    cores with `begin = 0, 156, 312, 468`, exercising `begin % 8 == 4`
+    //    scale/bias `sub_g64` indexing in both `col_m2` and `m8`).
+    if 6656 / 32 >= cores {
+        let ql = a4g64_tiled_projection(6656, 19_968, 0xD466)?;
+        let w_f32 = ql
+            .dequantized_weight()?
+            .astype(DType::Float32)?
+            .transpose(None)?;
+        w_f32.eval();
+        let x7 = bf16_input(&[7, 19_968], 0xD467)?;
+        let ref_all = x7.astype(DType::Float32)?.matmul(&w_f32)?.to_float32()?;
+        for m in [2i64, 3, 7] {
+            let xm = x7.slice_axis(0, 0, m)?;
+            xm.eval();
+            let (got, cnt) = routes(|| {
+                let y = ql.forward(&xm)?;
+                y.eval();
+                y.astype(DType::Float32)?.to_float32()
+            })?;
+            let expected_fam = if m == 2 {
+                "a4g64_matrix_nax_t64_col"
+            } else {
+                "a4g64_matrix_nax_t64"
+            };
+            assert_eq!(cnt(expected_fam), 1, "a4g64 N=6656 K=19968 M={m}");
+            if cores == 40 {
+                assert_eq!(
+                    cnt("qmm_m8_nax_splits4"),
+                    1,
+                    "a4g64 N=6656 K=19968 M={m} must use splits=4 (begin%8==4) on 40 cores"
+                );
+            }
+            let total = (m * 6656) as usize;
+            let (mut worst, mut peak) = (0.0f32, 0.0f32);
+            for i in 0..total {
+                assert!(got[i].is_finite(), "a4g64 splits4 M={m} idx={i} non-finite");
+                worst = worst.max((got[i] - ref_all[i]).abs());
+                peak = peak.max(ref_all[i].abs());
+            }
+            assert!(
+                worst <= 3e-2 * peak,
+                "a4g64 N=6656 K=19968 M={m}: worst={worst} > 3% of peak={peak}"
+            );
+        }
+    }
+
     Ok(())
 }
 

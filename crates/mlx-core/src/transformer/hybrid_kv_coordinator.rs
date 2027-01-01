@@ -685,9 +685,29 @@ impl HybridKVCacheCoordinator {
         Ok(released)
     }
 
-    pub fn eval_pending_pool_writes_all(&mut self) -> std::result::Result<(), String> {
+    pub fn pool_grow_totals(&self) -> crate::profiling::PoolGrowStats {
+        let mut total = crate::profiling::PoolGrowStats::default();
         for group_id in 0..self.inner.groups().len() {
-            self.adapter_mut(group_id)?.eval_pending_pool_writes()?;
+            if let Ok(adapter) = self.adapter(group_id) {
+                total.add_stats(adapter.pool_grow_totals());
+            }
+        }
+        total
+    }
+
+    pub fn eval_pending_pool_writes_all(&mut self) -> std::result::Result<(), String> {
+        let mut arrays = Vec::new();
+        for group_id in 0..self.inner.groups().len() {
+            arrays.extend(self.adapter(group_id)?.pending_pool_write_arrays_for_eval());
+        }
+        if !arrays.is_empty() {
+            let refs: Vec<&MxArray> = arrays.iter().collect();
+            MxArray::eval_arrays_with_context(&refs, "eval_pending_pool_writes")
+                .map_err(|e| format!("eval_pending_pool_writes: {e}"))?;
+        }
+        for group_id in 0..self.inner.groups().len() {
+            self.adapter_mut(group_id)?
+                .mark_pending_pool_writes_submitted();
         }
         Ok(())
     }

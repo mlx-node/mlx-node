@@ -441,7 +441,7 @@ fn affine_dequantize_matches_cpu_reference_and_mlx() {
 /// height of the tensor-op tiers (8..32, the partial tiles included) and two
 /// GEMM heights. Run in full on one representative shape per contract; other
 /// shapes run `BOUNDARY_MS` covering every kernel family.
-const ROUTE_MS: [i64; 15] = [1, 3, 7, 8, 9, 12, 15, 16, 17, 23, 24, 31, 32, 64, 87];
+const ROUTE_MS: [i64; 16] = [1, 2, 3, 7, 8, 9, 12, 15, 16, 17, 23, 24, 31, 32, 64, 87];
 const BOUNDARY_MS: [i64; 7] = [1, 3, 8, 12, 24, 64, 87];
 
 /// Every tiled route on the draft shapes, both affine contracts: the family
@@ -488,17 +488,25 @@ fn affine_tiled_routes_match_exact_and_mlx() {
                 // the GPU short of threadgroups (`qmm_splitk`), else take the
                 // GEMM.
                 // On Apple10+ with `has_a4g64_matrix`, `a4g64@t64` routes:
-                // - M = 1 to the 8-SG column kernel (`a4g64_matrix_nax_t64_col`)
-                //   ahead of `qmv_t64`, and
-                // - M = 8..=32 with `(N / 32) >= cores` (or M = 3..=32 under
+                // - M = 1 (all N) and M = 2 with `(N / 32) >= cores` to the
+                //   8-SG column kernel (`a4g64_matrix_nax_t64_col`), and
+                // - M = 3..=32 with `(N / 32) >= cores` (or all N under
                 //   `MLX_KQUANT_A4G64_MATRIX_ALL_M=1`) to `a4g64_matrix_nax_t64`
                 //   recording the matching `qmm_m{8,16,32}_nax_t64` row tier
                 //   even when the 2-SG `tensor_op_tier` grid rule falls back.
+                let cores = unsafe { mlx_sys::mlx_gpu_core_count() } as i64;
                 let a4g64_matrix_expected = kq.mode == "a4g64"
                     && unsafe { mlx_sys::mlx_kquant_q4k_matrix_nax_supported() }
                     && std::env::var_os("MLX_PAGED_ATTN_METALLIB").is_none();
-                let used_a4g64_matrix_col =
-                    kq.mode == "a4g64" && m == 1 && family_count("a4g64_matrix_nax_t64_col") == 1;
+                let register_affine_opt_in = std::env::var_os("MLX_KQUANT_REGISTER_AFFINE")
+                    .as_deref()
+                    == Some(std::ffi::OsStr::new("1"));
+                let a4g64_matrix_m2_32_expected = a4g64_matrix_expected
+                    && (n / 32) >= cores
+                    && !(m == 8 && register_affine_opt_in && n >= 2048 && k <= 8192);
+                let used_a4g64_matrix_col = kq.mode == "a4g64"
+                    && (1..=2).contains(&m)
+                    && family_count("a4g64_matrix_nax_t64_col") == 1;
                 let used_a4g64_matrix = kq.mode == "a4g64"
                     && (3..=32).contains(&m)
                     && family_count("a4g64_matrix_nax_t64") == 1;
@@ -517,12 +525,19 @@ fn affine_tiled_routes_match_exact_and_mlx() {
                 } else {
                     family
                 };
-                if a4g64_matrix_expected && m == 1 {
+                if a4g64_matrix_expected && (m == 1 || (m == 2 && (n / 32) >= cores)) {
                     assert_eq!(
                         family_count("a4g64_matrix_nax_t64_col"),
                         1,
                         "{what}: Apple10+ built-in NAX metallib must dispatch a4g64_matrix_nax_t64_col"
                     );
+                } else if a4g64_matrix_m2_32_expected && (3..=32).contains(&m) {
+                    assert_eq!(
+                        family_count("a4g64_matrix_nax_t64"),
+                        1,
+                        "{what}: Apple10+ built-in NAX metallib must dispatch a4g64_matrix_nax_t64"
+                    );
+                    assert_eq!(family_count(took), 1, "{what}: must take {took}");
                 } else {
                     assert_eq!(family_count(took), 1, "{what}: must take {took}");
                 }
@@ -624,6 +639,7 @@ fn affine_tiled_routes_are_deterministic() {
             for (m, dtype) in [
                 (1i64, DType::BFloat16),
                 (1, DType::Float32),
+                (2, DType::BFloat16),
                 (3, DType::BFloat16),
                 (8, DType::BFloat16),
                 (12, DType::BFloat16),

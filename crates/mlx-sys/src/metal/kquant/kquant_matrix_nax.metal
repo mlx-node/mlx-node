@@ -544,4 +544,17 @@ q4k_qmm_matrix_nax_t64_topk64_p2(
       partial_vals, partial_ids, partial_masses, out_ids, out_vals, out_masses,
       num_groups, M, k_out, row, sg, lane, shared);
 }
+
+// ABI marker kernel proving `q4k_qmm_matrix_nax_t64_*_topk64_p{1,2}` decode
+// packed high-bit flags (`kTopK64FlagSkipMass` / `kTopK64FlagAscending`) from
+// `k_out_flags` (low byte `k_out` in `1..=64`). Host dispatch requires this
+// symbol whenever `flags != 0` so a stale `MLX_PAGED_ATTN_METALLIB` override
+// cannot interpret packed high bits as an out-of-bounds `k_out`.
+[[kernel]] void q4k_qmm_matrix_nax_t64_topk64_flags_abi_v1(
+    device uint* marker [[buffer(0)]],
+    uint tid [[thread_position_in_grid]]) {
+  if (tid == 0u) {
+    marker[0] = 1u;
+  }
+}
 // clang-format on

@@ -517,10 +517,41 @@ impl MuseDflash2Context {
         lineage: &[u32],
         retain_window: bool,
     ) -> Result<Self> {
+        Self::restore_from_window_inner(config, draft, saved_window, lineage, retain_window, false)
+    }
+
+    /// Async counterpart to [`Self::restore_from_window`]: submits the restored
+    /// DFlash2 KV ring via [`DFlash2ContextCache::restore_async`] so prefix-hit
+    /// restore overlaps with subsequent suffix prefill/decode without stalling.
+    ///
+    /// Callers restoring from a live mutable [`DraftContextWindow`] MUST first
+    /// freeze a read-only snapshot via `DraftContextWindow::detach_snapshot()`.
+    pub(crate) fn restore_from_window_async(
+        config: &DFlash2Config,
+        draft: &DFlash2Model,
+        saved_window: &DraftContextWindow,
+        lineage: &[u32],
+        retain_window: bool,
+    ) -> Result<Self> {
+        Self::restore_from_window_inner(config, draft, saved_window, lineage, retain_window, true)
+    }
+
+    fn restore_from_window_inner(
+        config: &DFlash2Config,
+        draft: &DFlash2Model,
+        saved_window: &DraftContextWindow,
+        lineage: &[u32],
+        retain_window: bool,
+        async_eval: bool,
+    ) -> Result<Self> {
         let depth = u32::try_from(lineage.len())
             .map_err(|_| Error::from_reason("Muse-Glimmer DFlash2 lineage exceeds u32"))?;
         let ring = DFlash2ContextCache::new_with_guard_slots(config, DRAFT_RING_GUARD_SLOTS);
-        let cache = DFlash2ContextCache::restore(ring, draft, saved_window, lineage)?;
+        let cache = if async_eval {
+            DFlash2ContextCache::restore_async(ring, draft, saved_window, lineage)?
+        } else {
+            DFlash2ContextCache::restore(ring, draft, saved_window, lineage)?
+        };
         let window = if retain_window {
             let mut live = config.context_window()?;
             if saved_window.end() == depth && saved_window.slots() == live.slots() {

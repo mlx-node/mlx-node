@@ -169,6 +169,19 @@ impl PoolGrowStats {
         }
     }
 
+    /// Accumulate another [`PoolGrowStats`] snapshot into `self` (e.g. summing
+    /// Group 0 + Group 1 counters across a hybrid KV coordinator).
+    pub fn add_stats(&mut self, other: Self) {
+        self.count = self.count.saturating_add(other.count);
+        self.total_ms = (self.total_ms + other.total_ms.max(0.0)).max(0.0);
+        self.drain_ms = (self.drain_ms + other.drain_ms.max(0.0)).max(0.0);
+        self.grow_ms = (self.grow_ms + other.grow_ms.max(0.0)).max(0.0);
+        self.alloc_ms = (self.alloc_ms + other.alloc_ms.max(0.0)).max(0.0);
+        self.copy_ms = (self.copy_ms + other.copy_ms.max(0.0)).max(0.0);
+        self.sync_ms = (self.sync_ms + other.sync_ms.max(0.0)).max(0.0);
+        self.oom_retries = self.oom_retries.saturating_add(other.oom_retries);
+    }
+
     /// This total minus an earlier snapshot, saturating so an out-of-order
     /// baseline yields zero rather than negative values.
     pub fn delta_since(&self, earlier: &Self) -> Self {

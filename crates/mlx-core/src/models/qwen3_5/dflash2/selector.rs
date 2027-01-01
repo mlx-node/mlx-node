@@ -268,7 +268,7 @@ impl CandidateSelector {
         )
     }
 
-    fn effective_valid_vocab_size(&self) -> usize {
+    pub(super) fn effective_valid_vocab_size(&self) -> usize {
         self.valid_vocab_size
             .unwrap_or(self.vocab_size)
             .min(self.vocab_size)
@@ -283,7 +283,6 @@ impl CandidateSelector {
         anchor_ids: &MxArray,
         spanned_layout: Option<SpannedVocabLayout>,
     ) -> Result<(MxArray, MxArray)> {
-        let length = hidden.shape_at(1)? as usize;
         let logits_vocab = logits.shape_at(2)? as usize;
         let active_vocab = self.effective_valid_vocab_size();
         let logits_sliced;
@@ -305,6 +304,29 @@ impl CandidateSelector {
                 (candidates, unary)
             }
         };
+        self.select_lattice_arrays_from_topk(
+            hidden,
+            candidates,
+            unary,
+            anchor_ids,
+            spanned_layout,
+            Some(logits_dtype),
+        )
+    }
+
+    /// Compute predecessor-conditioned transition scores (`[L, K, K]` Float32)
+    /// directly from pre-extracted ascending top-K `(candidates [1, L, K],
+    /// unary [1, L, K])`, bypassing full-vocab logits materialization.
+    pub(super) fn select_lattice_arrays_from_topk(
+        &self,
+        hidden: &MxArray,
+        candidates: MxArray,
+        unary: MxArray,
+        anchor_ids: &MxArray,
+        spanned_layout: Option<SpannedVocabLayout>,
+        source_unary_dtype: Option<DType>,
+    ) -> Result<(MxArray, MxArray)> {
+        let length = hidden.shape_at(1)? as usize;
         let projected = self.hidden_projection.forward(hidden)?.reshape(&[
             length as i64,
             1,
@@ -326,7 +348,7 @@ impl CandidateSelector {
             &projected,
             anchor_ids,
             length,
-            Some(logits_dtype),
+            source_unary_dtype,
         )?;
         Ok((candidates, scores))
     }
@@ -450,7 +472,6 @@ impl CandidateSelector {
                 "DFlash2 select_lattice_arrays_batched batch {batch} != anchors len {n}"
             )));
         }
-        let length = hidden.shape_at(1)? as usize;
         let logits_vocab = logits.shape_at(2)? as usize;
         let active_vocab = self.effective_valid_vocab_size();
         let logits_sliced;
@@ -472,6 +493,38 @@ impl CandidateSelector {
                 (candidates, unary)
             }
         };
+        self.select_lattice_arrays_batched_from_topk(
+            hidden,
+            all_candidates,
+            all_unary,
+            anchors,
+            spanned_layout,
+            Some(logits_dtype),
+        )
+    }
+
+    /// Batched lattice array extraction directly from pre-extracted ascending
+    /// top-K `(all_candidates [N, L, K], all_unary [N, L, K])`.
+    pub(super) fn select_lattice_arrays_batched_from_topk(
+        &self,
+        hidden: &MxArray,
+        all_candidates: MxArray,
+        all_unary: MxArray,
+        anchors: &[u32],
+        spanned_layout: Option<SpannedVocabLayout>,
+        source_unary_dtype: Option<DType>,
+    ) -> Result<Vec<(MxArray, MxArray)>> {
+        let n = anchors.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let batch = hidden.shape_at(0)? as usize;
+        if batch != n {
+            return Err(Error::from_reason(format!(
+                "DFlash2 select_lattice_arrays_batched_from_topk batch {batch} != anchors len {n}"
+            )));
+        }
+        let length = hidden.shape_at(1)? as usize;
         let all_candidates = if all_candidates.dtype()? == DType::Int32 {
             all_candidates
         } else {
@@ -490,12 +543,174 @@ impl CandidateSelector {
             &all_projected,
             anchors,
             length,
-            Some(logits_dtype),
+            source_unary_dtype,
         )?;
         let mut pairs = Vec::with_capacity(n);
         for (i, scores) in per_lane_scores.into_iter().enumerate() {
             let bi = i as i64;
             let cands = all_candidates.slice_axis(0, bi, bi + 1)?;
+            pairs.push((cands, scores));
+        }
+        Ok(pairs)
+    }
+
+    /// Tensor-anchor counterpart to [`Self::select_lattice_arrays_batched_from_topk`]
+    /// for compiled multi-lane head+selector graphs: consumes `anchor_ids: [N]`
+    /// Int32 as a traced graph input (never baking host anchor tokens into the
+    /// tape) with exact 0-ULP parity to the eager batched selector.
+    pub(super) fn select_lattice_arrays_batched_tensor_from_topk(
+        &self,
+        hidden: &MxArray,
+        all_candidates: MxArray,
+        all_unary: MxArray,
+        anchor_ids: &MxArray,
+        spanned_layout: Option<SpannedVocabLayout>,
+        source_unary_dtype: Option<DType>,
+    ) -> Result<Vec<(MxArray, MxArray)>> {
+        let n = hidden.shape_at(0)? as usize;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let n_i64 = n as i64;
+        let length = hidden.shape_at(1)? as usize;
+        let len_i64 = length as i64;
+        let top_k = self.top_k;
+        let k_i64 = top_k as i64;
+        let rank_i64 = self.rank as i64;
+        let all_candidates = if all_candidates.dtype()? == DType::Int32 {
+            all_candidates
+        } else {
+            all_candidates.astype(DType::Int32)?
+        };
+        let all_candidates = if let Some(layout) = spanned_layout {
+            remap_spanned_candidate_ids(&all_candidates, layout)?
+        } else {
+            all_candidates
+        };
+        let all_projected = self.hidden_projection.forward(hidden)?; // [N, L, rank]
+
+        let softcap = self.post_softcap.filter(|&c| c > 0.0).unwrap_or(0.0);
+        let use_cuda = crate::accelerator::cuda_ops_available();
+        let use_metal = !use_cuda
+            && (softcap > 0.0
+                || !matches!(
+                    std::env::var("MLX_DFLASH2_SELECTOR_EDGES_FP32")
+                        .ok()
+                        .as_deref()
+                        .map(str::trim),
+                    Some("0" | "false" | "FALSE" | "off" | "OFF")
+                ))
+            && unsafe { sys::mlx_metal_is_available() && sys::mlx_default_device() == 1 };
+        if top_k == 16 && self.rank == 256 && (use_cuda || use_metal) && self.has_dense_codebooks()
+        {
+            let predecessor = self.predecessor_codebook.get_weight();
+            let successor = self.successor_codebook.get_weight();
+            let unary_arg;
+            let unary_ref = if use_cuda || all_unary.dtype()? == DType::Float32 {
+                &all_unary
+            } else {
+                unary_arg = all_unary.astype(DType::Float32)?;
+                &unary_arg
+            };
+            if use_metal
+                && n > 1
+                && let Some(all_scores) = crate::kernels::dflash2::selector_edges(
+                    &all_candidates,
+                    unary_ref,
+                    &all_projected,
+                    &predecessor,
+                    &successor,
+                    anchor_ids,
+                    softcap,
+                )
+            {
+                let cand_bounds: Vec<i64> = (1..n_i64).collect();
+                let score_bounds: Vec<i64> = (1..n_i64).map(|i| i * len_i64).collect();
+                let cand_lanes = all_candidates.split_sections(&cand_bounds, 0)?;
+                let score_lanes = all_scores
+                    .reshape(&[n_i64 * len_i64, k_i64, k_i64])?
+                    .split_sections(&score_bounds, 0)?;
+                return Ok(cand_lanes.into_iter().zip(score_lanes).collect());
+            }
+            let mut pairs = Vec::with_capacity(n);
+            let mut all_ok = true;
+            for i in 0..n {
+                let bi = i as i64;
+                let cand_i = all_candidates.slice_axis(0, bi, bi + 1)?;
+                let unary_i = unary_ref.slice_axis(0, bi, bi + 1)?;
+                let proj_i = all_projected
+                    .slice_axis(0, bi, bi + 1)?
+                    .reshape(&[len_i64, 1, rank_i64])?;
+                let anchor_i = anchor_ids.slice_axis(0, bi, bi + 1)?;
+                if let Some(scores) = crate::kernels::dflash2::selector_edges(
+                    &cand_i,
+                    &unary_i,
+                    &proj_i,
+                    &predecessor,
+                    &successor,
+                    &anchor_i,
+                    softcap,
+                ) {
+                    pairs.push((cand_i, scores));
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                return Ok(pairs);
+            }
+        }
+
+        // Batched MLX fallback path (exact match to `edge_scores_batched_anchors`,
+        // consuming the traced `[N]` Int32 `anchor_ids` tensor directly).
+        let candidate_flat = all_candidates.reshape(&[n_i64 * len_i64 * k_i64])?;
+        let successors = self
+            .successor_codebook
+            .forward(&candidate_flat)?
+            .reshape(&[n_i64, len_i64, k_i64, rank_i64])?;
+        let anchor_embeddings = self
+            .predecessor_codebook
+            .forward(anchor_ids)?
+            .reshape(&[n_i64, 1, 1, rank_i64])?
+            .broadcast_to(&[n_i64, 1, k_i64, rank_i64])?;
+        let predecessors = if length > 1 {
+            let prev_ids = all_candidates.slice_axis(1, 0, len_i64 - 1)?;
+            let previous = self
+                .predecessor_codebook
+                .forward(&prev_ids.reshape(&[n_i64 * (len_i64 - 1) * k_i64])?)?
+                .reshape(&[n_i64, len_i64 - 1, k_i64, rank_i64])?;
+            MxArray::concatenate(&anchor_embeddings, &previous, 1)?
+        } else {
+            anchor_embeddings
+        };
+        let proj_4d = all_projected.reshape(&[n_i64, len_i64, 1, rank_i64])?;
+        let edges = predecessors
+            .mul(&proj_4d)?
+            .matmul(&successors.transpose(Some(&[0, 1, 3, 2]))?)?;
+        let unary_4d = all_unary.reshape(&[n_i64, len_i64, 1, k_i64])?;
+        let all_scores = if softcap > 0.0 {
+            let unary_f32 = if unary_4d.dtype()? == DType::Float32 {
+                unary_4d
+            } else {
+                unary_4d.astype(DType::Float32)?
+            };
+            let scores_f32 = edges.astype(DType::Float32)?.add(&unary_f32)?;
+            apply_post_edge_softcap(&scores_f32, softcap)?
+        } else {
+            let unary_native = match source_unary_dtype {
+                Some(dt) if unary_4d.dtype()? != dt => unary_4d.astype(dt)?,
+                _ => unary_4d,
+            };
+            edges.add(&unary_native)?.astype(DType::Float32)?
+        };
+        let mut pairs = Vec::with_capacity(n);
+        for i in 0..n {
+            let bi = i as i64;
+            let cands = all_candidates.slice_axis(0, bi, bi + 1)?;
+            let scores = all_scores
+                .slice_axis(0, bi, bi + 1)?
+                .reshape(&[len_i64, k_i64, k_i64])?;
             pairs.push((cands, scores));
         }
         Ok(pairs)
@@ -525,6 +740,47 @@ impl CandidateSelector {
         let anchors: Vec<u32> = lanes.iter().map(|lane| lane.anchor).collect();
         let per_lane =
             self.select_lattice_arrays_batched(hidden, logits, &anchors, spanned_layout)?;
+        self.select_batched_from_lattice_pairs(per_lane, length, lanes, rngs)
+    }
+
+    /// Batched candidate selection directly from pre-extracted ascending top-K
+    /// `(all_candidates [N, L, K], all_unary [N, L, K])`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn select_batched_from_topk(
+        &self,
+        hidden: &MxArray,
+        all_candidates: MxArray,
+        all_unary: MxArray,
+        lanes: &[super::DFlash2BatchProposalLane<'_>],
+        spanned_layout: Option<SpannedVocabLayout>,
+        source_unary_dtype: Option<DType>,
+        rngs: &mut [&mut dyn Rng],
+    ) -> Result<Vec<Result<(SelectorPath, Vec<SparseDistribution>, Option<MxArray>)>>> {
+        let n = lanes.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let length = hidden.shape_at(1)? as usize;
+        let anchors: Vec<u32> = lanes.iter().map(|lane| lane.anchor).collect();
+        let per_lane = self.select_lattice_arrays_batched_from_topk(
+            hidden,
+            all_candidates,
+            all_unary,
+            &anchors,
+            spanned_layout,
+            source_unary_dtype,
+        )?;
+        self.select_batched_from_lattice_pairs(per_lane, length, lanes, rngs)
+    }
+
+    fn select_batched_from_lattice_pairs(
+        &self,
+        per_lane: Vec<(MxArray, MxArray)>,
+        length: usize,
+        lanes: &[super::DFlash2BatchProposalLane<'_>],
+        rngs: &mut [&mut dyn Rng],
+    ) -> Result<Vec<Result<(SelectorPath, Vec<SparseDistribution>, Option<MxArray>)>>> {
+        let n = lanes.len();
 
         let effective_vocab = self.effective_valid_vocab_size();
         let mut results: Vec<

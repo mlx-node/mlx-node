@@ -3468,10 +3468,10 @@ void dispatch_muse_chunk_attention(
   const size_t grid_tgs =
       static_cast<size_t>(kv_heads) * static_cast<size_t>(parts) *
       static_cast<size_t>(chunk_splits);
+  // `bind_inplace_pool_output` on `workspace` already triggers MLX's
+  // `CommandEncoder::maybeInsertBarrier()` once per dependent pass; avoid a
+  // redundant manual `encoder.barrier()` that emits double barriers.
   for (uint32_t p = 0u; p < passes; ++p) {
-    if (p > 0u) {
-      encoder.barrier();
-    }
     cparams.pass = p;
     encoder.set_compute_pipeline_state(split_pipe);
     encoder.set_input_array(q_staged, 0, q_byte_offset);
@@ -3499,7 +3499,8 @@ void dispatch_muse_chunk_attention(
     return;
   }
 
-  encoder.barrier();
+  // `bind_pool_input_zero_budget` on `workspace` already triggers MLX's
+  // `CommandEncoder::maybeInsertBarrier()` before the reduce dispatch.
   cparams.pass = 0u;
   auto* reduce_pipe = muse_round2_pipeline(
       device, "muse_chunk_attention", "muse_chunk_attention_reduce_g16_d128");

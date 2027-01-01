@@ -807,7 +807,8 @@ bool KQuantMatmulQ4KTopK64::is_equivalent(const Primitive &other) const {
   std::memcpy(&lhs_bits, &softcap_, sizeof(lhs_bits));
   std::memcpy(&rhs_bits, &o.softcap_, sizeof(rhs_bits));
   return valid_vocab_ == o.valid_vocab_ && top_k_ == o.top_k_ &&
-         lhs_bits == rhs_bits && suppressed_token_ == o.suppressed_token_;
+         lhs_bits == rhs_bits && suppressed_token_ == o.suppressed_token_ &&
+         flags_ == o.flags_;
 }
 
 std::vector<Shape>
@@ -2212,8 +2213,8 @@ int mlx_kquant_matmul_q4k_argmax(mlx_array *x, mlx_array *w, mlx_array *scales,
 int mlx_kquant_matmul_q4k_topk64(mlx_array *x, mlx_array *w, mlx_array *scales,
                                  mlx_array *biases, int valid_vocab, int top_k,
                                  float softcap, uint32_t suppressed_token,
-                                 mlx_array **out_ids, mlx_array **out_vals,
-                                 mlx_array **out_masses) {
+                                 uint32_t flags, mlx_array **out_ids,
+                                 mlx_array **out_vals, mlx_array **out_masses) {
   using namespace mlx::core;
   if (out_ids) {
     *out_ids = nullptr;
@@ -2232,7 +2233,7 @@ int mlx_kquant_matmul_q4k_topk64(mlx_array *x, mlx_array *w, mlx_array *scales,
     auto result = kquant::quantized_matmul_q4k_topk64(
         *reinterpret_cast<array *>(x), *reinterpret_cast<array *>(w),
         *reinterpret_cast<array *>(scales), *reinterpret_cast<array *>(biases),
-        valid_vocab, top_k, softcap, suppressed_token);
+        valid_vocab, top_k, softcap, suppressed_token, flags);
     if (!result) {
       return 0;
     }

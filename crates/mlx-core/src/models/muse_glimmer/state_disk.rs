@@ -1503,6 +1503,7 @@ impl AsyncBlobReader {
         let worker = std::thread::Builder::new()
             .name("muse-swa-reader".to_string())
             .spawn(move || {
+                crate::utils::host::set_current_thread_qos_user_initiated();
                 while let Ok(mut req) = req_rx.recv() {
                     #[cfg(any(test, feature = "test-hooks"))]
                     {
@@ -2865,75 +2866,6 @@ impl MuseStateStore {
         Ok(Some(id))
     }
 
-    fn is_durably_backed_for_supersede(
-        &self,
-        coordinator: &HybridKVCacheCoordinator,
-        id: EntryId,
-    ) -> bool {
-        let Some(entry) = self.store.get(id) else {
-            return false;
-        };
-        if entry.chain().is_empty() {
-            return false;
-        }
-        if entry.ram().is_some() && self.chain_is_hot(coordinator, id) {
-            return true;
-        }
-        entry.disk().is_some_and(|c| c.landed && !c.chain_owed)
-            && self
-                .disk
-                .as_ref()
-                .is_some_and(|d| d.entry_disk_restorable(entry))
-    }
-
-    fn has_deeper_restorable_descendant(
-        &self,
-        coordinator: &HybridKVCacheCoordinator,
-        entry: &Entry<MuseStateAnchor>,
-    ) -> bool {
-        let depth = entry.chain().len();
-        if depth == 0 {
-            return false;
-        }
-        self.store.entries().any(|other| {
-            !other.checkpoint()
-                && other.chain().len() > depth
-                && other.chain()[..depth] == entry.chain()[..]
-                && self.is_durably_backed_for_supersede(coordinator, other.id())
-        })
-    }
-
-    /// True if `entry` is at least two generations behind a deeper restorable descendant
-    /// (`entry < mid < deep` on the same prefix chain). Identifies older intermediate turn
-    /// junctions even when a dead `<thinking>` leaf branched off `entry`, without touching
-    /// the current turn's immediate prompt junction (`entry < E_N`, 1 step) or explicit
-    /// `prompt_heads`.
-    fn has_two_gen_restorable_descendant(
-        &self,
-        coordinator: &HybridKVCacheCoordinator,
-        entry: &Entry<MuseStateAnchor>,
-    ) -> bool {
-        let depth = entry.chain().len();
-        if depth == 0 {
-            return false;
-        }
-        self.store.entries().any(|deep| {
-            let deep_len = deep.chain().len();
-            !deep.checkpoint()
-                && deep_len > depth
-                && deep.chain()[..depth] == entry.chain()[..]
-                && self.is_durably_backed_for_supersede(coordinator, deep.id())
-                && self.store.entries().any(|mid| {
-                    let mid_len = mid.chain().len();
-                    !mid.checkpoint()
-                        && mid_len > depth
-                        && mid_len < deep_len
-                        && mid.chain()[..depth] == entry.chain()[..]
-                        && deep.chain()[..mid_len] == mid.chain()[..]
-                })
-        })
-    }
-
     /// Enforce `self.ram_cap` (in host-RAM anchor bytes):
     /// 1. Retire oldest unused `Checkpoint` with RAM copy.
     /// 2. Drop RAM on LRU `Ordinary` entry already durably backed on SSD (`landed && !chain_owed`).
@@ -2956,7 +2888,14 @@ impl MuseStateStore {
         protect: Option<EntryId>,
         skip_stage: &[EntryId],
     ) {
+        if self.ram_anchor_bytes() <= self.ram_cap {
+            return;
+        }
         let mut changed = false;
+
+        // Priority 1: oldest Checkpoint with RAM copy -> retire completely.
+        // Drain eligible checkpoints first so checkpoint-only trims return without
+        // acquiring BlockAllocator / ColdCacheManager locks or building the prefix tree.
         while self.ram_anchor_bytes() > self.ram_cap {
             let pending_id = self
                 .disk
@@ -2966,8 +2905,6 @@ impl MuseStateStore {
                 .disk
                 .as_ref()
                 .and_then(|d| d.engine.chain.as_ref().map(|c| c.id));
-
-            // Priority 1: oldest Checkpoint with RAM copy -> retire completely.
             let cp_victim = self
                 .store
                 .entries()
@@ -2981,32 +2918,70 @@ impl MuseStateStore {
                 })
                 .min_by_key(|entry| (entry.last_used(), entry.id()))
                 .map(Entry::id);
-            if let Some(id) = cp_victim {
-                self.seq_checkpoints.retain(|_, v| *v != id);
-                self.retire_entry(id);
-                changed = true;
+            let Some(id) = cp_victim else {
+                break;
+            };
+            self.seq_checkpoints.retain(|_, v| *v != id);
+            self.retire_entry(id);
+            changed = true;
+        }
+        if self.ram_anchor_bytes() <= self.ram_cap {
+            if changed {
+                self.sync_marks(coordinator);
+                self.sync_host_budget();
+            }
+            return;
+        }
+
+        // Precompute SSD restorability (`disk_durable_ids`), `durably_backed_ids`,
+        // and the compressed strict-prefix tree once, pinned to `ColdCacheManager::removal_epoch`
+        // so concurrent cold-cache evictions invalidate and refresh the snapshot before any
+        // Priority 2 `drop_ram`, Priority 2b ancestor removal, or Priority 4 tip decision.
+        let (mut disk_durable_ids, mut snapshot_epoch, mut prefix_tree) =
+            self.build_trim_durability_snapshot(coordinator, true);
+        let mut epoch_rebuilds = 0usize;
+        const MAX_EPOCH_REBUILDS: usize = 8;
+
+        while self.ram_anchor_bytes() > self.ram_cap {
+            if self.trim_durability_snapshot_stale(snapshot_epoch) {
+                let use_disk = epoch_rebuilds < MAX_EPOCH_REBUILDS;
+                epoch_rebuilds = epoch_rebuilds.saturating_add(1);
+                (disk_durable_ids, snapshot_epoch, prefix_tree) =
+                    self.build_trim_durability_snapshot(coordinator, use_disk);
                 continue;
             }
+            let pending_id = self
+                .disk
+                .as_ref()
+                .and_then(|d| d.engine.pending.as_ref().map(|p| p.id));
+            let chain_id = self
+                .disk
+                .as_ref()
+                .and_then(|d| d.engine.chain.as_ref().map(|c| c.id));
 
             // Priority 2: LRU Ordinary with RAM copy AND fully restorable durable SSD copy.
             let landed_victim = self
                 .store
                 .entries()
                 .filter(|entry| {
+                    let id = entry.id();
                     !entry.checkpoint()
                         && entry.ram().is_some()
-                        && entry.disk().is_some_and(|c| c.landed && !c.chain_owed)
-                        && self
-                            .disk
-                            .as_ref()
-                            .is_some_and(|d| d.entry_disk_restorable(entry))
-                        && Some(entry.id()) != protect
+                        && disk_durable_ids.contains(&id)
+                        && Some(id) != protect
                         && !self.store.in_use(entry.mark())
-                        && pending_id != Some(entry.id())
+                        && pending_id != Some(id)
                 })
                 .min_by_key(|entry| (entry.last_used(), entry.id()))
                 .map(Entry::id);
             if let Some(id) = landed_victim {
+                if self.trim_durability_snapshot_stale(snapshot_epoch) {
+                    let use_disk = epoch_rebuilds < MAX_EPOCH_REBUILDS;
+                    epoch_rebuilds = epoch_rebuilds.saturating_add(1);
+                    (disk_durable_ids, snapshot_epoch, prefix_tree) =
+                        self.build_trim_durability_snapshot(coordinator, use_disk);
+                    continue;
+                }
                 self.store.drop_ram(id);
                 changed = true;
                 continue;
@@ -3028,18 +3003,26 @@ impl MuseStateStore {
                         && !self.store.in_use(entry.mark())
                         && pending_id != Some(id)
                         && !self.is_prompt_head(id)
-                        && ((self.store.superseded(id)
-                            && self.has_deeper_restorable_descendant(coordinator, entry))
-                            || self.has_two_gen_restorable_descendant(coordinator, entry))
+                        && ((prefix_tree.superseded(id)
+                            && prefix_tree.has_deeper_restorable_descendant(id))
+                            || prefix_tree.has_two_gen_restorable_descendant(id))
                 })
                 .min_by_key(|entry| (entry.last_used(), entry.id()))
                 .map(Entry::id);
             if let Some(id) = superseded_victim {
+                if self.trim_durability_snapshot_stale(snapshot_epoch) {
+                    let use_disk = epoch_rebuilds < MAX_EPOCH_REBUILDS;
+                    epoch_rebuilds = epoch_rebuilds.saturating_add(1);
+                    (disk_durable_ids, snapshot_epoch, prefix_tree) =
+                        self.build_trim_durability_snapshot(coordinator, use_disk);
+                    continue;
+                }
                 if let Some(disk) = self.disk.as_mut() {
                     disk.engine.cancel_chain_for(id);
                 }
                 self.remove_entry_metadata(id);
                 self.store.remove(id);
+                prefix_tree.remove(id);
                 changed = true;
                 continue;
             }
@@ -3104,6 +3087,13 @@ impl MuseStateStore {
             {
                 break;
             }
+            if self.trim_durability_snapshot_stale(snapshot_epoch) {
+                let use_disk = epoch_rebuilds < MAX_EPOCH_REBUILDS;
+                epoch_rebuilds = epoch_rebuilds.saturating_add(1);
+                (disk_durable_ids, snapshot_epoch, prefix_tree) =
+                    self.build_trim_durability_snapshot(coordinator, use_disk);
+                continue;
+            }
             let erase_victim = self
                 .store
                 .entries()
@@ -3117,7 +3107,7 @@ impl MuseStateStore {
                 })
                 .min_by_key(|entry| {
                     let id = entry.id();
-                    let is_lineage_tip = !self.has_deeper_restorable_descendant(coordinator, entry);
+                    let is_lineage_tip = !prefix_tree.has_deeper_restorable_descendant(id);
                     (
                         is_lineage_tip,
                         self.is_prompt_head(id),
@@ -3131,17 +3121,190 @@ impl MuseStateStore {
                 break;
             };
             if let Some(disk) = self.disk.as_mut() {
+                // If the batched durability snapshot fell back conservatively
+                // (`snapshot_epoch == None`) during concurrent cold-cache eviction,
+                // check the victim live before erasing so we never destroy a
+                // still-restorable landed SSD copy when dropping RAM suffices.
+                let keep_ssd = self
+                    .store
+                    .get(id)
+                    .and_then(|entry| {
+                        let copy = entry.disk()?;
+                        (copy.landed && !copy.chain_owed).then(|| disk.entry_disk_restorable(entry))
+                    })
+                    .unwrap_or(false);
+                if keep_ssd {
+                    self.store.drop_ram(id);
+                    changed = true;
+                    continue;
+                }
                 disk.engine.erase(&mut self.store, id);
             } else {
                 self.store.remove(id);
             }
             self.remove_entry_metadata(id);
+            prefix_tree.remove(id);
             changed = true;
         }
         if changed {
             self.sync_marks(coordinator);
             self.sync_host_budget();
         }
+    }
+
+    fn trim_durability_snapshot_stale(&self, snapshot_epoch: Option<u64>) -> bool {
+        let Some(expected) = snapshot_epoch else {
+            return false;
+        };
+        let Some(disk) = self.disk.as_ref() else {
+            return false;
+        };
+        disk.tier.manager.removal_epoch() != Some(expected)
+    }
+
+    fn build_trim_durability_snapshot(
+        &self,
+        coordinator: &HybridKVCacheCoordinator,
+        include_disk_durability: bool,
+    ) -> (HashSet<EntryId>, Option<u64>, TrimPrefixTree) {
+        // Precompute SSD restorability for landed, non-owed Ordinary entries in at most
+        // 2 ColdCacheManager::index lock acquisitions (1 for state keys, 1 for deduplicated KV keys),
+        // requiring identical `removal_epoch` across both queries so concurrent writer evictions
+        // can never leave a torn entry marked durable.
+        let mut disk_durable_ids: HashSet<EntryId> = HashSet::new();
+        let mut snapshot_epoch: Option<u64> = None;
+        if include_disk_durability && let Some(disk) = self.disk.as_ref() {
+            let landed_candidates: Vec<(&Entry<MuseStateAnchor>, ColdCacheKey)> = self
+                .store
+                .entries()
+                .filter_map(|entry| {
+                    if entry.checkpoint() || entry.chain().is_empty() {
+                        return None;
+                    }
+                    let copy = entry.disk()?;
+                    (copy.landed && !copy.chain_owed).then_some((entry, copy.key))
+                })
+                .collect();
+            if !landed_candidates.is_empty() {
+                let state_keys: Vec<ColdCacheKey> =
+                    landed_candidates.iter().map(|(_, key)| *key).collect();
+                for attempt in 0..2usize {
+                    disk_durable_ids.clear();
+                    snapshot_epoch = None;
+                    let Some((state_present, state_epoch)) = disk
+                        .tier
+                        .manager
+                        .contains_many_in(ColdGroup::DFlash2State, &state_keys)
+                    else {
+                        break;
+                    };
+                    let mut unique_kv_keys: Vec<ColdCacheKey> = Vec::new();
+                    let mut kv_key_to_idx: HashMap<ColdCacheKey, usize> = HashMap::new();
+                    let mut surviving: Vec<(EntryId, usize, usize)> = Vec::new();
+                    let mut kv_indices: Vec<usize> = Vec::new();
+                    for ((entry, _), present) in landed_candidates.iter().zip(state_present) {
+                        if !present {
+                            continue;
+                        }
+                        let start = kv_indices.len();
+                        for key in disk.engine.kv_chain_keys(entry) {
+                            let idx = *kv_key_to_idx.entry(key).or_insert_with(|| {
+                                let next = unique_kv_keys.len();
+                                unique_kv_keys.push(key);
+                                next
+                            });
+                            kv_indices.push(idx);
+                        }
+                        surviving.push((entry.id(), start, kv_indices.len()));
+                    }
+                    if surviving.is_empty() {
+                        break;
+                    }
+                    if unique_kv_keys.is_empty() {
+                        for (id, _, _) in surviving {
+                            disk_durable_ids.insert(id);
+                        }
+                        snapshot_epoch = Some(state_epoch);
+                        break;
+                    }
+                    if let Some((kv_present, kv_epoch)) = disk
+                        .tier
+                        .manager
+                        .contains_many_in(ColdGroup::Kv, &unique_kv_keys)
+                    {
+                        if kv_epoch != state_epoch {
+                            if attempt == 0 {
+                                continue;
+                            }
+                            // Active concurrent eviction across both attempts: stay conservative
+                            // with empty `disk_durable_ids` rather than risking dropping a last copy.
+                            break;
+                        }
+                        for (id, start, end) in surviving {
+                            if kv_indices[start..end].iter().all(|&idx| kv_present[idx]) {
+                                disk_durable_ids.insert(id);
+                            }
+                        }
+                        if !disk_durable_ids.is_empty() {
+                            snapshot_epoch = Some(kv_epoch);
+                        }
+                        break;
+                    }
+                    // Index lock poisoned: only empty KV key lists match `missing_keys == 0`,
+                    // and `snapshot_epoch` remains `None` (conservative).
+                    for (id, start, end) in surviving {
+                        if start == end {
+                            disk_durable_ids.insert(id);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Precompute `durably_backed` matching `is_durably_backed_for_supersede`:
+        // `(has_ram && chain_hot) || (landed && !chain_owed && entry_disk_restorable)`
+        // using at most 1 BlockAllocator lock acquisition for all non-disk-durable RAM entries.
+        let mut durably_backed_ids: HashSet<EntryId> = disk_durable_ids.clone();
+        {
+            let ram_hot_candidates: Vec<(EntryId, &[u64])> = self
+                .store
+                .entries()
+                .filter_map(|entry| {
+                    let id = entry.id();
+                    if !entry.checkpoint()
+                        && !entry.chain().is_empty()
+                        && entry.ram().is_some()
+                        && !disk_durable_ids.contains(&id)
+                    {
+                        Some((id, entry.chain()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !ram_hot_candidates.is_empty() {
+                let chains: Vec<&[u64]> = ram_hot_candidates.iter().map(|&(_, c)| c).collect();
+                let hot_flags = coordinator.full_adapter().all_prefix_cached_batch(&chains);
+                for ((id, _), is_hot) in ram_hot_candidates.into_iter().zip(hot_flags) {
+                    if is_hot {
+                        durably_backed_ids.insert(id);
+                    }
+                }
+            }
+        }
+
+        // Build the compressed strict-prefix tree of non-empty-chain Ordinary entries once
+        // and update it incrementally in O(H) when Priority 2b or Priority 4 removes an entry.
+        let prefix_tree = TrimPrefixTree::build(self.store.entries().filter_map(|entry| {
+            if entry.checkpoint() {
+                return None;
+            }
+            let id = entry.id();
+            Some((id, entry.chain(), durably_backed_ids.contains(&id)))
+        }));
+
+        (disk_durable_ids, snapshot_epoch, prefix_tree)
     }
 
     fn remove_entry_metadata(&mut self, id: EntryId) {
@@ -5384,4 +5547,599 @@ pub fn planned_rolling_checkpoints_after(
         breaks.dedup();
     }
     breaks
+}
+
+// ---------------------------------------------------------------------------
+// Compressed Strict-Prefix Tree for O(N) `trim_ram_to_cap_inner`
+// ---------------------------------------------------------------------------
+
+struct TrimPrefixNode {
+    depth: usize,
+    parent: Option<usize>,
+    /// `(child_chain[self.depth], child_node_idx)` for each direct child in the compressed tree.
+    children: Vec<(u64, usize)>,
+    live_count: usize,
+    durable_count: usize,
+    sub_live: usize,
+    sub_durable: usize,
+    /// Number of strict descendant nodes `v` with `live_count[v] > 0 && sub_durable[v] > 0`.
+    two_gen_count: usize,
+    /// True iff at least one child subtree is live and all live child subtrees share the same
+    /// `child_chain[self.depth]`.
+    superseded: bool,
+}
+
+/// Compressed strict-prefix forest of non-empty-chain `Ordinary` entries used by
+/// [`MuseStateStore::trim_ram_to_cap_inner`] to evaluate `superseded`,
+/// `has_deeper_restorable_descendant`, and `has_two_gen_restorable_descendant` in O(1)
+/// with O(H) incremental updates on removal.
+struct TrimPrefixTree {
+    nodes: Vec<TrimPrefixNode>,
+    /// Maps each non-empty-chain Ordinary `EntryId` to `(node_idx, durably_backed)`.
+    entries: HashMap<EntryId, (usize, bool)>,
+}
+
+impl TrimPrefixTree {
+    fn build<'a>(items: impl IntoIterator<Item = (EntryId, &'a [u64], bool)>) -> Self {
+        let mut sorted: Vec<(EntryId, &'a [u64], bool)> = items
+            .into_iter()
+            .filter(|(_, chain, _)| !chain.is_empty())
+            .collect();
+        if sorted.is_empty() {
+            return Self {
+                nodes: Vec::new(),
+                entries: HashMap::new(),
+            };
+        }
+        sorted.sort_unstable_by(|a, b| a.1.cmp(b.1));
+
+        let mut nodes: Vec<TrimPrefixNode> = Vec::new();
+        let mut unique_chains: Vec<&'a [u64]> = Vec::new();
+        let mut entries: HashMap<EntryId, (usize, bool)> = HashMap::with_capacity(sorted.len());
+
+        for (id, chain, durable) in sorted {
+            let node_idx = if unique_chains.last().copied() == Some(chain) {
+                nodes.len() - 1
+            } else {
+                let idx = nodes.len();
+                unique_chains.push(chain);
+                nodes.push(TrimPrefixNode {
+                    depth: chain.len(),
+                    parent: None,
+                    children: Vec::new(),
+                    live_count: 0,
+                    durable_count: 0,
+                    sub_live: 0,
+                    sub_durable: 0,
+                    two_gen_count: 0,
+                    superseded: false,
+                });
+                idx
+            };
+            nodes[node_idx].live_count += 1;
+            if durable {
+                nodes[node_idx].durable_count += 1;
+            }
+            debug_assert!(
+                !entries.contains_key(&id),
+                "duplicate EntryId {id} in TrimPrefixTree"
+            );
+            entries.insert(id, (node_idx, durable));
+        }
+
+        // Link each unique chain to its deepest strict-prefix ancestor via one monotonic stack pass.
+        let mut stack: Vec<usize> = Vec::new();
+        for u in 0..nodes.len() {
+            let chain_u = unique_chains[u];
+            while let Some(&top) = stack.last() {
+                if chain_u.starts_with(unique_chains[top]) {
+                    break;
+                }
+                stack.pop();
+            }
+            if let Some(&parent) = stack.last() {
+                nodes[u].parent = Some(parent);
+                let next_blk = chain_u[nodes[parent].depth];
+                nodes[parent].children.push((next_blk, u));
+            }
+            stack.push(u);
+        }
+
+        let mut tree = Self { nodes, entries };
+        // Every parent index is strictly smaller than its children, so reverse order is bottom-up.
+        for u in (0..tree.nodes.len()).rev() {
+            tree.recompute_node(u);
+        }
+        tree
+    }
+
+    fn recompute_node(&mut self, u: usize) {
+        let mut sub_live = 0usize;
+        let mut sub_durable = 0usize;
+        let mut two_gen_count = 0usize;
+        let mut next_block: Option<u64> = None;
+        let mut multiple_next_blocks = false;
+        for &(edge_blk, child) in &self.nodes[u].children {
+            let c = &self.nodes[child];
+            let child_total_live = c.live_count + c.sub_live;
+            sub_live += child_total_live;
+            sub_durable += c.durable_count + c.sub_durable;
+            two_gen_count += usize::from(c.live_count > 0 && c.sub_durable > 0) + c.two_gen_count;
+            if child_total_live > 0 {
+                match next_block {
+                    None => next_block = Some(edge_blk),
+                    Some(prev) if prev != edge_blk => multiple_next_blocks = true,
+                    Some(_) => {}
+                }
+            }
+        }
+        let node = &mut self.nodes[u];
+        node.sub_live = sub_live;
+        node.sub_durable = sub_durable;
+        node.two_gen_count = two_gen_count;
+        node.superseded = next_block.is_some() && !multiple_next_blocks;
+    }
+
+    fn remove(&mut self, id: EntryId) {
+        let Some((node_idx, was_durable)) = self.entries.remove(&id) else {
+            return;
+        };
+        let node = &mut self.nodes[node_idx];
+        debug_assert!(node.live_count > 0);
+        node.live_count -= 1;
+        if was_durable {
+            debug_assert!(node.durable_count > 0);
+            node.durable_count -= 1;
+        }
+        let mut cur = node.parent;
+        while let Some(u) = cur {
+            self.recompute_node(u);
+            cur = self.nodes[u].parent;
+        }
+    }
+
+    fn superseded(&self, id: EntryId) -> bool {
+        self.entries
+            .get(&id)
+            .is_some_and(|&(u, _)| self.nodes[u].superseded)
+    }
+
+    fn has_deeper_restorable_descendant(&self, id: EntryId) -> bool {
+        self.entries
+            .get(&id)
+            .is_some_and(|&(u, _)| self.nodes[u].sub_durable > 0)
+    }
+
+    fn has_two_gen_restorable_descendant(&self, id: EntryId) -> bool {
+        self.entries
+            .get(&id)
+            .is_some_and(|&(u, _)| self.nodes[u].two_gen_count > 0)
+    }
+}
+
+#[cfg(test)]
+mod trim_prefix_tree_tests {
+    use super::{EntryId, TrimPrefixTree};
+
+    struct OracleEntry {
+        id: EntryId,
+        chain: Vec<u64>,
+        durable: bool,
+    }
+
+    fn build_tree(entries: &[OracleEntry]) -> TrimPrefixTree {
+        TrimPrefixTree::build(
+            entries
+                .iter()
+                .map(|e| (e.id, e.chain.as_slice(), e.durable)),
+        )
+    }
+
+    fn oracle_superseded_non_empty(entries: &[OracleEntry], target: &OracleEntry) -> bool {
+        let depth = target.chain.len();
+        if depth == 0 {
+            return false;
+        }
+        let mut next: Option<u64> = None;
+        for other in entries {
+            if other.chain.len() <= depth || other.chain[..depth] != target.chain[..] {
+                continue;
+            }
+            match next {
+                Some(block) if block != other.chain[depth] => return false,
+                _ => next = Some(other.chain[depth]),
+            }
+        }
+        next.is_some()
+    }
+
+    fn oracle_has_deeper(entries: &[OracleEntry], target: &OracleEntry) -> bool {
+        let depth = target.chain.len();
+        if depth == 0 {
+            return false;
+        }
+        entries.iter().any(|other| {
+            other.chain.len() > depth && other.chain[..depth] == target.chain[..] && other.durable
+        })
+    }
+
+    fn oracle_has_two_gen(entries: &[OracleEntry], target: &OracleEntry) -> bool {
+        let depth = target.chain.len();
+        if depth == 0 {
+            return false;
+        }
+        entries.iter().any(|deep| {
+            let deep_len = deep.chain.len();
+            deep_len > depth
+                && deep.chain[..depth] == target.chain[..]
+                && deep.durable
+                && entries.iter().any(|mid| {
+                    let mid_len = mid.chain.len();
+                    mid_len > depth
+                        && mid_len < deep_len
+                        && mid.chain[..depth] == target.chain[..]
+                        && deep.chain[..mid_len] == mid.chain[..]
+                })
+        })
+    }
+
+    fn assert_matches_oracle(tree: &TrimPrefixTree, entries: &[OracleEntry], ctx: &str) {
+        for entry in entries {
+            assert_eq!(
+                tree.superseded(entry.id),
+                oracle_superseded_non_empty(entries, entry),
+                "{ctx}: superseded mismatch for id={} chain={:?}",
+                entry.id,
+                entry.chain
+            );
+            assert_eq!(
+                tree.has_deeper_restorable_descendant(entry.id),
+                oracle_has_deeper(entries, entry),
+                "{ctx}: has_deeper mismatch for id={} chain={:?}",
+                entry.id,
+                entry.chain
+            );
+            assert_eq!(
+                tree.has_two_gen_restorable_descendant(entry.id),
+                oracle_has_two_gen(entries, entry),
+                "{ctx}: has_two_gen mismatch for id={} chain={:?}",
+                entry.id,
+                entry.chain
+            );
+        }
+    }
+
+    fn remove_from_both(tree: &mut TrimPrefixTree, entries: &mut Vec<OracleEntry>, id: EntryId) {
+        entries.retain(|e| e.id != id);
+        tree.remove(id);
+    }
+
+    #[test]
+    fn linear_chain_a_b_c_d_matches_oracle_through_removals() {
+        let mut entries = vec![
+            OracleEntry {
+                id: 1,
+                chain: vec![10],
+                durable: false,
+            },
+            OracleEntry {
+                id: 2,
+                chain: vec![10, 20],
+                durable: false,
+            },
+            OracleEntry {
+                id: 3,
+                chain: vec![10, 20, 30],
+                durable: false,
+            },
+            OracleEntry {
+                id: 4,
+                chain: vec![10, 20, 30, 40],
+                durable: true,
+            },
+        ];
+        let mut tree = build_tree(&entries);
+        assert!(tree.superseded(1));
+        assert!(tree.has_deeper_restorable_descendant(1));
+        assert!(tree.has_two_gen_restorable_descendant(1));
+        assert!(tree.superseded(2));
+        assert!(tree.has_deeper_restorable_descendant(2));
+        assert!(tree.has_two_gen_restorable_descendant(2));
+        assert!(tree.superseded(3));
+        assert!(tree.has_deeper_restorable_descendant(3));
+        assert!(!tree.has_two_gen_restorable_descendant(3));
+        assert!(!tree.superseded(4));
+        assert!(!tree.has_deeper_restorable_descendant(4));
+        assert!(!tree.has_two_gen_restorable_descendant(4));
+        assert_matches_oracle(&tree, &entries, "linear initial");
+
+        // Evict B: A still has two-gen via A < C < D.
+        remove_from_both(&mut tree, &mut entries, 2);
+        assert!(tree.has_two_gen_restorable_descendant(1));
+        assert_matches_oracle(&tree, &entries, "linear after removing B");
+
+        // Evict C: A loses two-gen, retains deeper durable D and superseded.
+        remove_from_both(&mut tree, &mut entries, 3);
+        assert!(!tree.has_two_gen_restorable_descendant(1));
+        assert!(tree.has_deeper_restorable_descendant(1));
+        assert!(tree.superseded(1));
+        assert_matches_oracle(&tree, &entries, "linear after removing C");
+
+        // Evict D: A is now a lone tip.
+        remove_from_both(&mut tree, &mut entries, 4);
+        assert!(!tree.has_two_gen_restorable_descendant(1));
+        assert!(!tree.has_deeper_restorable_descendant(1));
+        assert!(!tree.superseded(1));
+        assert_matches_oracle(&tree, &entries, "linear after removing D");
+    }
+
+    #[test]
+    fn branching_thinking_leaf_and_iter1_evict_b_flips_a_two_gen() {
+        // A -> B -> C (durable), plus dead `<thinking>` leaf A -> X.
+        let mut entries = vec![
+            OracleEntry {
+                id: 1,
+                chain: vec![1],
+                durable: false,
+            },
+            OracleEntry {
+                id: 2,
+                chain: vec![1, 2],
+                durable: false,
+            },
+            OracleEntry {
+                id: 3,
+                chain: vec![1, 2, 3],
+                durable: true,
+            },
+            OracleEntry {
+                id: 4,
+                chain: vec![1, 99],
+                durable: false,
+            },
+        ];
+        let mut tree = build_tree(&entries);
+        // Before Iteration 1: A is branched (superseded=false), but has two-gen A < B < C.
+        assert!(!tree.superseded(1));
+        assert!(tree.has_deeper_restorable_descendant(1));
+        assert!(tree.has_two_gen_restorable_descendant(1));
+        assert!(tree.superseded(2));
+        assert!(tree.has_deeper_restorable_descendant(2));
+        assert!(!tree.has_two_gen_restorable_descendant(2));
+        assert_matches_oracle(&tree, &entries, "branching initial");
+
+        // Iteration 1 evicts B: on Iteration 2, A's two-gen MUST flip from true to false!
+        remove_from_both(&mut tree, &mut entries, 2);
+        assert!(!tree.superseded(1));
+        assert!(tree.has_deeper_restorable_descendant(1));
+        assert!(!tree.has_two_gen_restorable_descendant(1));
+        assert_matches_oracle(&tree, &entries, "branching after iter-1 evicting B");
+
+        // Evicting dead `<thinking>` leaf X makes A linearly superseded by C again.
+        remove_from_both(&mut tree, &mut entries, 4);
+        assert!(tree.superseded(1));
+        assert!(tree.has_deeper_restorable_descendant(1));
+        assert!(!tree.has_two_gen_restorable_descendant(1));
+        assert_matches_oracle(&tree, &entries, "branching after evicting X");
+
+        // Evicting durable C clears A's superseded and deeper descendant flags.
+        remove_from_both(&mut tree, &mut entries, 3);
+        assert!(!tree.superseded(1));
+        assert!(!tree.has_deeper_restorable_descendant(1));
+        assert_matches_oracle(&tree, &entries, "branching after evicting C");
+    }
+
+    #[test]
+    fn compressed_tree_superseded_same_vs_different_next_block() {
+        // [a, b] with direct compressed children [a, b, x, y] and [a, b, x, z] (no [a, b, x] node):
+        // both children share next block `x`, so [a, b] MUST be superseded.
+        let same_next = vec![
+            OracleEntry {
+                id: 1,
+                chain: vec![1, 2],
+                durable: false,
+            },
+            OracleEntry {
+                id: 2,
+                chain: vec![1, 2, 10, 20],
+                durable: true,
+            },
+            OracleEntry {
+                id: 3,
+                chain: vec![1, 2, 10, 30],
+                durable: false,
+            },
+        ];
+        let tree_same = build_tree(&same_next);
+        assert!(tree_same.superseded(1));
+        assert!(tree_same.has_deeper_restorable_descendant(1));
+        assert!(!tree_same.has_two_gen_restorable_descendant(1));
+        assert_matches_oracle(&tree_same, &same_next, "compressed same next_block");
+
+        // [a, b] with [a, b, x, y], [a, b, w, z], and [a, b, x, k]:
+        // distinct next blocks `x` and `w`, so [a, b] MUST NOT be superseded (even though
+        // a later child repeats `x`).
+        let mut diff_next = vec![
+            OracleEntry {
+                id: 1,
+                chain: vec![1, 2],
+                durable: false,
+            },
+            OracleEntry {
+                id: 2,
+                chain: vec![1, 2, 10, 20],
+                durable: true,
+            },
+            OracleEntry {
+                id: 3,
+                chain: vec![1, 2, 99, 30],
+                durable: false,
+            },
+            OracleEntry {
+                id: 4,
+                chain: vec![1, 2, 10, 40],
+                durable: false,
+            },
+        ];
+        let mut tree_diff = build_tree(&diff_next);
+        assert!(!tree_diff.superseded(1));
+        assert!(tree_diff.has_deeper_restorable_descendant(1));
+        assert!(!tree_diff.has_two_gen_restorable_descendant(1));
+        assert_matches_oracle(&tree_diff, &diff_next, "compressed different next_block");
+
+        // Removing the lone `w` branch flips [a, b] to superseded (both remaining children use `x`).
+        remove_from_both(&mut tree_diff, &mut diff_next, 3);
+        assert!(tree_diff.superseded(1));
+        assert_matches_oracle(&tree_diff, &diff_next, "compressed after removing w branch");
+    }
+
+    #[test]
+    fn duplicate_chains_at_same_depth_and_empty_chains() {
+        let mut entries = vec![
+            OracleEntry {
+                id: 100,
+                chain: vec![],
+                durable: false,
+            },
+            OracleEntry {
+                id: 101,
+                chain: vec![],
+                durable: true,
+            },
+            OracleEntry {
+                id: 1,
+                chain: vec![7],
+                durable: false,
+            },
+            OracleEntry {
+                id: 2,
+                chain: vec![7],
+                durable: false,
+            },
+            OracleEntry {
+                id: 3,
+                chain: vec![7, 8],
+                durable: true,
+            },
+            OracleEntry {
+                id: 4,
+                chain: vec![7, 8],
+                durable: false,
+            },
+            OracleEntry {
+                id: 5,
+                chain: vec![7, 8, 9],
+                durable: true,
+            },
+            OracleEntry {
+                id: 6,
+                chain: vec![7, 8, 9],
+                durable: true,
+            },
+        ];
+        let mut tree = build_tree(&entries);
+        // Empty chains never report superseded/deeper/two-gen.
+        for empty_id in [100, 101] {
+            assert!(!tree.superseded(empty_id));
+            assert!(!tree.has_deeper_restorable_descendant(empty_id));
+            assert!(!tree.has_two_gen_restorable_descendant(empty_id));
+        }
+        // Duplicate leaves at [7, 8, 9] must NOT treat each other as strict descendants.
+        for tip_id in [5, 6] {
+            assert!(!tree.superseded(tip_id));
+            assert!(!tree.has_deeper_restorable_descendant(tip_id));
+            assert!(!tree.has_two_gen_restorable_descendant(tip_id));
+        }
+        assert_matches_oracle(&tree, &entries, "dup+empty initial");
+
+        // Remove one duplicate mid entry (id=3, durable): id=4 still keeps two-gen alive for [7].
+        remove_from_both(&mut tree, &mut entries, 3);
+        assert!(tree.has_two_gen_restorable_descendant(1));
+        assert!(tree.has_two_gen_restorable_descendant(2));
+        assert_matches_oracle(&tree, &entries, "dup after removing first mid");
+
+        // Remove second duplicate mid entry (id=4): now [7] loses two-gen, keeps deeper durable [7,8,9].
+        remove_from_both(&mut tree, &mut entries, 4);
+        assert!(!tree.has_two_gen_restorable_descendant(1));
+        assert!(tree.has_deeper_restorable_descendant(1));
+        assert!(tree.superseded(1));
+        assert_matches_oracle(&tree, &entries, "dup after removing second mid");
+
+        // Remove one duplicate durable leaf (id=5): id=6 still keeps deeper durable alive for [7].
+        remove_from_both(&mut tree, &mut entries, 5);
+        assert!(tree.has_deeper_restorable_descendant(1));
+        assert!(tree.superseded(1));
+        assert_matches_oracle(&tree, &entries, "dup after removing first leaf");
+
+        // Remove second duplicate durable leaf (id=6): [7] duplicates are now tips.
+        remove_from_both(&mut tree, &mut entries, 6);
+        assert!(!tree.has_deeper_restorable_descendant(1));
+        assert!(!tree.superseded(1));
+        assert_matches_oracle(&tree, &entries, "dup after removing second leaf");
+
+        // Removing empty-chain or already-removed entries is a safe no-op.
+        remove_from_both(&mut tree, &mut entries, 100);
+        tree.remove(6);
+        assert_matches_oracle(&tree, &entries, "dup after noop removals");
+    }
+
+    #[test]
+    fn deterministic_random_forests_match_oracle_across_all_removals() {
+        let mut seed: u64 = 0x5eed_cafe_1234_5678;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for trial in 0..50usize {
+            let n = (next_u64() as usize % 24) + 1;
+            let mut entries: Vec<OracleEntry> = Vec::with_capacity(n);
+            for i in 0..n {
+                let r = next_u64();
+                let chain = if r.is_multiple_of(11) {
+                    Vec::new()
+                } else if !entries.is_empty() && r.is_multiple_of(5) {
+                    // Duplicate an existing chain.
+                    let pick = (next_u64() as usize) % entries.len();
+                    entries[pick].chain.clone()
+                } else if !entries.is_empty() && !r.is_multiple_of(3) {
+                    // Extend an existing chain by 1..=3 blocks (creates compressed gaps and branches).
+                    let pick = (next_u64() as usize) % entries.len();
+                    let mut c = entries[pick].chain.clone();
+                    let ext = (next_u64() as usize % 3) + 1;
+                    for _ in 0..ext {
+                        c.push((next_u64() % 4) + 1);
+                    }
+                    c
+                } else {
+                    let len = (next_u64() as usize % 4) + 1;
+                    (0..len).map(|_| (next_u64() % 4) + 1).collect()
+                };
+                entries.push(OracleEntry {
+                    id: (i as EntryId) + 1,
+                    chain,
+                    durable: (next_u64() & 1) == 0,
+                });
+            }
+
+            let mut tree = build_tree(&entries);
+            assert_matches_oracle(&tree, &entries, &format!("trial {trial} initial"));
+
+            let mut order: Vec<EntryId> = entries.iter().map(|e| e.id).collect();
+            for i in (1..order.len()).rev() {
+                let j = (next_u64() as usize) % (i + 1);
+                order.swap(i, j);
+            }
+            for (step, id) in order.into_iter().enumerate() {
+                remove_from_both(&mut tree, &mut entries, id);
+                assert_matches_oracle(
+                    &tree,
+                    &entries,
+                    &format!("trial {trial} after step {step} remove id={id}"),
+                );
+            }
+        }
+    }
 }

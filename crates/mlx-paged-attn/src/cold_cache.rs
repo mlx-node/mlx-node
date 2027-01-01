@@ -10297,6 +10297,19 @@ fn writer_loop(
     states: &Receiver<StateJob>,
     wake: &Receiver<()>,
 ) {
+    #[cfg(target_os = "macos")]
+    {
+        // From <sys/qos.h>: QOS_CLASS_UTILITY = 0x11.
+        const QOS_CLASS_UTILITY: std::ffi::c_uint = 0x11;
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(
+                qos_class: std::ffi::c_uint,
+                relative_priority: std::ffi::c_int,
+            ) -> std::ffi::c_int;
+        }
+        // SAFETY: adjusts only the calling thread's QoS class.
+        let _ = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
+    }
     struct ReleaseOnExit<'a>(&'a Shared);
     impl Drop for ReleaseOnExit<'_> {
         fn drop(&mut self) {

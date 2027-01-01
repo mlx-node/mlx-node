@@ -5763,11 +5763,14 @@ unsafe extern "C" {
         out_ids: *mut *mut mlx_array,
     ) -> i32;
     /// Fused 2-stage zero-DRAM Tiled64 `q4k@t64` (general or uniform `q4ku`,
-    /// `1 <= M <= 32`) softcap + suppressed-token mask + full-vocab online-softmax
-    /// mass + top-K (`1 <= top_k <= 64`) returning `(out_ids [M, top_k] i32,
-    /// out_vals [M, top_k] f32, out_masses [M, 3] u32)` (`uint32`: bit-packed
-    /// `(max_bits, sum_bits, admissible_count)`) descending by `(val DESC, id ASC)`.
-    /// `suppressed_token == u32::MAX` disables suppression. Returns 1/0/-1.
+    /// `1 <= M <= 32`) softcap + suppressed-token mask + optional full-vocab
+    /// online-softmax mass + top-K (`1 <= top_k <= 64`) returning
+    /// `(out_ids [M, top_k] i32, out_vals [M, top_k] f32, out_masses [M, 3] u32)`
+    /// (`uint32`: bit-packed `(max_bits, sum_bits, admissible_count)`, or all
+    /// zeros when `MLX_KQUANT_TOPK64_FLAG_SKIP_MASS` is set) descending by
+    /// `(val DESC, id ASC)` by default (or ascending `(val ASC, id DESC)` when
+    /// `MLX_KQUANT_TOPK64_FLAG_ASCENDING` is set). `suppressed_token == u32::MAX`
+    /// disables suppression. Returns 1/0/-1.
     pub fn mlx_kquant_matmul_q4k_topk64(
         x: *mut mlx_array,
         weight: *mut mlx_array,
@@ -5777,6 +5780,7 @@ unsafe extern "C" {
         top_k: i32,
         softcap: f32,
         suppressed_token: u32,
+        flags: u32,
         out_ids: *mut *mut mlx_array,
         out_vals: *mut *mut mlx_array,
         out_masses: *mut *mut mlx_array,
@@ -10473,6 +10477,14 @@ unsafe extern "C" {
 
 /// Path to the prebuilt `paged_attn.metallib` compiled by `mlx-sys/build.rs`.
 pub const PAGED_ATTN_METALLIB_PATH: &str = concat!(env!("OUT_DIR"), "/paged_attn.metallib");
+
+/// `mlx_kquant_matmul_q4k_topk64` `flags` bit: skip full-vocab online-softmax
+/// mass reduction and emit deterministic zero `[M, 3]` masses.
+pub const MLX_KQUANT_TOPK64_FLAG_SKIP_MASS: u32 = 1 << 0;
+
+/// `mlx_kquant_matmul_q4k_topk64` `flags` bit: emit `(out_ids, out_vals)` in
+/// ascending `(val ASC, id DESC)` order (max / smallest-id tie at `top_k - 1`).
+pub const MLX_KQUANT_TOPK64_FLAG_ASCENDING: u32 = 1 << 1;
 
 /// TEST-ONLY: the planes' test-only kernels (the decode checks and the fp32
 /// epilogue fault kernels), linked by build.rs beside `paged_attn.metallib`

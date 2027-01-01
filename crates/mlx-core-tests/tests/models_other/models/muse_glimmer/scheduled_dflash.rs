@@ -3463,9 +3463,10 @@ mod tests {
         history.push(ref_tok_b1);
 
         // Part B2: Tighten SWA free headroom strictly below `needed_headroom = 6` (`free = 4`)
-        // while seq 701 still holds unpruned expired block 0 (`committed == 50`).
-        // The next commit MUST run SWA-only Group 1 settle+prune `(0, 1, 0)` (NEVER blocking
-        // Group 0 Full INT8!) and return expired block 0 to Group 1's free list.
+        // while seq 701 still holds unpruned expired block 0 (`anchor_pos == 50`, where
+        // `(50 - 32) / 16 == 1`). Pre-Step-1 zero-sync SWA pre-prune MUST free expired
+        // block 0 BEFORE Step 1 queues lazy compaction writes, keeping commit on the
+        // fully-async path `(1, 0, 0)` while still returning block 0 to Group 1's free list.
         pin_swa_free_blocks_down_to(&mut tree_inner, 4, 790);
         tree_inner.activate_paged_seq(701).unwrap();
         let swa_free_before = tree_inner
@@ -3503,8 +3504,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             take_muse_solo_tree_commit_settle_counts(),
-            (0, 1, 0),
-            "when SWA free headroom < needed_headroom (4 < 6), commit must settle ONLY Group 1 SWA (never Group 0)"
+            (1, 0, 0),
+            "when expired block 0 is already older than anchor_pos=50, pre-Step-1 zero-sync SWA pre-prune must avoid a blocking Step 3 GPU drain"
         );
         let swa_free_after = tree_inner
             .swa_block_telemetry_for_test()
@@ -3513,7 +3514,7 @@ mod tests {
         assert_eq!(
             swa_free_after,
             swa_free_before + 1,
-            "SWA-only settle must free expired block 0 back to Group 1 free list"
+            "pre-Step-1 zero-sync SWA pre-prune must still free expired block 0 back to Group 1 free list"
         );
 
         let mut ref_anchor = ref_tok_b1;
@@ -3523,6 +3524,76 @@ mod tests {
             ref_anchor = ref_tok;
         }
         history.extend_from_slice(&cycle_b.tree.emitted_tokens);
+
+        // Part B3: When `anchor_pos == 47` (`(47 - 32) / 16 == 0`, so block 0 is NOT yet
+        // expired before Step 1) and the SWA boundary (`48`) is crossed ONLY during commit
+        // (`47 -> 48`, `(48 - 32) / 16 == 1`) under tight SWA free headroom (`4 < 6`),
+        // pre-Step-1 pre-prune cannot fire, so Step 3 MUST still take the SWA-only sync
+        // settle path `(0, 1, 0)` (never blocking Group 0 Full) and free block 0.
+        if let Some((mut tree_b3, mut ref_b3)) = make_d128_tree_pair(5602, true, false) {
+            let prompt_b3: Vec<u32> = (0..47).map(|i| ((i * 5 + 3) % 58) as u32 + 1).collect();
+            let anchor_b3 = argmax_of(&seed_d128(&mut tree_b3, 711, &prompt_b3, true));
+            let _ = seed_d128(&mut ref_b3, 711, &prompt_b3, false);
+            tree_b3
+                .reserve_swa_blocks_for_peer_for_test(712, &[5u32; 16])
+                .unwrap();
+            tree_b3.activate_paged_seq(711).unwrap();
+            tree_b3.set_active_scheduled_seqs(&[711, 712]);
+            // Pin free blocks to 5 before verify: the 4-row verify at pos=47 (`47..51`)
+            // allocates block 3, leaving `free_blocks == 4 < needed_headroom (6)`.
+            pin_swa_free_blocks_down_to(&mut tree_b3, 5, 795);
+            tree_b3.activate_paged_seq(711).unwrap();
+
+            let mut hist_b3 = prompt_b3;
+            hist_b3.push(anchor_b3);
+            let mut rng_b3 = StdRng::seed_from_u64(0x5602_B3B3);
+            let _ = take_muse_solo_tree_commit_settle_counts();
+            let cycle_b3 = with_muse_verify_tree_fixed_rows(Some(4), || {
+                tree_b3
+                    .try_verify_scheduled_solo_tree(ScheduledSoloTreeVerifyRequest {
+                        seq_id: 711,
+                        anchor: anchor_b3,
+                        first_position: 47,
+                        max_nodes: 16,
+                        max_depth: 15,
+                        token_history: &hist_b3,
+                        params: &greedy_params,
+                        suppressed_open_token: None,
+                        stop_tokens: &[63],
+                        rng: &mut rng_b3,
+                    })
+                    .unwrap()
+            })
+            .expect("Part B3 solo verify tree");
+            let swa_free_after_verify_b3 =
+                tree_b3.swa_block_telemetry_for_test().unwrap().free_blocks;
+            assert_eq!(swa_free_after_verify_b3, 4);
+            let keep_b3 = &cycle_b3.tree.accepted_nodes[..1];
+            let emit_b3 = &cycle_b3.tree.emitted_tokens[..1];
+            tree_b3
+                .commit_scheduled_solo_verify_tree(711, keep_b3, true, emit_b3)
+                .unwrap();
+            assert_eq!(
+                take_muse_solo_tree_commit_settle_counts(),
+                (0, 1, 0),
+                "when SWA boundary is crossed only during commit (anchor_pos=47 -> committed=48), Step 3 must still take SWA-only sync settle (0, 1, 0)"
+            );
+            assert_eq!(
+                tree_b3.swa_block_telemetry_for_test().unwrap().free_blocks,
+                swa_free_after_verify_b3 + 1,
+                "Step 3 SWA-only settle must free newly expired block 0 back to Group 1 free list"
+            );
+            let ref_tok_b3 = argmax_of(&step_1d_decode_logits(&mut ref_b3, 711, anchor_b3));
+            assert_eq!(emit_b3[0], ref_tok_b3);
+            let post_b3 = step_1d_decode_logits(&mut tree_b3, 711, ref_tok_b3);
+            let ref_post_b3 = step_1d_decode_logits(&mut ref_b3, 711, ref_tok_b3);
+            let err_b3 = post_b3
+                .iter()
+                .zip(&ref_post_b3)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(err_b3 < 1e-2, "Part B3 post-prune parity drifted: {err_b3}");
+        }
 
         // Part C: Once block 0 is already pruned (and `committed < 64` so `first_live_block`
         // remains 1), exact O(1) `has_prunable_sliding_blocks` returns `false`, so the next
@@ -9155,5 +9226,160 @@ mod tests {
             hidden_err <= 0.125,
             "Full INT8 unaligned straddle fallback diverged from unfused hidden states: max_err={hidden_err}"
         );
+    }
+
+    #[test]
+    fn muse_tree_cost_model_and_gpu_cap_scale_with_context_and_kv_format() {
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::{
+            allocate_multi_lane_tree_rows, muse_gpu_tree_max_nodes_for_ctx, muse_tree_cost_model,
+        };
+
+        // 1. Short context (<= 16K): identical base/slope for BF16 & Int8, min_nodes=4,
+        //    naturally fills 12–16 nodes when viable candidates exist.
+        for pos in [0u32, 4_096, 16_000] {
+            for is_int8 in [false, true] {
+                let m = muse_tree_cost_model(pos, 16, is_int8);
+                assert!((m.base_ms - 31.0).abs() < 1e-9);
+                assert!((m.slope_ms - 0.06).abs() < 1e-9);
+                assert_eq!(m.min_nodes, 4);
+                assert!(!m.bucketed);
+            }
+        }
+        let moderate_estimates: [f32; 16] = [
+            1.0, 0.85, 0.70, 0.55, 0.42, 0.30, 0.22, 0.16, 0.12, 0.09, 0.07, 0.05, 0.04, 0.03,
+            0.02, 0.015,
+        ];
+        let short_t = muse_tree_cost_model(8_000, 16, false).choose_tree_size(&moderate_estimates);
+        assert!(
+            (12..=16).contains(&short_t),
+            "short-ctx cost model should keep 12..=16 nodes, got {short_t}"
+        );
+
+        // 2. Mid context (44K): BF16 slope = 0.06 + 0.010 * 28 = 0.34, Int8 = 0.20.
+        let m44_bf16 = muse_tree_cost_model(44_000, 16, false);
+        let m44_int8 = muse_tree_cost_model(44_000, 16, true);
+        assert!((m44_bf16.slope_ms - 0.34).abs() < 1e-9);
+        assert!((m44_int8.slope_ms - 0.20).abs() < 1e-9);
+
+        // 3. Very long context (208K BF16): slope = 0.06 + 0.010 * 192 = 1.98;
+        //    Cost(8) = 46.84 ms, Cost(16) = 62.68 ms; low-confidence trees shrink to <= 8 nodes.
+        let m208_bf16 = muse_tree_cost_model(208_000, 16, false);
+        let m208_int8 = muse_tree_cost_model(208_000, 16, true);
+        assert!((m208_bf16.slope_ms - 1.98).abs() < 1e-9);
+        assert!((m208_int8.slope_ms - 1.02).abs() < 1e-9);
+        assert!((m208_bf16.cost_ms(8) - 46.84).abs() < 1e-6);
+        assert!((m208_bf16.cost_ms(16) - 62.68).abs() < 1e-6);
+
+        let low_conf_estimates: [f32; 16] = [
+            1.0, 0.45, 0.25, 0.15, 0.10, 0.08, 0.06, 0.05, 0.04, 0.03, 0.03, 0.02, 0.02, 0.02,
+            0.01, 0.01,
+        ];
+        let short_low_t =
+            muse_tree_cost_model(8_000, 16, false).choose_tree_size(&low_conf_estimates);
+        let long_low_t = m208_bf16.choose_tree_size(&low_conf_estimates);
+        assert!(
+            (4..=8).contains(&long_low_t),
+            "208K BF16 must shrink low-confidence tree to 4..=8 nodes, got {long_low_t}"
+        );
+        assert!(
+            short_low_t > long_low_t,
+            "short-ctx ({short_low_t}) must keep strictly more nodes than 208K BF16 ({long_low_t})"
+        );
+        // Smaller `max_nodes` clamps `min_nodes`.
+        assert_eq!(muse_tree_cost_model(8_000, 2, false).min_nodes, 2);
+
+        // 4. GPU-tree max-nodes budget caps scale cleanly with context & KV format.
+        assert_eq!(muse_gpu_tree_max_nodes_for_ctx(0, 16, false), 16);
+        assert_eq!(muse_gpu_tree_max_nodes_for_ctx(32_767, 16, false), 16);
+        assert_eq!(muse_gpu_tree_max_nodes_for_ctx(32_768, 16, false), 12);
+        assert_eq!(muse_gpu_tree_max_nodes_for_ctx(98_303, 16, false), 12);
+        assert_eq!(muse_gpu_tree_max_nodes_for_ctx(98_304, 16, false), 8);
+        assert_eq!(muse_gpu_tree_max_nodes_for_ctx(208_000, 16, false), 8);
+        assert_eq!(muse_gpu_tree_max_nodes_for_ctx(208_000, 6, false), 6);
+
+        assert_eq!(muse_gpu_tree_max_nodes_for_ctx(0, 16, true), 16);
+        assert_eq!(muse_gpu_tree_max_nodes_for_ctx(65_535, 16, true), 16);
+        assert_eq!(muse_gpu_tree_max_nodes_for_ctx(65_536, 16, true), 12);
+        assert_eq!(muse_gpu_tree_max_nodes_for_ctx(163_839, 16, true), 12);
+        assert_eq!(muse_gpu_tree_max_nodes_for_ctx(163_840, 16, true), 8);
+        assert_eq!(muse_gpu_tree_max_nodes_for_ctx(262_144, 16, true), 8);
+        assert_eq!(muse_gpu_tree_max_nodes_for_ctx(262_144, 5, true), 5);
+
+        // 5. Multi-lane host ragged allocator (`E_total / Cost_wave`):
+        let low_chances: [f32; 15] = [
+            0.45, 0.25, 0.15, 0.10, 0.08, 0.06, 0.05, 0.04, 0.03, 0.03, 0.02, 0.02, 0.02, 0.01,
+            0.01,
+        ];
+        // Short-ctx 2 lanes fill deeply; 208K BF16 2 lanes shrink cleanly to <= 8 each.
+        let alloc_short = allocate_multi_lane_tree_rows(
+            &[&low_chances, &low_chances],
+            &[true, true],
+            &[16, 16],
+            &[8_000, 8_000],
+            None,
+            false,
+        );
+        let alloc_long = allocate_multi_lane_tree_rows(
+            &[&low_chances, &low_chances],
+            &[true, true],
+            &[16, 16],
+            &[208_000, 208_000],
+            None,
+            false,
+        );
+        assert!(
+            alloc_short.iter().sum::<usize>() > alloc_long.iter().sum::<usize>(),
+            "short-ctx wave ({alloc_short:?}) must allocate more rows than 208K BF16 wave ({alloc_long:?})"
+        );
+        assert!(
+            alloc_long.iter().all(|&n| (4..=8).contains(&n)),
+            "208K BF16 low-conf multi-lane wave must shrink each lane to 4..=8, got {alloc_long:?}"
+        );
+
+        // Mixed short-ctx (4K) + long-ctx (208K) lanes + 1 AR peer: short-ctx lane gets
+        // strictly more nodes than 208K lane, AR peer stays at 1, total <= 32.
+        let alloc_mixed = allocate_multi_lane_tree_rows(
+            &[&low_chances, &low_chances, &[]],
+            &[true, true, false],
+            &[16, 16, 1],
+            &[4_000, 208_000, 4_000],
+            None,
+            false,
+        );
+        assert!(
+            alloc_mixed[0] > alloc_mixed[1],
+            "short-ctx lane must out-allocate 208K BF16 lane on identical chances: {alloc_mixed:?}"
+        );
+        assert_eq!(alloc_mixed[2], 1, "AR peer must remain 1 row");
+        assert!(alloc_mixed.iter().sum::<usize>() <= 32);
+
+        // 1 long-ctx (208K BF16) speculative lane + 3 short-ctx AR peers:
+        // AR peers contribute to both `e_total` and `cost_wave`, keeping the
+        // marginal admission threshold (`slope_l * cur_rate ~= 0.246`) tight so
+        // low-probability tail candidates (0.10, 0.08, ...) are not admitted.
+        let alloc_ar_peers = allocate_multi_lane_tree_rows(
+            &[&low_chances, &[], &[], &[]],
+            &[true, false, false, false],
+            &[16, 1, 1, 1],
+            &[208_000, 4_000, 4_000, 4_000],
+            None,
+            false,
+        );
+        assert_eq!(
+            alloc_ar_peers,
+            vec![4, 1, 1, 1],
+            "208K BF16 speculative lane with 3 AR peers must not over-allocate low-prob tail rows"
+        );
+
+        // `fixed_rows = Some(10)` preserves unconditional filling up to per-lane caps.
+        let alloc_fixed = allocate_multi_lane_tree_rows(
+            &[&low_chances, &low_chances],
+            &[true, true],
+            &[10, 10],
+            &[208_000, 208_000],
+            Some(10),
+            false,
+        );
+        assert_eq!(alloc_fixed, vec![10, 10]);
     }
 }
