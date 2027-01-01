@@ -485,8 +485,8 @@ pub(crate) struct MuseWaveCostModel {
 impl MuseWaveCostModel {
     pub(crate) fn new(cuda: bool, is_int8_kv: bool) -> Self {
         let mut propose_ms = [0.0; MUSE_WAVE_LANES + 1];
-        for l in 1..=MUSE_WAVE_LANES {
-            propose_ms[l] = Self::prior_propose_ms_for(cuda, l);
+        for (l, slot) in propose_ms.iter_mut().enumerate().skip(1) {
+            *slot = Self::prior_propose_ms_for(cuda, l);
         }
         Self {
             cuda,

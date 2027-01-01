@@ -118,13 +118,11 @@ pub(crate) fn strip_numbered_tool_lines(text: &str) -> Option<String> {
             max_contiguous_run = max_contiguous_run.max(cur_run_matched);
         } else {
             parsed.push((false, line));
-            if !trimmed_empty {
-                if let Some(start) = cur_run_start.take() {
-                    if cur_run_matched >= 3 {
-                        runs.push((start, idx, cur_run_matched));
-                    }
-                    cur_run_matched = 0;
+            if !trimmed_empty && let Some(start) = cur_run_start.take() {
+                if cur_run_matched >= 3 {
+                    runs.push((start, idx, cur_run_matched));
                 }
+                cur_run_matched = 0;
             }
         }
     }
