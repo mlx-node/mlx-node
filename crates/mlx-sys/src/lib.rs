@@ -1985,6 +1985,40 @@ unsafe extern "C-unwind" {
     /// (on Metal, verifies `paged_prefill_attention_swa_abi_v1` in `paged_attn.metallib`).
     pub fn mlx_paged_prefill_swa_supported() -> bool;
 
+    /// True when the active GPU backend supports batched multi-lane VerifyTree
+    /// paged prefill attention (`mlx_paged_prefill_attention_multi_lane`).
+    pub fn mlx_muse_verify_batch_supported() -> bool;
+
+    /// Batched multi-lane paged prefill / VerifyTree attention (up to 8 lanes,
+    /// D=128, BF16 or INT8 vLLM pools, optional fused gate and per-lane tree masks).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_paged_prefill_attention_multi_lane(
+        q_staged: *mut mlx_array,
+        k_pool: *mut mlx_array,
+        v_pool: *mut mlx_array,
+        k_scale: *mut mlx_array,
+        v_scale: *mut mlx_array,
+        workspace: *mut mlx_array,
+        gate: *mut mlx_array,
+        num_lanes: i32,
+        block_tables: *const *mut mlx_array,
+        tree_rows: *const *mut mlx_array,
+        committed_tokens: *const i32,
+        rows: *const i32,
+        q_row_offsets: *const i32,
+        splits: *const i32,
+        int8_queries: *const u8,
+        block_size: i32,
+        num_q_heads: i32,
+        num_kv_heads: i32,
+        head_size: i32,
+        sliding_window: i32,
+        kv_dtype: u8,
+        scale: f32,
+        out_attention: *mut *mut mlx_array,
+        out_workspace: *mut *mut mlx_array,
+    ) -> bool;
+
     /// Arm a thread-local CUDA gate scope for the next
     /// `mlx_paged_prefill_attention_forward` call(s) covering `total_rows`.
     /// Returns false on non-CUDA builds or validation failure.

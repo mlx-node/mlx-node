@@ -12,7 +12,7 @@ use crate::engine::spec_paged::SpecPagedCache;
 use crate::transformer::kv_cache_spec::{
     AttentionKind, KVCacheCoordinator, KVCacheGroup, LayerKVCacheRoute, LayerKVCacheSpec,
 };
-use crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter;
+use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, SeqId};
 
 /// The runtime manager owned by one model-independent KV cache group.
 ///
@@ -548,6 +548,18 @@ impl HybridKVCacheCoordinator {
         for group_id in 0..self.inner.groups().len() {
             self.adapter_mut(group_id)?
                 .compact_kv_path_for(seq_id, anchor, accepted_rows)?;
+        }
+        Ok(())
+    }
+
+    /// Compact accepted speculative verify-tree KV slots `[anchor + accepted_rows[d]] -> [anchor + d]`
+    /// in-place across multiple sequences in a single batched dispatch per KV group (Global + SWA).
+    pub fn compact_kv_paths_batch_all(
+        &mut self,
+        lanes: &[(SeqId, u32, &[usize])],
+    ) -> std::result::Result<(), String> {
+        for group_id in 0..self.inner.groups().len() {
+            self.adapter_mut(group_id)?.compact_kv_paths_batch(lanes)?;
         }
         Ok(())
     }

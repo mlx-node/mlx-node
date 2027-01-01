@@ -2982,13 +2982,19 @@ impl MuseGlimmerAttention {
 
                         let q_is_3d = q_all.ndim()? == 3;
                         let chunk_stride = if q_is_3d { 0 } else { q_all.shape_at(1)? };
+                        let q_row_limit = if q_is_3d {
+                            q_all.shape_at(0)?
+                        } else {
+                            chunk_stride
+                        };
 
-                        // Single-dispatch Apple10 M=32 batched multi-lane VerifyTree path
-                        // (`2..=8` lanes): eliminates per-lane `split -> barrier -> reduce`
-                        // serialization, `52x concatenate_many` copies, and sizes splits
-                        // jointly across the whole wave.
+                        // Single-dispatch batched multi-lane VerifyTree path (`2..=8` lanes)
+                        // on Apple10 Metal M=32 (4D `q_staged`) and SM80+ CUDA (3D `q_all`):
+                        // eliminates per-lane `split -> barrier -> reduce` serialization,
+                        // `52x concatenate_many` copies, and sizes splits jointly across
+                        // the whole wave.
                         if (2..=8).contains(&rows.len())
-                            && !q_is_3d
+                            && (!q_is_3d || crate::accelerator::cuda_ops_available())
                             && adapter.supports_muse_verify_multi_lane(self.num_heads as u32)
                         {
                             let int8_from = adapter.int8_queries_from();
@@ -2998,6 +3004,11 @@ impl MuseGlimmerAttention {
                             for (lane_idx, row) in rows.iter().enumerate() {
                                 let qlen = i64::from(row.query_len);
                                 let padded_2 = ((qlen + 1) / 2) * 2;
+                                let row_bound_exceeded = if q_is_3d {
+                                    row_start + qlen > q_row_limit
+                                } else {
+                                    row_start + padded_2 > chunk_stride
+                                };
                                 let lane_tree = lane_tree_rows.and_then(|trs| trs[lane_idx]);
                                 let straddles_int8 = lane_tree.is_none()
                                     && mlx_paged_attn::prefill_plan::tile_pieces(
@@ -3010,7 +3021,7 @@ impl MuseGlimmerAttention {
                                 if row.query_len == 0
                                     || row.query_len
                                         > mlx_paged_attn::prefill_plan::VERIFY_TREE_ROWS
-                                    || row_start + padded_2 > chunk_stride
+                                    || row_bound_exceeded
                                     || straddles_int8
                                 {
                                     batch_eligible = false;
@@ -3028,13 +3039,16 @@ impl MuseGlimmerAttention {
                                 row_start += qlen;
                             }
                             if batch_eligible {
-                                let gate_full = match gate_source {
+                                let owned_gate;
+                                let gate_ref: &MxArray = match gate_source {
                                     GateSource::CombinedTail(combined, v_end, total_cols) => {
-                                        combined.slice(&[0, v_end], &[batch, total_cols])?
+                                        owned_gate =
+                                            combined.slice(&[0, v_end], &[batch, total_cols])?;
+                                        &owned_gate
                                     }
-                                    GateSource::Separate(gate_2d) => gate_2d.clone(),
+                                    GateSource::Separate(gate_2d) => gate_2d,
                                 };
-                                let gate_bf16 = gate_is_bf16.then_some(&gate_full);
+                                let gate_bf16 = gate_is_bf16.then_some(gate_ref);
                                 let attn_3d = adapter
                                     .paged_prefill_attention_multi_lane_m32(
                                         paged_idx,
@@ -3050,7 +3064,7 @@ impl MuseGlimmerAttention {
                                 let output = if gate_bf16.is_some() {
                                     attended
                                 } else {
-                                    let gate_3d = gate_full.expand_dims(1)?;
+                                    let gate_3d = gate_ref.expand_dims(1)?;
                                     Activations::sigmoid_mul_compiled(&gate_3d, &attended)?
                                 };
                                 return if uniform_8_lanes && self.o_proj_lane_tier_holds(q_dim)? {

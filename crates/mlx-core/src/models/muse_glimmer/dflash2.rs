@@ -28,12 +28,151 @@ use crate::models::qwen3_5::dflash2::{
 };
 use crate::models::qwen3_5::draft_context::DraftContextWindow;
 use crate::models::qwen3_5::verify_tree::{
-    LookupAcceptance, LookupIndex, VerifyBudget,
+    LookupAcceptance, LookupIndex, MAX_LOOKUP_CHAIN, VerifyBudget,
     cuda::{TreeLookupQuery, prepare_tree_lookup},
 };
 use crate::nn::Embedding;
 use crate::sampling::is_greedy_temperature;
+use crate::tokenizer::Qwen3Tokenizer;
 use crate::utils::safetensors::checkpoint_safetensors_files;
+
+/// Maximum tokens retained in the line-number-stripped secondary SAM (`stripped_lookup`).
+pub const STRIPPED_LOOKUP_MAX_TOKENS: usize = 65_536;
+/// Sentinel token separating distinct stripped tool blocks and decode segments
+/// inside `stripped_lookup` (guaranteed invalid vocab ID, never proposed).
+pub const STRIPPED_LOOKUP_SENTINEL: u32 = u32::MAX - 1;
+/// Minimum history jump (tokens) required to trigger UTF-8 decode + line-number
+/// prefix scanning for `stripped_lookup` (skips normal 1..16-token decode steps).
+pub const STRIPPED_LOOKUP_MIN_DELTA: usize = 64;
+/// Maximum UTF-8 bytes of stripped tool text encoded in a single turn jump.
+const STRIPPED_LOOKUP_MAX_TEXT_BYTES: usize = 262_144;
+
+/// Match a single `read_file` / `grep` line-number prefix (`^\s*\d{1,7}(?:: |\t|\| )`)
+/// and return the remainder of `line` with all code indentation after the single
+/// separator preserved verbatim. Also strips empty numbered lines (`^\s*\d{1,7}[:|]\r?\n?$`)
+/// so blank lines inside a numbered block keep contiguous runs intact.
+fn strip_line_number_prefix(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    let digit_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let num_digits = i - digit_start;
+    if !(1..=7).contains(&num_digits) || i >= bytes.len() {
+        return None;
+    }
+    match bytes[i] {
+        b'\t' => Some(&line[i + 1..]),
+        b':' | b'|' => {
+            if i + 1 < bytes.len() && bytes[i + 1] == b' ' {
+                Some(&line[i + 2..])
+            } else if i + 1 == bytes.len()
+                || bytes[i + 1] == b'\n'
+                || (bytes[i + 1] == b'\r' && i + 2 < bytes.len() && bytes[i + 2] == b'\n')
+            {
+                Some(&line[i + 1..])
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Scan `text` for numbered `read_file`/`grep` tool blocks (`^\s*\d{1,7}(?:: |\t|\| )`).
+///
+/// Returns `Some(stripped)` ONLY when at least 3 lines match AND either
+/// `>= 40%` of non-empty lines match OR there is a contiguous run of `>= 3`
+/// numbered lines. When `< 40%` of lines match overall (e.g. a full prompt
+/// containing an embedded tool output), extracts only the contiguous numbered
+/// runs so unnumbered prose already indexed in the primary SAM is not duplicated.
+pub(crate) fn strip_numbered_tool_lines(text: &str) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut parsed: Vec<(bool, &str)> = Vec::new();
+    let mut non_empty_lines = 0usize;
+    let mut matched_lines = 0usize;
+    let mut cur_run_start: Option<usize> = None;
+    let mut cur_run_matched = 0usize;
+    let mut max_contiguous_run = 0usize;
+    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+
+    for line in text.split_inclusive('\n') {
+        let idx = parsed.len();
+        let trimmed_empty = line.trim().is_empty();
+        if !trimmed_empty {
+            non_empty_lines += 1;
+        }
+        if let Some(stripped) = strip_line_number_prefix(line) {
+            matched_lines += 1;
+            parsed.push((true, stripped));
+            if cur_run_start.is_none() {
+                cur_run_start = Some(idx);
+            }
+            cur_run_matched += 1;
+            max_contiguous_run = max_contiguous_run.max(cur_run_matched);
+        } else {
+            parsed.push((false, line));
+            if !trimmed_empty {
+                if let Some(start) = cur_run_start.take() {
+                    if cur_run_matched >= 3 {
+                        runs.push((start, idx, cur_run_matched));
+                    }
+                    cur_run_matched = 0;
+                }
+            }
+        }
+    }
+    if let Some(start) = cur_run_start
+        && cur_run_matched >= 3
+    {
+        runs.push((start, parsed.len(), cur_run_matched));
+    }
+
+    let dense_match = non_empty_lines > 0 && matched_lines * 5 >= non_empty_lines * 2;
+    if matched_lines < 3 || (!dense_match && max_contiguous_run < 3) {
+        return None;
+    }
+
+    let mut out = String::new();
+    if dense_match {
+        out.reserve(text.len());
+        for (_, piece) in &parsed {
+            out.push_str(piece);
+        }
+    } else {
+        for (run_idx, &(start, end, _)) in runs.iter().enumerate() {
+            if run_idx > 0 && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            // Trim trailing unnumbered blank lines from the run slice.
+            let mut trimmed_end = end;
+            while trimmed_end > start && !parsed[trimmed_end - 1].0 {
+                trimmed_end -= 1;
+            }
+            for &(_, piece) in &parsed[start..trimmed_end] {
+                out.push_str(piece);
+            }
+        }
+    }
+
+    if out.is_empty() {
+        return None;
+    }
+    if out.len() > STRIPPED_LOOKUP_MAX_TEXT_BYTES {
+        let mut cut = out.len() - STRIPPED_LOOKUP_MAX_TEXT_BYTES;
+        while cut < out.len() && !out.is_char_boundary(cut) {
+            cut += 1;
+        }
+        out.drain(..cut);
+    }
+    Some(out)
+}
 
 use super::config::MuseGlimmerConfig;
 
@@ -467,6 +606,17 @@ pub struct MuseDflash2Context {
     pub cache: DFlash2ContextCache,
     pub window: Option<DraftContextWindow>,
     pub lookup: LookupIndex,
+    /// Secondary SAM indexing line-number-stripped `read_file`/`grep` tool outputs
+    /// (capped at [`STRIPPED_LOOKUP_MAX_TOKENS`] = 65,536 tokens).
+    pub stripped_lookup: LookupIndex,
+    /// Prefix length of `req.token_history` already scanned for `stripped_lookup`.
+    pub stripped_synced_history_len: usize,
+    /// Cache salt associated with the currently synchronized `lookup` / `stripped_lookup`.
+    pub lookup_cache_salt: Option<u64>,
+    /// Exact post-commit `lookup.total_len()` eligible for O(1) SAM sync skip.
+    pub lookup_synced_len: Option<usize>,
+    /// Trailing token count to spot-check on O(1) SAM sync skip.
+    pub lookup_tail_len: usize,
     pub lookup_acc: LookupAcceptance,
     pub verify_budget: VerifyBudget,
 }
@@ -486,6 +636,11 @@ impl MuseDflash2Context {
             cache: DFlash2ContextCache::new_with_guard_slots(config, DRAFT_RING_GUARD_SLOTS),
             window: None,
             lookup: LookupIndex::new(),
+            stripped_lookup: LookupIndex::new(),
+            stripped_synced_history_len: 0,
+            lookup_cache_salt: None,
+            lookup_synced_len: None,
+            lookup_tail_len: 0,
             lookup_acc: LookupAcceptance::new(),
             verify_budget: VerifyBudget::new(),
         }
@@ -498,6 +653,11 @@ impl MuseDflash2Context {
             cache: DFlash2ContextCache::new_with_guard_slots(config, DRAFT_RING_GUARD_SLOTS),
             window: Some(config.context_window()?),
             lookup: LookupIndex::new(),
+            stripped_lookup: LookupIndex::new(),
+            stripped_synced_history_len: 0,
+            lookup_cache_salt: None,
+            lookup_synced_len: None,
+            lookup_tail_len: 0,
             lookup_acc: LookupAcceptance::new(),
             verify_budget: VerifyBudget::new(),
         })
@@ -574,6 +734,11 @@ impl MuseDflash2Context {
             cache,
             window,
             lookup: LookupIndex::new(),
+            stripped_lookup: LookupIndex::new(),
+            stripped_synced_history_len: 0,
+            lookup_cache_salt: None,
+            lookup_synced_len: None,
+            lookup_tail_len: 0,
             lookup_acc: LookupAcceptance::new(),
             verify_budget: VerifyBudget::new(),
         })
@@ -587,30 +752,202 @@ impl MuseDflash2Context {
             window.restart(0);
         }
         self.lookup = LookupIndex::new();
+        self.stripped_lookup = LookupIndex::new();
+        self.stripped_synced_history_len = 0;
+        self.lookup_cache_salt = None;
+        self.lookup_synced_len = None;
+        self.lookup_tail_len = 0;
     }
 
-    /// Drop the suffix-automaton index when parking a turn context so parked
+    /// Drop the suffix-automaton indexes when parking a turn context so parked
     /// sessions never hoard SAM heap, while preserving calibrated `lookup_acc`
     /// and `verify_budget` across turns.
     pub fn reset_lookup_for_turn(&mut self) {
         self.lookup = LookupIndex::new();
+        self.stripped_lookup = LookupIndex::new();
+        self.stripped_synced_history_len = 0;
+        self.lookup_cache_salt = None;
+        self.lookup_synced_len = None;
+        self.lookup_tail_len = 0;
+    }
+
+    /// Invalidate O(1) SAM sync skip metadata (e.g. on 1D fallback, error, or reset).
+    pub fn invalidate_lookup_sync(&mut self) {
+        self.lookup_synced_len = None;
+        self.lookup_tail_len = 0;
+    }
+
+    /// Append tokens to `stripped_lookup`, keeping retained tokens bounded by
+    /// [`STRIPPED_LOOKUP_MAX_TOKENS`] (65,536).
+    pub(crate) fn append_stripped_capped(&mut self, tokens: &[u32]) {
+        if tokens.is_empty() {
+            return;
+        }
+        if tokens.len() >= STRIPPED_LOOKUP_MAX_TOKENS {
+            self.stripped_lookup = LookupIndex::new();
+            self.stripped_lookup
+                .append(&tokens[tokens.len() - STRIPPED_LOOKUP_MAX_TOKENS..]);
+            return;
+        }
+        let headroom = if tokens.len() >= STRIPPED_LOOKUP_MIN_DELTA {
+            0
+        } else {
+            4096
+        };
+        if self.stripped_lookup.len().saturating_add(tokens.len())
+            > STRIPPED_LOOKUP_MAX_TOKENS.saturating_add(headroom)
+        {
+            let keep_old = STRIPPED_LOOKUP_MAX_TOKENS.saturating_sub(tokens.len());
+            let old_tokens = self.stripped_lookup.tokens();
+            let old_start = old_tokens.len().saturating_sub(keep_old);
+            let mut tail = Vec::with_capacity((old_tokens.len() - old_start) + tokens.len());
+            tail.extend_from_slice(&old_tokens[old_start..]);
+            tail.extend_from_slice(tokens);
+            self.stripped_lookup = LookupIndex::new();
+            self.stripped_lookup.append(&tail);
+        } else {
+            self.stripped_lookup.append(tokens);
+        }
+    }
+
+    /// Incrementally maintain the line-number-stripped secondary SAM over
+    /// prompt/tool-result jumps (`delta >= 64` tokens). O(1) no-op on normal
+    /// decode cycles once `stripped_synced_history_len == history.len()`.
+    pub fn sync_stripped_lookup(&mut self, history: &[u32], tokenizer: Option<&Qwen3Tokenizer>) {
+        if history.len() < self.stripped_synced_history_len {
+            self.stripped_lookup = LookupIndex::new();
+            self.stripped_synced_history_len = 0;
+        }
+        if history.len() == self.stripped_synced_history_len {
+            return;
+        }
+        let start = self.stripped_synced_history_len;
+        let delta = history.len() - start;
+        self.stripped_synced_history_len = history.len();
+
+        if delta >= STRIPPED_LOOKUP_MIN_DELTA {
+            let new_slice = &history[start..];
+            let decode_slice = if new_slice.len() > STRIPPED_LOOKUP_MAX_TOKENS {
+                &new_slice[new_slice.len() - STRIPPED_LOOKUP_MAX_TOKENS..]
+            } else {
+                new_slice
+            };
+            if let Some(tok) = tokenizer
+                && let Ok(text) = tok.decode_sync(decode_slice, true)
+                && let Some(stripped) = strip_numbered_tool_lines(&text)
+                && let Ok(encoded) = tok.encode_ordinary_sync(&stripped)
+                && !encoded.is_empty()
+            {
+                if !self.stripped_lookup.is_empty() {
+                    self.append_stripped_capped(&[STRIPPED_LOOKUP_SENTINEL]);
+                }
+                self.append_stripped_capped(&encoded);
+            }
+            if !self.stripped_lookup.is_empty()
+                && let Some(&anchor) = history.last()
+            {
+                self.append_stripped_capped(&[STRIPPED_LOOKUP_SENTINEL, anchor]);
+            }
+        } else if !self.stripped_lookup.is_empty() {
+            self.append_stripped_capped(&history[start..]);
+        }
     }
 
     /// Synchronize the suffix-automaton index with full request token history.
     pub fn sync_lookup_history(&mut self, history: &[u32]) {
+        let diverged = self.lookup.total_len() > 0 && !self.lookup.matches_prefix(history);
+        if diverged {
+            self.stripped_lookup = LookupIndex::new();
+            self.stripped_synced_history_len = 0;
+        }
         self.lookup.sync_history(history);
     }
 
-    /// Feed newly committed tokens into the suffix-automaton lookup index.
+    /// Synchronize both primary `lookup` and secondary `stripped_lookup` for
+    /// `(history, seq_salt)` and record clean sync metadata.
+    pub fn sync_lookup_history_with_stripped(
+        &mut self,
+        history: &[u32],
+        seq_salt: u64,
+        tokenizer: Option<&Qwen3Tokenizer>,
+    ) {
+        let salt_changed = self.lookup_cache_salt.is_some_and(|s| s != seq_salt);
+        let diverged =
+            salt_changed || (self.lookup.total_len() > 0 && !self.lookup.matches_prefix(history));
+        if diverged {
+            self.stripped_lookup = LookupIndex::new();
+            self.stripped_synced_history_len = 0;
+            if salt_changed {
+                self.lookup = LookupIndex::new();
+            }
+        }
+        self.lookup.sync_history(history);
+        self.lookup_cache_salt = Some(seq_salt);
+        self.lookup_synced_len = Some(self.lookup.total_len());
+        self.lookup_tail_len = 1;
+        self.sync_stripped_lookup(history, tokenizer);
+    }
+
+    /// Feed newly committed tokens into the suffix-automaton lookup index
+    /// (and secondary `stripped_lookup` when active).
     pub fn observe_tokens(&mut self, tokens: &[u32]) {
         if !tokens.is_empty() {
             self.lookup.append(tokens);
+            if !self.stripped_lookup.is_empty() {
+                self.append_stripped_capped(tokens);
+            }
+            if self.stripped_synced_history_len > 0 {
+                self.stripped_synced_history_len = self
+                    .stripped_synced_history_len
+                    .saturating_add(tokens.len());
+            }
         }
     }
 
-    /// Snapshot suffix-automaton prompt-lookup proposals for one verify-tree cycle.
+    /// Snapshot suffix-automaton prompt-lookup proposals for one verify-tree cycle,
+    /// querying both `lookup` and `stripped_lookup` (when non-empty) and picking
+    /// the strictly higher `match_len` (tie-breaking to primary `lookup`).
     pub fn prepare_lookup(&self, lookup_enabled: bool, max_depth: usize) -> TreeLookupQuery {
-        prepare_tree_lookup(&self.lookup, lookup_enabled, max_depth)
+        let primary = prepare_tree_lookup(&self.lookup, lookup_enabled, max_depth);
+        if lookup_enabled && !self.stripped_lookup.is_empty() {
+            let mut secondary = prepare_tree_lookup(&self.stripped_lookup, true, max_depth);
+            if let Some(pos) = secondary
+                .proposals
+                .iter()
+                .position(|&t| t == STRIPPED_LOOKUP_SENTINEL)
+            {
+                secondary.proposals.truncate(pos);
+                secondary.lookup_len = if secondary.match_len >= LookupIndex::MIN_MATCH {
+                    secondary.proposals.len().min(MAX_LOOKUP_CHAIN)
+                } else {
+                    0
+                };
+            }
+            if secondary.match_len > primary.match_len && secondary.lookup_len > 0 {
+                return secondary;
+            }
+        }
+        primary
+    }
+
+    /// Propose a 1D SAM continuation chain of up to `max_len` tokens across
+    /// `lookup` and `stripped_lookup`, picking the strictly higher `match_len`
+    /// (tie-breaking to primary `lookup` and truncating at sentinel boundaries).
+    pub fn propose_best_lookup_chain(&self, max_len: usize) -> (usize, Vec<u32>) {
+        let primary = self.lookup.propose_chain(max_len);
+        if !self.stripped_lookup.is_empty() {
+            let (sec_ml, mut sec_props) = self.stripped_lookup.propose_chain(max_len);
+            if let Some(pos) = sec_props
+                .iter()
+                .position(|&t| t == STRIPPED_LOOKUP_SENTINEL)
+            {
+                sec_props.truncate(pos);
+            }
+            if sec_ml > primary.0 && !sec_props.is_empty() {
+                return (sec_ml, sec_props);
+            }
+        }
+        primary
     }
 
     pub fn committed_len(&self) -> i32 {
@@ -689,6 +1026,7 @@ impl MuseDflash2Context {
             .saturating_add(self.cache.host_bytes())
             .saturating_add(self.window.as_ref().map_or(0, DraftContextWindow::nbytes))
             .saturating_add(self.lookup.heap_bytes())
+            .saturating_add(self.stripped_lookup.heap_bytes())
     }
 
     pub fn buffer_bytes(&self) -> u64 {
@@ -1580,5 +1918,95 @@ mod discover_candidate_ranking_tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn strip_numbered_tool_lines_handles_separators_indentation_and_thresholds() {
+        // Fewer than 3 numbered lines must not trigger.
+        assert_eq!(
+            strip_numbered_tool_lines("1: fn a() {}\n2: fn b() {}\n"),
+            None
+        );
+
+        // `: ` separator preserves code indentation after the single space.
+        let colon_block = "10: fn foo() {\n11:     let x = 1;\n12:     let y = 2;\n13: }\n";
+        assert_eq!(
+            strip_numbered_tool_lines(colon_block).as_deref(),
+            Some("fn foo() {\n    let x = 1;\n    let y = 2;\n}\n")
+        );
+
+        // `\t` and `| ` separators with leading padding spaces.
+        let tab_block = "  1\t    alpha()\n  2\t        beta()\n  3\t    gamma()\n";
+        assert_eq!(
+            strip_numbered_tool_lines(tab_block).as_deref(),
+            Some("    alpha()\n        beta()\n    gamma()\n")
+        );
+        let pipe_block = "  100|   if ok {\n  101|     run();\n  102|   }\n";
+        assert_eq!(
+            strip_numbered_tool_lines(pipe_block).as_deref(),
+            Some("  if ok {\n    run();\n  }\n")
+        );
+
+        // Mixed prompt (< 40% numbered) extracts ONLY contiguous runs >= 3.
+        let mut mixed = String::new();
+        for i in 0..10 {
+            mixed.push_str(&format!("prose line {i}\n"));
+        }
+        mixed.push_str("1:     a();\n2:     b();\n3:     c();\n");
+        mixed.push_str("trailing prose\n");
+        assert_eq!(
+            strip_numbered_tool_lines(&mixed).as_deref(),
+            Some("    a();\n    b();\n    c();\n")
+        );
+    }
+
+    #[test]
+    fn stripped_lookup_beats_primary_only_on_strictly_longer_match_and_stops_at_sentinel() {
+        let root = std::env::temp_dir().join(format!(
+            "muse_dflash2_stripped_lookup_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        write_stub_dflash2_dir(&root);
+        let cfg = read_dflash2_config(&root).unwrap();
+        let mut ctx = MuseDflash2Context::new(&cfg);
+        let _ = fs::remove_dir_all(&root);
+
+        // Primary matches length 3 ([10, 11, 12] -> [99]).
+        ctx.lookup.append(&[10, 11, 12, 99, 1, 2, 10, 11, 12]);
+        // Secondary matches length 5 ([8, 9, 10, 11, 12] -> [20, 21, SENTINEL, 22]).
+        ctx.append_stripped_capped(&[
+            8,
+            9,
+            10,
+            11,
+            12,
+            20,
+            21,
+            STRIPPED_LOOKUP_SENTINEL,
+            22,
+            STRIPPED_LOOKUP_SENTINEL,
+            8,
+            9,
+            10,
+            11,
+            12,
+        ]);
+        let q = ctx.prepare_lookup(true, 15);
+        assert_eq!(q.match_len, 5);
+        assert_eq!(q.proposals, vec![20, 21]);
+        assert_eq!(q.lookup_len, 2);
+
+        let (ml, chain) = ctx.propose_best_lookup_chain(15);
+        assert_eq!(ml, 5);
+        assert_eq!(chain, vec![20, 21]);
+
+        // Tie-break goes to primary lookup.
+        ctx.lookup.reset();
+        ctx.lookup
+            .append(&[8, 9, 10, 11, 12, 77, 78, 1, 2, 8, 9, 10, 11, 12]);
+        let q_tie = ctx.prepare_lookup(true, 15);
+        assert_eq!(q_tie.match_len, 5);
+        assert_eq!(q_tie.proposals[..2], [77, 78]);
     }
 }

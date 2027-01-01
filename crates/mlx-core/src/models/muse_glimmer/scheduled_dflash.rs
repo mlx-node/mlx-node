@@ -1,6 +1,7 @@
 //! Paged, owner-isolated DFlash2 (1.5) and legacy DFlash (1.0) context and target verification.
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::{MuseGlimmerInner, MusePagedSettle};
 use crate::accelerator::{ActiveBackend, active_backend};
@@ -27,8 +28,8 @@ use crate::models::muse_glimmer::kv_cache::PagedWindowSlot;
 use crate::models::qwen3_5::dflash2::{DFlash2AppendRollback, DFlash2ContextCache};
 use crate::models::qwen3_5::draft_context::DraftContextWindow;
 use crate::models::qwen3_5::verify_tree::{
-    DraftLattice, GreedyTreePlan, MAX_TREE_NODES, TreeCostModel, VerifyTree, build_verify_tree,
-    build_verify_tree_cost_aware,
+    DraftLattice, GreedyTreePlan, LookupAgreement, LookupIndex, MAX_LOOKUP_CHAIN_32,
+    MAX_TREE_NODES, TreeCostModel, VerifyTree, build_verify_tree, build_verify_tree_cost_aware,
     cuda::{
         MAX_GPU_STOP_TOKENS, TreeLookupQuery, TreeLookupSource, finalize_tree_greedy_walk,
         select_tree_gpu_v2,
@@ -40,9 +41,10 @@ use crate::models::qwen3_5::verify_tree::{
         finalize_sampled_tree_walk_deferred, plan_sampled_tree_chances_with_rates,
         plan_sampled_verify_tree_size_with_rates, precompute_sampled_chain_rates,
         sampled_tree_params_supported, sampled_tree_sparse_kernel_supported,
-        submit_sampled_tree_rows, submit_sampled_tree_rows_batched,
-        submit_sampled_tree_rows_sparse, submit_sampled_tree_rows_sparse_batched,
-        submit_sampled_tree_rows_with_uniforms,
+        submit_sampled_point_mass_chain_rows, submit_sampled_tree_rows,
+        submit_sampled_tree_rows_batched, submit_sampled_tree_rows_sparse,
+        submit_sampled_tree_rows_sparse_batched, submit_sampled_tree_rows_with_uniforms,
+        walk_sampled_chain,
     },
 };
 use crate::nn::rms_norm_unscaled;
@@ -60,6 +62,13 @@ pub const MUSE_WAVE_LANES: usize = 4;
 
 /// Maximum total rows stacked into one multi-lane VerifyTree forward pass.
 const MUSE_MULTI_LANE_TREE_MAX_TOTAL_ROWS: usize = 32;
+
+/// Maximum rows for a solo CUDA 1D Chain-32 SAM verify pass (`T = 17..=32`, `tree_rows = None`).
+const MUSE_CHAIN32_MAX_NODES: usize = 32;
+
+/// Minimum SAM continuation length (`16..=31`, giving `T = 17..=32` including anchor)
+/// to promote a solo CUDA cycle to 1D Chain-32 verify with zero DFlash2 propose cost.
+const CHAIN32_MIN_CONTINUATION: usize = 16;
 
 /// Dense 30B Metal solo verify-tree cost curve parameters (`Cost(T) = base + slope(ctx) * T`):
 /// - Fixed per-wave overhead `base_ms = 31.0` covers 52L weight read (`16×32×16`
@@ -294,6 +303,585 @@ fn muse_tree_fixed_rows() -> Option<usize> {
         .map(|n| n.clamp(1, MAX_TREE_NODES))
 }
 
+/// Whether solo CUDA 1D Chain-32 SAM verify (`T = 17..=32`) is enabled
+/// (`MLX_MUSE_CHAIN32 != "0"`).
+fn muse_chain32_enabled() -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    {
+        !matches!(
+            std::env::var("MLX_MUSE_CHAIN32")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO")
+        )
+    }
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    {
+        static CACHED: OnceLock<bool> = OnceLock::new();
+        *CACHED.get_or_init(|| {
+            !matches!(
+                std::env::var("MLX_MUSE_CHAIN32")
+                    .ok()
+                    .as_deref()
+                    .map(str::trim),
+                Some("0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO")
+            )
+        })
+    }
+}
+
+/// Zero-training 3-condition gate for solo CUDA Chain-32 verify (`T = 17..=32`):
+/// 1. CUDA active, `MLX_MUSE_CHAIN32 != "0"`, `lookup_enabled`, `fixed_rows.is_none()`,
+///    and previous solo cycle accepted its full offered tree (`prev_full_accept`).
+/// 2. Best SAM suffix match across `lookup` and `stripped_lookup` reached
+///    [`LookupIndex::MAX_MATCH`] (`>= 64`).
+/// 3. At least [`CHAIN32_MIN_CONTINUATION`] (`16`) valid non-stop continuation tokens
+///    are available, yielding `chain_tokens = [anchor, proposals...]` of length `17..=32`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_solo_chain32(
+    chain32_enabled: bool,
+    lookup_enabled: bool,
+    fixed_rows: Option<usize>,
+    prev_full_accept: bool,
+    ctx: &MuseDflash2Context,
+    anchor: u32,
+    req_max_nodes: usize,
+    max_depth: usize,
+    avail_window: usize,
+    vocab_size: usize,
+    stop_tokens: &[u32],
+) -> Option<(usize, Vec<u32>)> {
+    if !chain32_enabled || !lookup_enabled || fixed_rows.is_some() || !prev_full_accept {
+        return None;
+    }
+    let max_chain_tokens = req_max_nodes
+        .min(MUSE_CHAIN32_MAX_NODES)
+        .min(avail_window)
+        .saturating_sub(1)
+        .min(max_depth)
+        .min(MAX_LOOKUP_CHAIN_32);
+    if max_chain_tokens < CHAIN32_MIN_CONTINUATION {
+        return None;
+    }
+    let (match_len, mut proposals) = ctx.propose_best_lookup_chain(max_chain_tokens);
+    if match_len < LookupIndex::MAX_MATCH {
+        return None;
+    }
+    if !stop_tokens.is_empty()
+        && let Some(eos_idx) = proposals.iter().position(|t| stop_tokens.contains(t))
+    {
+        proposals.truncate(eos_idx);
+    }
+    if let Some(bad_idx) = proposals
+        .iter()
+        .position(|&t| (t as usize) >= vocab_size || i32::try_from(t).is_err())
+    {
+        proposals.truncate(bad_idx);
+    }
+    if proposals.len() < CHAIN32_MIN_CONTINUATION {
+        return None;
+    }
+    let mut chain_tokens = Vec::with_capacity(proposals.len() + 1);
+    chain_tokens.push(anchor);
+    chain_tokens.extend_from_slice(&proposals);
+    Some((match_len, chain_tokens))
+}
+
+// ---------------------------------------------------------------------------
+// Dense 30B Online OLS CUDA-Aware Wave Cost Model (`MuseWaveCostModel`)
+// ---------------------------------------------------------------------------
+
+const MUSE_COST_CTX_BUCKETS: usize = 6;
+const MUSE_COST_MAX_ROWS: usize = MUSE_MULTI_LANE_TREE_MAX_TOTAL_ROWS;
+const MUSE_COST_EMA_ALPHA: f64 = 0.15;
+const MUSE_COST_MIN_SAMPLE_MS: f64 = 0.05;
+const MUSE_COST_MAX_SAMPLE_MS: f64 = 60_000.0;
+const MUSE_COST_OUTLIER_REJECT_RATIO: f64 = 4.0;
+const MUSE_COST_OUTLIER_CLAMP_RATIO: f64 = 2.5;
+const MUSE_COST_SHIFT_RESET_FRAC: f64 = 0.35;
+const MUSE_COST_STALENESS_GRACE: u64 = 24;
+const MUSE_COST_STALENESS_HALF_LIFE: f64 = 32.0;
+const MUSE_COST_STALENESS_MIN_WEIGHT: f64 = 0.10;
+const MUSE_COST_SOLO_MIN_SPAN: usize = 4;
+const MUSE_COST_MULTI_MIN_SPAN: usize = 3;
+
+#[inline]
+const fn muse_wave_ctx_bucket(ctx_len: usize) -> usize {
+    if ctx_len <= 2_048 {
+        0
+    } else if ctx_len <= 16_384 {
+        1
+    } else if ctx_len <= 65_536 {
+        2
+    } else if ctx_len <= 98_304 {
+        3
+    } else if ctx_len <= 131_072 {
+        4
+    } else {
+        5
+    }
+}
+
+#[inline]
+fn muse_staleness_factor(wave_step: u64, obs_step: u64) -> f64 {
+    let age = wave_step.saturating_sub(obs_step);
+    if age <= MUSE_COST_STALENESS_GRACE {
+        return 1.0;
+    }
+    let excess = (age - MUSE_COST_STALENESS_GRACE) as f64;
+    (-excess / MUSE_COST_STALENESS_HALF_LIFE)
+        .exp2()
+        .max(MUSE_COST_STALENESS_MIN_WEIGHT)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MuseCostCtxBucket {
+    obs_ema_ms: [[f64; MUSE_COST_MAX_ROWS + 1]; MUSE_WAVE_LANES + 1],
+    shift_ref_ms: [[f64; MUSE_COST_MAX_ROWS + 1]; MUSE_WAVE_LANES + 1],
+    shift_ref_count: [[u32; MUSE_COST_MAX_ROWS + 1]; MUSE_WAVE_LANES + 1],
+    obs_count: [[u32; MUSE_COST_MAX_ROWS + 1]; MUSE_WAVE_LANES + 1],
+    wave_step: [u64; MUSE_WAVE_LANES + 1],
+    obs_step: [[u64; MUSE_COST_MAX_ROWS + 1]; MUSE_WAVE_LANES + 1],
+    cold_spike_seen: [bool; MUSE_WAVE_LANES + 1],
+}
+
+impl MuseCostCtxBucket {
+    const fn empty() -> Self {
+        Self {
+            obs_ema_ms: [[0.0; MUSE_COST_MAX_ROWS + 1]; MUSE_WAVE_LANES + 1],
+            shift_ref_ms: [[0.0; MUSE_COST_MAX_ROWS + 1]; MUSE_WAVE_LANES + 1],
+            shift_ref_count: [[0; MUSE_COST_MAX_ROWS + 1]; MUSE_WAVE_LANES + 1],
+            obs_count: [[0; MUSE_COST_MAX_ROWS + 1]; MUSE_WAVE_LANES + 1],
+            wave_step: [0; MUSE_WAVE_LANES + 1],
+            obs_step: [[0; MUSE_COST_MAX_ROWS + 1]; MUSE_WAVE_LANES + 1],
+            cold_spike_seen: [false; MUSE_WAVE_LANES + 1],
+        }
+    }
+
+    fn reset_lane(&mut self, lanes: usize) {
+        self.obs_ema_ms[lanes].fill(0.0);
+        self.shift_ref_ms[lanes].fill(0.0);
+        self.shift_ref_count[lanes].fill(0);
+        self.obs_count[lanes].fill(0);
+        self.obs_step[lanes].fill(0);
+        self.cold_spike_seen[lanes] = false;
+    }
+}
+
+/// Online OLS + EMA cost model for dense 30B Muse-Glimmer verify-tree waves
+/// (`L in 1..=4`, `6` context buckets: `<=2K, 2K..16K, 16K..64K, 64K..96K,
+/// 96K..128K, >128K`). Uses zero MoE coupon-collector terms: dense 30B verify
+/// latency is `base(L, ctx) + slope(ctx) * T`.
+#[derive(Clone, Debug)]
+pub(crate) struct MuseWaveCostModel {
+    cuda: bool,
+    is_int8_kv: bool,
+    buckets: Box<[MuseCostCtxBucket]>,
+    propose_ms: [f64; MUSE_WAVE_LANES + 1],
+    propose_count: [u32; MUSE_WAVE_LANES + 1],
+}
+
+impl MuseWaveCostModel {
+    pub(crate) fn new(cuda: bool, is_int8_kv: bool) -> Self {
+        let mut propose_ms = [0.0; MUSE_WAVE_LANES + 1];
+        for l in 1..=MUSE_WAVE_LANES {
+            propose_ms[l] = Self::prior_propose_ms_for(cuda, l);
+        }
+        Self {
+            cuda,
+            is_int8_kv,
+            buckets: vec![MuseCostCtxBucket::empty(); MUSE_COST_CTX_BUCKETS].into_boxed_slice(),
+            propose_ms,
+            propose_count: [0; MUSE_WAVE_LANES + 1],
+        }
+    }
+
+    #[inline]
+    fn prior_propose_ms_for(cuda: bool, lanes: usize) -> f64 {
+        let extra = lanes.saturating_sub(1) as f64;
+        if cuda {
+            3.5 + 0.5 * extra
+        } else {
+            2.0 + 0.4 * extra
+        }
+    }
+
+    #[inline]
+    pub(crate) fn prior_base_ms(&self, lanes: usize, ctx_len: usize) -> f64 {
+        if !self.cuda {
+            return MUSE_TREE_COST_BASE_MS;
+        }
+        let extra = lanes.saturating_sub(1).min(MUSE_WAVE_LANES - 1) as f64;
+        let ctx_k = (ctx_len as f64) / 1000.0;
+        let ctx_kv_per_1k = if self.is_int8_kv { 0.14 } else { 0.25 };
+        55.0 + 4.0 * extra + ctx_kv_per_1k * ctx_k
+    }
+
+    #[inline]
+    pub(crate) fn prior_slope_ms(&self, ctx_len: usize) -> f64 {
+        let ctx_k = (ctx_len as f64) / 1000.0;
+        let over_knee = (ctx_k - MUSE_TREE_COST_CTX_KNEE_K).max(0.0);
+        if self.cuda {
+            let per_1k = if self.is_int8_kv { 0.008 } else { 0.015 };
+            0.60 + per_1k * over_knee
+        } else {
+            let per_1k = if self.is_int8_kv {
+                MUSE_TREE_COST_SLOPE_INT8_PER_1K
+            } else {
+                MUSE_TREE_COST_SLOPE_BF16_PER_1K
+            };
+            MUSE_TREE_COST_SLOPE_MS + per_1k * over_knee
+        }
+    }
+
+    #[inline]
+    pub(crate) fn prior_verify_ms(&self, lanes: usize, total_rows: usize, ctx_len: usize) -> f64 {
+        self.prior_base_ms(lanes, ctx_len) + self.prior_slope_ms(ctx_len) * (total_rows as f64)
+    }
+
+    pub(crate) fn observe_propose(&mut self, lanes: usize, elapsed_ms: f64) {
+        if !(1..=MUSE_WAVE_LANES).contains(&lanes)
+            || !elapsed_ms.is_finite()
+            || !(MUSE_COST_MIN_SAMPLE_MS..=MUSE_COST_MAX_SAMPLE_MS).contains(&elapsed_ms)
+        {
+            return;
+        }
+        let prior = Self::prior_propose_ms_for(self.cuda, lanes);
+        let cur = self.propose_ms[lanes];
+        let count = self.propose_count[lanes];
+        let ref_ms = cur.max(prior).max(MUSE_COST_MIN_SAMPLE_MS);
+        if elapsed_ms > 8.0 * ref_ms {
+            return;
+        }
+        let cap = if count == 0 {
+            3.0 * prior
+        } else {
+            MUSE_COST_OUTLIER_CLAMP_RATIO * ref_ms
+        };
+        let sample = elapsed_ms.min(cap);
+        let alpha = (1.0 / f64::from(count.saturating_add(1))).max(MUSE_COST_EMA_ALPHA);
+        self.propose_ms[lanes] = if count == 0 {
+            sample
+        } else {
+            (1.0 - alpha) * cur + alpha * sample
+        };
+        self.propose_count[lanes] = count.saturating_add(1);
+    }
+
+    pub(crate) fn observe_verify(
+        &mut self,
+        lanes: usize,
+        total_rows: usize,
+        elapsed_ms: f64,
+        ctx_len: usize,
+    ) {
+        if !(1..=MUSE_WAVE_LANES).contains(&lanes)
+            || !(1..=MUSE_COST_MAX_ROWS).contains(&total_rows)
+            || !elapsed_ms.is_finite()
+            || !(MUSE_COST_MIN_SAMPLE_MS..=MUSE_COST_MAX_SAMPLE_MS).contains(&elapsed_ms)
+        {
+            return;
+        }
+        let b_idx = muse_wave_ctx_bucket(ctx_len);
+        let prior_obs = self.prior_verify_ms(lanes, total_rows, ctx_len);
+
+        // Compute reference expectation from existing observations in this `(bucket, lanes)`.
+        let (cell_count, cell_ema, peer_expected, any_peer) = {
+            let b = &self.buckets[b_idx];
+            let cc = b.obs_count[lanes][total_rows];
+            let ce = b.obs_ema_ms[lanes][total_rows];
+            let mut w_sum = 0.0f64;
+            let mut wv_sum = 0.0f64;
+            let mut wp_sum = 0.0f64;
+            let mut peers = false;
+            for t in 1..=MUSE_COST_MAX_ROWS {
+                if t == total_rows || b.obs_count[lanes][t] == 0 {
+                    continue;
+                }
+                peers = true;
+                let w = f64::from(b.obs_count[lanes][t].min(8))
+                    * muse_staleness_factor(b.wave_step[lanes], b.obs_step[lanes][t]);
+                w_sum += w;
+                wv_sum += w * b.obs_ema_ms[lanes][t];
+                wp_sum += w * self.prior_verify_ms(lanes, t, ctx_len);
+            }
+            let expected = if w_sum > 0.0 && wp_sum > MUSE_COST_MIN_SAMPLE_MS {
+                prior_obs * (wv_sum / wp_sum).clamp(0.25, 4.0)
+            } else {
+                prior_obs
+            };
+            (cc, ce, expected, peers)
+        };
+
+        // Outlier rejection (> 4x reject, > 2.5x Winsorize) + one-shot cold-spike guard.
+        let (sample_ms, outlier_clamped) = if cell_count >= 1 {
+            let ref_ms = if cell_count >= 3 {
+                cell_ema
+            } else {
+                cell_ema.max(prior_obs)
+            }
+            .max(MUSE_COST_MIN_SAMPLE_MS);
+            if elapsed_ms > MUSE_COST_OUTLIER_REJECT_RATIO * ref_ms {
+                return;
+            }
+            let clamp_cap = MUSE_COST_OUTLIER_CLAMP_RATIO * ref_ms;
+            if elapsed_ms > clamp_cap {
+                (clamp_cap, true)
+            } else {
+                (elapsed_ms, false)
+            }
+        } else if any_peer {
+            let ref_ms = peer_expected.max(MUSE_COST_MIN_SAMPLE_MS);
+            if elapsed_ms > MUSE_COST_OUTLIER_REJECT_RATIO * ref_ms {
+                return;
+            }
+            let clamp_cap = MUSE_COST_OUTLIER_CLAMP_RATIO * ref_ms;
+            if elapsed_ms > clamp_cap {
+                (clamp_cap, true)
+            } else {
+                (elapsed_ms, false)
+            }
+        } else {
+            let ref_ms = prior_obs.max(MUSE_COST_MIN_SAMPLE_MS);
+            if elapsed_ms > MUSE_COST_OUTLIER_REJECT_RATIO * ref_ms {
+                return;
+            }
+            // One-shot cold-spike guard (`cell_count == 0 && !any_peer`): drop the
+            // first >2.5x cold CUDA Graph capture / JIT spike rather than seeding at
+            // alpha = 1.0; if a second consecutive >2.5x sample arrives, accept it.
+            if elapsed_ms > MUSE_COST_OUTLIER_CLAMP_RATIO * ref_ms {
+                let b = &mut self.buckets[b_idx];
+                if !b.cold_spike_seen[lanes] {
+                    b.cold_spike_seen[lanes] = true;
+                    return;
+                }
+                (MUSE_COST_OUTLIER_CLAMP_RATIO * ref_ms, true)
+            } else {
+                (elapsed_ms, false)
+            }
+        };
+
+        let b = &mut self.buckets[b_idx];
+        b.cold_spike_seen[lanes] = false;
+        let step = b.wave_step[lanes].saturating_add(1);
+        b.wave_step[lanes] = step;
+
+        let prev_shift_ref = b.shift_ref_ms[lanes][total_rows];
+        let prev_shift_count = b.shift_ref_count[lanes][total_rows];
+        let shifted = !outlier_clamped
+            && prev_shift_count >= 2
+            && prev_shift_ref > MUSE_COST_MIN_SAMPLE_MS
+            && ((sample_ms - prev_shift_ref).abs() / prev_shift_ref) >= MUSE_COST_SHIFT_RESET_FRAC;
+        if shifted {
+            // Reset stale sibling widths while preserving the triggering sample below.
+            b.reset_lane(lanes);
+        }
+
+        let eff_count = if shifted {
+            0
+        } else {
+            b.obs_count[lanes][total_rows]
+        };
+        let alpha = (1.0 / f64::from(eff_count.saturating_add(1))).max(MUSE_COST_EMA_ALPHA);
+        b.obs_ema_ms[lanes][total_rows] = if eff_count == 0 {
+            sample_ms
+        } else {
+            (1.0 - alpha) * b.obs_ema_ms[lanes][total_rows] + alpha * sample_ms
+        };
+        b.obs_count[lanes][total_rows] = eff_count.saturating_add(1);
+        b.obs_step[lanes][total_rows] = step;
+
+        if !outlier_clamped {
+            let clean_count = if shifted { 0 } else { prev_shift_count };
+            let clean_alpha =
+                (1.0 / f64::from(clean_count.saturating_add(1))).max(MUSE_COST_EMA_ALPHA);
+            b.shift_ref_ms[lanes][total_rows] =
+                if clean_count == 0 || prev_shift_ref <= MUSE_COST_MIN_SAMPLE_MS {
+                    sample_ms
+                } else {
+                    (1.0 - clean_alpha) * prev_shift_ref + clean_alpha * sample_ms
+                };
+            b.shift_ref_count[lanes][total_rows] = clean_count.saturating_add(1);
+        }
+    }
+
+    /// Fit `(verify_base_ms, slope_ms)` for `(lanes, ctx_len)` using staleness-weighted
+    /// OLS when observed widths span `>= min_span`, or load-ratio-scaled cold priors
+    /// otherwise, with physical bounds preventing slope collapse at mid/long context.
+    pub(crate) fn fit_verify_line(&self, lanes: usize, ctx_len: usize) -> (f64, f64) {
+        let l = lanes.clamp(1, MUSE_WAVE_LANES);
+        let b_idx = muse_wave_ctx_bucket(ctx_len);
+        let b = &self.buckets[b_idx];
+        let step = b.wave_step[l];
+        let prior_base = self.prior_base_ms(l, ctx_len);
+        let prior_slope = self.prior_slope_ms(ctx_len);
+        let min_span = if l == 1 {
+            MUSE_COST_SOLO_MIN_SPAN
+        } else {
+            MUSE_COST_MULTI_MIN_SPAN
+        };
+
+        let mut min_t = usize::MAX;
+        let mut max_t = 0usize;
+        let mut w_sum = 0.0f64;
+        let mut wt_sum = 0.0f64;
+        let mut wv_sum = 0.0f64;
+        let mut wp_sum = 0.0f64;
+        for t in 1..=MUSE_COST_MAX_ROWS {
+            let count = b.obs_count[l][t];
+            if count == 0 {
+                continue;
+            }
+            min_t = min_t.min(t);
+            max_t = max_t.max(t);
+            let w = f64::from(count.min(8)) * muse_staleness_factor(step, b.obs_step[l][t]);
+            w_sum += w;
+            wt_sum += w * (t as f64);
+            wv_sum += w * b.obs_ema_ms[l][t];
+            wp_sum += w * self.prior_verify_ms(l, t, ctx_len);
+        }
+
+        if w_sum <= 0.0 {
+            return (prior_base, prior_slope);
+        }
+
+        let t_bar = wt_sum / w_sum;
+        let v_bar = wv_sum / w_sum;
+        let load_ratio = if wp_sum > MUSE_COST_MIN_SAMPLE_MS {
+            (wv_sum / wp_sum).clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let scaled_prior_base = (prior_base * load_ratio).max(1.0);
+        let scaled_prior_slope = (prior_slope * load_ratio).max(0.05);
+
+        if max_t.saturating_sub(min_t) < min_span {
+            return (scaled_prior_base, scaled_prior_slope);
+        }
+
+        let mut s_tt = 0.0f64;
+        let mut s_tv = 0.0f64;
+        for t in min_t..=max_t {
+            let count = b.obs_count[l][t];
+            if count == 0 {
+                continue;
+            }
+            let w = f64::from(count.min(8)) * muse_staleness_factor(step, b.obs_step[l][t]);
+            let dt = (t as f64) - t_bar;
+            let dv = b.obs_ema_ms[l][t] - v_bar;
+            s_tt += w * dt * dt;
+            s_tv += w * dt * dv;
+        }
+        let fitted_slope = if s_tt > 0.0 {
+            s_tv / s_tt
+        } else {
+            scaled_prior_slope
+        };
+
+        // Physical bounds on base & slope (preventing slope collapse to 0.05 at mid/long ctx).
+        let min_slope = (0.35 * scaled_prior_slope).max(0.05);
+        let max_slope = (3.0 * scaled_prior_slope).max(min_slope);
+        let min_end_count = b.obs_count[l][min_t].min(b.obs_count[l][max_t]);
+        let fit_weight = f64::from(min_end_count.min(2)) / 2.0;
+
+        if min_end_count < 3 {
+            let min_verify_base = (0.35 * v_bar).max(1.0);
+            let max_slope_from_base = ((v_bar - min_verify_base) / t_bar.max(1.0)).max(min_slope);
+            let clamped = fitted_slope.clamp(min_slope, max_slope.min(max_slope_from_base));
+            let slope = (fit_weight * clamped + (1.0 - fit_weight) * scaled_prior_slope)
+                .clamp(min_slope, max_slope);
+            let base = (v_bar - slope * t_bar).max(min_verify_base);
+            (base, slope)
+        } else {
+            let slope = fitted_slope.clamp(min_slope, max_slope);
+            let base = (v_bar - slope * t_bar).max((0.25 * v_bar).max(1.0));
+            (base, slope)
+        }
+    }
+
+    /// Calibrated solo (`L = 1`) [`TreeCostModel`] at `ctx_len`.
+    pub(crate) fn fit_solo_tree_cost_model(
+        &self,
+        ctx_len: usize,
+        max_nodes: usize,
+    ) -> TreeCostModel {
+        let (verify_base, slope) = self.fit_verify_line(1, ctx_len);
+        let base_ms = if self.cuda {
+            verify_base + self.propose_ms[1]
+        } else {
+            // Preserve Metal's historical base semantics (`31.0 ms` already includes draft).
+            verify_base
+        };
+        TreeCostModel {
+            base_ms: base_ms.max(1.0),
+            slope_ms: slope.max(0.05),
+            min_nodes: MUSE_TREE_COST_MIN_NODES.clamp(1, max_nodes.max(1)),
+            bucketed: self.cuda,
+        }
+    }
+
+    /// Calibrated multi-lane wave `(wave_base_ms, lane_slopes)` for `lanes` active
+    /// lanes at per-lane `anchor_positions`.
+    pub(crate) fn fit_multi_lane_wave_cost(
+        &self,
+        lanes: usize,
+        anchor_positions: &[u32],
+    ) -> (f64, Vec<f64>) {
+        let l = lanes.clamp(1, MUSE_WAVE_LANES);
+        let max_ctx = anchor_positions.iter().copied().max().unwrap_or(0) as usize;
+        let (verify_base, wave_slope) = self.fit_verify_line(l, max_ctx);
+        let max_prior_slope = self.prior_slope_ms(max_ctx).max(0.05);
+        let slope_scale = (wave_slope / max_prior_slope).clamp(0.25, 4.0);
+        let lane_slopes: Vec<f64> = anchor_positions
+            .iter()
+            .map(|&pos| (self.prior_slope_ms(pos as usize) * slope_scale).max(0.05))
+            .collect();
+        let wave_base_ms = if self.cuda {
+            (verify_base + self.propose_ms[l]).max(1.0)
+        } else {
+            verify_base.max(1.0)
+        };
+        (wave_base_ms, lane_slopes)
+    }
+
+    /// CUDA GPU-tree (`select_tree_gpu_v2`) node budget sized from the online
+    /// calibrated `(base, slope)` curve (snapping cleanly to `16 / 12 / 8`
+    /// instead of Metal's hardcoded context step function).
+    pub(crate) fn cuda_gpu_tree_node_budget(
+        &self,
+        lanes: usize,
+        ctx_len: usize,
+        cap: usize,
+        lookup_len: usize,
+    ) -> usize {
+        let cap = cap.clamp(1, MAX_TREE_NODES);
+        if cap <= 8 {
+            return cap;
+        }
+        let l = lanes.clamp(1, MUSE_WAVE_LANES);
+        let (verify_base, slope) = self.fit_verify_line(l, ctx_len);
+        let total_base = (verify_base + self.propose_ms[l]).max(1.0);
+        let ratio = slope / total_base;
+        let target = if ratio <= 0.025 {
+            16
+        } else if ratio <= 0.045 {
+            if lookup_len >= 8 { 16 } else { 12 }
+        } else if lookup_len >= 6 {
+            12
+        } else {
+            8
+        };
+        target.min(cap).max(1)
+    }
+}
+
+static MUSE_WAVE_COST_MODELS: OnceLock<Mutex<HashMap<u64, MuseWaveCostModel>>> = OnceLock::new();
+
+fn muse_wave_cost_registry() -> &'static Mutex<HashMap<u64, MuseWaveCostModel>> {
+    MUSE_WAVE_COST_MODELS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 #[cfg(not(feature = "test-hooks"))]
 fn muse_tree_cost_model(anchor_pos: u32, max_nodes: usize, is_int8_kv: bool) -> TreeCostModel {
     muse_tree_cost_model_inner(anchor_pos, max_nodes, is_int8_kv)
@@ -369,25 +957,6 @@ fn muse_gpu_tree_max_nodes_for_ctx_inner(anchor_pos: u32, cap: usize, is_int8_kv
 ///   using `muse_tree_cost_model(anchor_positions[l], effective_caps[l], is_int8_kv)`:
 ///   seeds mandatory `min_nodes` per speculative lane, then greedily admits the
 ///   candidate with highest `score / slope_l` iff it strictly improves `E_total / Cost_wave`.
-#[cfg(not(feature = "test-hooks"))]
-fn allocate_multi_lane_tree_rows(
-    chances_per_lane: &[&[f32]],
-    lane_speculative: &[bool],
-    effective_caps: &[usize],
-    anchor_positions: &[u32],
-    fixed_rows: Option<usize>,
-    is_int8_kv: bool,
-) -> Vec<usize> {
-    allocate_multi_lane_tree_rows_inner(
-        chances_per_lane,
-        lane_speculative,
-        effective_caps,
-        anchor_positions,
-        fixed_rows,
-        is_int8_kv,
-    )
-}
-
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub fn allocate_multi_lane_tree_rows(
@@ -398,23 +967,25 @@ pub fn allocate_multi_lane_tree_rows(
     fixed_rows: Option<usize>,
     is_int8_kv: bool,
 ) -> Vec<usize> {
-    allocate_multi_lane_tree_rows_inner(
+    allocate_multi_lane_tree_rows_with_cost(
         chances_per_lane,
         lane_speculative,
         effective_caps,
         anchor_positions,
         fixed_rows,
         is_int8_kv,
+        None,
     )
 }
 
-fn allocate_multi_lane_tree_rows_inner(
+fn allocate_multi_lane_tree_rows_with_cost(
     chances_per_lane: &[&[f32]],
     lane_speculative: &[bool],
     effective_caps: &[usize],
     anchor_positions: &[u32],
     fixed_rows: Option<usize>,
     is_int8_kv: bool,
+    wave_cost_override: Option<(f64, &[f64])>,
 ) -> Vec<usize> {
     let num_lanes = effective_caps.len();
     let mut planned_nodes = vec![1usize; num_lanes];
@@ -449,9 +1020,22 @@ fn allocate_multi_lane_tree_rows_inner(
     }
 
     const MIN_MARGINAL_PROB: f64 = 1e-4;
-    let lane_models: Vec<TreeCostModel> = (0..num_lanes)
-        .map(|l| muse_tree_cost_model(anchor_positions[l], effective_caps[l], is_int8_kv))
-        .collect();
+    let (wave_base_ms, lane_slopes, lane_min_nodes): (f64, Vec<f64>, Vec<usize>) =
+        if let Some((base_ms, slopes)) = wave_cost_override
+            && slopes.len() == num_lanes
+        {
+            let mins = (0..num_lanes)
+                .map(|l| MUSE_TREE_COST_MIN_NODES.clamp(1, effective_caps[l].max(1)))
+                .collect();
+            (base_ms.max(1.0), slopes.to_vec(), mins)
+        } else {
+            let lane_models: Vec<TreeCostModel> = (0..num_lanes)
+                .map(|l| muse_tree_cost_model(anchor_positions[l], effective_caps[l], is_int8_kv))
+                .collect();
+            let slopes = lane_models.iter().map(|m| m.slope_ms).collect();
+            let mins = lane_models.iter().map(|m| m.min_nodes).collect();
+            (MUSE_TREE_COST_BASE_MS, slopes, mins)
+        };
     // Every lane in the wave (speculative and AR peers alike) starts at
     // `planned_nodes[l] == 1` and emits 1 guaranteed anchor/AR token, matching
     // `cost_wave`'s sum over all `0..num_lanes`.
@@ -466,7 +1050,7 @@ fn allocate_multi_lane_tree_rows_inner(
                     return None;
                 }
                 let h = planned_nodes[l];
-                let min_target = lane_models[l].min_nodes.min(effective_caps[l]);
+                let min_target = lane_min_nodes[l].min(effective_caps[l]);
                 if h >= min_target {
                     return None;
                 }
@@ -487,9 +1071,9 @@ fn allocate_multi_lane_tree_rows_inner(
         e_total += score;
     }
 
-    let mut cost_wave = MUSE_TREE_COST_BASE_MS
+    let mut cost_wave = wave_base_ms
         + (0..num_lanes)
-            .map(|l| lane_models[l].slope_ms * (planned_nodes[l] as f64))
+            .map(|l| lane_slopes[l] * (planned_nodes[l] as f64))
             .sum::<f64>();
 
     // 2. Greedy marginal `tok/ms` expansion: pick the candidate lane maximizing
@@ -509,7 +1093,7 @@ fn allocate_multi_lane_tree_rows_inner(
                 if score <= MIN_MARGINAL_PROB {
                     return None;
                 }
-                let slope = lane_models[l].slope_ms.max(1e-9);
+                let slope = lane_slopes[l].max(1e-9);
                 let density = score / slope;
                 Some((l, score, slope, density, h))
             })
@@ -641,6 +1225,10 @@ pub(crate) struct PrefetchedTreeLattice {
     pub(crate) block_size: usize,
     pub(crate) candidates: MxArray,
     pub(crate) scores: MxArray,
+    pub(crate) build_elapsed: Duration,
+    pub(crate) lookup_synced_len: Option<usize>,
+    pub(crate) lookup_tail_len: usize,
+    pub(crate) cache_salt: u64,
 }
 
 /// Per-lane open uncommitted entry inside [`MuseOpenMultiLaneTree`].
@@ -690,12 +1278,16 @@ pub(crate) struct MusePrefetchedMultiLaneTreeEntry {
     pub(crate) block_size: usize,
     pub(crate) candidates: MxArray,
     pub(crate) scores: MxArray,
+    pub(crate) lookup_synced_len: Option<usize>,
+    pub(crate) lookup_tail_len: usize,
+    pub(crate) cache_salt: u64,
 }
 
 /// Speculative next-cycle batched 5-layer DFlash2 transition lattices prefetched
 /// asynchronously during `commit_scheduled_multi_lane_verify_tree_with_continue`.
 pub(crate) struct MusePrefetchedMultiLaneTree {
     pub(crate) entries: HashMap<SeqId, MusePrefetchedMultiLaneTreeEntry>,
+    pub(crate) build_elapsed: Duration,
 }
 
 impl MusePrefetchedMultiLaneTree {
@@ -712,6 +1304,10 @@ pub(crate) struct ScheduledDFlashState {
     pub(crate) open_verify_tokens: Option<Vec<u32>>,
     pub(crate) open_solo_tree: Option<MuseOpenSoloTree>,
     pub(crate) prefetched_tree_lattice: Option<PrefetchedTreeLattice>,
+    /// True iff the previous solo verify-tree cycle accepted its full offered
+    /// chain (`open.tree_len >= 4 && keep == open.tree_len`), enabling the
+    /// solo CUDA Chain-32 SAM gate on the next cycle.
+    pub(crate) last_full_accept: bool,
 }
 
 impl ScheduledDFlashState {
@@ -968,6 +1564,85 @@ impl MuseGlimmerInner {
         matches!(self.kv_format, KvFormat::Int8)
     }
 
+    #[inline]
+    fn seq_cache_salt(&self, seq_id: SeqId, params_salt: Option<u64>) -> u64 {
+        self.paged
+            .as_ref()
+            .and_then(|rt| rt.seq_cache_salt.get(&seq_id).copied())
+            .or(params_salt)
+            .unwrap_or(0)
+    }
+
+    fn with_wave_cost_model<R>(&self, f: impl FnOnce(&mut MuseWaveCostModel) -> R) -> R {
+        let cuda = crate::accelerator::cuda_ops_available();
+        let is_int8 = self.is_int8_kv();
+        let mut guard = muse_wave_cost_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= 64 && !guard.contains_key(&self.model_id) {
+            guard.clear();
+        }
+        let model = guard
+            .entry(self.model_id)
+            .or_insert_with(|| MuseWaveCostModel::new(cuda, is_int8));
+        if model.cuda != cuda || model.is_int8_kv != is_int8 {
+            *model = MuseWaveCostModel::new(cuda, is_int8);
+        }
+        f(model)
+    }
+
+    fn observe_wave_verify(
+        &self,
+        lanes: usize,
+        total_rows: usize,
+        elapsed_ms: f64,
+        ctx_len: usize,
+    ) {
+        self.with_wave_cost_model(|m| m.observe_verify(lanes, total_rows, elapsed_ms, ctx_len));
+    }
+
+    fn observe_wave_propose(&self, lanes: usize, elapsed_ms: f64) {
+        self.with_wave_cost_model(|m| m.observe_propose(lanes, elapsed_ms));
+    }
+
+    fn solo_tree_cost_model(&self, anchor_pos: u32, max_nodes: usize) -> TreeCostModel {
+        if crate::accelerator::cuda_ops_available() {
+            self.with_wave_cost_model(|m| {
+                m.fit_solo_tree_cost_model(anchor_pos as usize, max_nodes)
+            })
+        } else {
+            muse_tree_cost_model(anchor_pos, max_nodes, self.is_int8_kv())
+        }
+    }
+
+    fn multi_lane_wave_cost(
+        &self,
+        lanes: usize,
+        anchor_positions: &[u32],
+    ) -> Option<(f64, Vec<f64>)> {
+        if crate::accelerator::cuda_ops_available() {
+            Some(self.with_wave_cost_model(|m| m.fit_multi_lane_wave_cost(lanes, anchor_positions)))
+        } else {
+            None
+        }
+    }
+
+    fn gpu_tree_node_budget(
+        &self,
+        lanes: usize,
+        anchor_pos: u32,
+        cap: usize,
+        lookup_len: usize,
+    ) -> usize {
+        if crate::accelerator::cuda_ops_available() {
+            self.with_wave_cost_model(|m| {
+                m.cuda_gpu_tree_node_budget(lanes, anchor_pos as usize, cap, lookup_len)
+            })
+        } else {
+            muse_gpu_tree_max_nodes_for_ctx(anchor_pos, cap, self.is_int8_kv())
+        }
+    }
+
     pub(crate) fn clear_prefetched_multi_lane_tree_for(&mut self, seq_id: SeqId) {
         if let Some(ref mut pre) = self.prefetched_multi_lane_tree {
             if pre.entries.remove(&seq_id).is_some() {
@@ -1097,6 +1772,7 @@ impl MuseGlimmerInner {
                         open_verify_tokens: None,
                         open_solo_tree: None,
                         prefetched_tree_lattice: None,
+                        last_full_accept: false,
                     },
                 );
                 return Ok(true);
@@ -1108,6 +1784,10 @@ impl MuseGlimmerInner {
                 && state.logical_len() as u32 == position
             {
                 state.clear_prefetched_tree_lattice();
+                state.last_full_accept = false;
+                if let ScheduledDraftContext::Dflash2(ctx) = &mut state.context {
+                    ctx.invalidate_lookup_sync();
+                }
                 return Ok(true);
             }
 
@@ -1122,6 +1802,7 @@ impl MuseGlimmerInner {
                         open_verify_tokens: None,
                         open_solo_tree: None,
                         prefetched_tree_lattice: None,
+                        last_full_accept: false,
                     },
                 );
                 return Ok(true);
@@ -1152,6 +1833,7 @@ impl MuseGlimmerInner {
                                 open_verify_tokens: None,
                                 open_solo_tree: None,
                                 prefetched_tree_lattice: None,
+                                last_full_accept: false,
                             },
                         );
                         return Ok(true);
@@ -1199,6 +1881,7 @@ impl MuseGlimmerInner {
                                 open_verify_tokens: None,
                                 open_solo_tree: None,
                                 prefetched_tree_lattice: None,
+                                last_full_accept: false,
                             },
                         );
                         return Ok(true);
@@ -1241,6 +1924,7 @@ impl MuseGlimmerInner {
                 open_verify_tokens: None,
                 open_solo_tree: None,
                 prefetched_tree_lattice: None,
+                last_full_accept: false,
             },
         );
         Ok(true)
@@ -1270,8 +1954,10 @@ impl MuseGlimmerInner {
                 .get_mut(&seq)
                 .ok_or_else(|| Error::from_reason("DFlash owner context missing"))?;
             state.clear_prefetched_tree_lattice();
+            state.last_full_accept = false;
             match &mut state.context {
                 ScheduledDraftContext::Dflash2(ctx) => {
+                    ctx.invalidate_lookup_sync();
                     let draft = self
                         .dflash2
                         .as_ref()
@@ -1390,6 +2076,10 @@ impl MuseGlimmerInner {
                 }
                 Some(mut state) => {
                     state.clear_prefetched_tree_lattice();
+                    state.last_full_accept = false;
+                    if let ScheduledDraftContext::Dflash2(ctx) = &mut state.context {
+                        ctx.invalidate_lookup_sync();
+                    }
                     extracted.push((i, req.seq_id, state));
                 }
             }
@@ -2138,8 +2828,9 @@ impl MuseGlimmerInner {
     /// Execute a single-sequence `1..=16`-row target verify-tree forward pass
     /// directly from device-resident GPU arrays (`input_tokens_2d: [T, 1] UInt32`,
     /// `offsets: [T] Int32`, optional `[T, 2]` UInt32 `tree_rows`) with zero CPU
-    /// Execute a single-sequence `1..=16`-row target verify-tree forward pass
-    /// through the final RMSNorm, returning `(normed_2d [T, H], taps)`.
+    /// Execute a single-sequence `1..=16`-row verify-tree (or `1..=32`-row 1D
+    /// causal chain when `tree_rows.is_none()`) target forward pass through
+    /// final RMSNorm, returning `(normed_2d [T, H], taps)`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_scheduled_verify_tree_normed_device(
         &mut self,
@@ -2150,9 +2841,14 @@ impl MuseGlimmerInner {
         tree_rows: Option<&MxArray>,
         tree_len: usize,
     ) -> Result<(MxArray, Vec<MxArray>)> {
-        if tree_len == 0 || tree_len > MAX_TREE_NODES {
+        let max_len = if tree_rows.is_some() {
+            MAX_TREE_NODES
+        } else {
+            MUSE_CHAIN32_MAX_NODES
+        };
+        if tree_len == 0 || tree_len > max_len {
             return Err(Error::from_reason(format!(
-                "Muse-Glimmer solo verify tree invalid tree_len={tree_len} (expected 1..={MAX_TREE_NODES})"
+                "Muse-Glimmer solo verify tree invalid tree_len={tree_len} (expected 1..={max_len})"
             )));
         }
         let total_rows = tree_len as i64;
@@ -2270,11 +2966,17 @@ impl MuseGlimmerInner {
                 if tap_layers.binary_search(&(index - 1)).is_ok() {
                     taps.push(prev_out.reshape(&[total_rows, hidden_dim])?);
                 }
-                // Early-submit CB #0 after layers `0..8` so the GPU starts executing
+                // Early-submit CB #0 after layers `0..8` on Metal so the GPU starts executing
                 // target verify layers while the CPU encodes the remaining layers
                 // (`prev_out` carries transitive dataflow edges through every layer
                 // `0..8`'s KV pool write, prefill workspace, and optional `select_tree`).
-                if index == 8 && n_layers > 16 && scheduled_async_overlap_available() {
+                // Skip on CUDA so 52-layer verify captures as ONE single CUDA Graph instead
+                // of splitting into 2 graphs!
+                if index == 8
+                    && n_layers > 16
+                    && scheduled_async_overlap_available()
+                    && !crate::accelerator::cuda_ops_available()
+                {
                     MxArray::async_eval_arrays_with_context(
                         &[&prev_out, &next_normed],
                         "muse_verify_tree_early_submit",
@@ -2362,8 +3064,9 @@ impl MuseGlimmerInner {
         Ok((output, taps))
     }
 
-    /// Execute a single-sequence `1..=16`-row target verify-tree forward pass
-    /// from host `tree_tokens` and `depths` through final RMSNorm.
+    /// Execute a single-sequence `1..=16`-row verify-tree (or `1..=32`-row 1D
+    /// causal chain when `tree_rows.is_none()`) target forward pass from host
+    /// `tree_tokens` and `depths` through final RMSNorm.
     pub(crate) fn run_scheduled_verify_tree_normed(
         &mut self,
         seq_id: SeqId,
@@ -2373,9 +3076,14 @@ impl MuseGlimmerInner {
         tree_rows: Option<&MxArray>,
     ) -> Result<(MxArray, Vec<MxArray>)> {
         let tree_len = tree_tokens.len();
-        if tree_len == 0 || tree_len > MAX_TREE_NODES || depths.len() != tree_len {
+        let max_len = if tree_rows.is_some() {
+            MAX_TREE_NODES
+        } else {
+            MUSE_CHAIN32_MAX_NODES
+        };
+        if tree_len == 0 || tree_len > max_len || depths.len() != tree_len {
             return Err(Error::from_reason(format!(
-                "Muse-Glimmer solo verify tree invalid dimensions: tokens={tree_len}, depths={}",
+                "Muse-Glimmer solo verify tree invalid dimensions: tokens={tree_len} (max={max_len}), depths={}",
                 depths.len()
             )));
         }
@@ -2549,54 +3257,57 @@ impl MuseGlimmerInner {
             return Ok(None);
         }
 
-        // 2. O(1) incremental SAM sync from `req.token_history`.
-        let lookup_enabled = muse_tree_lookup_enabled();
-        if lookup_enabled
-            && let Some(state) = self.scheduled_dflash_states.get_mut(&req.seq_id)
-            && let ScheduledDraftContext::Dflash2(ctx) = &mut state.context
-        {
-            ctx.sync_lookup_history(req.token_history);
-        }
-
-        // 3. Consume `DecodeAhead` prefetched transition lattice when `(anchor,
-        //    first_position, block_size)` match; otherwise invalidate and propose fresh
-        //    WITHOUT evaluating `(candidates, scores)` on host so greedy Metal zero-sync
-        //    can chain `select_tree_gpu_metal` + target verify in one single eval.
-        //    Also check `prefetched_multi_lane_tree` when transitioning from a multi-lane
-        //    wave down to a solo surviving lane.
+        // 2. Promote `MultiLaneDecodeAhead` -> solo `DecodeAhead` when transitioning
+        //    from a multi-lane wave down to a solo surviving lane, then perform
+        //    O(1) SAM sync skip when length, salt, and trailing tokens match!
+        let seq_salt = self.seq_cache_salt(req.seq_id, Some(req.params.cache_salt));
         let prefetched = self
             .scheduled_dflash_states
             .get_mut(&req.seq_id)
             .and_then(|state| state.prefetched_tree_lattice.take())
             .or_else(|| {
-                let entry = self
-                    .prefetched_multi_lane_tree
-                    .as_mut()
-                    .and_then(|pre| pre.entries.remove(&req.seq_id));
-                if self
-                    .prefetched_multi_lane_tree
-                    .as_ref()
-                    .is_some_and(|pre| pre.entries.is_empty())
-                {
-                    self.prefetched_multi_lane_tree = None;
+                let promoted = self.prefetched_multi_lane_tree.as_mut().and_then(|pre| {
+                    let remaining_before = pre.entries.len() as u32;
+                    let entry = pre.entries.remove(&req.seq_id)?;
+                    let empty_after = pre.entries.is_empty();
+                    let share = if empty_after || remaining_before <= 1 {
+                        std::mem::take(&mut pre.build_elapsed)
+                    } else {
+                        let s = pre.build_elapsed / remaining_before;
+                        pre.build_elapsed = pre.build_elapsed.saturating_sub(s);
+                        s
+                    };
+                    Some((
+                        PrefetchedTreeLattice {
+                            anchor: entry.anchor,
+                            committed: entry.committed,
+                            block_size: entry.block_size,
+                            candidates: entry.candidates,
+                            scores: entry.scores,
+                            build_elapsed: share,
+                            lookup_synced_len: entry.lookup_synced_len,
+                            lookup_tail_len: entry.lookup_tail_len,
+                            cache_salt: entry.cache_salt,
+                        },
+                        empty_after,
+                    ))
+                });
+                if let Some((p, empty_after)) = promoted {
+                    if empty_after {
+                        self.prefetched_multi_lane_tree = None;
+                    }
+                    Some(p)
+                } else {
+                    None
                 }
-                entry.map(|e| PrefetchedTreeLattice {
-                    anchor: e.anchor,
-                    committed: e.committed,
-                    block_size: e.block_size,
-                    candidates: e.candidates,
-                    scores: e.scores,
-                })
             });
         self.clear_prefetched_multi_lane_tree_for(req.seq_id);
-        let matched_prefetch = match prefetched {
+        let mut matched_prefetch = match prefetched {
             Some(pre)
                 if pre.anchor == req.anchor
                     && pre.committed == req.first_position
                     && pre.block_size == draft_block_size =>
             {
-                #[cfg(any(test, feature = "test-hooks"))]
-                MUSE_DECODE_AHEAD_HITS.with(|c| c.set(c.get().saturating_add(1)));
                 Some(pre)
             }
             Some(_stale) => {
@@ -2606,7 +3317,288 @@ impl MuseGlimmerInner {
             }
             None => None,
         };
+
+        let lookup_enabled = muse_tree_lookup_enabled();
+        let fixed_rows = muse_tree_fixed_rows();
+        if lookup_enabled {
+            let tokenizer = self.tokenizer.as_deref();
+            if let Some(state) = self.scheduled_dflash_states.get_mut(&req.seq_id)
+                && let ScheduledDraftContext::Dflash2(ctx) = &mut state.context
+            {
+                let (synced_len, tail_len, salt_ok) = match matched_prefetch.as_ref() {
+                    Some(pre) => (
+                        pre.lookup_synced_len,
+                        pre.lookup_tail_len,
+                        pre.cache_salt == seq_salt,
+                    ),
+                    None => (ctx.lookup_synced_len, ctx.lookup_tail_len, true),
+                };
+                let lookup_already_synced = ctx.lookup.total_len() == req.token_history.len()
+                    && ctx.lookup_cache_salt == Some(seq_salt)
+                    && salt_ok
+                    && synced_len == Some(req.token_history.len())
+                    && {
+                        let lt = ctx.lookup.tokens();
+                        let ht = req.token_history;
+                        let tail = tail_len.min(lt.len()).min(ht.len());
+                        tail > 0 && lt[lt.len() - tail..] == ht[ht.len() - tail..]
+                    };
+                if lookup_already_synced {
+                    ctx.sync_stripped_lookup(req.token_history, tokenizer);
+                } else {
+                    ctx.sync_lookup_history_with_stripped(req.token_history, seq_salt, tokenizer);
+                }
+            }
+        }
+
+        // 2b. Solo CUDA Chain-32 SAM verify (`T = 17..=32`, `tree_rows = None`,
+        //     `propose_ms = 0`) BEFORE DFlash2 propose: when the 3-condition gate
+        //     triggers and paged KV has headroom, run a single 1D causal verify pass
+        //     (greedy or sampled); if KV reservation fails, fall through cleanly to
+        //     `<= 16`-node VerifyTree without consuming RNG!
+        let chain32_plan = if crate::accelerator::cuda_ops_available() && muse_chain32_enabled() {
+            let ctx_limit = self
+                .max_context
+                .map_or(self.config.text_config.max_position_embeddings, |m| {
+                    (m as usize).min(self.config.text_config.max_position_embeddings)
+                });
+            let avail_window = ctx_limit.saturating_sub(anchor_pos as usize);
+            let vocab_size = self.config.text_config.vocab_size;
+            self.scheduled_dflash_states
+                .get(&req.seq_id)
+                .and_then(|state| match &state.context {
+                    ScheduledDraftContext::Dflash2(ctx) => plan_solo_chain32(
+                        true,
+                        lookup_enabled,
+                        fixed_rows,
+                        state.last_full_accept,
+                        ctx,
+                        req.anchor,
+                        req.max_nodes,
+                        req.max_depth,
+                        avail_window,
+                        vocab_size,
+                        req.stop_tokens,
+                    ),
+                    ScheduledDraftContext::Legacy(_) => None,
+                })
+        } else {
+            None
+        };
+
+        if let Some((match_len, chain_tokens)) = chain32_plan {
+            let chain_len = chain_tokens.len();
+            let prior_kv =
+                self.snapshot_multi_lane_kv_reservations(&[req.seq_id], &[anchor_pos])?;
+            let reserved = match self.try_reserve_solo_tree_lookahead(req.seq_id, chain_len) {
+                Ok(reserved) => reserved,
+                Err(err) => {
+                    self.rollback_multi_lane_kv_reservations(&prior_kv, true);
+                    return Err(err);
+                }
+            };
+            if reserved {
+                if matched_prefetch.take().is_some() {
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    MUSE_DECODE_AHEAD_INVALIDATIONS.with(|c| c.set(c.get().saturating_add(1)));
+                }
+                if let Err(err) = self
+                    .paged
+                    .as_mut()
+                    .ok_or_else(|| "Muse paged runtime missing".to_string())
+                    .and_then(|rt| rt.coordinator.record_tokens_all(req.seq_id, &chain_tokens))
+                {
+                    self.rollback_multi_lane_kv_reservations(&prior_kv, true);
+                    return Err(Error::from_reason(err));
+                }
+                timeline::lane_mark(req.seq_id, Mark::VerifyReserve);
+
+                let mut prior_pool_writes = self
+                    .paged
+                    .as_ref()
+                    .map(|rt| rt.coordinator.snapshot_pending_pool_writes_all());
+                let depths: Vec<i32> = (0..chain_len as i32).collect();
+                let draft_count = chain_len.saturating_sub(1);
+                let verify_started = Instant::now();
+
+                let chain_walk_res: Result<(Vec<MxArray>, Vec<usize>, Vec<u32>, Option<String>)> =
+                    (|| {
+                        if is_greedy {
+                            let use_fused_argmax = req.suppressed_open_token.is_none();
+                            let (out_arr, target_taps) = self.run_scheduled_verify_tree_forward(
+                                req.seq_id,
+                                anchor_pos,
+                                &chain_tokens,
+                                &depths,
+                                None,
+                                use_fused_argmax,
+                            )?;
+                            timeline::lane_mark(req.seq_id, Mark::VerifyGraph);
+                            let argmax_arr = if use_fused_argmax {
+                                out_arr
+                            } else {
+                                let masked = match req.suppressed_open_token {
+                                    Some(open_id) => mask_suppressed_token(&out_arr, open_id)?,
+                                    None => out_arr,
+                                };
+                                masked.argmax(-1, Some(false))?.astype(DType::Int32)?
+                            };
+                            MxArray::eval_arrays_with_context(
+                                &[&argmax_arr],
+                                "muse_scheduled_solo_chain32_greedy",
+                            )?;
+                            let verify_ms = verify_started.elapsed().as_secs_f64() * 1e3;
+                            self.observe_wave_verify(1, chain_len, verify_ms, anchor_pos as usize);
+                            let raw = argmax_arr.to_int32()?;
+                            if raw.len() != chain_len {
+                                return Err(Error::from_reason(format!(
+                                    "Muse-Glimmer solo Chain-32 argmax len {} != chain_len {chain_len}",
+                                    raw.len()
+                                )));
+                            }
+                            let target_argmax: Vec<u32> =
+                                raw.as_ref().iter().map(|&v| v as u32).collect();
+                            let mut accepted_nodes = Vec::with_capacity(chain_len);
+                            let mut emitted_tokens = Vec::with_capacity(chain_len);
+                            accepted_nodes.push(0);
+                            for r in 0..chain_len {
+                                let tok = target_argmax[r];
+                                emitted_tokens.push(tok);
+                                if req.stop_tokens.contains(&tok) {
+                                    break;
+                                }
+                                if r + 1 < chain_len && tok == chain_tokens[r + 1] {
+                                    accepted_nodes.push(r + 1);
+                                } else {
+                                    break;
+                                }
+                            }
+                            Ok((target_taps, accepted_nodes, emitted_tokens, None))
+                        } else {
+                            let (normed_2d, target_taps) = self.run_scheduled_verify_tree_normed(
+                                req.seq_id,
+                                anchor_pos,
+                                &chain_tokens,
+                                &depths,
+                                None,
+                            )?;
+                            timeline::lane_mark(req.seq_id, Mark::VerifyGraph);
+                            let logits = self.project_logits_from_normed_2d(&normed_2d, false)?;
+                            let masked_logits = if let Some(open_id) = req.suppressed_open_token {
+                                mask_suppressed_token(&logits, open_id)?
+                            } else {
+                                logits
+                            };
+                            let drawn_arr = submit_sampled_point_mass_chain_rows(
+                                &masked_logits,
+                                &chain_tokens,
+                                sampling_cfg,
+                                req.rng,
+                            )?;
+                            MxArray::eval_arrays_with_context(
+                                &[&drawn_arr],
+                                "muse_scheduled_solo_chain32_sampled",
+                            )?;
+                            let verify_ms = verify_started.elapsed().as_secs_f64() * 1e3;
+                            self.observe_wave_verify(1, chain_len, verify_ms, anchor_pos as usize);
+                            let raw = drawn_arr.to_int32()?;
+                            if raw.len() != chain_len {
+                                return Err(Error::from_reason(format!(
+                                    "Muse-Glimmer solo Chain-32 sampled drawn len {} != chain_len {chain_len}",
+                                    raw.len()
+                                )));
+                            }
+                            let walked =
+                                walk_sampled_chain(&chain_tokens, raw.as_ref(), req.stop_tokens)?;
+                            Ok((
+                                target_taps,
+                                walked.walk.accepted_nodes,
+                                walked.walk.emitted_tokens,
+                                walked.trailing_empty_row_error,
+                            ))
+                        }
+                    })();
+
+                let (target_taps, accepted_nodes, emitted_tokens, trailing_empty_row_error) =
+                    match chain_walk_res {
+                        Ok(tuple) => tuple,
+                        Err(err) => {
+                            if let Some(state) = self.scheduled_dflash_states.get_mut(&req.seq_id) {
+                                state.last_full_accept = false;
+                            }
+                            let fence_ok = self.rollback_recorded_solo_kv(
+                                &[(req.seq_id, chain_len)],
+                                prior_pool_writes.take(),
+                            );
+                            self.rollback_multi_lane_kv_reservations(&prior_kv, fence_ok);
+                            return Err(err);
+                        }
+                    };
+
+                let accepted_draft_count = accepted_nodes.len().saturating_sub(1);
+                let prior_blocks: Vec<usize> =
+                    prior_kv[0].per_group.iter().map(|&(b, _)| b).collect();
+                if let Some(state) = self.scheduled_dflash_states.get_mut(&req.seq_id) {
+                    if trailing_empty_row_error.is_none()
+                        && draft_count > 0
+                        && let ScheduledDraftContext::Dflash2(ctx) = &mut state.context
+                    {
+                        let agreements = vec![LookupAgreement::Unknown; draft_count];
+                        ctx.lookup_acc.observe(
+                            !is_greedy,
+                            match_len,
+                            &agreements,
+                            accepted_draft_count,
+                        );
+                    }
+                    state.open_solo_tree = Some(MuseOpenSoloTree {
+                        anchor_pos,
+                        tree_len: chain_len,
+                        tree_tokens: chain_tokens,
+                        target_taps,
+                        is_greedy,
+                        prior_blocks,
+                    });
+                } else {
+                    drop(target_taps);
+                    let fence_ok = self.rollback_recorded_solo_kv(
+                        &[(req.seq_id, chain_len)],
+                        prior_pool_writes.take(),
+                    );
+                    self.rollback_multi_lane_kv_reservations(&prior_kv, fence_ok);
+                    return Err(Error::from_reason("DFlash2 owner context missing"));
+                }
+
+                return Ok(Some(ScheduledSoloTreeVerifyResult {
+                    tree: DsparkTreeGreedyResult {
+                        emitted_tokens,
+                        accepted_nodes,
+                        is_contiguous_prefix: true,
+                        draft_count,
+                        tree_nodes: chain_len,
+                        accepted_draft_count,
+                    },
+                    trailing_empty_row_error,
+                }));
+            }
+            // KV reservation failed for `chain_len`; release cleanly and fall through
+            // to standard `<= 16`-node VerifyTree without consuming RNG.
+            self.rollback_multi_lane_kv_reservations(&prior_kv, true);
+        }
+
+        // 3. Consume `DecodeAhead` prefetched transition lattice when matched;
+        //    otherwise propose fresh WITHOUT evaluating `(candidates, scores)` on
+        //    host so greedy zero-sync can chain `select_tree_gpu_v2` + target verify
+        //    in one single eval.
+        if matched_prefetch.is_some() {
+            #[cfg(any(test, feature = "test-hooks"))]
+            MUSE_DECODE_AHEAD_HITS.with(|c| c.set(c.get().saturating_add(1)));
+        }
         let used_prefetched = matched_prefetch.is_some();
+        let ahead_build_elapsed = matched_prefetch
+            .as_ref()
+            .map_or(Duration::ZERO, |p| p.build_elapsed);
+        let propose_started = Instant::now();
         let arrays_res = if let Some(pre) = matched_prefetch {
             Ok((pre.candidates, pre.scores))
         } else {
@@ -2644,9 +3636,7 @@ impl MuseGlimmerInner {
             .max_nodes
             .min(req.max_depth.saturating_add(1))
             .clamp(1, MAX_TREE_NODES);
-        let fixed_rows = muse_tree_fixed_rows();
-        let is_int8_kv = self.is_int8_kv();
-        let cost_model = muse_tree_cost_model(anchor_pos, cap, is_int8_kv);
+        let cost_model = self.solo_tree_cost_model(anchor_pos, cap);
         let (effective_cap, cost_opt) = match fixed_rows {
             Some(fixed) => (cap.min(fixed).max(1), None),
             None => (cap, Some(&cost_model)),
@@ -2681,7 +3671,7 @@ impl MuseGlimmerInner {
         if gpu_tree_eligible {
             let gpu_cap = match fixed_rows {
                 Some(_) => effective_cap,
-                None => muse_gpu_tree_max_nodes_for_ctx(anchor_pos, effective_cap, is_int8_kv),
+                None => self.gpu_tree_node_budget(1, anchor_pos, effective_cap, lookup.lookup_len),
             };
             let prior_kv =
                 self.snapshot_multi_lane_kv_reservations(&[req.seq_id], &[anchor_pos])?;
@@ -2824,6 +3814,7 @@ impl MuseGlimmerInner {
                     .map(|rt| rt.coordinator.snapshot_pending_pool_writes_all());
 
                 let use_fused_argmax = req.suppressed_open_token.is_none();
+                let verify_started = Instant::now();
                 let (out_arr, target_taps) = match (|| -> Result<(MxArray, Vec<MxArray>)> {
                     let input_2d = sel.tree_tokens.reshape(&[node_budget as i64, 1])?;
                     self.run_scheduled_verify_tree_forward_device(
@@ -2864,6 +3855,8 @@ impl MuseGlimmerInner {
                         &[&argmax_arr, &sel.tree_tokens, &sel.parent, &sel.node_meta],
                         "muse_solo_tree_gpu_verify",
                     )?;
+                    let verify_ms = verify_started.elapsed().as_secs_f64() * 1e3;
+                    self.observe_wave_verify(1, node_budget, verify_ms, anchor_pos as usize);
                     let raw_argmax = argmax_arr.to_int32()?;
                     if raw_argmax.len() != node_budget {
                         return Err(Error::from_reason(format!(
@@ -2995,6 +3988,9 @@ impl MuseGlimmerInner {
         };
         let lattice = match lattice_res {
             Ok(lattice) => {
+                let propose_ms =
+                    (ahead_build_elapsed + propose_started.elapsed()).as_secs_f64() * 1e3;
+                self.observe_wave_propose(1, propose_ms);
                 if !used_prefetched
                     && let Some(state) = self.scheduled_dflash_states.get_mut(&req.seq_id)
                     && let ScheduledDraftContext::Dflash2(ctx) = &mut state.context
@@ -3153,6 +4149,7 @@ impl MuseGlimmerInner {
                 .map(|rt| rt.coordinator.snapshot_pending_pool_writes_all());
 
             let use_fused_argmax = req.suppressed_open_token.is_none();
+            let verify_started = Instant::now();
             let (out_arr, target_taps) = match self.run_scheduled_verify_tree_forward(
                 req.seq_id,
                 anchor_pos,
@@ -3187,6 +4184,8 @@ impl MuseGlimmerInner {
                     &[&argmax_arr],
                     "muse_scheduled_solo_tree_greedy",
                 )?;
+                let verify_ms = verify_started.elapsed().as_secs_f64() * 1e3;
+                self.observe_wave_verify(1, tree_len, verify_ms, anchor_pos as usize);
                 let raw = argmax_arr.to_int32()?;
                 if raw.len() != tree_len {
                     return Err(Error::from_reason(format!(
@@ -3410,6 +4409,7 @@ impl MuseGlimmerInner {
             .as_ref()
             .map(|rt| rt.coordinator.snapshot_pending_pool_writes_all());
 
+        let verify_started = Instant::now();
         let (normed_2d, target_taps) = match self.run_scheduled_verify_tree_normed(
             req.seq_id,
             anchor_pos,
@@ -3459,6 +4459,8 @@ impl MuseGlimmerInner {
                 &[&drawn_arr],
                 "muse_scheduled_solo_sampled_tree_accept",
             )?;
+            let verify_ms = verify_started.elapsed().as_secs_f64() * 1e3;
+            self.observe_wave_verify(1, tree_len, verify_ms, anchor_pos as usize);
             let raw = drawn_arr.to_int32()?;
             if raw.len() != tree_len {
                 return Err(Error::from_reason(format!(
@@ -3653,9 +4655,12 @@ impl MuseGlimmerInner {
                     rt.active_scheduled_seqs.len(),
                 )
             });
-        let headroom_blocks = (MAX_TREE_NODES as u32)
-            .div_ceil(bs.max(1))
-            .saturating_add(2);
+        let max_solo_nodes = if crate::accelerator::cuda_ops_available() {
+            MUSE_CHAIN32_MAX_NODES as u32
+        } else {
+            MAX_TREE_NODES as u32
+        };
+        let headroom_blocks = max_solo_nodes.div_ceil(bs.max(1)).saturating_add(2);
         let needed_headroom = headroom_blocks.saturating_mul(active_seqs.max(1) as u32);
         let needs_legacy_cold = !uses_state_disk && !self.cold_anchor_rungs().is_empty();
 
@@ -3693,6 +4698,12 @@ impl MuseGlimmerInner {
             && keep_nodes.iter().all(|&row| row < open.tree_len)
             && keep_nodes.windows(2).all(|w| w[0] < w[1]);
         if !valid_path {
+            if let Some(state) = self.scheduled_dflash_states.get_mut(&seq_id) {
+                state.last_full_accept = false;
+                if let ScheduledDraftContext::Dflash2(ctx) = &mut state.context {
+                    ctx.invalidate_lookup_sync();
+                }
+            }
             let MuseOpenSoloTree {
                 anchor_pos,
                 tree_len,
@@ -3741,6 +4752,12 @@ impl MuseGlimmerInner {
         let committed = match kv_res {
             Ok(committed) => committed,
             Err(err) => {
+                if let Some(state) = self.scheduled_dflash_states.get_mut(&seq_id) {
+                    state.last_full_accept = false;
+                    if let ScheduledDraftContext::Dflash2(ctx) = &mut state.context {
+                        ctx.invalidate_lookup_sync();
+                    }
+                }
                 let MuseOpenSoloTree {
                     anchor_pos,
                     prior_blocks,
@@ -3769,6 +4786,10 @@ impl MuseGlimmerInner {
                 .map(|&row| open.tree_tokens[row])
                 .collect()
         };
+        let full_accept = open.tree_len >= 4 && keep == open.tree_len;
+        let mut lookup_synced_len: Option<usize> = None;
+        let lookup_tail_len = emitted_tokens.len().max(1);
+        let mut lookup_salt = self.seq_cache_salt(seq_id, None);
         let append_res: Result<Option<MxArray>> = match self.scheduled_dflash_states.remove(&seq_id)
         {
             Some(mut state) => {
@@ -3806,11 +4827,27 @@ impl MuseGlimmerInner {
                 match res {
                     Ok(fused_opt) => {
                         state.prefetched_tree_lattice = None;
-                        if muse_tree_lookup_enabled()
-                            && !emitted_tokens.is_empty()
-                            && let ScheduledDraftContext::Dflash2(ctx) = &mut state.context
-                        {
-                            ctx.observe_tokens(emitted_tokens);
+                        state.last_full_accept = full_accept;
+                        if let ScheduledDraftContext::Dflash2(ctx) = &mut state.context {
+                            if muse_tree_lookup_enabled() && !emitted_tokens.is_empty() {
+                                let pre_len = ctx.lookup.total_len();
+                                let can_track = pre_len == open.anchor_pos as usize + 1
+                                    && ctx.lookup_cache_salt.is_some();
+                                ctx.observe_tokens(emitted_tokens);
+                                if can_track {
+                                    let synced = Some(ctx.lookup.total_len());
+                                    ctx.lookup_synced_len = synced;
+                                    ctx.lookup_tail_len = lookup_tail_len;
+                                    lookup_synced_len = synced;
+                                    if let Some(s) = ctx.lookup_cache_salt {
+                                        lookup_salt = s;
+                                    }
+                                } else {
+                                    ctx.invalidate_lookup_sync();
+                                }
+                            } else {
+                                ctx.invalidate_lookup_sync();
+                            }
                         }
                         self.scheduled_dflash_states.insert(seq_id, state);
                         Ok(fused_opt)
@@ -3937,18 +4974,37 @@ impl MuseGlimmerInner {
             MUSE_SOLO_TREE_COMMIT_ASYNC_COUNT.with(|c| c.set(c.get().saturating_add(1)));
         }
 
-        // 4. Single-CB merged `DecodeAhead`: build next-cycle 5-layer DFlash2
-        //    lattice lazily via `propose_tree_lattice_graph` (zero hidden warmup
-        //    eval) when `will_continue == true`, then submit
-        //    `[pending_pool_writes..., draft_context..., draft_window...,
-        //    pre.candidates, pre.scores]` in ONE SINGLE `async_eval_arrays_with_context`.
+        // 4. `DecodeAhead` + async commit submission:
+        //    - Skip Decode-Ahead when next cycle's solo CUDA Chain-32 SAM gate would
+        //      trigger (saves 5-layer DFlash2 propose completely when SAM takes over).
+        //    - On CUDA: Split Eval A (`[pending_pool_writes, draft_context, draft_window]`,
+        //      CUDA Graphs ON; target-only error fallback under `CudaGraphsGuard`) FIRST,
+        //      then build & submit Eval B (`[cands, scores]` alone, CUDA Graphs ON) AFTER
+        //      Eval A so Eval B stays fixed-topology and Eval B errors only drop Decode-Ahead.
+        //    - On Metal: preserve existing single-CB (greedy) / CB-A+CB-B (sampled) path.
         let turn_cancelled = self
             .turn_cancel
             .as_ref()
             .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+        let is_cuda = crate::accelerator::cuda_ops_available();
+        let chain32_would_trigger = is_cuda
+            && full_accept
+            && append_succeeded
+            && muse_chain32_enabled()
+            && muse_tree_lookup_enabled()
+            && muse_tree_fixed_rows().is_none()
+            && self.scheduled_dflash_states.get(&seq_id).is_some_and(|st| {
+                if let ScheduledDraftContext::Dflash2(ctx) = &st.context {
+                    let (ml, props) = ctx.propose_best_lookup_chain(CHAIN32_MIN_CONTINUATION);
+                    ml >= LookupIndex::MAX_MATCH && props.len() >= CHAIN32_MIN_CONTINUATION
+                } else {
+                    false
+                }
+            });
         let decode_ahead_target = if will_continue
             && append_succeeded
             && !turn_cancelled
+            && !chain32_would_trigger
             && muse_verify_tree_enabled()
             && self.supports_metal_solo_verify_tree()
             && let Some(&next_anchor) = emitted_tokens.last()
@@ -3963,7 +5019,189 @@ impl MuseGlimmerInner {
             None
         };
 
+        if is_cuda {
+            // CUDA Eval A: submit `[pending_pool_writes, draft_context, draft_window]`
+            // FIRST with CUDA Graphs ON (solo L=1 fits cleanly in `graph_cache_`).
+            let pending_pool_writes = self.collect_pending_pool_write_arrays();
+            let (eval_a_res, had_draft_work) = {
+                let mut eval_a_refs: Vec<&MxArray> =
+                    Vec::with_capacity(pending_pool_writes.len() + 16);
+                let mut seen: HashSet<usize> =
+                    HashSet::with_capacity(pending_pool_writes.len() + 16);
+                for arr in &pending_pool_writes {
+                    if !arr.is_available() && seen.insert(arr.as_raw_ptr() as usize) {
+                        eval_a_refs.push(arr);
+                    }
+                }
+                let draft_start = eval_a_refs.len();
+                if let Some(state) = self.scheduled_dflash_states.get(&seq_id) {
+                    let mut ctx_refs = Vec::with_capacity(12);
+                    state.context.collect_arrays(&mut ctx_refs);
+                    for arr in ctx_refs {
+                        if !arr.is_available() && seen.insert(arr.as_raw_ptr() as usize) {
+                            eval_a_refs.push(arr);
+                        }
+                    }
+                }
+                if let Some(ref rt) = self.paged
+                    && let Some(dw) = rt.draft_windows.get(&seq_id)
+                {
+                    let mut dw_refs = Vec::with_capacity(2);
+                    dw.collect_arrays(&mut dw_refs);
+                    for arr in dw_refs {
+                        if !arr.is_available() && seen.insert(arr.as_raw_ptr() as usize) {
+                            eval_a_refs.push(arr);
+                        }
+                    }
+                }
+                let had_draft = eval_a_refs.len() > draft_start;
+                let res = if eval_a_refs.is_empty() {
+                    Ok(())
+                } else {
+                    MxArray::async_eval_arrays_with_context(
+                        &eval_a_refs,
+                        "muse_scheduled_solo_tree_commit_eval_a",
+                    )
+                };
+                (res, had_draft)
+            };
+
+            if let Err(err) = eval_a_res {
+                timeline::lane_mark(seq_id, Mark::BoundarySubmit);
+                if had_draft_work {
+                    tracing::warn!(
+                        seq_id,
+                        error = %err,
+                        "Muse-Glimmer solo CUDA Eval A failed; dropping draft state and \
+                         retrying target-only KV flush under CudaGraphsGuard"
+                    );
+                    self.scheduled_dflash_states.remove(&seq_id);
+                    self.dflash2_turn_contexts.remove(&seq_id);
+                    if let Some(rt) = self.paged.as_mut() {
+                        rt.invalidate_draft_window(seq_id);
+                    }
+                    let kv_res = {
+                        let _no_graphs =
+                            crate::accelerator::CudaGraphsGuard::disable_for_dynamic_batch();
+                        self.submit_pending_pool_writes_async(
+                            "muse_scheduled_solo_tree_kv_fallback",
+                        )
+                    };
+                    if let Err(kv_err) = kv_res {
+                        drop(pending_pool_writes);
+                        let rollback_lanes = make_rollback_lane(open.prior_blocks);
+                        self.rollback_failed_solo_commit(
+                            &rollback_lanes,
+                            pre_commit_pool_snapshot.take(),
+                        );
+                        return Err(kv_err);
+                    }
+                    return Ok(());
+                }
+                drop(pending_pool_writes);
+                let rollback_lanes = make_rollback_lane(open.prior_blocks);
+                self.rollback_failed_solo_commit(&rollback_lanes, pre_commit_pool_snapshot.take());
+                return Err(err);
+            }
+            drop(pending_pool_writes);
+
+            // CUDA Eval B: build & submit fixed-topology Decode-Ahead `[cands, scores]`
+            // AFTER Eval A with CUDA Graphs ON! Any Eval B failure restores draft
+            // cache handles and discards ONLY the Decode-Ahead handle without touching
+            // committed target state.
+            if let Some((next_anchor, draft_block_size)) = decode_ahead_target {
+                let ahead_started = Instant::now();
+                let prefetch_res: Result<(MxArray, MxArray)> = (|| {
+                    let state = self
+                        .scheduled_dflash_states
+                        .get_mut(&seq_id)
+                        .ok_or_else(|| Error::from_reason("DFlash2 owner context missing"))?;
+                    let ScheduledDraftContext::Dflash2(ctx) = &mut state.context else {
+                        return Err(Error::from_reason(
+                            "Muse-Glimmer solo tree lost DFlash2 context",
+                        ));
+                    };
+                    let draft = self
+                        .dflash2
+                        .as_ref()
+                        .ok_or_else(|| Error::from_reason("DFlash2 is not loaded"))?;
+                    let view = MuseGlimmerTargetView {
+                        embed_tokens: &self.embed_tokens,
+                        lm_head: self.lm_head.as_ref(),
+                    };
+                    ctx.cache.save_pre_propose_handles();
+                    ctx.propose_tree_lattice_graph(draft, &view, next_anchor, draft_block_size)
+                })();
+                match prefetch_res {
+                    Ok((candidates, scores)) => {
+                        let mut ahead_refs: Vec<&MxArray> = Vec::with_capacity(2);
+                        if !candidates.is_available() {
+                            ahead_refs.push(&candidates);
+                        }
+                        if !scores.is_available() && scores.as_raw_ptr() != candidates.as_raw_ptr()
+                        {
+                            ahead_refs.push(&scores);
+                        }
+                        let eval_b_res = if ahead_refs.is_empty() {
+                            Ok(())
+                        } else {
+                            MxArray::async_eval_arrays_with_context(
+                                &ahead_refs,
+                                "muse_scheduled_solo_tree_commit_eval_b",
+                            )
+                        };
+                        match eval_b_res {
+                            Ok(()) => {
+                                let build_elapsed = ahead_started.elapsed();
+                                if let Some(state) = self.scheduled_dflash_states.get_mut(&seq_id) {
+                                    if let ScheduledDraftContext::Dflash2(ctx) = &mut state.context
+                                    {
+                                        ctx.cache.clear_pre_propose_handles();
+                                    }
+                                    state.prefetched_tree_lattice = Some(PrefetchedTreeLattice {
+                                        anchor: next_anchor,
+                                        committed,
+                                        block_size: draft_block_size,
+                                        candidates,
+                                        scores,
+                                        build_elapsed,
+                                        lookup_synced_len,
+                                        lookup_tail_len,
+                                        cache_salt: lookup_salt,
+                                    });
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    seq_id,
+                                    error = %err,
+                                    "Muse-Glimmer solo CUDA DecodeAhead Eval B submit failed; \
+                                     restoring pre-propose handles and discarding DecodeAhead"
+                                );
+                                self.restore_scheduled_dflash_handles(seq_id);
+                                if let Some(state) = self.scheduled_dflash_states.get_mut(&seq_id) {
+                                    state.prefetched_tree_lattice = None;
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            seq_id,
+                            error = %err,
+                            "Muse-Glimmer solo CUDA DecodeAhead Eval B build failed; \
+                             restoring pre-propose handles and discarding DecodeAhead"
+                        );
+                        self.restore_scheduled_dflash_handles(seq_id);
+                    }
+                }
+            }
+            timeline::lane_mark(seq_id, Mark::BoundarySubmit);
+            return Ok(());
+        }
+
         if let Some((next_anchor, draft_block_size)) = decode_ahead_target {
+            let ahead_started = Instant::now();
             let prefetch_res: Result<(MxArray, MxArray)> = (|| {
                 let state = self
                     .scheduled_dflash_states
@@ -3987,6 +5225,7 @@ impl MuseGlimmerInner {
             })();
             match prefetch_res {
                 Ok((candidates, scores)) => {
+                    let build_elapsed = ahead_started.elapsed();
                     if let Some(state) = self.scheduled_dflash_states.get_mut(&seq_id) {
                         state.prefetched_tree_lattice = Some(PrefetchedTreeLattice {
                             anchor: next_anchor,
@@ -3994,6 +5233,10 @@ impl MuseGlimmerInner {
                             block_size: draft_block_size,
                             candidates,
                             scores,
+                            build_elapsed,
+                            lookup_synced_len,
+                            lookup_tail_len,
+                            cache_salt: lookup_salt,
                         });
                     }
                 }
@@ -4277,6 +5520,10 @@ impl MuseGlimmerInner {
         self.clear_prefetched_multi_lane_tree_for(seq_id);
         let open = if let Some(state) = self.scheduled_dflash_states.get_mut(&seq_id) {
             state.clear_prefetched_tree_lattice();
+            state.last_full_accept = false;
+            if let ScheduledDraftContext::Dflash2(ctx) = &mut state.context {
+                ctx.invalidate_lookup_sync();
+            }
             state.open_solo_tree.take()
         } else {
             None
@@ -4466,6 +5713,7 @@ impl MuseGlimmerInner {
                 if index == early_submit_layer
                     && n_layers > 16
                     && scheduled_async_overlap_available()
+                    && !crate::accelerator::cuda_ops_available()
                 {
                     MxArray::async_eval_arrays_with_context(
                         &[&prev_out, &next_normed],
@@ -4923,49 +6171,53 @@ impl MuseGlimmerInner {
             return Ok(None);
         }
 
-        // 2. O(1) incremental SAM sync & lookup snapshots for speculative lanes.
-        let lookup_enabled = muse_tree_lookup_enabled();
-        let mut lookups: Vec<Option<TreeLookupQuery>> = (0..num_lanes).map(|_| None).collect();
-        for &idx in &spec_indices {
-            let req = &lanes[idx];
-            if let Some(state) = self.scheduled_dflash_states.get_mut(&req.seq_id)
-                && let ScheduledDraftContext::Dflash2(ctx) = &mut state.context
-            {
-                if lookup_enabled {
-                    ctx.sync_lookup_history(req.token_history);
-                }
-                lookups[idx] = Some(ctx.prepare_lookup(lookup_enabled, req.max_depth));
-            }
-        }
-
-        // 3. Consume `MultiLaneDecodeAhead` (or lone solo `DecodeAhead`) entries
-        //    matching `(anchor, first_position, draft_block_size)`, and batch-propose
-        //    only unmatched speculative lanes lazily without host sync.
+        // 2 & 3. Consume `MultiLaneDecodeAhead` (or lone solo `DecodeAhead`) entries
+        //    matching `(anchor, first_position, draft_block_size)` FIRST so we can
+        //    run O(1) SAM sync skip using the carried `(lookup_synced_len, tail, salt)`
+        //    metadata, reset solo `last_full_accept = false` on multi-lane entry, and
+        //    batch-propose only unmatched speculative lanes lazily without host sync.
         let mut prefetched_multi = self.prefetched_multi_lane_tree.take();
         let mut lane_arrays: Vec<Option<(MxArray, MxArray)>> =
             (0..num_lanes).map(|_| None).collect();
         let mut used_prefetched = vec![false; num_lanes];
+        let mut lane_prefetch_meta: Vec<Option<(Option<usize>, usize, u64)>> =
+            (0..num_lanes).map(|_| None).collect();
+        let mut ahead_build_elapsed = Duration::ZERO;
         let mut missing_spec_indices: Vec<usize> = Vec::new();
 
         for &idx in &spec_indices {
             let req = &lanes[idx];
-            let multi_hit = prefetched_multi
-                .as_mut()
-                .and_then(|pre| pre.entries.remove(&req.seq_id))
-                .and_then(|entry| {
-                    if entry.anchor == req.anchor
-                        && entry.committed == req.first_position
-                        && entry.block_size == draft_block_size
-                    {
-                        #[cfg(any(test, feature = "test-hooks"))]
-                        MUSE_DECODE_AHEAD_HITS.with(|c| c.set(c.get().saturating_add(1)));
-                        Some((entry.candidates, entry.scores))
-                    } else {
-                        #[cfg(any(test, feature = "test-hooks"))]
-                        MUSE_DECODE_AHEAD_INVALIDATIONS.with(|c| c.set(c.get().saturating_add(1)));
-                        None
-                    }
-                });
+            let multi_hit = prefetched_multi.as_mut().and_then(|pre| {
+                let remaining_before = pre.entries.len() as u32;
+                let entry = pre.entries.remove(&req.seq_id)?;
+                let share = if pre.entries.is_empty() || remaining_before <= 1 {
+                    std::mem::take(&mut pre.build_elapsed)
+                } else {
+                    let s = pre.build_elapsed / remaining_before;
+                    pre.build_elapsed = pre.build_elapsed.saturating_sub(s);
+                    s
+                };
+                if entry.anchor == req.anchor
+                    && entry.committed == req.first_position
+                    && entry.block_size == draft_block_size
+                {
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    MUSE_DECODE_AHEAD_HITS.with(|c| c.set(c.get().saturating_add(1)));
+                    ahead_build_elapsed += share;
+                    Some((
+                        (entry.candidates, entry.scores),
+                        (
+                            entry.lookup_synced_len,
+                            entry.lookup_tail_len,
+                            entry.cache_salt,
+                        ),
+                    ))
+                } else {
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    MUSE_DECODE_AHEAD_INVALIDATIONS.with(|c| c.set(c.get().saturating_add(1)));
+                    None
+                }
+            });
             let solo_entry = self
                 .scheduled_dflash_states
                 .get_mut(&req.seq_id)
@@ -4985,7 +6237,11 @@ impl MuseGlimmerInner {
                     {
                         #[cfg(any(test, feature = "test-hooks"))]
                         MUSE_DECODE_AHEAD_HITS.with(|c| c.set(c.get().saturating_add(1)));
-                        Some((pre.candidates, pre.scores))
+                        ahead_build_elapsed += pre.build_elapsed;
+                        Some((
+                            (pre.candidates, pre.scores),
+                            (pre.lookup_synced_len, pre.lookup_tail_len, pre.cache_salt),
+                        ))
                     }
                     Some(_) => {
                         #[cfg(any(test, feature = "test-hooks"))]
@@ -4995,8 +6251,9 @@ impl MuseGlimmerInner {
                     None => None,
                 }
             };
-            if let Some(pair) = hit {
+            if let Some((pair, meta)) = hit {
                 lane_arrays[idx] = Some(pair);
+                lane_prefetch_meta[idx] = Some(meta);
                 used_prefetched[idx] = true;
             } else {
                 missing_spec_indices.push(idx);
@@ -5029,6 +6286,48 @@ impl MuseGlimmerInner {
             }
         }
 
+        // O(1) SAM sync skip & lookup snapshots for speculative lanes.
+        let lookup_enabled = muse_tree_lookup_enabled();
+        let mut lookups: Vec<Option<TreeLookupQuery>> = (0..num_lanes).map(|_| None).collect();
+        for &idx in &spec_indices {
+            let req = &lanes[idx];
+            let seq_salt = self.seq_cache_salt(req.seq_id, Some(req.params.cache_salt));
+            let tokenizer = self.tokenizer.as_deref();
+            if let Some(state) = self.scheduled_dflash_states.get_mut(&req.seq_id) {
+                state.last_full_accept = false;
+                if let ScheduledDraftContext::Dflash2(ctx) = &mut state.context {
+                    if lookup_enabled {
+                        let (synced_len, tail_len, salt_ok) = match lane_prefetch_meta[idx] {
+                            Some((s_len, t_len, salt)) => (s_len, t_len, salt == seq_salt),
+                            None => (ctx.lookup_synced_len, ctx.lookup_tail_len, true),
+                        };
+                        let lookup_already_synced = ctx.lookup.total_len()
+                            == req.token_history.len()
+                            && ctx.lookup_cache_salt == Some(seq_salt)
+                            && salt_ok
+                            && synced_len == Some(req.token_history.len())
+                            && {
+                                let lt = ctx.lookup.tokens();
+                                let ht = req.token_history;
+                                let tail = tail_len.min(lt.len()).min(ht.len());
+                                tail > 0 && lt[lt.len() - tail..] == ht[ht.len() - tail..]
+                            };
+                        if lookup_already_synced {
+                            ctx.sync_stripped_lookup(req.token_history, tokenizer);
+                        } else {
+                            ctx.sync_lookup_history_with_stripped(
+                                req.token_history,
+                                seq_salt,
+                                tokenizer,
+                            );
+                        }
+                    }
+                    lookups[idx] = Some(ctx.prepare_lookup(lookup_enabled, req.max_depth));
+                }
+            }
+        }
+
+        let propose_started = Instant::now();
         let mut proposed_seqs: Vec<SeqId> = Vec::with_capacity(missing_spec_indices.len());
         if !missing_spec_indices.is_empty() {
             let mut extracted: Vec<(usize, SeqId, ScheduledDFlashState)> =
@@ -5174,7 +6473,7 @@ impl MuseGlimmerInner {
             });
 
         if gpu_tree_eligible {
-            let is_int8_kv = self.is_int8_kv();
+            let max_ctx_len = anchor_positions.iter().copied().max().unwrap_or(0) as usize;
             let ar_rows = num_lanes - spec_indices.len();
             let spec_budget_total = MUSE_MULTI_LANE_TREE_MAX_TOTAL_ROWS.saturating_sub(ar_rows);
             let spec_count = spec_indices.len();
@@ -5184,12 +6483,14 @@ impl MuseGlimmerInner {
             for &idx in &spec_indices {
                 let extra = usize::from(rem > 0);
                 rem = rem.saturating_sub(1);
+                let lookup_len = lookups[idx].as_ref().map_or(0, |q| q.lookup_len);
                 let lane_cap = match fixed_rows {
                     Some(_) => effective_caps[idx],
-                    None => muse_gpu_tree_max_nodes_for_ctx(
+                    None => self.gpu_tree_node_budget(
+                        num_lanes,
                         anchor_positions[idx],
                         effective_caps[idx],
-                        is_int8_kv,
+                        lookup_len,
                     ),
                 };
                 gpu_budgets[idx] = (base_share + extra).min(lane_cap).max(1);
@@ -5393,6 +6694,7 @@ impl MuseGlimmerInner {
                 let total_rows: usize = gpu_budgets.iter().sum();
                 let any_suppressed = lanes.iter().any(|r| r.suppressed_open_token.is_some());
                 let use_fused_argmax = !any_suppressed;
+                let verify_started = Instant::now();
                 let (out_arr, target_taps) = match (|| -> Result<(MxArray, Vec<MxArray>)> {
                     let mut token_parts: Vec<MxArray> = Vec::with_capacity(num_lanes);
                     let mut offset_parts: Vec<MxArray> = Vec::with_capacity(num_lanes);
@@ -5483,6 +6785,8 @@ impl MuseGlimmerInner {
                         eval_refs.push(&sel.node_meta);
                     }
                     MxArray::eval_arrays_with_context(&eval_refs, "muse_multi_lane_tree_gpu_verify")?;
+                    let verify_ms = verify_started.elapsed().as_secs_f64() * 1e3;
+                    self.observe_wave_verify(num_lanes, total_rows, verify_ms, max_ctx_len);
 
                     let mut argmax_per_lane: Vec<Vec<u32>> = Vec::with_capacity(num_lanes);
                     if use_fused_argmax {
@@ -5752,6 +7056,9 @@ impl MuseGlimmerInner {
         })();
         match lattice_build_res {
             Ok(built) => {
+                let propose_ms =
+                    (ahead_build_elapsed + propose_started.elapsed()).as_secs_f64() * 1e3;
+                self.observe_wave_propose(spec_indices.len(), propose_ms);
                 for (idx, lat) in built {
                     lattices[idx] = Some(lat);
                 }
@@ -5859,17 +7166,20 @@ impl MuseGlimmerInner {
 
         // Wave-level throughput-calibrated ragged allocation within `total_rows <= 32`
         // (ZERO RNG draws!): maximizes `E_total / Cost_wave` across all speculative lanes
-        // using context-aware `muse_tree_cost_model`, while preserving `fixed_rows`
-        // unconditional filling and 1-row AR peer accounting.
+        // using online-calibrated `MuseWaveCostModel` (CUDA) or `muse_tree_cost_model`
+        // (Metal), while preserving `fixed_rows` unconditional filling and 1-row AR peers.
         let is_int8_kv = self.is_int8_kv();
+        let max_ctx_len = anchor_positions.iter().copied().max().unwrap_or(0) as usize;
+        let wave_cost = self.multi_lane_wave_cost(num_lanes, &anchor_positions);
         let chances_refs: Vec<&[f32]> = lane_plans.iter().map(|p| p.chances()).collect();
-        let mut planned_nodes = allocate_multi_lane_tree_rows(
+        let mut planned_nodes = allocate_multi_lane_tree_rows_with_cost(
             &chances_refs,
             &lane_speculative,
             &effective_caps,
             &anchor_positions,
             fixed_rows,
             is_int8_kv,
+            wave_cost.as_ref().map(|(b, s)| (*b, s.as_slice())),
         );
         let total_t: usize = planned_nodes.iter().sum();
         if total_t <= num_lanes {
@@ -6080,6 +7390,7 @@ impl MuseGlimmerInner {
 
         let any_suppressed = lanes.iter().any(|r| r.suppressed_open_token.is_some());
         let use_fused_greedy = all_greedy && !any_suppressed;
+        let verify_started = Instant::now();
         let (normed_2d, target_taps) = match (|| -> Result<(MxArray, Vec<MxArray>)> {
             let input_2d = MxArray::from_uint32(&all_tokens, &[total_rows as i64, 1])?;
             let offsets_arr = MxArray::from_int32(&all_positions, &[total_rows as i64])?;
@@ -6114,6 +7425,8 @@ impl MuseGlimmerInner {
             if use_fused_greedy {
                 let out_arr = self.project_logits_from_normed_2d(&normed_2d, true)?;
                 MxArray::eval_arrays_with_context(&[&out_arr], "muse_multi_lane_tree_greedy")?;
+                let verify_ms = verify_started.elapsed().as_secs_f64() * 1e3;
+                self.observe_wave_verify(num_lanes, total_rows, verify_ms, max_ctx_len);
                 let raw = out_arr.to_int32()?;
                 if raw.len() != total_rows {
                     return Err(Error::from_reason(format!(
@@ -6211,6 +7524,8 @@ impl MuseGlimmerInner {
                         &[&drawn_arr],
                         "muse_multi_lane_tree_sampled_sparse",
                     )?;
+                    let verify_ms = verify_started.elapsed().as_secs_f64() * 1e3;
+                    self.observe_wave_verify(num_lanes, total_rows, verify_ms, max_ctx_len);
                     let raw = drawn_arr.to_int32()?;
                     if raw.len() != total_rows {
                         return Err(Error::from_reason(format!(
@@ -6278,6 +7593,8 @@ impl MuseGlimmerInner {
                         &[&drawn_arr],
                         "muse_multi_lane_tree_sampled",
                     )?;
+                    let verify_ms = verify_started.elapsed().as_secs_f64() * 1e3;
+                    self.observe_wave_verify(num_lanes, total_rows, verify_ms, max_ctx_len);
                     let raw = drawn_arr.to_int32()?;
                     if raw.len() != total_rows {
                         return Err(Error::from_reason(format!(
@@ -6344,6 +7661,8 @@ impl MuseGlimmerInner {
                 .collect();
             if !eval_refs.is_empty() {
                 MxArray::eval_arrays_with_context(&eval_refs, "muse_multi_lane_tree_accept")?;
+                let verify_ms = verify_started.elapsed().as_secs_f64() * 1e3;
+                self.observe_wave_verify(num_lanes, total_rows, verify_ms, max_ctx_len);
             }
             let mut out_vecs = Vec::with_capacity(num_lanes);
             for (idx, arr_res) in per_lane_arrs.into_iter().enumerate() {
@@ -6643,6 +7962,9 @@ impl MuseGlimmerInner {
             row_start: usize,
             shared_wave_taps: Arc<Vec<MxArray>>,
             append_succeeded: bool,
+            lookup_synced_len: Option<usize>,
+            lookup_tail_len: usize,
+            lookup_salt: u64,
         }
 
         let make_rollback_lanes = |lanes: &[CommittedMultiLane<'_>]| {
@@ -6657,22 +7979,33 @@ impl MuseGlimmerInner {
                 .collect::<Vec<_>>()
         };
 
-        let mut results: Vec<Result<()>> = Vec::with_capacity(commits.len());
+        let mut results_slots: Vec<Option<Result<()>>> = (0..commits.len()).map(|_| None).collect();
         let mut committed_lanes: Vec<CommittedMultiLane<'_>> = Vec::with_capacity(commits.len());
 
-        // 1. Per-lane KV compaction (`compact_kv_path_all` + `compact_recorded_tree_tokens_all`)
-        //    and rejected-suffix rollback.
+        // 1A. Pre-validate every lane's open entry and `keep_nodes` BEFORE cross-lane
+        //     batched KV compaction so invalid lanes are isolated and rolled back
+        //     immediately without affecting healthy peers.
+        struct ValidatedMultiLane<'a> {
+            commit_idx: usize,
+            commit: &'a ScheduledMultiLaneTreeCommit<'a>,
+            open: MuseOpenMultiLaneTreeLane,
+            contiguous: bool,
+            kv_compacted: bool,
+        }
+        let mut validated_lanes: Vec<ValidatedMultiLane<'_>> = Vec::with_capacity(commits.len());
+
         for (commit_idx, commit) in commits.iter().enumerate() {
             let seq_id = commit.seq_id;
             if let Some(state) = self.scheduled_dflash_states.get_mut(&seq_id) {
                 state.prefetched_tree_lattice = None;
+                state.last_full_accept = false;
             }
             let open_opt = self
                 .open_multi_lane_tree
                 .as_mut()
                 .and_then(|wave| wave.lanes.remove(&seq_id));
             let Some(open) = open_opt else {
-                results.push(Err(Error::from_reason(format!(
+                results_slots[commit_idx] = Some(Err(Error::from_reason(format!(
                     "Muse-Glimmer scheduled multi-lane tree commit without open verify tree for seq {seq_id}"
                 ))));
                 continue;
@@ -6684,6 +8017,11 @@ impl MuseGlimmerInner {
                 && commit.keep_nodes.iter().all(|&row| row < open.tree_len)
                 && commit.keep_nodes.windows(2).all(|w| w[0] < w[1]);
             if !valid_path {
+                if let Some(state) = self.scheduled_dflash_states.get_mut(&seq_id)
+                    && let ScheduledDraftContext::Dflash2(ctx) = &mut state.context
+                {
+                    ctx.invalidate_lookup_sync();
+                }
                 let MuseOpenMultiLaneTreeLane {
                     anchor_pos,
                     tree_len,
@@ -6695,7 +8033,7 @@ impl MuseGlimmerInner {
                     &[(seq_id, anchor_pos, prior_blocks.as_slice())],
                     fence_ok,
                 );
-                results.push(Err(Error::from_reason(format!(
+                results_slots[commit_idx] = Some(Err(Error::from_reason(format!(
                     "Muse-Glimmer scheduled multi-lane invalid tree commit keep_nodes={:?}, tree_len={}",
                     commit.keep_nodes, tree_len
                 ))));
@@ -6707,7 +8045,78 @@ impl MuseGlimmerInner {
                     .iter()
                     .enumerate()
                     .all(|(idx, &row)| row == idx);
-            let mut lane_pool_snapshot = (!contiguous)
+            validated_lanes.push(ValidatedMultiLane {
+                commit_idx,
+                commit,
+                open,
+                contiguous,
+                kv_compacted: false,
+            });
+        }
+
+        // 1B. Cross-lane batched KV path compaction across `>= 2` non-contiguous lanes
+        //     (`compact_kv_paths_batch_all`), restoring pool write snapshots and falling
+        //     back per lane on any error to keep per-lane fault isolation intact.
+        let non_contig_indices: Vec<usize> = validated_lanes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| (!v.contiguous).then_some(i))
+            .collect();
+        if non_contig_indices.len() >= 2 {
+            let batch_snap = self
+                .paged
+                .as_ref()
+                .map(|rt| rt.coordinator.snapshot_pending_pool_writes_all());
+            let batch_res = if let Some(rt) = self.paged.as_mut() {
+                let batch_lanes: Vec<(SeqId, u32, &[usize])> = non_contig_indices
+                    .iter()
+                    .map(|&i| {
+                        let v = &validated_lanes[i];
+                        (v.commit.seq_id, v.open.anchor_pos, v.commit.keep_nodes)
+                    })
+                    .collect();
+                rt.coordinator.compact_kv_paths_batch_all(&batch_lanes)
+            } else {
+                Err(
+                    "Muse-Glimmer scheduled multi-lane tree commit: paged runtime missing"
+                        .to_string(),
+                )
+            };
+            match batch_res {
+                Ok(()) => {
+                    for &i in &non_contig_indices {
+                        validated_lanes[i].kv_compacted = true;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        lanes = non_contig_indices.len(),
+                        "Muse-Glimmer cross-lane batched KV path compaction failed; \
+                         restoring snapshot and falling back per lane"
+                    );
+                    if let Some(snap) = batch_snap
+                        && let Some(rt) = self.paged.as_mut()
+                    {
+                        rt.coordinator.restore_pending_pool_writes_all(snap);
+                    }
+                }
+            }
+        }
+
+        // 1C. Per-lane remaining KV compaction fallback, recorded token compaction,
+        //     and rejected-suffix rollback.
+        for validated in validated_lanes {
+            let ValidatedMultiLane {
+                commit_idx,
+                commit,
+                open,
+                contiguous,
+                kv_compacted,
+            } = validated;
+            let seq_id = commit.seq_id;
+            let keep = commit.keep_nodes.len();
+            let mut lane_pool_snapshot = (!contiguous && !kv_compacted)
                 .then(|| {
                     self.paged
                         .as_ref()
@@ -6722,11 +8131,13 @@ impl MuseGlimmerInner {
                     )
                 })?;
                 if !contiguous {
-                    if let Err(err) = rt.coordinator.compact_kv_path_all(
-                        seq_id,
-                        open.anchor_pos,
-                        commit.keep_nodes,
-                    ) {
+                    if !kv_compacted
+                        && let Err(err) = rt.coordinator.compact_kv_path_all(
+                            seq_id,
+                            open.anchor_pos,
+                            commit.keep_nodes,
+                        )
+                    {
                         return Err(Error::from_reason(err));
                     }
                     if let Err(err) = rt.coordinator.compact_recorded_tree_tokens_all(
@@ -6762,6 +8173,7 @@ impl MuseGlimmerInner {
                     };
                     let lane_will_continue = will_continue
                         .is_none_or(|flags| flags.get(commit_idx).copied().unwrap_or(false));
+                    let lane_salt = self.seq_cache_salt(seq_id, None);
                     committed_lanes.push(CommittedMultiLane {
                         seq_id,
                         anchor_pos: open.anchor_pos,
@@ -6777,27 +8189,61 @@ impl MuseGlimmerInner {
                         row_start: open.row_start,
                         shared_wave_taps: open.shared_wave_taps,
                         append_succeeded: false,
+                        lookup_synced_len: None,
+                        lookup_tail_len: commit.emitted_tokens.len().max(1),
+                        lookup_salt: lane_salt,
                     });
-                    results.push(Ok(()));
+                    results_slots[commit_idx] = Some(Ok(()));
                 }
                 Err(err) => {
+                    if let Some(state) = self.scheduled_dflash_states.get_mut(&seq_id)
+                        && let ScheduledDraftContext::Dflash2(ctx) = &mut state.context
+                    {
+                        ctx.invalidate_lookup_sync();
+                    }
                     let MuseOpenMultiLaneTreeLane {
                         anchor_pos,
                         prior_blocks,
                         ..
                     } = open;
-                    let fence_ok = self.rollback_recorded_multi_lane_kv(
+                    // When this lane was already included in 1B's batched lazy KV
+                    // compaction (`kv_compacted == true`), its compaction writes remain
+                    // pending in `native_pool_arrays` alongside healthy sibling lanes and
+                    // cannot be rolled back via snapshot. Flush pending pool writes BEFORE
+                    // releasing tail blocks so GPU writes finish and `dirty` is cleared;
+                    // if the flush fails, pass `fence_ok = false` so
+                    // `release_or_quarantine_tree_blocks` quarantines the blocks instead
+                    // of returning them to the allocator while writes are pending.
+                    let batch_flushed = if kv_compacted {
+                        self.paged
+                            .as_mut()
+                            .is_some_and(|rt| rt.coordinator.eval_pending_pool_writes_all().is_ok())
+                    } else {
+                        true
+                    };
+                    let rollback_fence_ok = self.rollback_recorded_multi_lane_kv(
                         &[(seq_id, remaining_to_rollback)],
                         lane_pool_snapshot.take(),
                     );
+                    let fence_ok = batch_flushed && rollback_fence_ok;
                     self.release_or_quarantine_tree_blocks(
                         &[(seq_id, anchor_pos, prior_blocks.as_slice())],
                         fence_ok,
                     );
-                    results.push(Err(err));
+                    results_slots[commit_idx] = Some(Err(err));
                 }
             }
         }
+        let results: Vec<Result<()>> = results_slots
+            .into_iter()
+            .map(|slot| {
+                slot.unwrap_or_else(|| {
+                    Err(Error::from_reason(
+                        "Muse-Glimmer scheduled multi-lane tree commit missing slot",
+                    ))
+                })
+            })
+            .collect();
         if self
             .open_multi_lane_tree
             .as_ref()
@@ -6994,12 +8440,15 @@ impl MuseGlimmerInner {
             if batch_ready.len() >= 2 {
                 let rb_refs: Vec<&DFlash2AppendRollback> =
                     batch_ready.iter().map(|e| &e.rollback).collect();
-                if DFlash2ContextCache::materialize_append_rollbacks(
-                    &rb_refs,
-                    "dflash2::snapshot_for_multi_tree_commit",
-                )
-                .is_err()
-                {
+                let mat_res = {
+                    let _no_graphs =
+                        crate::accelerator::CudaGraphsGuard::disable_for_dynamic_batch();
+                    DFlash2ContextCache::materialize_append_rollbacks(
+                        &rb_refs,
+                        "dflash2::snapshot_for_multi_tree_commit",
+                    )
+                };
+                if mat_res.is_err() {
                     for e in batch_ready.drain(..) {
                         solo_fallback.push((e.c_idx, e.seq_id, e.state, Some(e.taps_3d)));
                     }
@@ -7072,11 +8521,27 @@ impl MuseGlimmerInner {
                     Ok(fused_vec) => {
                         for (mut e, fused_i) in batch_ready.into_iter().zip(fused_vec) {
                             let lane = &mut committed_lanes[e.c_idx];
-                            if lookup_on
-                                && !lane.emitted_tokens.is_empty()
-                                && let ScheduledDraftContext::Dflash2(ctx) = &mut e.state.context
-                            {
-                                ctx.observe_tokens(lane.emitted_tokens);
+                            e.state.last_full_accept = false;
+                            if let ScheduledDraftContext::Dflash2(ctx) = &mut e.state.context {
+                                if lookup_on && !lane.emitted_tokens.is_empty() {
+                                    let pre_len = ctx.lookup.total_len();
+                                    let can_track = pre_len == lane.anchor_pos as usize + 1
+                                        && ctx.lookup_cache_salt.is_some();
+                                    ctx.observe_tokens(lane.emitted_tokens);
+                                    if can_track {
+                                        let synced = Some(ctx.lookup.total_len());
+                                        ctx.lookup_synced_len = synced;
+                                        ctx.lookup_tail_len = lane.lookup_tail_len;
+                                        lane.lookup_synced_len = synced;
+                                        if let Some(s) = ctx.lookup_cache_salt {
+                                            lane.lookup_salt = s;
+                                        }
+                                    } else {
+                                        ctx.invalidate_lookup_sync();
+                                    }
+                                } else {
+                                    ctx.invalidate_lookup_sync();
+                                }
                             }
                             self.scheduled_dflash_states.insert(e.seq_id, e.state);
                             lane.append_succeeded = true;
@@ -7132,11 +8597,27 @@ impl MuseGlimmerInner {
                 match res {
                     Ok(fused_opt) => {
                         let lane = &mut committed_lanes[c_idx];
-                        if lookup_on
-                            && !lane.emitted_tokens.is_empty()
-                            && let ScheduledDraftContext::Dflash2(ctx) = &mut state.context
-                        {
-                            ctx.observe_tokens(lane.emitted_tokens);
+                        state.last_full_accept = false;
+                        if let ScheduledDraftContext::Dflash2(ctx) = &mut state.context {
+                            if lookup_on && !lane.emitted_tokens.is_empty() {
+                                let pre_len = ctx.lookup.total_len();
+                                let can_track = pre_len == lane.anchor_pos as usize + 1
+                                    && ctx.lookup_cache_salt.is_some();
+                                ctx.observe_tokens(lane.emitted_tokens);
+                                if can_track {
+                                    let synced = Some(ctx.lookup.total_len());
+                                    ctx.lookup_synced_len = synced;
+                                    ctx.lookup_tail_len = lane.lookup_tail_len;
+                                    lane.lookup_synced_len = synced;
+                                    if let Some(s) = ctx.lookup_cache_salt {
+                                        lane.lookup_salt = s;
+                                    }
+                                } else {
+                                    ctx.invalidate_lookup_sync();
+                                }
+                            } else {
+                                ctx.invalidate_lookup_sync();
+                            }
                         }
                         self.scheduled_dflash_states.insert(seq_id, state);
                         lane.append_succeeded = true;
@@ -7251,13 +8732,441 @@ impl MuseGlimmerInner {
             }
         }
 
-        // 4. `MultiLaneDecodeAhead`: batch-propose next-cycle 5-layer DFlash2
-        //    lattices lazily for all continuing (`will_continue == true`)
-        //    speculative lanes (or solo `DecodeAhead` if exactly 1 lane continues).
+        // 4 & 5. CUDA Split Eval A (under `CudaGraphsGuard::disable_for_dynamic_batch()`)
+        //        -> Eval B (`MultiLaneDecodeAhead` / lone-survivor `DecodeAhead` with
+        //        CUDA Graphs ON); Metal preserves its existing CB-A/CB-B & merged CB path!
         let turn_cancelled = self
             .turn_cancel
             .as_ref()
             .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+
+        if crate::accelerator::cuda_ops_available() {
+            // CUDA Eval A: `[pending_pool_writes, draft_ctxs, draft_windows]` under
+            // `CudaGraphsGuard::disable_for_dynamic_batch()`, then drop `_no_graphs`
+            // so Eval B captures fixed-topology Decode-Ahead with CUDA Graphs ON!
+            let pending_pool_writes = self.collect_pending_pool_write_arrays();
+            let eval_a_res = {
+                let cap = pending_pool_writes.len() + committed_lanes.len() * 14;
+                let mut eval_a_refs: Vec<&MxArray> = Vec::with_capacity(cap);
+                let mut seen: HashSet<usize> = HashSet::with_capacity(cap);
+                for arr in &pending_pool_writes {
+                    if !arr.is_available() && seen.insert(arr.as_raw_ptr() as usize) {
+                        eval_a_refs.push(arr);
+                    }
+                }
+                for lane in &committed_lanes {
+                    if let Some(state) = self.scheduled_dflash_states.get(&lane.seq_id) {
+                        let mut ctx_refs = Vec::with_capacity(12);
+                        state.context.collect_arrays(&mut ctx_refs);
+                        for arr in ctx_refs {
+                            if !arr.is_available() && seen.insert(arr.as_raw_ptr() as usize) {
+                                eval_a_refs.push(arr);
+                            }
+                        }
+                    }
+                    if let Some(ref rt) = self.paged
+                        && let Some(dw) = rt.draft_windows.get(&lane.seq_id)
+                    {
+                        let mut dw_refs = Vec::with_capacity(2);
+                        dw.collect_arrays(&mut dw_refs);
+                        for arr in dw_refs {
+                            if !arr.is_available() && seen.insert(arr.as_raw_ptr() as usize) {
+                                eval_a_refs.push(arr);
+                            }
+                        }
+                    }
+                }
+                let _no_graphs = crate::accelerator::CudaGraphsGuard::disable_for_dynamic_batch();
+                if eval_a_refs.is_empty() {
+                    Ok(())
+                } else {
+                    MxArray::async_eval_arrays_with_context(
+                        &eval_a_refs,
+                        "muse_scheduled_multi_lane_tree_commit_eval_a",
+                    )
+                }
+            };
+
+            if let Err(err) = eval_a_res {
+                for lane in &committed_lanes {
+                    timeline::lane_mark(lane.seq_id, Mark::BoundarySubmit);
+                }
+                tracing::warn!(
+                    error = %err,
+                    lanes = committed_lanes.len(),
+                    "Muse-Glimmer multi-lane CUDA Eval A failed; submitting target KV \
+                     writes and isolating draft state per lane under CudaGraphsGuard"
+                );
+                let _no_graphs = crate::accelerator::CudaGraphsGuard::disable_for_dynamic_batch();
+                if let Err(kv_err) = self
+                    .submit_pending_pool_writes_async("muse_scheduled_multi_lane_tree_kv_fallback")
+                {
+                    drop(_no_graphs);
+                    drop(pending_pool_writes);
+                    let rollback_lanes = make_rollback_lanes(&committed_lanes);
+                    self.rollback_failed_multi_lane_commit(
+                        &rollback_lanes,
+                        pre_commit_pool_snapshot.take(),
+                    );
+                    return Err(kv_err);
+                }
+                for lane in &committed_lanes {
+                    let dw_err = self
+                        .paged
+                        .as_ref()
+                        .and_then(|rt| rt.draft_windows.get(&lane.seq_id))
+                        .and_then(|dw| {
+                            let mut arrs = Vec::new();
+                            dw.collect_arrays(&mut arrs);
+                            arrs.retain(|a| !a.is_available());
+                            if arrs.is_empty() {
+                                None
+                            } else {
+                                MxArray::eval_arrays_with_context(
+                                    &arrs,
+                                    "muse_multi_lane_tree_dw_fallback",
+                                )
+                                .err()
+                            }
+                        });
+                    if dw_err.is_some()
+                        && let Some(rt) = self.paged.as_mut()
+                    {
+                        rt.invalidate_draft_window(lane.seq_id);
+                    }
+                    let ctx_err =
+                        self.scheduled_dflash_states
+                            .get(&lane.seq_id)
+                            .and_then(|state| {
+                                let mut arrs = Vec::new();
+                                state.context.collect_arrays(&mut arrs);
+                                arrs.retain(|a| !a.is_available());
+                                if arrs.is_empty() {
+                                    None
+                                } else {
+                                    MxArray::eval_arrays_with_context(
+                                        &arrs,
+                                        "muse_multi_lane_tree_ctx_fallback",
+                                    )
+                                    .err()
+                                }
+                            });
+                    if ctx_err.is_some() {
+                        self.scheduled_dflash_states.remove(&lane.seq_id);
+                        self.dflash2_turn_contexts.remove(&lane.seq_id);
+                        if let Some(rt) = self.paged.as_mut() {
+                            rt.invalidate_draft_window(lane.seq_id);
+                        }
+                    }
+                }
+                return Ok(results);
+            }
+            drop(pending_pool_writes);
+
+            // CUDA Eval B: build & submit `MultiLaneDecodeAhead` (or lone-survivor
+            // solo `DecodeAhead`) with CUDA Graphs ON! Any Eval B failure restores
+            // draft handles and discards ONLY Decode-Ahead without touching committed KV.
+            if !turn_cancelled
+                && muse_verify_tree_enabled()
+                && self.supports_metal_solo_verify_tree()
+                && let Some(draft_block_size) = self
+                    .dflash2
+                    .as_ref()
+                    .map(|d| d.config.block_size)
+                    .filter(|&b| b > 0)
+            {
+                struct AheadTarget {
+                    seq_id: SeqId,
+                    next_anchor: u32,
+                    committed: u32,
+                    lookup_synced_len: Option<usize>,
+                    lookup_tail_len: usize,
+                    lookup_salt: u64,
+                }
+                let ahead_targets: Vec<AheadTarget> = committed_lanes
+                    .iter()
+                    .filter_map(|lane| {
+                        if lane.will_continue
+                            && lane.append_succeeded
+                            && self.scheduled_dflash_states.contains_key(&lane.seq_id)
+                            && let Some(&next_anchor) = lane.emitted_tokens.last()
+                        {
+                            Some(AheadTarget {
+                                seq_id: lane.seq_id,
+                                next_anchor,
+                                committed: lane.committed,
+                                lookup_synced_len: lane.lookup_synced_len,
+                                lookup_tail_len: lane.lookup_tail_len,
+                                lookup_salt: lane.lookup_salt,
+                            })
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+
+                if ahead_targets.len() == 1 {
+                    let t = &ahead_targets[0];
+                    let ahead_started = Instant::now();
+                    let prefetch_res: Result<(MxArray, MxArray)> = (|| {
+                        let state = self
+                            .scheduled_dflash_states
+                            .get_mut(&t.seq_id)
+                            .ok_or_else(|| Error::from_reason("DFlash2 owner context missing"))?;
+                        let ScheduledDraftContext::Dflash2(ctx) = &mut state.context else {
+                            return Err(Error::from_reason(
+                                "Muse multi-lane tree lost DFlash2 context",
+                            ));
+                        };
+                        let draft = self
+                            .dflash2
+                            .as_ref()
+                            .ok_or_else(|| Error::from_reason("DFlash2 is not loaded"))?;
+                        let view = MuseGlimmerTargetView {
+                            embed_tokens: &self.embed_tokens,
+                            lm_head: self.lm_head.as_ref(),
+                        };
+                        ctx.cache.save_pre_propose_handles();
+                        ctx.propose_tree_lattice_graph(
+                            draft,
+                            &view,
+                            t.next_anchor,
+                            draft_block_size,
+                        )
+                    })();
+                    match prefetch_res {
+                        Ok((candidates, scores)) => {
+                            let mut ahead_refs: Vec<&MxArray> = Vec::with_capacity(2);
+                            if !candidates.is_available() {
+                                ahead_refs.push(&candidates);
+                            }
+                            if !scores.is_available()
+                                && scores.as_raw_ptr() != candidates.as_raw_ptr()
+                            {
+                                ahead_refs.push(&scores);
+                            }
+                            let eval_b_res = if ahead_refs.is_empty() {
+                                Ok(())
+                            } else {
+                                MxArray::async_eval_arrays_with_context(
+                                    &ahead_refs,
+                                    "muse_scheduled_multi_lane_tree_eval_b_solo",
+                                )
+                            };
+                            match eval_b_res {
+                                Ok(()) => {
+                                    let build_elapsed = ahead_started.elapsed();
+                                    if let Some(state) =
+                                        self.scheduled_dflash_states.get_mut(&t.seq_id)
+                                    {
+                                        if let ScheduledDraftContext::Dflash2(ctx) =
+                                            &mut state.context
+                                        {
+                                            ctx.cache.clear_pre_propose_handles();
+                                        }
+                                        state.prefetched_tree_lattice =
+                                            Some(PrefetchedTreeLattice {
+                                                anchor: t.next_anchor,
+                                                committed: t.committed,
+                                                block_size: draft_block_size,
+                                                candidates,
+                                                scores,
+                                                build_elapsed,
+                                                lookup_synced_len: t.lookup_synced_len,
+                                                lookup_tail_len: t.lookup_tail_len,
+                                                cache_salt: t.lookup_salt,
+                                            });
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        seq_id = t.seq_id,
+                                        error = %err,
+                                        "Muse-Glimmer multi-lane solo-survivor CUDA Eval B failed; \
+                                         restoring pre-propose handles and discarding DecodeAhead"
+                                    );
+                                    self.restore_scheduled_dflash_handles(t.seq_id);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                seq_id = t.seq_id,
+                                error = %err,
+                                "Muse-Glimmer multi-lane solo-survivor CUDA Eval B build failed; \
+                                 restoring pre-propose handles"
+                            );
+                            self.restore_scheduled_dflash_handles(t.seq_id);
+                        }
+                    }
+                } else if ahead_targets.len() >= 2 {
+                    let ahead_started = Instant::now();
+                    let mut extracted: Vec<(AheadTarget, ScheduledDFlashState)> =
+                        Vec::with_capacity(ahead_targets.len());
+                    let mut anchors: Vec<u32> = Vec::with_capacity(ahead_targets.len());
+                    for target in ahead_targets {
+                        if let Some(state) = self.scheduled_dflash_states.remove(&target.seq_id) {
+                            anchors.push(target.next_anchor);
+                            extracted.push((target, state));
+                        }
+                    }
+                    if extracted.len() >= 2 {
+                        let pairs = if let Some(draft) = self.dflash2.as_ref() {
+                            let mut view = MuseGlimmerTargetView {
+                                embed_tokens: &self.embed_tokens,
+                                lm_head: self.lm_head.as_ref(),
+                            };
+                            let extracted_len = extracted.len();
+                            let mut ctx_refs: Vec<&mut DFlash2ContextCache> =
+                                Vec::with_capacity(extracted_len);
+                            for (_, state) in &mut extracted {
+                                if let ScheduledDraftContext::Dflash2(ctx) = &mut state.context {
+                                    ctx.cache.save_pre_propose_handles();
+                                    ctx_refs.push(&mut ctx.cache);
+                                }
+                            }
+                            if ctx_refs.len() == extracted_len {
+                                draft.propose_tree_lattice_arrays_batched_graph_only(
+                                    &mut view,
+                                    &mut ctx_refs,
+                                    &anchors,
+                                    draft_block_size,
+                                )
+                            } else {
+                                (0..extracted_len)
+                                    .map(|_| {
+                                        Err(Error::from_reason(
+                                            "Muse multi-lane DecodeAhead encountered non-DFlash2 lane",
+                                        ))
+                                    })
+                                    .collect()
+                            }
+                        } else {
+                            (0..extracted.len())
+                                .map(|_| Err(Error::from_reason("DFlash2 is not loaded")))
+                                .collect()
+                        };
+
+                        let mut built: Vec<(AheadTarget, ScheduledDFlashState, MxArray, MxArray)> =
+                            Vec::with_capacity(extracted.len());
+                        for ((target, mut state), pair_res) in extracted.into_iter().zip(pairs) {
+                            match pair_res {
+                                Ok((candidates, scores)) => {
+                                    built.push((target, state, candidates, scores));
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        seq_id = target.seq_id,
+                                        error = %err,
+                                        "Muse-Glimmer MultiLaneDecodeAhead CUDA Eval B build failed; \
+                                         restoring pre-propose handles"
+                                    );
+                                    if let ScheduledDraftContext::Dflash2(ctx) = &mut state.context
+                                    {
+                                        ctx.cache.restore_pre_propose_handles();
+                                    }
+                                    self.scheduled_dflash_states.insert(target.seq_id, state);
+                                }
+                            }
+                        }
+
+                        if !built.is_empty() {
+                            let eval_b_res = {
+                                let mut ahead_refs: Vec<&MxArray> =
+                                    Vec::with_capacity(built.len() * 2);
+                                let mut seen: HashSet<usize> =
+                                    HashSet::with_capacity(built.len() * 2);
+                                for (_, _, cands, scores) in &built {
+                                    if !cands.is_available()
+                                        && seen.insert(cands.as_raw_ptr() as usize)
+                                    {
+                                        ahead_refs.push(cands);
+                                    }
+                                    if !scores.is_available()
+                                        && seen.insert(scores.as_raw_ptr() as usize)
+                                    {
+                                        ahead_refs.push(scores);
+                                    }
+                                }
+                                if ahead_refs.is_empty() {
+                                    Ok(())
+                                } else {
+                                    MxArray::async_eval_arrays_with_context(
+                                        &ahead_refs,
+                                        "muse_scheduled_multi_lane_tree_eval_b_multi",
+                                    )
+                                }
+                            };
+                            match eval_b_res {
+                                Ok(()) => {
+                                    let build_elapsed = ahead_started.elapsed();
+                                    let mut entries = HashMap::with_capacity(built.len());
+                                    for (target, mut state, candidates, scores) in built {
+                                        if let ScheduledDraftContext::Dflash2(ctx) =
+                                            &mut state.context
+                                        {
+                                            ctx.cache.clear_pre_propose_handles();
+                                        }
+                                        entries.insert(
+                                            target.seq_id,
+                                            MusePrefetchedMultiLaneTreeEntry {
+                                                anchor: target.next_anchor,
+                                                committed: target.committed,
+                                                block_size: draft_block_size,
+                                                candidates,
+                                                scores,
+                                                lookup_synced_len: target.lookup_synced_len,
+                                                lookup_tail_len: target.lookup_tail_len,
+                                                cache_salt: target.lookup_salt,
+                                            },
+                                        );
+                                        self.scheduled_dflash_states.insert(target.seq_id, state);
+                                    }
+                                    match self.prefetched_multi_lane_tree.as_mut() {
+                                        Some(existing) => {
+                                            existing.entries.extend(entries);
+                                            existing.build_elapsed += build_elapsed;
+                                        }
+                                        None => {
+                                            self.prefetched_multi_lane_tree =
+                                                Some(MusePrefetchedMultiLaneTree {
+                                                    entries,
+                                                    build_elapsed,
+                                                });
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        error = %err,
+                                        lanes = built.len(),
+                                        "Muse-Glimmer MultiLaneDecodeAhead CUDA Eval B submit failed; \
+                                         restoring pre-propose handles and discarding DecodeAhead"
+                                    );
+                                    for (target, mut state, _, _) in built {
+                                        if let ScheduledDraftContext::Dflash2(ctx) =
+                                            &mut state.context
+                                        {
+                                            ctx.cache.restore_pre_propose_handles();
+                                        }
+                                        self.scheduled_dflash_states.insert(target.seq_id, state);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for (target, state) in extracted {
+                            self.scheduled_dflash_states.insert(target.seq_id, state);
+                        }
+                    }
+                }
+            }
+            for lane in &committed_lanes {
+                timeline::lane_mark(lane.seq_id, Mark::BoundarySubmit);
+            }
+            return Ok(results);
+        }
+
         let mut ahead_seqs: Vec<SeqId> = Vec::new();
         if !turn_cancelled
             && muse_verify_tree_enabled()
@@ -7268,7 +9177,7 @@ impl MuseGlimmerInner {
                 .map(|d| d.config.block_size)
                 .filter(|&b| b > 0)
         {
-            let ahead_targets: Vec<(SeqId, u32, u32)> = committed_lanes
+            let ahead_targets: Vec<(SeqId, u32, u32, Option<usize>, usize, u64)> = committed_lanes
                 .iter()
                 .filter_map(|lane| {
                     if lane.will_continue
@@ -7276,14 +9185,29 @@ impl MuseGlimmerInner {
                         && self.scheduled_dflash_states.contains_key(&lane.seq_id)
                         && let Some(&next_anchor) = lane.emitted_tokens.last()
                     {
-                        Some((lane.seq_id, next_anchor, lane.committed))
+                        Some((
+                            lane.seq_id,
+                            next_anchor,
+                            lane.committed,
+                            lane.lookup_synced_len,
+                            lane.lookup_tail_len,
+                            lane.lookup_salt,
+                        ))
                     } else {
                         None
                     }
                 })
                 .collect();
             if ahead_targets.len() == 1 {
-                let (seq_id, next_anchor, committed) = ahead_targets[0];
+                let (
+                    seq_id,
+                    next_anchor,
+                    committed,
+                    lookup_synced_len,
+                    lookup_tail_len,
+                    lookup_salt,
+                ) = ahead_targets[0];
+                let ahead_started = Instant::now();
                 let prefetch_res: Result<(MxArray, MxArray)> = (|| {
                     let state = self
                         .scheduled_dflash_states
@@ -7307,6 +9231,7 @@ impl MuseGlimmerInner {
                 })();
                 match prefetch_res {
                     Ok((candidates, scores)) => {
+                        let build_elapsed = ahead_started.elapsed();
                         if let Some(state) = self.scheduled_dflash_states.get_mut(&seq_id) {
                             state.prefetched_tree_lattice = Some(PrefetchedTreeLattice {
                                 anchor: next_anchor,
@@ -7314,6 +9239,10 @@ impl MuseGlimmerInner {
                                 block_size: draft_block_size,
                                 candidates,
                                 scores,
+                                build_elapsed,
+                                lookup_synced_len,
+                                lookup_tail_len,
+                                cache_salt: lookup_salt,
                             });
                             ahead_seqs.push(seq_id);
                         }
@@ -7329,12 +9258,36 @@ impl MuseGlimmerInner {
                     }
                 }
             } else if ahead_targets.len() >= 2 {
-                let mut extracted: Vec<(SeqId, u32, u32, ScheduledDFlashState)> =
-                    Vec::with_capacity(ahead_targets.len());
+                let ahead_started = Instant::now();
+                let mut extracted: Vec<(
+                    SeqId,
+                    u32,
+                    u32,
+                    Option<usize>,
+                    usize,
+                    u64,
+                    ScheduledDFlashState,
+                )> = Vec::with_capacity(ahead_targets.len());
                 let mut anchors: Vec<u32> = Vec::with_capacity(ahead_targets.len());
-                for (seq_id, next_anchor, committed) in ahead_targets {
+                for (
+                    seq_id,
+                    next_anchor,
+                    committed,
+                    lookup_synced_len,
+                    lookup_tail_len,
+                    lookup_salt,
+                ) in ahead_targets
+                {
                     if let Some(state) = self.scheduled_dflash_states.remove(&seq_id) {
-                        extracted.push((seq_id, next_anchor, committed, state));
+                        extracted.push((
+                            seq_id,
+                            next_anchor,
+                            committed,
+                            lookup_synced_len,
+                            lookup_tail_len,
+                            lookup_salt,
+                            state,
+                        ));
                         anchors.push(next_anchor);
                     }
                 }
@@ -7347,7 +9300,7 @@ impl MuseGlimmerInner {
                         let extracted_len = extracted.len();
                         let mut ctx_refs: Vec<&mut DFlash2ContextCache> =
                             Vec::with_capacity(extracted_len);
-                        for (_, _, _, state) in &mut extracted {
+                        for (_, _, _, _, _, _, state) in &mut extracted {
                             if let ScheduledDraftContext::Dflash2(ctx) = &mut state.context {
                                 ctx.cache.save_pre_propose_handles();
                                 ctx_refs.push(&mut ctx.cache);
@@ -7374,9 +9327,20 @@ impl MuseGlimmerInner {
                             .map(|_| Err(Error::from_reason("DFlash2 is not loaded")))
                             .collect()
                     };
+                    let build_elapsed = ahead_started.elapsed();
                     let mut entries = HashMap::with_capacity(extracted.len());
-                    for ((seq_id, next_anchor, committed, mut state), pair_res) in
-                        extracted.into_iter().zip(pairs)
+                    for (
+                        (
+                            seq_id,
+                            next_anchor,
+                            committed,
+                            lookup_synced_len,
+                            lookup_tail_len,
+                            lookup_salt,
+                            mut state,
+                        ),
+                        pair_res,
+                    ) in extracted.into_iter().zip(pairs)
                     {
                         match pair_res {
                             Ok((candidates, scores)) => {
@@ -7388,6 +9352,9 @@ impl MuseGlimmerInner {
                                         block_size: draft_block_size,
                                         candidates,
                                         scores,
+                                        lookup_synced_len,
+                                        lookup_tail_len,
+                                        cache_salt: lookup_salt,
                                     },
                                 );
                                 ahead_seqs.push(seq_id);
@@ -7408,15 +9375,21 @@ impl MuseGlimmerInner {
                     }
                     if !entries.is_empty() {
                         match self.prefetched_multi_lane_tree.as_mut() {
-                            Some(existing) => existing.entries.extend(entries),
+                            Some(existing) => {
+                                existing.entries.extend(entries);
+                                existing.build_elapsed += build_elapsed;
+                            }
                             None => {
                                 self.prefetched_multi_lane_tree =
-                                    Some(MusePrefetchedMultiLaneTree { entries });
+                                    Some(MusePrefetchedMultiLaneTree {
+                                        entries,
+                                        build_elapsed,
+                                    });
                             }
                         }
                     }
                 } else {
-                    for (seq_id, _, _, state) in extracted {
+                    for (seq_id, _, _, _, _, _, state) in extracted {
                         self.scheduled_dflash_states.insert(seq_id, state);
                     }
                 }
@@ -7862,6 +9835,10 @@ impl MuseGlimmerInner {
             self.clear_prefetched_multi_lane_tree_for(seq_id);
             if let Some(state) = self.scheduled_dflash_states.get_mut(&seq_id) {
                 state.clear_prefetched_tree_lattice();
+                state.last_full_accept = false;
+                if let ScheduledDraftContext::Dflash2(ctx) = &mut state.context {
+                    ctx.invalidate_lookup_sync();
+                }
             }
             if let Some(wave) = self.open_multi_lane_tree.as_mut()
                 && let Some(open) = wave.lanes.remove(&seq_id)
@@ -7931,6 +9908,10 @@ impl ScheduledDraftVerify for MuseGlimmerInner {
         if let Some(state) = self.scheduled_dflash_states.get_mut(&seq) {
             state.open_verify_tokens = None;
             state.clear_prefetched_tree_lattice();
+            state.last_full_accept = false;
+            if let ScheduledDraftContext::Dflash2(ctx) = &mut state.context {
+                ctx.invalidate_lookup_sync();
+            }
         }
     }
 
@@ -7939,6 +9920,10 @@ impl ScheduledDraftVerify for MuseGlimmerInner {
         if let Some(state) = self.scheduled_dflash_states.get_mut(&seq_id) {
             state.open_verify_tokens = Some(tokens.to_vec());
             state.clear_prefetched_tree_lattice();
+            state.last_full_accept = false;
+            if let ScheduledDraftContext::Dflash2(ctx) = &mut state.context {
+                ctx.invalidate_lookup_sync();
+            }
         }
         Ok(())
     }
@@ -7978,6 +9963,10 @@ impl ScheduledDraftVerify for MuseGlimmerInner {
                 Some(mut state) => {
                     let verify_tokens = state.open_verify_tokens.take().unwrap_or_default();
                     state.clear_prefetched_tree_lattice();
+                    state.last_full_accept = false;
+                    if let ScheduledDraftContext::Dflash2(ctx) = &mut state.context {
+                        ctx.invalidate_lookup_sync();
+                    }
                     if !matches!(state.context, ScheduledDraftContext::Dflash2(_)) {
                         self.scheduled_dflash_states.insert(seq, state);
                         results[i] = Some(Err(Error::from_reason(
@@ -8351,6 +10340,10 @@ impl ScheduledDraftVerify for MuseGlimmerInner {
             .ok_or_else(|| Error::from_reason("DFlash owner context missing"))?;
         let verify_tokens = state.open_verify_tokens.take().unwrap_or_default();
         state.clear_prefetched_tree_lattice();
+        state.last_full_accept = false;
+        if let ScheduledDraftContext::Dflash2(ctx) = &mut state.context {
+            ctx.invalidate_lookup_sync();
+        }
         let prev_pos = state.logical_len().max(0) as u32;
 
         match &mut state.context {
@@ -9028,5 +11021,171 @@ pub mod tests {
             emitted_tokens,
         )?;
         Ok(argmax)
+    }
+}
+
+#[cfg(test)]
+mod cuda_opt_tests {
+    use super::*;
+
+    #[test]
+    fn wave_cost_model_cuda_vs_metal_priors_and_ols_bounds() {
+        let metal = MuseWaveCostModel::new(false, false);
+        let m_solo = metal.fit_solo_tree_cost_model(0, 16);
+        assert!((m_solo.base_ms - 31.0).abs() < 1e-6);
+        assert!(!m_solo.bucketed);
+
+        let cuda_bf16 = MuseWaveCostModel::new(true, false);
+        let c_solo = cuda_bf16.fit_solo_tree_cost_model(120_000, 16);
+        assert!(c_solo.bucketed);
+        // 55 + 0.25 * 120 + 3.5 = 88.5 ms
+        assert!((c_solo.base_ms - 88.5).abs() < 1e-6);
+        // 0.60 + 0.015 * (120 - 16) = 2.16 ms/node
+        assert!((c_solo.slope_ms - 2.16).abs() < 1e-6);
+
+        // One-shot cold-spike guard ignores a single >2.5x first spike,
+        // then normal samples calibrate smoothly without slope collapse.
+        let mut model = MuseWaveCostModel::new(true, true);
+        let ctx = 120_000usize;
+        // Cold spike (>2.5x prior ~90ms -> 280ms) must be ignored on first observation.
+        model.observe_verify(1, 8, 280.0, ctx);
+        let (base_after_spike, _) = model.fit_verify_line(1, ctx);
+        assert!((base_after_spike - model.prior_base_ms(1, ctx)).abs() < 1e-6);
+
+        // Feed flat-ish noisy samples at widths 4 and 16: physical slope floor
+        // must prevent slope collapse down to 0.05 at 120K ctx!
+        for _ in 0..4 {
+            model.observe_verify(1, 4, 82.0, ctx);
+            model.observe_verify(1, 16, 82.5, ctx);
+        }
+        let (_b, slope) = model.fit_verify_line(1, ctx);
+        assert!(
+            slope > 0.40,
+            "slope at 120K ctx must respect physical floor, got {slope}"
+        );
+
+        // Shift-reset (>=35% jump after >=2 clean obs) preserves triggering sample.
+        model.observe_verify(1, 16, 130.0, ctx);
+        let (base_shifted, slope_shifted) = model.fit_verify_line(1, ctx);
+        let pred_at_16 = base_shifted + 16.0 * slope_shifted;
+        assert!(
+            pred_at_16 > 120.0 && base_shifted > 90.0,
+            "shift-reset must preserve triggering sample, got base={base_shifted}, slope={slope_shifted}, pred16={pred_at_16}"
+        );
+    }
+
+    #[test]
+    fn wave_cost_model_cuda_c4_long_ctx_does_not_shrink_to_4_nodes() {
+        let cuda_int8 = MuseWaveCostModel::new(true, true);
+        let anchor_positions = [128_000u32, 140_000, 150_000, 160_000];
+        let (wave_base, slopes) = cuda_int8.fit_multi_lane_wave_cost(4, &anchor_positions);
+        // Realistic moderate-confidence candidates: 7 extra slots per lane.
+        let chances = [0.70f32, 0.50, 0.35, 0.25, 0.18, 0.14, 0.10];
+        let chances_refs: [&[f32]; 4] = [&chances, &chances, &chances, &chances];
+        let spec = [true; 4];
+        let caps = [8usize; 4];
+        let planned = allocate_multi_lane_tree_rows_with_cost(
+            &chances_refs,
+            &spec,
+            &caps,
+            &anchor_positions,
+            None,
+            true,
+            Some((wave_base, &slopes)),
+        );
+        let total: usize = planned.iter().sum();
+        assert!(
+            total >= 24,
+            "CUDA calibrated c=4 128-160K wave should allocate >= 24 rows (6+/lane), got {planned:?}"
+        );
+    }
+
+    #[test]
+    fn plan_solo_chain32_enforces_three_condition_gate_and_stop_truncation() {
+        let root =
+            std::env::temp_dir().join(format!("muse_sched_chain32_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg_json = serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "dflash_config": {
+                "block_size": 8,
+                "conv_group_size": 64,
+                "conv_kernel_size": 2,
+                "mask_token_id": 0,
+                "selector_rank": 16,
+                "selector_top_k": 4,
+                "target_layer_ids": [0]
+            },
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "is_causal": false,
+            "layer_types": ["sliding_attention"],
+            "max_position_embeddings": 4096,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "num_target_layers": 2,
+            "head_dim": 64,
+            "vocab_size": 1024,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+            "sliding_window": 64
+        });
+        std::fs::write(root.join("config.json"), cfg_json.to_string()).unwrap();
+        let cfg = crate::models::qwen3_5::dflash2::read_dflash2_config(&root).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        let mut ctx = MuseDflash2Context::new(&cfg);
+        // Build a 64-token repeated suffix + 24 continuation tokens.
+        let mut hist: Vec<u32> = (100..164).collect();
+        hist.extend(200..224);
+        hist.push(999);
+        hist.extend(100..164);
+        ctx.lookup.append(&hist);
+
+        // Gate off when prev_full_accept is false or fixed_rows is Some.
+        assert!(
+            plan_solo_chain32(true, true, None, false, &ctx, 163, 32, 31, 512, 1024, &[]).is_none()
+        );
+        assert!(
+            plan_solo_chain32(
+                true,
+                true,
+                Some(16),
+                true,
+                &ctx,
+                163,
+                32,
+                31,
+                512,
+                1024,
+                &[]
+            )
+            .is_none()
+        );
+
+        // Gate fires with full 1 + 31 = 32 tokens when all 3 conditions hold
+        // (24 continuation tokens + 999 + first 6 tokens of repeated prefix).
+        let (ml, chain) =
+            plan_solo_chain32(true, true, None, true, &ctx, 163, 32, 31, 512, 1024, &[])
+                .expect("expected Chain-32 trigger");
+        assert_eq!(ml, LookupIndex::MAX_MATCH);
+        assert_eq!(chain.len(), 32);
+        assert_eq!(chain[0], 163);
+        assert_eq!(&chain[1..25], &(200..224).collect::<Vec<u32>>()[..]);
+        assert_eq!(chain[25], 999);
+
+        // Stop token at offset 18 truncates chain to 1 + 18 = 19 tokens (>= 17).
+        let (_, trunc) =
+            plan_solo_chain32(true, true, None, true, &ctx, 163, 32, 31, 512, 1024, &[218])
+                .expect("expected truncated Chain-32");
+        assert_eq!(trunc.len(), 19);
+
+        // Stop token at offset 10 leaves < 16 continuations -> declines cleanly.
+        assert!(
+            plan_solo_chain32(true, true, None, true, &ctx, 163, 32, 31, 512, 1024, &[210])
+                .is_none()
+        );
     }
 }

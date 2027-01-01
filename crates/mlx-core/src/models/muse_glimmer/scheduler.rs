@@ -443,6 +443,16 @@ struct HeldMuseTier {
     cold: Option<ColdTierContext>,
 }
 
+/// Contended CUDA prefill sub-slice token cap by context depth (`sub_start`).
+///
+/// Keeps short/mid contexts (`< 32K`) at `2048` rows (matching full-chunk
+/// saturation) and steps deep contexts (`>= 32K`) to `1024` rows so uniform
+/// 4-layer `[S, S, S, F]` windows stay under decode-pacing budgets without
+/// over-slicing.
+pub fn contended_cuda_subslice_tokens(sub_start: usize) -> usize {
+    if sub_start < 32_768 { 2048 } else { 1024 }
+}
+
 /// Contended Metal prefill sub-slice token cap by context depth (`sub_start`).
 ///
 /// Keeps short contexts (`< 16K`) at `2048` rows (matching `pagedPrefillChunk`),
@@ -722,7 +732,7 @@ fn scheduled_decode_swa_lookahead<P>(
         let has_spec = turn.payload.scheduled_speculation.is_some()
             && inner.has_scheduled_draft_owner(row.seq_id);
         let max_rows = if has_spec && tree_decode_step && inner.supports_metal_solo_verify_tree() {
-            (mlx_paged_attn::prefill_plan::VERIFY_TREE_ROWS as usize).max(row.num_tokens as usize)
+            inner.solo_tree_max_nodes().max(row.num_tokens as usize)
         } else {
             row.num_tokens as usize
         };
@@ -737,7 +747,9 @@ fn scheduled_decode_swa_lookahead<P>(
             .unwrap_or(0)
             .saturating_add(1);
         let max_rows = if tree_decode_step && inner.supports_metal_solo_verify_tree() {
-            mlx_paged_attn::prefill_plan::VERIFY_TREE_ROWS.max(active_block)
+            u32::try_from(inner.solo_tree_max_nodes())
+                .unwrap_or(mlx_paged_attn::prefill_plan::VERIFY_TREE_ROWS)
+                .max(active_block)
         } else {
             active_block
         };
@@ -5233,12 +5245,12 @@ impl MuseGlimmerInner {
 
         // Contended prefill sub-slice caps (tokens). Keeps uncontended cold
         // prefill (`effective_budget.is_none()`) at full chunk size while:
-        // - bounding contended CUDA pauses near `~60-90 ms` (512 rows), and
+        // - stepping contended CUDA sub-slices via `contended_cuda_subslice_tokens`
+        //   (`2048` < 32K, `1024` >= 32K) with uniform 4-layer `[S,S,S,F]` windows, and
         // - stepping contended Metal sub-slices via `contended_metal_subslice_tokens`
         //   (`2048` < 16K, `1024` < 128K, `512` >= 128K) so uniform 4-layer
         //   `[S,S,S,F]` windows stay under decode-pacing budgets across mid and
         //   deep context.
-        const CUDA_CONTENDED_PREFILL_SUBSLICE_TOKENS: usize = 512;
 
         let pass_started = Instant::now();
         let cuda_contended = effective_budget.is_some() && crate::accelerator::cuda_ops_available();
@@ -5285,7 +5297,7 @@ impl MuseGlimmerInner {
                         run.unit_end
                     };
                     let contended_subslice_cap = if cuda_contended {
-                        Some(CUDA_CONTENDED_PREFILL_SUBSLICE_TOKENS)
+                        Some(contended_cuda_subslice_tokens(run.sub_start))
                     } else if metal_contended {
                         Some(contended_metal_subslice_tokens(run.sub_start))
                     } else {
@@ -5388,7 +5400,7 @@ impl MuseGlimmerInner {
                 let sub_end = run.sub_end;
                 let sub_rows = sub_end.saturating_sub(run.sub_start);
                 let window_layers = if cuda_contended {
-                    if n_layers >= 8 { 2 } else { 1 }
+                    if n_layers >= 8 { 4 } else { 1 }
                 } else if metal_contended {
                     contended_metal_window_layers(n_layers, sub_rows, sub_end)
                 } else if n_layers >= 16 && crate::accelerator::host_has_metal() {
@@ -5673,50 +5685,96 @@ impl MuseGlimmerInner {
                                 window_started = Instant::now();
                             }
                         } else if crate::accelerator::cuda_ops_available() {
-                            if prev_barrier.is_none()
-                                && (pause_before_final_capture
-                                    || pass_started.elapsed().as_secs_f64() * 1000.0
-                                        >= budget * 0.75)
-                            {
-                                MxArray::eval_arrays_with_context(
-                                    &to_eval,
-                                    "muse_prefill_pass_pause",
-                                )?;
-                                if let Some(rt) = self.paged.as_mut() {
-                                    rt.coordinator
-                                        .eval_pending_pool_writes_all()
-                                        .map_err(Error::from_reason)?;
-                                }
-                                run.unsettled_async_from = None;
-                                return Ok(ScheduledPrefillPass::Paused);
-                            }
-                            MxArray::async_eval_arrays_with_context(
-                                &to_eval,
-                                "muse_prefill_pass_barrier",
-                            )?;
                             if let Some(prev) = prev_barrier.take() {
+                                MxArray::async_eval_arrays_with_context(
+                                    &to_eval,
+                                    "muse_prefill_pass_barrier",
+                                )?;
                                 let prev_refs: Vec<&MxArray> = prev.iter().collect();
                                 MxArray::eval_arrays_with_context(
                                     &prev_refs,
                                     "muse_prefill_pass_prev_barrier",
                                 )?;
-                            }
-                            if pause_before_final_capture
-                                || pass_started.elapsed().as_secs_f64() * 1000.0 >= budget * 0.75
-                            {
-                                MxArray::eval_arrays_with_context(
-                                    &to_eval,
-                                    "muse_prefill_pass_pause",
-                                )?;
-                                if let Some(rt) = self.paged.as_mut() {
-                                    rt.coordinator
-                                        .eval_pending_pool_writes_all()
-                                        .map_err(Error::from_reason)?;
+                                let after_prev = Instant::now();
+                                let prev_ms = prev_window_started.take().map_or_else(
+                                    || {
+                                        after_prev.duration_since(window_started).as_secs_f64()
+                                            * 1000.0
+                                    },
+                                    |t0| after_prev.duration_since(t0).as_secs_f64() * 1000.0,
+                                );
+                                run.last_window_ms = Some(prev_ms);
+                                run.last_window_rows = sub_rows;
+                                run.last_window_layers = window_layers;
+                                let elapsed_ms = pass_started.elapsed().as_secs_f64() * 1000.0;
+                                if pause_before_final_capture
+                                    || elapsed_ms >= budget * 0.75
+                                    || elapsed_ms + prev_ms >= budget * 0.75
+                                    || elapsed_ms + 2.0 * prev_ms >= budget * 1.5
+                                {
+                                    MxArray::eval_arrays_with_context(
+                                        &to_eval,
+                                        "muse_prefill_pass_pause",
+                                    )?;
+                                    if let Some(rt) = self.paged.as_mut() {
+                                        rt.coordinator
+                                            .eval_pending_pool_writes_all()
+                                            .map_err(Error::from_reason)?;
+                                    }
+                                    run.unsettled_async_from = None;
+                                    let curr_ms = after_prev.elapsed().as_secs_f64() * 1000.0;
+                                    run.record_window_ms(
+                                        0.5 * (prev_ms + curr_ms),
+                                        sub_rows,
+                                        window_layers,
+                                    );
+                                    return Ok(ScheduledPrefillPass::Paused);
                                 }
-                                run.unsettled_async_from = None;
-                                return Ok(ScheduledPrefillPass::Paused);
+                                prev_barrier =
+                                    Some(to_eval.iter().map(|&arr| arr.clone()).collect());
+                                prev_window_started = Some(after_prev);
+                                window_started = after_prev;
+                            } else {
+                                let elapsed_ms = pass_started.elapsed().as_secs_f64() * 1000.0;
+                                let estimated_window_ms = scaled_contended_window_ms(
+                                    run.last_window_ms,
+                                    run.last_window_rows,
+                                    run.last_window_layers,
+                                    sub_rows,
+                                    window_layers,
+                                );
+                                let known_heavy = contended_window_known_heavy(
+                                    elapsed_ms,
+                                    estimated_window_ms,
+                                    budget,
+                                );
+                                if known_heavy || pause_before_final_capture {
+                                    MxArray::eval_arrays_with_context(
+                                        &to_eval,
+                                        "muse_prefill_pass_pause",
+                                    )?;
+                                    if let Some(rt) = self.paged.as_mut() {
+                                        rt.coordinator
+                                            .eval_pending_pool_writes_all()
+                                            .map_err(Error::from_reason)?;
+                                    }
+                                    run.unsettled_async_from = None;
+                                    run.record_window_ms(
+                                        window_started.elapsed().as_secs_f64() * 1000.0,
+                                        sub_rows,
+                                        window_layers,
+                                    );
+                                    return Ok(ScheduledPrefillPass::Paused);
+                                }
+                                MxArray::async_eval_arrays_with_context(
+                                    &to_eval,
+                                    "muse_prefill_pass_barrier",
+                                )?;
+                                prev_barrier =
+                                    Some(to_eval.iter().map(|&arr| arr.clone()).collect());
+                                prev_window_started = Some(window_started);
+                                window_started = Instant::now();
                             }
-                            prev_barrier = Some(to_eval.iter().map(|&arr| arr.clone()).collect());
                         } else {
                             MxArray::eval_arrays_with_context(
                                 &to_eval,
@@ -5819,7 +5877,7 @@ impl MuseGlimmerInner {
                         run.unit_end
                     };
                     let upcoming_cap = if cuda_contended {
-                        Some(CUDA_CONTENDED_PREFILL_SUBSLICE_TOKENS)
+                        Some(contended_cuda_subslice_tokens(run.sub_start))
                     } else if metal_contended {
                         Some(contended_metal_subslice_tokens(run.sub_start))
                     } else {
@@ -5849,7 +5907,7 @@ impl MuseGlimmerInner {
                     };
                     let upcoming_rows = upcoming_sub_end.saturating_sub(run.sub_start);
                     let upcoming_window_layers = if cuda_contended {
-                        if n_layers >= 8 { 2 } else { 1 }
+                        if n_layers >= 8 { 4 } else { 1 }
                     } else if metal_contended {
                         contended_metal_window_layers(n_layers, upcoming_rows, upcoming_sub_end)
                     } else if n_layers >= 16 && crate::accelerator::host_has_metal() {
@@ -6738,6 +6796,29 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
         rows: &[ScheduledVerifyCommit],
     ) -> Result<Vec<Result<()>>> {
         self.commit_scheduled_dflash(rows)
+    }
+
+    fn solo_tree_max_nodes(&self) -> usize {
+        if crate::accelerator::cuda_ops_available() && self.supports_metal_solo_verify_tree() {
+            let verify_tree_on = !matches!(
+                std::env::var("MLX_MUSE_VERIFY_TREE")
+                    .ok()
+                    .as_deref()
+                    .map(str::trim),
+                Some("0" | "false" | "FALSE" | "off" | "OFF")
+            );
+            let chain32_on = !matches!(
+                std::env::var("MLX_MUSE_CHAIN32")
+                    .ok()
+                    .as_deref()
+                    .map(str::trim),
+                Some("0" | "false" | "FALSE" | "off" | "OFF")
+            );
+            if verify_tree_on && chain32_on {
+                return 32;
+            }
+        }
+        16
     }
 
     fn try_verify_scheduled_solo_tree(
