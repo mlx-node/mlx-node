@@ -732,6 +732,7 @@ std::vector<KernelName> metal_kernel_names() {
   add(q4k_generic_u_t64(false), true);
   add(q4k_matrix_nax_u_argmax_p2_t64(), true);
   add(q4k_matrix_nax_topk64_p2_t64(), true);
+  add("q4k_qmm_matrix_nax_t64_topk64_flags_abi_v1", true);
   // Head-only M8 instantiation stores the same tensor-op accumulator as F32.
   add("q6k_head_f32_m8_nax_t64", true);
   add("q4k_gather_t64_m1");
@@ -931,6 +932,7 @@ struct PrefillMetallibCaps {
   bool has_q4k_matrix_argmax_col_general = false;
   bool has_q4k_matrix_topk64 = false;
   bool has_q4k_matrix_topk64_general = false;
+  bool has_q4k_matrix_topk64_flags = false;
   bool has_kquant_matrix_nax_ext = false;
   bool has_kquant_dual_matrix_nax = false;
   bool has_matrix_nax_swiglu_stacked = false;
@@ -1133,6 +1135,8 @@ PrefillMetallibCaps kquant_prefill_caps(metal::Device &d) {
           q4k_topk64_gen_mask |= 8u;
         } else if (sv == "q4k_qmm_matrix_nax_t64_m32_topk64_p1") {
           q4k_topk64_gen_mask |= 16u;
+        } else if (sv == "q4k_qmm_matrix_nax_t64_topk64_flags_abi_v1") {
+          caps.has_q4k_matrix_topk64_flags = true;
         } else if (sv == "q5k_qmm_matrix_nax_t64_col_m1_bf16") {
           ext_matrix_mask |= (1u << 0);
         } else if (sv == "q5k_qmm_matrix_nax_t64_col_m2_bf16") {
@@ -1252,6 +1256,7 @@ PrefillMetallibCaps kquant_prefill_caps(metal::Device &d) {
             q4k_argmax_mask == 0x7u && q4k_argmax_gen_mask == 0x3u &&
             q4k_argmax_col_mask == 0x3u && q4k_argmax_col_gen_mask == 0x3u &&
             q4k_topk64_mask == 0x3Fu && q4k_topk64_gen_mask == 0x1Fu &&
+            caps.has_q4k_matrix_topk64_flags &&
             ext_matrix_mask == 0x7FFFu && dual_matrix_mask == 0xFFFFFu &&
             swiglu_stacked_mask == 0x7FFFFu) {
           break;
@@ -2440,12 +2445,16 @@ bool q4k_matrix_argmax_col_device_ready(metal::Device &d, bool uniform) {
                   : caps.has_q4k_matrix_argmax_col_general);
 }
 
-bool q4k_matrix_topk64_device_ready(metal::Device &d, bool uniform) {
+bool q4k_matrix_topk64_device_ready(metal::Device &d, bool uniform,
+                                    uint32_t flags = 0u) {
   if (const char *v = std::getenv("MLX_KQUANT_MATRIX_NAX");
       v && std::string_view(v) == "0") {
     return false;
   }
   const auto caps = kquant_prefill_caps(d);
+  if (flags != 0u && !caps.has_q4k_matrix_topk64_flags) {
+    return false;
+  }
   return metal::is_nax_available() &&
          metal_helpers::supports_apple10_cached(d) &&
          (uniform ? caps.has_q4k_matrix_topk64
@@ -4909,7 +4918,7 @@ std::optional<std::tuple<array, array, array>> quantized_matmul_q4k_topk64(
     return std::nullopt;
   }
   auto &d = metal::device(st.device);
-  if (!q4k_matrix_topk64_device_ready(d, uniform)) {
+  if (!q4k_matrix_topk64_device_ready(d, uniform, flags)) {
     return std::nullopt;
   }
   if (q4k_matrix_splits(N, K, gpu_core_count(d)) != 1) {
@@ -4966,7 +4975,7 @@ void KQuantMatmulQ4KTopK64::eval_gpu(const std::vector<array> &inputs,
 
   auto &s = stream();
   auto &d = metal::device(s.device);
-  if (!q4k_matrix_topk64_device_ready(d, uniform)) {
+  if (!q4k_matrix_topk64_device_ready(d, uniform, flags_)) {
     throw std::runtime_error(
         "[kquant_matmul_q4k_topk64] Q4_K topk64 kernels unavailable.");
   }

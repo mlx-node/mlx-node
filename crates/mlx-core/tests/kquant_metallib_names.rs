@@ -56,8 +56,8 @@ const BASE_NAMES: i64 = MODES * 3 * (39 + 15) + 4 + 2 + AFFINE_MODES * 3 * (1 + 
 // uniform q4ku (with UpWithGate SwiGLU & fused argmax), A4G64, Q5_K/Q6_K/IQ3_S
 // (with non-uniform Q4_K and IQ3_S UpWithGate SwiGLU), fused dual-quant,
 // fused stacked gate|up SwiGLU, fused argmax (incl. M=1..2 col), and fused
-// 2-stage top-64 decode adds 116 kernels (101 previous + 4 col argmax
-// + 11 topk64).
+// 2-stage top-64 decode (+ flags ABI marker) adds 117 kernels (101 previous
+// + 4 col argmax + 11 topk64 + 1 topk64_flags_abi_v1).
 const NAX_NAMES: i64 = MODES * 3 * (4 + 1 + 2)
     + MODES * 3
     + 10
@@ -83,7 +83,8 @@ const NAX_NAMES: i64 = MODES * 3 * (4 + 1 + 2)
     + 19
     + 2 * 5
     + 4
-    + 11;
+    + 11
+    + 1;
 /// The GGUF planes kernels (`mlx_gguf_planes.cpp`, Splash's sources in
 /// `src/metal/splash_gguf`): 8 formats x 3 row tiers (8, 16, 32) x {a, r, g,
 /// gate_up}, the fused kernel at 3 row tiers and `gguf_repack`.

@@ -2933,119 +2933,23 @@ impl MuseStateStore {
             return;
         }
 
-        // Precompute SSD restorability for landed, non-owed Ordinary entries in at most
-        // 2 ColdCacheManager::index lock acquisitions (1 for state keys, 1 for deduplicated KV keys).
-        let mut disk_durable_ids: HashSet<EntryId> = HashSet::new();
-        if let Some(disk) = self.disk.as_ref() {
-            let landed_candidates: Vec<(&Entry<MuseStateAnchor>, ColdCacheKey)> = self
-                .store
-                .entries()
-                .filter_map(|entry| {
-                    if entry.checkpoint() || entry.chain().is_empty() {
-                        return None;
-                    }
-                    let copy = entry.disk()?;
-                    (copy.landed && !copy.chain_owed).then_some((entry, copy.key))
-                })
-                .collect();
-            if !landed_candidates.is_empty() {
-                let state_keys: Vec<ColdCacheKey> =
-                    landed_candidates.iter().map(|(_, key)| *key).collect();
-                if let Some((state_present, _)) = disk
-                    .tier
-                    .manager
-                    .contains_many_in(ColdGroup::DFlash2State, &state_keys)
-                {
-                    let mut unique_kv_keys: Vec<ColdCacheKey> = Vec::new();
-                    let mut kv_key_to_idx: HashMap<ColdCacheKey, usize> = HashMap::new();
-                    let mut surviving: Vec<(EntryId, usize, usize)> = Vec::new();
-                    let mut kv_indices: Vec<usize> = Vec::new();
-                    for ((entry, _), present) in landed_candidates.into_iter().zip(state_present) {
-                        if !present {
-                            continue;
-                        }
-                        let start = kv_indices.len();
-                        for key in disk.engine.kv_chain_keys(entry) {
-                            let idx = *kv_key_to_idx.entry(key).or_insert_with(|| {
-                                let next = unique_kv_keys.len();
-                                unique_kv_keys.push(key);
-                                next
-                            });
-                            kv_indices.push(idx);
-                        }
-                        surviving.push((entry.id(), start, kv_indices.len()));
-                    }
-                    if !surviving.is_empty() {
-                        if unique_kv_keys.is_empty() {
-                            for (id, _, _) in surviving {
-                                disk_durable_ids.insert(id);
-                            }
-                        } else if let Some((kv_present, _)) = disk
-                            .tier
-                            .manager
-                            .contains_many_in(ColdGroup::Kv, &unique_kv_keys)
-                        {
-                            for (id, start, end) in surviving {
-                                if kv_indices[start..end].iter().all(|&idx| kv_present[idx]) {
-                                    disk_durable_ids.insert(id);
-                                }
-                            }
-                        } else {
-                            // Index lock poisoned: only empty KV key lists match `missing_keys == 0`.
-                            for (id, start, end) in surviving {
-                                if start == end {
-                                    disk_durable_ids.insert(id);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Precompute `durably_backed` matching `is_durably_backed_for_supersede`:
-        // `(has_ram && chain_hot) || (landed && !chain_owed && entry_disk_restorable)`
-        // using at most 1 BlockAllocator lock acquisition for all non-disk-durable RAM entries.
-        let mut durably_backed_ids: HashSet<EntryId> = disk_durable_ids.clone();
-        {
-            let ram_hot_candidates: Vec<(EntryId, &[u64])> = self
-                .store
-                .entries()
-                .filter_map(|entry| {
-                    let id = entry.id();
-                    if !entry.checkpoint()
-                        && !entry.chain().is_empty()
-                        && entry.ram().is_some()
-                        && !disk_durable_ids.contains(&id)
-                    {
-                        Some((id, entry.chain()))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            if !ram_hot_candidates.is_empty() {
-                let chains: Vec<&[u64]> = ram_hot_candidates.iter().map(|&(_, c)| c).collect();
-                let hot_flags = coordinator.full_adapter().all_prefix_cached_batch(&chains);
-                for ((id, _), is_hot) in ram_hot_candidates.into_iter().zip(hot_flags) {
-                    if is_hot {
-                        durably_backed_ids.insert(id);
-                    }
-                }
-            }
-        }
-
-        // Build the compressed strict-prefix tree of non-empty-chain Ordinary entries once
-        // and update it incrementally in O(H) when Priority 2b or Priority 4 removes an entry.
-        let mut prefix_tree = TrimPrefixTree::build(self.store.entries().filter_map(|entry| {
-            if entry.checkpoint() {
-                return None;
-            }
-            let id = entry.id();
-            Some((id, entry.chain(), durably_backed_ids.contains(&id)))
-        }));
+        // Precompute SSD restorability (`disk_durable_ids`), `durably_backed_ids`,
+        // and the compressed strict-prefix tree once, pinned to `ColdCacheManager::removal_epoch`
+        // so concurrent cold-cache evictions invalidate and refresh the snapshot before any
+        // Priority 2 `drop_ram`, Priority 2b ancestor removal, or Priority 4 tip decision.
+        let (mut disk_durable_ids, mut snapshot_epoch, mut prefix_tree) =
+            self.build_trim_durability_snapshot(coordinator, true);
+        let mut epoch_rebuilds = 0usize;
+        const MAX_EPOCH_REBUILDS: usize = 8;
 
         while self.ram_anchor_bytes() > self.ram_cap {
+            if self.trim_durability_snapshot_stale(snapshot_epoch) {
+                let use_disk = epoch_rebuilds < MAX_EPOCH_REBUILDS;
+                epoch_rebuilds = epoch_rebuilds.saturating_add(1);
+                (disk_durable_ids, snapshot_epoch, prefix_tree) =
+                    self.build_trim_durability_snapshot(coordinator, use_disk);
+                continue;
+            }
             let pending_id = self
                 .disk
                 .as_ref()
@@ -3071,6 +2975,13 @@ impl MuseStateStore {
                 .min_by_key(|entry| (entry.last_used(), entry.id()))
                 .map(Entry::id);
             if let Some(id) = landed_victim {
+                if self.trim_durability_snapshot_stale(snapshot_epoch) {
+                    let use_disk = epoch_rebuilds < MAX_EPOCH_REBUILDS;
+                    epoch_rebuilds = epoch_rebuilds.saturating_add(1);
+                    (disk_durable_ids, snapshot_epoch, prefix_tree) =
+                        self.build_trim_durability_snapshot(coordinator, use_disk);
+                    continue;
+                }
                 self.store.drop_ram(id);
                 changed = true;
                 continue;
@@ -3099,6 +3010,13 @@ impl MuseStateStore {
                 .min_by_key(|entry| (entry.last_used(), entry.id()))
                 .map(Entry::id);
             if let Some(id) = superseded_victim {
+                if self.trim_durability_snapshot_stale(snapshot_epoch) {
+                    let use_disk = epoch_rebuilds < MAX_EPOCH_REBUILDS;
+                    epoch_rebuilds = epoch_rebuilds.saturating_add(1);
+                    (disk_durable_ids, snapshot_epoch, prefix_tree) =
+                        self.build_trim_durability_snapshot(coordinator, use_disk);
+                    continue;
+                }
                 if let Some(disk) = self.disk.as_mut() {
                     disk.engine.cancel_chain_for(id);
                 }
@@ -3169,6 +3087,13 @@ impl MuseStateStore {
             {
                 break;
             }
+            if self.trim_durability_snapshot_stale(snapshot_epoch) {
+                let use_disk = epoch_rebuilds < MAX_EPOCH_REBUILDS;
+                epoch_rebuilds = epoch_rebuilds.saturating_add(1);
+                (disk_durable_ids, snapshot_epoch, prefix_tree) =
+                    self.build_trim_durability_snapshot(coordinator, use_disk);
+                continue;
+            }
             let erase_victim = self
                 .store
                 .entries()
@@ -3196,6 +3121,23 @@ impl MuseStateStore {
                 break;
             };
             if let Some(disk) = self.disk.as_mut() {
+                // If the batched durability snapshot fell back conservatively
+                // (`snapshot_epoch == None`) during concurrent cold-cache eviction,
+                // check the victim live before erasing so we never destroy a
+                // still-restorable landed SSD copy when dropping RAM suffices.
+                let keep_ssd = self
+                    .store
+                    .get(id)
+                    .and_then(|entry| {
+                        let copy = entry.disk()?;
+                        (copy.landed && !copy.chain_owed).then(|| disk.entry_disk_restorable(entry))
+                    })
+                    .unwrap_or(false);
+                if keep_ssd {
+                    self.store.drop_ram(id);
+                    changed = true;
+                    continue;
+                }
                 disk.engine.erase(&mut self.store, id);
             } else {
                 self.store.remove(id);
@@ -3208,6 +3150,161 @@ impl MuseStateStore {
             self.sync_marks(coordinator);
             self.sync_host_budget();
         }
+    }
+
+    fn trim_durability_snapshot_stale(&self, snapshot_epoch: Option<u64>) -> bool {
+        let Some(expected) = snapshot_epoch else {
+            return false;
+        };
+        let Some(disk) = self.disk.as_ref() else {
+            return false;
+        };
+        disk.tier.manager.removal_epoch() != Some(expected)
+    }
+
+    fn build_trim_durability_snapshot(
+        &self,
+        coordinator: &HybridKVCacheCoordinator,
+        include_disk_durability: bool,
+    ) -> (HashSet<EntryId>, Option<u64>, TrimPrefixTree) {
+        // Precompute SSD restorability for landed, non-owed Ordinary entries in at most
+        // 2 ColdCacheManager::index lock acquisitions (1 for state keys, 1 for deduplicated KV keys),
+        // requiring identical `removal_epoch` across both queries so concurrent writer evictions
+        // can never leave a torn entry marked durable.
+        let mut disk_durable_ids: HashSet<EntryId> = HashSet::new();
+        let mut snapshot_epoch: Option<u64> = None;
+        if include_disk_durability && let Some(disk) = self.disk.as_ref() {
+            let landed_candidates: Vec<(&Entry<MuseStateAnchor>, ColdCacheKey)> = self
+                .store
+                .entries()
+                .filter_map(|entry| {
+                    if entry.checkpoint() || entry.chain().is_empty() {
+                        return None;
+                    }
+                    let copy = entry.disk()?;
+                    (copy.landed && !copy.chain_owed).then_some((entry, copy.key))
+                })
+                .collect();
+            if !landed_candidates.is_empty() {
+                let state_keys: Vec<ColdCacheKey> =
+                    landed_candidates.iter().map(|(_, key)| *key).collect();
+                for attempt in 0..2usize {
+                    disk_durable_ids.clear();
+                    snapshot_epoch = None;
+                    let Some((state_present, state_epoch)) = disk
+                        .tier
+                        .manager
+                        .contains_many_in(ColdGroup::DFlash2State, &state_keys)
+                    else {
+                        break;
+                    };
+                    let mut unique_kv_keys: Vec<ColdCacheKey> = Vec::new();
+                    let mut kv_key_to_idx: HashMap<ColdCacheKey, usize> = HashMap::new();
+                    let mut surviving: Vec<(EntryId, usize, usize)> = Vec::new();
+                    let mut kv_indices: Vec<usize> = Vec::new();
+                    for ((entry, _), present) in landed_candidates.iter().zip(state_present) {
+                        if !present {
+                            continue;
+                        }
+                        let start = kv_indices.len();
+                        for key in disk.engine.kv_chain_keys(entry) {
+                            let idx = *kv_key_to_idx.entry(key).or_insert_with(|| {
+                                let next = unique_kv_keys.len();
+                                unique_kv_keys.push(key);
+                                next
+                            });
+                            kv_indices.push(idx);
+                        }
+                        surviving.push((entry.id(), start, kv_indices.len()));
+                    }
+                    if surviving.is_empty() {
+                        break;
+                    }
+                    if unique_kv_keys.is_empty() {
+                        for (id, _, _) in surviving {
+                            disk_durable_ids.insert(id);
+                        }
+                        snapshot_epoch = Some(state_epoch);
+                        break;
+                    }
+                    if let Some((kv_present, kv_epoch)) = disk
+                        .tier
+                        .manager
+                        .contains_many_in(ColdGroup::Kv, &unique_kv_keys)
+                    {
+                        if kv_epoch != state_epoch {
+                            if attempt == 0 {
+                                continue;
+                            }
+                            // Active concurrent eviction across both attempts: stay conservative
+                            // with empty `disk_durable_ids` rather than risking dropping a last copy.
+                            break;
+                        }
+                        for (id, start, end) in surviving {
+                            if kv_indices[start..end].iter().all(|&idx| kv_present[idx]) {
+                                disk_durable_ids.insert(id);
+                            }
+                        }
+                        if !disk_durable_ids.is_empty() {
+                            snapshot_epoch = Some(kv_epoch);
+                        }
+                        break;
+                    }
+                    // Index lock poisoned: only empty KV key lists match `missing_keys == 0`,
+                    // and `snapshot_epoch` remains `None` (conservative).
+                    for (id, start, end) in surviving {
+                        if start == end {
+                            disk_durable_ids.insert(id);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Precompute `durably_backed` matching `is_durably_backed_for_supersede`:
+        // `(has_ram && chain_hot) || (landed && !chain_owed && entry_disk_restorable)`
+        // using at most 1 BlockAllocator lock acquisition for all non-disk-durable RAM entries.
+        let mut durably_backed_ids: HashSet<EntryId> = disk_durable_ids.clone();
+        {
+            let ram_hot_candidates: Vec<(EntryId, &[u64])> = self
+                .store
+                .entries()
+                .filter_map(|entry| {
+                    let id = entry.id();
+                    if !entry.checkpoint()
+                        && !entry.chain().is_empty()
+                        && entry.ram().is_some()
+                        && !disk_durable_ids.contains(&id)
+                    {
+                        Some((id, entry.chain()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !ram_hot_candidates.is_empty() {
+                let chains: Vec<&[u64]> = ram_hot_candidates.iter().map(|&(_, c)| c).collect();
+                let hot_flags = coordinator.full_adapter().all_prefix_cached_batch(&chains);
+                for ((id, _), is_hot) in ram_hot_candidates.into_iter().zip(hot_flags) {
+                    if is_hot {
+                        durably_backed_ids.insert(id);
+                    }
+                }
+            }
+        }
+
+        // Build the compressed strict-prefix tree of non-empty-chain Ordinary entries once
+        // and update it incrementally in O(H) when Priority 2b or Priority 4 removes an entry.
+        let prefix_tree = TrimPrefixTree::build(self.store.entries().filter_map(|entry| {
+            if entry.checkpoint() {
+                return None;
+            }
+            let id = entry.id();
+            Some((id, entry.chain(), durably_backed_ids.contains(&id)))
+        }));
+
+        (disk_durable_ids, snapshot_epoch, prefix_tree)
     }
 
     fn remove_entry_metadata(&mut self, id: EntryId) {
