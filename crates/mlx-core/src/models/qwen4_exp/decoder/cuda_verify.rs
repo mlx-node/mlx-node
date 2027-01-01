@@ -283,6 +283,12 @@ impl Decoder {
             let mut gdn_tapes: Vec<Option<VerifyGdnLayerTape>> = vec![None; layers];
             let mut ple_tapes: Vec<Option<VerifyPleLayerTape>> = vec![None; layers];
             let mut attn_tapes: Vec<Option<VerifyAttnLayerTape>> = vec![None; layers];
+            let mut qsa_block_selection: Option<(
+                crate::kernels::qwen4::PagedQsaBlockSelection,
+                usize,
+            )> = None;
+            let last_qsa_layer = (0..layers).rev().find(|&l| !self.config.linear(l));
+            let export_blocks_enabled = self.hidden_taps.is_some();
             let mut attn_normed: Option<MxArray> = None;
             let paged_tree_plan = if self.paged.is_some() {
                 Some(self.build_paged_tree_qsa_plan(tree)?)
@@ -340,7 +346,8 @@ impl Decoder {
                     )?
                 } else {
                     let projections = self.attention_projections(&mixed, i)?;
-                    let (out, tape) = self.cuda_verify_attention_tree(
+                    let export_blocks = export_blocks_enabled && Some(i) == last_qsa_layer;
+                    let (out, tape, block_sel) = self.cuda_verify_attention_tree(
                         &mixed,
                         i,
                         &mut cache,
@@ -348,8 +355,12 @@ impl Decoder {
                         tree,
                         views,
                         paged_tree_plan.as_ref(),
+                        export_blocks,
                     )?;
                     attn_tapes[i] = Some(tape);
+                    if let Some(sel) = block_sel {
+                        qsa_block_selection = Some((sel, 0));
+                    }
                     self.caches[i] = cache;
                     self.linear_rows(
                         &out,
@@ -461,6 +472,11 @@ impl Decoder {
             for tape in attn_tapes.iter().flatten() {
                 completed.push(&tape.ik_rows);
             }
+            if let Some((ref sel, _)) = qsa_block_selection {
+                completed.push(&sel.block_ids);
+                completed.push(&sel.num_selected);
+                completed.push(&sel.row_is_dense);
+            }
             if let Some(taps) = &self.hidden_taps {
                 completed.extend(taps.last_pass_arrays().iter());
             }
@@ -478,6 +494,7 @@ impl Decoder {
                     gdn_tapes,
                     ple_tapes,
                     attn_tapes,
+                    qsa_block_selection,
                 },
             ))
         })();

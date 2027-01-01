@@ -733,6 +733,16 @@ impl Decoder {
         capture_taps: bool,
         greedy_argmax: bool,
     ) -> Result<MxArray> {
+        self.verify_lanes_tree_deferred_with_export(lanes, capture_taps, greedy_argmax, false)
+    }
+
+    pub fn verify_lanes_tree_deferred_with_export(
+        &mut self,
+        lanes: &mut [VerifyTreeLane<'_>],
+        capture_taps: bool,
+        greedy_argmax: bool,
+        export_blocks: bool,
+    ) -> Result<MxArray> {
         let total_rows: usize = lanes.iter().map(|l| l.tree.len()).sum();
         let max_total_rows = verify_lane_max_total_rows();
         if lanes.is_empty()
@@ -794,6 +804,7 @@ impl Decoder {
                 total_rows,
                 capture_taps,
                 greedy_argmax,
+                export_blocks,
                 &mut recorded,
             )
         })();
@@ -841,6 +852,7 @@ impl Decoder {
         total_rows: usize,
         capture_taps: bool,
         greedy_argmax: bool,
+        export_blocks_requested: bool,
         recorded: &mut Vec<(SeqId, usize)>,
     ) -> Result<MxArray> {
         let layers = self.config.num_hidden_layers;
@@ -906,6 +918,7 @@ impl Decoder {
                 gdn_tapes: vec![None; layers],
                 ple_tapes: vec![None; layers],
                 attn_tapes: vec![None; layers],
+                qsa_block_selection: None,
             });
             lane.taps = None;
         }
@@ -983,6 +996,8 @@ impl Decoder {
         let wave_tree_gdn_layout = pending_gdn_layout.finish(&packed_wave);
         let direct_cuda =
             self.weights.direct_identity_ready(layers) && super::super::cuda_qwen4_fast_enabled();
+        let last_qsa_layer = (0..layers).rev().find(|&l| !self.config.linear(l));
+        let mut wave_block_selection: Option<crate::kernels::qwen4::PagedQsaBlockSelection> = None;
         let mut next_normed: Option<MxArray> = None;
 
         for i in 0..layers {
@@ -991,17 +1006,24 @@ impl Decoder {
                 && tap_mode == hidden_taps::TapMode::NextAttnMix
                 && i > 0
                 && tap_layers.contains(&(i - 1));
-            let (next, carried_normed, tapped_mix) = self.verify_lanes_tree_layer(
-                &x,
-                lanes,
-                i,
-                &paged_tree_plan,
-                &wave_tree_gdn_layout,
-                &ple_taps_per_lane,
-                &mut pending_ple,
-                next_normed.as_ref(),
-                want_mix,
-            )?;
+            let export_blocks =
+                export_blocks_requested && capture_taps && Some(i) == last_qsa_layer;
+            let (next, carried_normed, tapped_mix, layer_block_sel) = self
+                .verify_lanes_tree_layer(
+                    &x,
+                    lanes,
+                    i,
+                    &paged_tree_plan,
+                    &wave_tree_gdn_layout,
+                    &ple_taps_per_lane,
+                    &mut pending_ple,
+                    next_normed.as_ref(),
+                    want_mix,
+                    export_blocks,
+                )?;
+            if let Some(sel) = layer_block_sel {
+                wave_block_selection = Some(sel);
+            }
             if !tap_layers.is_empty() {
                 match tap_mode {
                     hidden_taps::TapMode::StreamMean => {
@@ -1123,6 +1145,11 @@ impl Decoder {
                     completed.extend(taps.hidden.iter());
                 }
             }
+            if let Some(ref sel) = wave_block_selection {
+                completed.push(&sel.block_ids);
+                completed.push(&sel.num_selected);
+                completed.push(&sel.row_is_dense);
+            }
             completed.extend(planes.iter());
             completed.push(&logits);
             MxArray::async_eval_arrays_with_context(
@@ -1163,6 +1190,11 @@ impl Decoder {
                 if let Some(taps) = lane.taps.as_ref() {
                     completed.extend(taps.hidden.iter());
                 }
+            }
+            if let Some(ref sel) = wave_block_selection {
+                completed.push(&sel.block_ids);
+                completed.push(&sel.num_selected);
+                completed.push(&sel.row_is_dense);
             }
             if let Some(ref t) = tape {
                 completed.push(t);
@@ -1473,7 +1505,13 @@ impl Decoder {
         pending_ple: &mut Option<ple::PendingPleBatch>,
         attn_normed: Option<&MxArray>,
         want_mix: bool,
-    ) -> Result<(MxArray, Option<MxArray>, Option<MxArray>)> {
+        export_blocks: bool,
+    ) -> Result<(
+        MxArray,
+        Option<MxArray>,
+        Option<MxArray>,
+        Option<crate::kernels::qwen4::PagedQsaBlockSelection>,
+    )> {
         let is_solo = lanes.len() == 1;
         let has_ple = self.config.ple_layer_ids.contains(&(i + 1));
         let x = if has_ple {
@@ -1543,6 +1581,7 @@ impl Decoder {
         let (mixed, gate) =
             self.hyper_rows_attn(&x, i, if has_ple { None } else { attn_normed })?;
         let tapped_mix = want_mix.then(|| mixed.clone());
+        let mut layer_block_sel = None;
         let branch = if self.config.linear(i) {
             let projections = self.gdn_projections_for_layer(&mixed, i)?;
             let out = if let Some(batched) = self.cuda_verify_gdn_lanes_tree_batched(
@@ -1597,13 +1636,15 @@ impl Decoder {
             self.gdn_out_proj_rows(&out, i)?
         } else {
             let projections = self.attention_projections(&mixed, i)?;
-            let out = self.cuda_verify_attention_lanes_tree(
+            let (out, block_sel) = self.cuda_verify_attention_lanes_tree(
                 &mixed,
                 i,
                 &projections,
                 lanes,
                 paged_tree_plan,
+                export_blocks,
             )?;
+            layer_block_sel = block_sel;
             self.qsa_out_proj_rows(&out, i)?
         };
         let gate =
@@ -1614,7 +1655,7 @@ impl Decoder {
         let gate =
             gate.ok_or_else(|| Error::from_reason("Qwen4 multi-lane tree MLP missing gate"))?;
         let (next, next_normed) = self.inject_for_next_layer_or_output(&x, &branch, &gate, i)?;
-        Ok((next, next_normed, tapped_mix))
+        Ok((next, next_normed, tapped_mix, layer_block_sel))
     }
 
     fn verify_lanes_inner(
@@ -1630,7 +1671,7 @@ impl Decoder {
             || !(1..=max_total_rows).contains(&total_rows)
             || lanes
                 .iter()
-                .any(|l| l.tokens.is_empty() || l.tokens.len() > 8)
+                .any(|l| l.tokens.is_empty() || l.tokens.len() > max_total_rows)
         {
             return Err(Error::from_reason(format!(
                 "Qwen4 batched verify requires 1-{LANE_ROWS} lanes and 1-{max_total_rows} total rows (got {} lanes, {total_rows} rows)",

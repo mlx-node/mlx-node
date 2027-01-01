@@ -7222,6 +7222,35 @@ unsafe extern "C" {
         tail_mask_h: *mut mlx_array,
     ) -> *mut mlx_array;
 
+    pub fn mlx_qwen4_paged_qsa_attention_batch_with_blocks_cuda(
+        q_h: *mut mlx_array,
+        iq_h: *mut mlx_array,
+        iw_h: *mut mlx_array,
+        k_pool_h: *mut mlx_array,
+        v_pool_h: *mut mlx_array,
+        k_scales_h: *mut mlx_array,
+        v_scales_h: *mut mlx_array,
+        index_pool_h: *mut mlx_array,
+        block_table_h: *mut mlx_array,
+        row_to_lane_h: *mut mlx_array,
+        query_ends_h: *mut mlx_array,
+        lane_num_blocks_h: *mut mlx_array,
+        tree_mask_h: *mut mlx_array,
+        lane_tree_base_pos_h: *mut mlx_array,
+        lane_tree_len_h: *mut mlx_array,
+        scale: f32,
+        top_k_blocks: i32,
+        extra_index_keys_h: *mut mlx_array,
+        extra_kv_slots_h: *mut mlx_array,
+        row_extra_ids_h: *mut mlx_array,
+        row_extra_cnt_h: *mut mlx_array,
+        tail_mask_h: *mut mlx_array,
+        out_attn: *mut *mut mlx_array,
+        out_block_ids: *mut *mut mlx_array,
+        out_num_selected: *mut *mut mlx_array,
+        out_row_is_dense: *mut *mut mlx_array,
+    ) -> bool;
+
     pub fn mlx_qwen4_gather_pages_cuda(
         keys_h: *mut mlx_array,
         values_h: *mut mlx_array,

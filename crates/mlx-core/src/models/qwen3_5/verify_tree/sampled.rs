@@ -1657,6 +1657,114 @@ pub fn submit_sampled_tree_rows(
     )
 }
 
+/// Queue exact GPU lossless rejection sampling over a 1D point-mass SAM chain
+/// `chain_tokens = [anchor, sam_0, ..., sam_{k-1}]` (`rows = k + 1 <= 64`)
+/// against target `logits` (`[rows, V]` FP32/BF16): each row `r < k` tests
+/// `candidate_ids = [chain_tokens[r + 1]]`, `candidate_probs = [1.0]` (accepts
+/// with exact probability `p_target(sam_r)`, else draws from the normalized
+/// residual over `V \ {sam_r}`), and the bonus tail row `r == k` draws directly
+/// from `p_target`. Returns a lazy `[rows]` `Int32` array of drawn token IDs
+/// (`-1` on empty row).
+pub fn submit_sampled_point_mass_chain_rows(
+    logits: &MxArray,
+    chain_tokens: &[u32],
+    config: SamplingConfig,
+    rng: &mut dyn rand::Rng,
+) -> Result<MxArray> {
+    let rows = chain_tokens.len();
+    if rows == 0 || rows > SAMPLED_TREE_MAX_BATCH_ROWS {
+        return Err(Error::from_reason(format!(
+            "sampled point-mass chain invalid rows={rows} (must be 1..={SAMPLED_TREE_MAX_BATCH_ROWS})"
+        )));
+    }
+    let ndim = logits.ndim()?;
+    if ndim < 2 {
+        return Err(Error::from_reason(format!(
+            "sampled point-mass chain expected >= 2D logits, got {ndim}D"
+        )));
+    }
+    let vocab = logits.shape_at(ndim - 1)?;
+    if vocab <= 0 || vocab > SAMPLED_TREE_MAX_VOCAB || logits.size()? != rows as u64 * vocab as u64
+    {
+        return Err(Error::from_reason(format!(
+            "sampled point-mass chain logits shape mismatch: rows={rows}, vocab={vocab}"
+        )));
+    }
+
+    let temperature = config.temperature.unwrap_or(1.0) as f32;
+    let top_k = config.top_k.unwrap_or(0);
+    let top_p = config.top_p.unwrap_or(1.0) as f32;
+    let min_p = config.min_p.unwrap_or(0.0) as f32;
+    if !temperature.is_finite() || is_greedy_temperature(f64::from(temperature)) {
+        return Err(Error::from_reason(format!(
+            "sampled point-mass chain requires positive non-greedy temperature, got {temperature}"
+        )));
+    }
+    if !(0..=SAMPLED_TREE_MAX_TOP_K).contains(&top_k) {
+        return Err(Error::from_reason(format!(
+            "sampled point-mass chain top_k={top_k} outside 0..={SAMPLED_TREE_MAX_TOP_K}"
+        )));
+    }
+    if !top_p.is_finite() || !min_p.is_finite() {
+        return Err(Error::from_reason(format!(
+            "sampled point-mass chain requires finite top_p/min_p, got top_p={top_p}, min_p={min_p}"
+        )));
+    }
+    if !sampled_tree_kernel_supported() {
+        return Err(Error::from_reason(
+            "sampled point-mass chain kernel is not supported on this device",
+        ));
+    }
+
+    let mut candidate_ids = vec![-1i32; rows];
+    let mut candidate_probs = vec![0.0f32; rows];
+    let mut child_draws = vec![SAMPLED_TREE_NO_DRAW; rows * SAMPLED_TREE_MAX_CHILDREN];
+    for r in 0..rows.saturating_sub(1) {
+        let next_tok = chain_tokens[r + 1];
+        if i64::from(next_tok) >= vocab {
+            return Err(Error::from_reason(format!(
+                "sampled point-mass chain token {next_tok} >= vocab {vocab}"
+            )));
+        }
+        candidate_ids[r] = next_tok as i32;
+        candidate_probs[r] = 1.0f32;
+        child_draws[r * SAMPLED_TREE_MAX_CHILDREN] = 0;
+    }
+
+    let logits_2d = logits.reshape(&[rows as i64, vocab])?;
+    let logits_dtype = logits_2d.dtype()?;
+    let logits_arg = if logits_dtype == DType::Float32
+        || ((crate::accelerator::metal_ops_available() || crate::accelerator::cuda_ops_available())
+            && logits_dtype == DType::BFloat16)
+    {
+        logits_2d
+    } else {
+        logits_2d.astype(DType::Float32)?
+    };
+
+    let child_uniforms_host: Vec<f32> = (0..rows * SAMPLED_TREE_MAX_CHILDREN)
+        .map(|_| rng.random::<f32>())
+        .collect();
+    let residual_uniforms_host: Vec<f32> = (0..rows).map(|_| rng.random::<f32>()).collect();
+
+    dispatch_sampled_tree_rows_packed(
+        &logits_arg,
+        rows,
+        1,
+        &candidate_ids,
+        &candidate_probs,
+        &child_draws,
+        &child_uniforms_host,
+        &residual_uniforms_host,
+        temperature,
+        top_k,
+        top_p,
+        min_p,
+        "dflash2_sampled_chain_rows",
+        "sampled point-mass chain rows",
+    )
+}
+
 /// Queue ONE batched GPU multi-child rejection sampling dispatch across `L >= 2`
 /// [`SampledVerifyTree`] lanes sharing identical `config` over concatenated
 /// target `logits` (`[sum(T_l), V]` FP32/BF16), returning a lazy `[sum(T_l)]`
@@ -2358,6 +2466,76 @@ pub fn walk_sampled_tree(
             emitted_tokens,
             next_anchor,
             is_contiguous_prefix,
+        },
+        trailing_empty_row_error,
+    })
+}
+
+/// Walk a 1D chain (`chain_tokens = [anchor, draft_0, ..., draft_{k-1}]`) using
+/// per-row drawn token IDs from [`submit_sampled_point_mass_chain_rows`],
+/// mirroring [`walk_sampled_tree`]'s exact stop-token and deferred empty-row
+/// semantics.
+pub fn walk_sampled_chain(
+    chain_tokens: &[u32],
+    drawn_tokens: &[i32],
+    stop_tokens: &[u32],
+) -> Result<SampledTreeWalk> {
+    if drawn_tokens.len() != chain_tokens.len() {
+        return Err(Error::from_reason(format!(
+            "walk_sampled_chain drawn_tokens length ({}) != chain length ({})",
+            drawn_tokens.len(),
+            chain_tokens.len()
+        )));
+    }
+    if chain_tokens.is_empty() {
+        return Err(Error::from_reason(
+            "walk_sampled_chain requires non-empty chain",
+        ));
+    }
+
+    let mut cur = 0usize;
+    let mut accepted_nodes = Vec::with_capacity(chain_tokens.len());
+    let mut emitted_tokens = Vec::with_capacity(chain_tokens.len());
+    accepted_nodes.push(0);
+
+    let next_anchor;
+    let mut trailing_empty_row_error: Option<String> = None;
+    loop {
+        let raw_tok = drawn_tokens[cur];
+        if raw_tok < 0 {
+            return Err(Error::from_reason(
+                "speculative target distribution has no positive probability mass",
+            ));
+        }
+        let next_tok = raw_tok as u32;
+        emitted_tokens.push(next_tok);
+        if stop_tokens.contains(&next_tok) {
+            next_anchor = next_tok;
+            break;
+        }
+        let next_idx = cur + 1;
+        if next_idx < chain_tokens.len() && chain_tokens[next_idx] == next_tok {
+            if drawn_tokens[next_idx] < 0 {
+                trailing_empty_row_error = Some(
+                    "speculative target distribution has no positive probability mass".to_string(),
+                );
+                next_anchor = next_tok;
+                break;
+            }
+            cur = next_idx;
+            accepted_nodes.push(next_idx);
+        } else {
+            next_anchor = next_tok;
+            break;
+        }
+    }
+
+    Ok(SampledTreeWalk {
+        walk: TreeWalkResult {
+            accepted_nodes,
+            emitted_tokens,
+            next_anchor,
+            is_contiguous_prefix: true,
         },
         trailing_empty_row_error,
     })

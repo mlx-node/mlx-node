@@ -89,6 +89,10 @@ mod consts {
     /// Maximum lookup continuation length past the root anchor (depths `1..=15`).
     pub const MAX_LOOKUP_CHAIN: usize = 15;
 
+    /// Maximum lookup continuation length for solo CUDA Chain-32 verify
+    /// (`T = 17..=32`: root anchor + up to 31 SAM continuation tokens).
+    pub const MAX_LOOKUP_CHAIN_32: usize = 31;
+
     /// Top-K candidates per DFlash2 draft proposal position.
     pub const DRAFT_CANDIDATES: usize = 16;
 
@@ -102,7 +106,10 @@ mod consts {
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use consts::{
-    DRAFT_CANDIDATES, DRAFT_SLOTS, MAX_BRANCH_CHILDREN, MAX_LOOKUP_CHAIN, MAX_TREE_NODES,
+    DRAFT_CANDIDATES, DRAFT_SLOTS, MAX_BRANCH_CHILDREN, MAX_LOOKUP_CHAIN, MAX_LOOKUP_CHAIN_32,
+    MAX_TREE_NODES,
 };
 #[cfg(not(feature = "test-hooks"))]
-pub(crate) use consts::{DRAFT_SLOTS, MAX_BRANCH_CHILDREN, MAX_LOOKUP_CHAIN, MAX_TREE_NODES};
+pub(crate) use consts::{
+    DRAFT_SLOTS, MAX_BRANCH_CHILDREN, MAX_LOOKUP_CHAIN, MAX_LOOKUP_CHAIN_32, MAX_TREE_NODES,
+};

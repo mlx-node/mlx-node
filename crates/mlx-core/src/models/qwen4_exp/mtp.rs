@@ -3356,6 +3356,7 @@ impl Inner {
     pub(super) fn note_mtp_verify_failed(&mut self, seq_ids: &[u32], reason: &str) {
         let mut matched_any = false;
         for &seq_id in seq_ids {
+            self.reset_lane_last_full_accept(seq_id);
             if let Some(pending) = self.mtp.pending.get_mut(&seq_id) {
                 matched_any = true;
                 if pending.verify_failed_reason.is_none() {
@@ -3492,6 +3493,9 @@ impl Inner {
                         "Qwen4 verifier commit has no paged cache",
                     ));
                 }
+                // Any 1D MTP/DFlash2 verify wave (commit or rollback) invalidates
+                // the previous solo-tree full-accept gate for Chain-32.
+                self.reset_lane_last_full_accept(row.seq_id);
                 // Rollback safety: if this wave failed GPU readback/completion
                 // (reported by scheduler or detected up-front above), quarantine
                 // every in-place GDN-mutated lane before applying any ticket.

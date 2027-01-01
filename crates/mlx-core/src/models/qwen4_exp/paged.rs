@@ -1343,6 +1343,8 @@ impl PagedBackend for Inner {
         if self.exclusive_draft_armed {
             self.exclusive_draft_armed = false;
             self.end_draft_turn(seq);
+        } else {
+            self.clear_staged_adopted_archive(seq);
         }
         let mut keep_reuse = reuse;
         let mut promote_reuse = reuse;
@@ -1723,6 +1725,7 @@ impl PagedBackend for Inner {
             return;
         }
         self.exclusive_draft_armed = false;
+        self.clear_staged_adopted_archive(seq);
         self.media_specs.remove(&seq);
         self.prefill_runs.remove(&seq);
         self.sync_open_mtp_wave_before_drain(
@@ -3027,6 +3030,11 @@ impl Inner {
         self.prefill_runs.remove(&seq);
         self.decoder.clear_scheduled_chunk_ple_for(seq);
         self.close_prefix_turn(seq);
+        let rescued_same_seq_archive = if !warm {
+            self.rescue_same_seq_archive_for_reset(seq)
+        } else {
+            None
+        };
         if !warm {
             self.reset_decoder_preserving_peer_commit_quarantine(
                 Some(seq),
@@ -3295,6 +3303,22 @@ impl Inner {
             self.prefix_states.counters.restored += 1;
             if !restored_cell_is_media && cached > 0 {
                 self.restore_draft_window_for_hit(seq, hit.id, cached, &tokens[..cached]);
+                let draft_archive_eligible = self.draft.as_ref().is_some_and(|slot| {
+                    slot.draft_archive_enabled
+                        && if self.exclusive_turn {
+                            self.exclusive_draft_armed && self.exclusive_draft_eligible()
+                        } else {
+                            self.decoder.weights.plan.direct
+                        }
+                });
+                if draft_archive_eligible {
+                    self.finalize_adopted_draft_archive(
+                        seq,
+                        &tokens[..cached],
+                        salt,
+                        rescued_same_seq_archive,
+                    );
+                }
             }
             resumed = Some(mark);
             tracing::debug!(
@@ -9242,12 +9266,22 @@ impl Inner {
                                 let passes = self.decoder.take_hidden_taps();
                                 let queued =
                                     self.record_taps_range_to_draft_window(seq, &passes, from, to);
-                                self.record_earlier_draft_taps(seq, passes);
+                                if !self.stream_prefill_taps_to_draft_archive(seq, &passes) {
+                                    self.record_earlier_draft_taps(seq, passes);
+                                }
                                 self.reach_prefix_point(seq, to, cut_ok);
                                 if queued {
                                     self.flush_live_draft_window_async(seq);
                                 }
                             } else {
+                                if self.draft_archive_streaming_enabled(seq) {
+                                    let passes = self.decoder.take_hidden_taps();
+                                    if !passes.is_empty()
+                                        && !self.stream_prefill_taps_to_draft_archive(seq, &passes)
+                                    {
+                                        self.record_earlier_draft_taps(seq, passes);
+                                    }
+                                }
                                 self.reach_prefix_point(seq, to, cut_ok);
                             }
                             logits
@@ -9398,6 +9432,12 @@ impl Inner {
             if tracking {
                 for (window, hidden) in group.iter().zip(&views) {
                     self.observe_mtp_chunk(seq, window, hidden)?;
+                }
+            }
+            if self.draft_archive_streaming_enabled(seq) {
+                let passes = self.decoder.take_hidden_taps();
+                if !passes.is_empty() && !self.stream_prefill_taps_to_draft_archive(seq, &passes) {
+                    self.record_earlier_draft_taps(seq, passes);
                 }
             }
         }
@@ -10330,12 +10370,22 @@ impl Inner {
                 } else {
                     queued |= self.record_taps_range_to_draft_window(seq, &passes, base, reached);
                 }
-                self.record_earlier_draft_taps(seq, passes);
+                if !self.stream_prefill_taps_to_draft_archive(seq, &passes) {
+                    self.record_earlier_draft_taps(seq, passes);
+                }
                 self.reach_prefix_point(seq, reached, cut_ok);
                 if queued {
                     self.flush_live_draft_window_async(seq);
                 }
             } else {
+                if self.draft_archive_streaming_enabled(seq) {
+                    let passes = self.decoder.take_hidden_taps();
+                    if !passes.is_empty()
+                        && !self.stream_prefill_taps_to_draft_archive(seq, &passes)
+                    {
+                        self.record_earlier_draft_taps(seq, passes);
+                    }
+                }
                 if let (Some(point), Some(ckpt_caches)) = (interior, ckpt_caches) {
                     self.reach_interior_prefix_point(seq, point.row, cut_ok, ckpt_caches);
                 }
@@ -10803,6 +10853,21 @@ impl HybridSchedulerBackend for Inner {
     }
     fn note_scheduled_verify_failed(&mut self, seq_ids: &[SeqId], reason: &str) {
         self.in_decode_pass(|inner| inner.note_mtp_verify_failed(seq_ids, reason));
+    }
+    fn solo_tree_max_nodes(&self) -> usize {
+        if !crate::accelerator::host_has_metal()
+            && super::cuda_qwen4_fast_enabled()
+            && self.draft.as_ref().is_some_and(|slot| {
+                slot.tree_enabled
+                    && slot.lookup_enabled
+                    && slot.chain32_enabled
+                    && slot.tree_fixed_max_nodes.is_none()
+            })
+        {
+            super::decoder::VERIFY_LANE_MAX_TOTAL_ROWS
+        } else {
+            16
+        }
     }
     fn try_verify_scheduled_solo_tree(
         &mut self,
@@ -11792,7 +11857,11 @@ impl HybridSchedulerBackend for Inner {
                                         seq, &passes, sub_start, sub_end,
                                     );
                                 }
-                                self.record_earlier_draft_taps(seq, passes);
+                                if self.stream_prefill_taps_to_draft_archive(seq, &passes) {
+                                    post_eval_async_work = true;
+                                } else {
+                                    self.record_earlier_draft_taps(seq, passes);
+                                }
                                 if self.reach_prefix_point(seq, sub_end, cut_ok) {
                                     post_eval_async_work = true;
                                 }
@@ -11801,6 +11870,16 @@ impl HybridSchedulerBackend for Inner {
                                     post_eval_async_work = true;
                                 }
                             } else {
+                                if self.draft_archive_streaming_enabled(seq) {
+                                    let passes = self.decoder.take_hidden_taps();
+                                    if !passes.is_empty() {
+                                        if self.stream_prefill_taps_to_draft_archive(seq, &passes) {
+                                            post_eval_async_work = true;
+                                        } else {
+                                            self.record_earlier_draft_taps(seq, passes);
+                                        }
+                                    }
+                                }
                                 if let (Some(point), Some(ckpt_caches)) = (interior, ckpt_caches)
                                     && self.reach_interior_prefix_point(
                                         seq,
@@ -12529,6 +12608,7 @@ impl HybridSchedulerBackend for Inner {
     }
     fn release_scheduled_cache(&mut self, seq: SeqId) -> Result<()> {
         set_last_prefill_slice_synchronized(self, false);
+        self.clear_staged_adopted_archive(seq);
         self.active_scheduled_seqs.remove(&seq);
         self.ssd_kv_no_publish_seqs.remove(&seq);
         self.prefill_runs.remove(&seq);
@@ -14772,7 +14852,12 @@ impl Inner {
         fallback_prompt_len: Option<usize>,
     ) -> Option<usize> {
         let slot = self.draft.as_ref()?;
-        let ring = slot.model.config.sliding_window.saturating_sub(1);
+        let base_ring = slot.model.config.sliding_window.saturating_sub(1);
+        let ring = if slot.draft_archive_enabled {
+            slot.draft_archive_cap.max(base_ring)
+        } else {
+            base_ring
+        };
         let turn = self.prefix_states.turns.get(&seq);
         let prompt_len = fallback_prompt_len.or_else(|| turn.map(|t| t.prompt_len))?;
         let mut cutoff = prompt_len.saturating_sub(ring);
@@ -14783,7 +14868,7 @@ impl Inner {
         {
             for point in turn.points.get(turn.cursor..).unwrap_or(&[]) {
                 if point.row > from {
-                    cutoff = cutoff.min(point.row.saturating_sub(ring));
+                    cutoff = cutoff.min(point.row.saturating_sub(base_ring));
                 }
             }
         }
@@ -15268,6 +15353,7 @@ impl Inner {
                 for ((&(seq, token), hidden), tap) in
                     rows.iter().zip(&hidden).zip(lane_taps.iter_mut())
                 {
+                    self.reset_lane_last_full_accept(seq);
                     if let Some(t) = tap.take() {
                         self.record_earlier_draft_taps(seq, vec![t]);
                     }
@@ -15377,6 +15463,7 @@ impl Inner {
         let step_res = self.decoder.step(token);
         self.decoder.cuda_ar_lazy_logits = prev;
         let logits = step_res?;
+        self.reset_lane_last_full_accept(seq);
         if lazy && let Err(err) = self.decoder.flush_cuda_solo_scheduled_ar_step(&logits) {
             if let Some(adapter) = &mut self.decoder.paged {
                 drain_paged_writes_before_release(adapter);
@@ -15480,6 +15567,7 @@ impl Inner {
             }
             if post_err.is_none() {
                 for (&(seq, token), hidden) in rows.iter().zip(&hidden) {
+                    self.reset_lane_last_full_accept(seq);
                     if let Err(err) = self
                         .activate_paged_seq(seq)
                         .and_then(|()| self.observe_mtp(seq, &[token], hidden))
@@ -15571,6 +15659,7 @@ impl Inner {
             }
             let mut logits = Vec::with_capacity(rows.len());
             for (h, &(seq, token)) in hidden.iter().zip(rows) {
+                self.reset_lane_last_full_accept(seq);
                 self.activate_paged_seq(seq)?;
                 logits.push(self.decoder.scheduled_finish(h, token)?);
                 self.observe_mtp(seq, &[token], std::slice::from_ref(h))?;

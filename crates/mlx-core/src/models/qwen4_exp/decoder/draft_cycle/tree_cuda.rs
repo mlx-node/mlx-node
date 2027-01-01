@@ -1,4 +1,7 @@
-use super::super::{LayerCache, TappedRows, TreeVerifyTicket, VerifyTreeLane, tapped_tree_rows};
+use super::super::{
+    LayerCache, TappedRows, TreeVerifyTicket, VERIFY_LANE_MAX_TOTAL_ROWS, VerifyLane,
+    VerifyLaneTicket, VerifyTreeLane, tapped_tree_rows,
+};
 use super::{DraftStepper, Verified};
 use crate::array::MxArray;
 use crate::engine::backend::DsparkTreeGreedyResult;
@@ -17,20 +20,112 @@ use crate::models::qwen3_5::verify_tree::sampled::{
     build_sampled_verify_tree_with_budget, build_sampled_verify_tree_with_budget_and_rates,
     finalize_sampled_tree_walk, finalize_sampled_tree_walk_deferred,
     plan_sampled_tree_chances_with_rates, plan_sampled_verify_tree_size,
-    precompute_sampled_chain_rates, sampled_tree_params_supported, submit_sampled_tree_rows,
-    submit_sampled_tree_rows_batched, submit_sampled_tree_rows_with_uniforms,
+    precompute_sampled_chain_rates, sampled_tree_params_supported,
+    submit_sampled_point_mass_chain_rows, submit_sampled_tree_rows,
+    submit_sampled_tree_rows_batched, submit_sampled_tree_rows_with_uniforms, walk_sampled_chain,
 };
 use crate::models::qwen3_5::verify_tree::{
-    DraftLattice, GreedyTreePlan, LookupAgreement, LookupIndex, MAX_TREE_NODES, TreeCostModel,
-    TreeDeviceViews, VerifyTree, build_verify_tree, build_verify_tree_cost_aware, plan_greedy_tree,
+    DraftLattice, GreedyTreePlan, LookupAgreement, LookupIndex, MAX_LOOKUP_CHAIN_32,
+    MAX_TREE_NODES, TreeCostModel, TreeDeviceViews, VerifyTree, build_verify_tree,
+    build_verify_tree_cost_aware, plan_greedy_tree,
 };
 use crate::sampling::{SamplingConfig, is_greedy_temperature};
 use crate::transformer::paged_kv_cache_adapter::SeqId;
 use napi::{Error, Result};
 use rand::{RngExt, SeedableRng};
 
-/// Open uncommitted scheduled solo CUDA VerifyTree cycle held on [`super::DraftSlot`].
+/// Minimum SAM continuation length (`16..=31`, giving `T = 17..=32` total
+/// verify rows including the anchor) to promote a solo CUDA cycle from
+/// `<= 16`-node VerifyTree to a 1D Chain-32 verify pass with zero DFlash2
+/// proposal overhead.
+pub(in super::super) const CHAIN32_MIN_CONTINUATION: usize = 16;
+
+/// Zero-training 3-condition gate for solo CUDA Chain-32 verify (`T = 17..=32`):
+/// 1. Previous solo cycle accepted its full offered chain (`prev_full_accept`).
+/// 2. SAM suffix match length reached [`LookupIndex::MAX_MATCH`] (`>= 64`).
+/// 3. At least [`CHAIN32_MIN_CONTINUATION`] (`16`) valid continuation tokens are
+///    available (`chain_len in 16..=31`, bounded by `req_max_nodes - 1`,
+///    `max_depth`, `avail_window - 1`, and `vocab_size`, stopping at the first
+///    known stop token so we never speculate past EOS).
+///
+/// Returns `Some((match_len, chain_tokens))` where `chain_tokens[0] == anchor`
+/// and `chain_tokens.len() in 17..=32`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_solo_chain32(
+    chain32_enabled: bool,
+    lookup_enabled: bool,
+    tree_fixed_max_nodes: Option<usize>,
+    prev_full_accept: bool,
+    lookup_index: &LookupIndex,
+    anchor: u32,
+    req_max_nodes: usize,
+    max_depth: usize,
+    avail_window: usize,
+    vocab_size: usize,
+    stop_tokens: &[u32],
+) -> Option<(usize, Vec<u32>)> {
+    if !chain32_enabled || !lookup_enabled || tree_fixed_max_nodes.is_some() || !prev_full_accept {
+        return None;
+    }
+    let max_chain_tokens = req_max_nodes
+        .min(VERIFY_LANE_MAX_TOTAL_ROWS)
+        .min(avail_window)
+        .saturating_sub(1)
+        .min(max_depth)
+        .min(MAX_LOOKUP_CHAIN_32);
+    if max_chain_tokens < CHAIN32_MIN_CONTINUATION {
+        return None;
+    }
+    let (match_len, mut proposals) = lookup_index.propose_chain(max_chain_tokens);
+    if match_len < LookupIndex::MAX_MATCH {
+        return None;
+    }
+    if !stop_tokens.is_empty()
+        && let Some(eos_idx) = proposals.iter().position(|t| stop_tokens.contains(t))
+    {
+        // Row `eos_idx` already predicts the stop token as its bonus token;
+        // do not append the stop token itself as a wasted post-EOS forward row.
+        proposals.truncate(eos_idx);
+    }
+    if let Some(bad_idx) = proposals
+        .iter()
+        .position(|&t| (t as usize) >= vocab_size || i32::try_from(t).is_err())
+    {
+        proposals.truncate(bad_idx);
+    }
+    if proposals.len() < CHAIN32_MIN_CONTINUATION {
+        return None;
+    }
+    let mut chain_tokens = Vec::with_capacity(proposals.len() + 1);
+    chain_tokens.push(anchor);
+    chain_tokens.extend_from_slice(&proposals);
+    Some((match_len, chain_tokens))
+}
+
+/// Ticket variant held by an open uncommitted scheduled solo CUDA cycle:
+/// either a standard `<= 16`-node [`TreeVerifyTicket`] or a 1D Chain-32
+/// (`T = 17..=32`) [`VerifyLaneTicket`].
+pub(in super::super::super) enum SoloPendingTicket {
+    Tree {
+        is_chain: bool,
+        ticket: TreeVerifyTicket,
+    },
+    Chain32 {
+        ticket: VerifyLaneTicket,
+    },
+}
+
+/// Open uncommitted scheduled solo CUDA VerifyTree (or Chain-32) cycle held on [`super::DraftSlot`].
 pub(in super::super::super) struct PendingScheduledSoloTree {
+    pub(in super::super::super) seq_id: SeqId,
+    pub(in super::super::super) position: usize,
+    pub(in super::super::super) offered_depth: usize,
+    pub(in super::super::super) ticket: SoloPendingTicket,
+    pub(in super::super::super) taps: Vec<TappedRows>,
+}
+
+/// Per-lane open uncommitted entry inside [`PendingScheduledMultiLaneTree`].
+pub(in super::super::super) struct PendingScheduledMultiLaneTreeEntry {
     pub(in super::super::super) seq_id: SeqId,
     pub(in super::super::super) position: usize,
     pub(in super::super::super) is_chain: bool,
@@ -41,7 +136,8 @@ pub(in super::super::super) struct PendingScheduledSoloTree {
 /// Open uncommitted scheduled multi-lane CUDA VerifyTree wave held on [`super::DraftSlot`].
 pub(in super::super::super) struct PendingScheduledMultiLaneTree {
     pub(in super::super::super) wave_lanes: usize,
-    pub(in super::super::super) lanes: std::collections::HashMap<SeqId, PendingScheduledSoloTree>,
+    pub(in super::super::super) lanes:
+        std::collections::HashMap<SeqId, PendingScheduledMultiLaneTreeEntry>,
 }
 
 impl PendingScheduledMultiLaneTree {
@@ -74,17 +170,52 @@ pub(super) fn env_flag_default(name: &str, default: bool) -> bool {
     }
 }
 
+/// Read a single row (`<= 2 KiB`) from Layer 39's already-evaluated
+/// [`PagedQsaBlockSelection`] when a lane is ready for a 16K archive virtual
+/// window refresh (at most once per 128 committed tokens).
+///
+/// Returns `Ok(None)` when the row fell back to dense attention or selected
+/// zero blocks.
+fn extract_row_qsa_blocks(
+    sel: &crate::kernels::qwen4::PagedQsaBlockSelection,
+    row: usize,
+) -> Result<Option<Vec<i32>>> {
+    let row_is_dense = sel.row_is_dense.to_int32()?;
+    let num_selected = sel.num_selected.to_int32()?;
+    let Some(&dense_flag) = row_is_dense.get(row) else {
+        return Ok(None);
+    };
+    let Some(&n_sel) = num_selected.get(row) else {
+        return Ok(None);
+    };
+    if dense_flag != 0 || n_sel <= 0 {
+        return Ok(None);
+    }
+    let row_i64 = row as i64;
+    let max_cols = sel.block_ids.shape_at(1)?;
+    let cols = i64::from(n_sel).min(max_cols);
+    if cols <= 0 {
+        return Ok(None);
+    }
+    let row_slice = sel.block_ids.slice(&[row_i64, 0], &[row_i64 + 1, cols])?;
+    let vals = row_slice.to_int32()?;
+    Ok(Some(vals.as_ref().to_vec()))
+}
+
 /// Per-turn scheduled solo VerifyTree phase timing & acceptance stats, printed
 /// on `end_draft_turn` when `MLX_QWEN4_TREE_STATS=1`.
 #[derive(Default)]
 pub(in super::super::super) struct SoloTreeStats {
     cycles: usize,
+    chain32_cycles: usize,
     nodes_sum: usize,
     accepted_sum: usize,
     noncontig_commits: usize,
     propose_ms: f64,
     verify_ms: f64,
     commit_ms: f64,
+    archive_refreshes: u64,
+    archive_retrieved_blocks_sum: u64,
 }
 
 impl SoloTreeStats {
@@ -92,6 +223,13 @@ impl SoloTreeStats {
         self.cycles += 1;
         self.nodes_sum += tree_nodes;
         self.propose_ms += propose_ms;
+        self.verify_ms += verify_ms;
+    }
+
+    pub(super) fn record_verify_chain32(&mut self, chain_nodes: usize, verify_ms: f64) {
+        self.cycles += 1;
+        self.chain32_cycles += 1;
+        self.nodes_sum += chain_nodes;
         self.verify_ms += verify_ms;
     }
 
@@ -103,12 +241,23 @@ impl SoloTreeStats {
         self.commit_ms += commit_ms;
     }
 
+    pub(super) fn record_archive_refresh(&mut self, retrieved_blocks: usize) {
+        self.archive_refreshes += 1;
+        self.archive_retrieved_blocks_sum += retrieved_blocks as u64;
+    }
+
     pub(super) fn print_and_reset(&mut self, cost: &TreeCostModel, fixed: Option<usize>) {
         if self.cycles > 0 && env_flag_default("MLX_QWEN4_TREE_STATS", false) {
             let c = self.cycles as f64;
+            let avg_ret_blk = if self.archive_refreshes > 0 {
+                self.archive_retrieved_blocks_sum as f64 / self.archive_refreshes as f64
+            } else {
+                0.0
+            };
             eprintln!(
-                "[qwen4-solo-tree-stats] cycles={} mean_T={:.2} mean_acc={:.2} noncontig={} propose_ms={:.2} verify_ms={:.2} commit_ms={:.2} cost=({:.1}+{:.2}*T) fixed={:?}",
+                "[qwen4-solo-tree-stats] cycles={} chain32={} mean_T={:.2} mean_acc={:.2} noncontig={} propose_ms={:.2} verify_ms={:.2} commit_ms={:.2} cost=({:.1}+{:.2}*T) fixed={:?} arch_ref={} avg_ret_blk={:.1}",
                 self.cycles,
+                self.chain32_cycles,
                 self.nodes_sum as f64 / c,
                 self.accepted_sum as f64 / c,
                 self.noncontig_commits,
@@ -118,6 +267,8 @@ impl SoloTreeStats {
                 cost.base_ms,
                 cost.slope_ms,
                 fixed,
+                self.archive_refreshes,
+                avg_ret_blk,
             );
         }
         *self = Self::default();
@@ -134,6 +285,8 @@ struct MultiTreeLaneStats {
     propose_ms: f64,
     verify_ms: f64,
     commit_ms: f64,
+    archive_refreshes: u64,
+    archive_retrieved_blocks_sum: u64,
     last_cost: TreeCostModel,
 }
 
@@ -148,6 +301,8 @@ impl Default for MultiTreeLaneStats {
             propose_ms: 0.0,
             verify_ms: 0.0,
             commit_ms: 0.0,
+            archive_refreshes: 0,
+            archive_retrieved_blocks_sum: 0,
             last_cost: TreeCostModel::QWEN4_MOE_DEFAULT,
         }
     }
@@ -201,6 +356,13 @@ impl MultiTreeStats {
         }
     }
 
+    pub(super) fn record_archive_refresh(&mut self, lanes: usize, retrieved_blocks: usize) {
+        if let Some(entry) = self.by_lanes.get_mut(lanes) {
+            entry.archive_refreshes += 1;
+            entry.archive_retrieved_blocks_sum += retrieved_blocks as u64;
+        }
+    }
+
     pub(super) fn print_and_reset(&mut self, fixed: Option<usize>) {
         let enabled = env_flag_default("MLX_QWEN4_TREE_STATS", false);
         for (l, entry) in self.by_lanes.iter_mut().enumerate().skip(2) {
@@ -214,8 +376,13 @@ impl MultiTreeStats {
                     } else {
                         0.0
                     };
+                    let avg_ret_blk = if entry.archive_refreshes > 0 {
+                        entry.archive_retrieved_blocks_sum as f64 / entry.archive_refreshes as f64
+                    } else {
+                        0.0
+                    };
                     eprintln!(
-                        "[qwen4-multi-tree-stats] L={l} waves={} mean_T={:.2} mean_wave_T={:.2} mean_acc={:.2} noncontig={} propose_ms={:.2} verify_ms={:.2} commit_ms={:.2} cost=({:.1}+{:.2}*T) fixed={:?}",
+                        "[qwen4-multi-tree-stats] L={l} waves={} mean_T={:.2} mean_wave_T={:.2} mean_acc={:.2} noncontig={} propose_ms={:.2} verify_ms={:.2} commit_ms={:.2} cost=({:.1}+{:.2}*T) fixed={:?} arch_ref={} avg_ret_blk={:.1}",
                         entry.waves,
                         mean_t,
                         mean_wave_t,
@@ -227,6 +394,8 @@ impl MultiTreeStats {
                         entry.last_cost.base_ms,
                         entry.last_cost.slope_ms,
                         fixed,
+                        entry.archive_refreshes,
+                        avg_ret_blk,
                     );
                 }
                 *entry = MultiTreeLaneStats::default();
@@ -283,8 +452,13 @@ impl DraftStepper<'_> {
                 || std::env::var("MLX_DFLASH2_PHASE_TIME").is_ok())
         {
             let c = self.tree_cycles as f64;
+            let avg_ret_blk = if self.tree_archive_refreshes > 0 {
+                self.tree_archive_retrieved_blocks_sum as f64 / self.tree_archive_refreshes as f64
+            } else {
+                0.0
+            };
             eprintln!(
-                "[qwen4-tree-stats] cycles={} mean_T={:.2} mean_acc={:.2} noncontig={} lookup_acc={} propose_ms={:.2} verify_ms={:.2} cost=({:.1}+{:.2}*T) fixed={:?}",
+                "[qwen4-tree-stats] cycles={} mean_T={:.2} mean_acc={:.2} noncontig={} lookup_acc={} propose_ms={:.2} verify_ms={:.2} cost=({:.1}+{:.2}*T) fixed={:?} arch_ref={} avg_ret_blk={:.1}",
                 self.tree_cycles,
                 self.tree_nodes_sum as f64 / c,
                 self.tree_accepted_sum as f64 / c,
@@ -295,6 +469,8 @@ impl DraftStepper<'_> {
                 self.tree_cost_model.base_ms,
                 self.tree_cost_model.slope_ms,
                 self.tree_fixed_max_nodes,
+                self.tree_archive_refreshes,
+                avg_ret_blk,
             );
         }
     }
@@ -864,7 +1040,7 @@ impl DraftStepper<'_> {
         let Verified::TreeDeferred {
             position,
             is_chain,
-            ticket,
+            mut ticket,
         } = verified
         else {
             return Err(Error::from_reason(
@@ -921,16 +1097,36 @@ impl DraftStepper<'_> {
             }
         };
         drop(passes);
+        let qsa_block_sel = ticket.qsa_block_selection.take();
+        let last_accepted_row = accepted_nodes.last().copied().unwrap_or(0);
         self.decoder.commit_tree_deferred(
             ticket,
             accepted_nodes,
             is_contiguous_prefix,
             is_chain,
         )?;
+        let mut refreshed_blocks: Option<usize> = None;
         let post_commit = (|| -> Result<()> {
             let fused = self.draft.fuse_context(&rows)?;
             self.context
                 .append(self.draft, &fused, position as i32, &accepted_tokens)?;
+            if self.context.needs_virtual_refresh()
+                && let Some((ref sel, row_off)) = qsa_block_sel
+            {
+                match extract_row_qsa_blocks(sel, row_off + last_accepted_row)? {
+                    Some(row_blocks) => {
+                        if self
+                            .context
+                            .maybe_refresh_virtual_window(self.draft, &row_blocks)?
+                        {
+                            refreshed_blocks = Some(self.context.last_retrieved_blocks());
+                        }
+                    }
+                    None => {
+                        self.context.note_virtual_refresh_skipped();
+                    }
+                }
+            }
             if let Some(adapter) = self.decoder.paged.as_ref() {
                 let pool_writes = adapter.pending_pool_write_arrays_for_eval();
                 if !pool_writes.is_empty() {
@@ -943,6 +1139,10 @@ impl DraftStepper<'_> {
             }
             Ok(())
         })();
+        if let Some(ret_blks) = refreshed_blocks {
+            self.tree_archive_refreshes += 1;
+            self.tree_archive_retrieved_blocks_sum += ret_blks as u64;
+        }
         if let Err(err) = post_commit {
             crate::array::synchronize();
             if let Some(adapter) = self.decoder.paged.as_mut() {
@@ -1083,7 +1283,7 @@ impl super::super::super::Inner {
             inner.activate_paged_seq(seq_id)?;
             inner.drain_active_taps_to_lane(seq_id);
             let seq_salt = inner.resolved_seq_cache_salt(seq_id, Some(req.params.cache_salt));
-            let (draft_model, tree_fixed_max_nodes, lookup_enabled) = {
+            let (draft_model, tree_fixed_max_nodes, lookup_enabled, chain32_plan) = {
                 let slot = inner.draft.as_mut().ok_or_else(|| {
                     Error::from_reason("Qwen4 scheduled solo tree missing draft slot")
                 })?;
@@ -1114,12 +1314,224 @@ impl super::super::super::Inner {
                     })?;
                     lane.lookup_index.sync_history(token_history);
                 }
+                let avail_window = inner.decoder.context_window.saturating_sub(position);
+                let vocab_size = inner.decoder.config.vocab_size;
+                let lane = slot.lanes.get(&seq_id).ok_or_else(|| {
+                    Error::from_reason("Qwen4 scheduled solo tree missing draft lane")
+                })?;
+                let chain32_plan = plan_solo_chain32(
+                    slot.chain32_enabled,
+                    slot.lookup_enabled,
+                    slot.tree_fixed_max_nodes,
+                    lane.last_full_accept,
+                    &lane.lookup_index,
+                    anchor,
+                    req_max_nodes,
+                    max_depth,
+                    avail_window,
+                    vocab_size,
+                    stop_tokens,
+                );
                 (
                     slot.model.clone(),
                     slot.tree_fixed_max_nodes,
                     slot.lookup_enabled,
+                    chain32_plan,
                 )
             };
+
+            // Zero-training Single-Lane Chain-32 verify (`T = 17..=32`) on CUDA:
+            // skips DFlash2 propose completely (`propose_ms = 0`) when the
+            // 3-condition gate triggers and paged KV has headroom; falls straight
+            // through to normal `<= 16`-node VerifyTree if KV reservation fails.
+            if let Some((match_len, chain_tokens)) = chain32_plan
+                && inner
+                    .decoder
+                    .paged
+                    .as_mut()
+                    .is_some_and(|a| a.reserve_rows(chain_tokens.len() as u32).is_ok())
+            {
+                let chain_len = chain_tokens.len();
+                let draft_count = chain_len.saturating_sub(1);
+                let capture_taps =
+                    inner.draft.is_some() && inner.decoder.hidden_tap_layers().is_some();
+                let state = inner.take_active_state(seq_id);
+                let mut vlanes = [VerifyLane {
+                    seq: seq_id,
+                    tokens: chain_tokens.clone(),
+                    state,
+                    ticket: None,
+                }];
+                let use_fused_greedy = greedy
+                    && suppressed_open_token.is_none()
+                    && inner.decoder.supports_lm_head_greedy();
+                let verify_started = std::time::Instant::now();
+                let forward_res = if use_fused_greedy {
+                    inner.decoder.verify_lanes_greedy(&mut vlanes, capture_taps)
+                } else {
+                    inner.decoder.verify_lanes(&mut vlanes, capture_taps)
+                };
+                let verify_forward_ms = verify_started.elapsed().as_secs_f64() * 1e3;
+                let [mut lane] = vlanes;
+                inner.rows.insert(lane.seq, lane.state);
+                let out = match forward_res {
+                    Ok(out) => out,
+                    Err(err) => {
+                        if let Some(slot) = inner.draft.as_mut()
+                            && let Some(draft_lane) = slot.lanes.get_mut(&seq_id)
+                        {
+                            draft_lane.last_full_accept = false;
+                        }
+                        return Err(err);
+                    }
+                };
+                let mut ticket = match lane.ticket.take() {
+                    Some(t) => t,
+                    None => {
+                        inner.abort_uncommitted_chain32(seq_id, chain_len);
+                        return Err(Error::from_reason(
+                            "Qwen4 Chain-32 verify_lanes did not produce a ticket",
+                        ));
+                    }
+                };
+                let taps: Vec<TappedRows> = ticket.taps.take().into_iter().collect();
+
+                let mut verify_eval_ms = 0.0;
+                let walk_res: Result<(Vec<usize>, Vec<u32>, Option<String>)> = if greedy {
+                    (|| -> Result<(Vec<usize>, Vec<u32>, Option<String>)> {
+                        let argmax = if use_fused_greedy {
+                            if out.dtype()? == crate::array::DType::Int32 {
+                                out
+                            } else {
+                                out.astype(crate::array::DType::Int32)?
+                            }
+                        } else {
+                            let logits_2d = out.reshape(&[chain_len as i64, -1])?;
+                            let masked_logits = if let Some(open_id) = suppressed_open_token {
+                                mask_suppressed_token(&logits_2d, open_id)?
+                            } else {
+                                logits_2d
+                            };
+                            masked_logits
+                                .argmax(-1, None)?
+                                .astype(crate::array::DType::Int32)?
+                        };
+                        let eval_started = std::time::Instant::now();
+                        MxArray::eval_arrays_with_context(
+                            &[&argmax],
+                            "qwen4::scheduled_solo_chain32_greedy",
+                        )?;
+                        verify_eval_ms = eval_started.elapsed().as_secs_f64() * 1e3;
+                        let raw = argmax.to_int32()?;
+                        if raw.len() != chain_len {
+                            return Err(Error::from_reason(format!(
+                                "Qwen4 scheduled solo Chain-32 argmax len {} != chain len {chain_len}",
+                                raw.len()
+                            )));
+                        }
+                        let target_argmax: Vec<u32> =
+                            raw.as_ref().iter().map(|&v| v as u32).collect();
+                        let mut accepted_nodes = Vec::with_capacity(chain_len);
+                        let mut emitted_tokens = Vec::with_capacity(chain_len);
+                        accepted_nodes.push(0);
+                        for r in 0..chain_len {
+                            let tok = target_argmax[r];
+                            emitted_tokens.push(tok);
+                            if stop_tokens.contains(&tok) {
+                                break;
+                            }
+                            if r + 1 < chain_len && tok == chain_tokens[r + 1] {
+                                accepted_nodes.push(r + 1);
+                            } else {
+                                break;
+                            }
+                        }
+                        Ok((accepted_nodes, emitted_tokens, None))
+                    })()
+                } else {
+                    (|| -> Result<(Vec<usize>, Vec<u32>, Option<String>)> {
+                        let logits_2d = out.reshape(&[chain_len as i64, -1])?;
+                        let masked_logits = if let Some(open_id) = suppressed_open_token {
+                            mask_suppressed_token(&logits_2d, open_id)?
+                        } else {
+                            logits_2d
+                        };
+                        let drawn_arr = submit_sampled_point_mass_chain_rows(
+                            &masked_logits,
+                            &chain_tokens,
+                            sampling_cfg,
+                            &mut *rng,
+                        )?;
+                        let eval_started = std::time::Instant::now();
+                        MxArray::eval_arrays_with_context(
+                            &[&drawn_arr],
+                            "qwen4::scheduled_solo_chain32_sampled",
+                        )?;
+                        verify_eval_ms = eval_started.elapsed().as_secs_f64() * 1e3;
+                        let raw = drawn_arr.to_int32()?;
+                        if raw.len() != chain_len {
+                            return Err(Error::from_reason(format!(
+                                "Qwen4 scheduled solo Chain-32 sampled drawn len {} != chain len {chain_len}",
+                                raw.len()
+                            )));
+                        }
+                        let walked = walk_sampled_chain(&chain_tokens, raw.as_ref(), stop_tokens)?;
+                        Ok((
+                            walked.walk.accepted_nodes,
+                            walked.walk.emitted_tokens,
+                            walked.trailing_empty_row_error,
+                        ))
+                    })()
+                };
+                let (accepted_nodes, emitted_tokens, trailing_empty_row_error) = match walk_res {
+                    Ok(tuple) => tuple,
+                    Err(err) => {
+                        drop(ticket);
+                        inner.abort_uncommitted_chain32(seq_id, chain_len);
+                        return Err(err);
+                    }
+                };
+                let accepted_draft_count = accepted_nodes.len().saturating_sub(1);
+                let verify_ms = verify_started.elapsed().as_secs_f64() * 1e3;
+                inner.decoder.weights.live.record_solo_tree(
+                    chain_len,
+                    0.0,
+                    verify_ms,
+                    verify_forward_ms,
+                    verify_eval_ms,
+                );
+                if let Some(slot) = inner.draft.as_mut() {
+                    if trailing_empty_row_error.is_none() && draft_count > 0 {
+                        let agreements = vec![LookupAgreement::Unknown; draft_count];
+                        slot.lookup_acceptance.observe(
+                            !greedy,
+                            match_len,
+                            &agreements,
+                            accepted_draft_count,
+                        );
+                    }
+                    slot.solo_tree_stats
+                        .record_verify_chain32(chain_len, verify_ms);
+                    slot.pending_solo_tree = Some(PendingScheduledSoloTree {
+                        seq_id,
+                        position,
+                        offered_depth: draft_count,
+                        ticket: SoloPendingTicket::Chain32 { ticket },
+                        taps,
+                    });
+                }
+                return Ok(Some(ScheduledSoloTreeVerifyResult {
+                    tree: DsparkTreeGreedyResult {
+                        accepted_nodes,
+                        emitted_tokens,
+                        is_contiguous_prefix: true,
+                        draft_count,
+                        tree_nodes: chain_len,
+                        accepted_draft_count,
+                    },
+                    trailing_empty_row_error,
+                }));
+            }
 
             let propose_started = std::time::Instant::now();
             let draft_slots = draft_model.config.block_size;
@@ -1329,8 +1741,8 @@ impl super::super::super::Inner {
                     slot.pending_solo_tree = Some(PendingScheduledSoloTree {
                         seq_id,
                         position,
-                        is_chain,
-                        ticket,
+                        offered_depth: draft_count,
+                        ticket: SoloPendingTicket::Tree { is_chain, ticket },
                         taps,
                     });
                     pair
@@ -1513,8 +1925,8 @@ impl super::super::super::Inner {
                     slot.pending_solo_tree = Some(PendingScheduledSoloTree {
                         seq_id,
                         position,
-                        is_chain,
-                        ticket,
+                        offered_depth: draft_count,
+                        ticket: SoloPendingTicket::Tree { is_chain, ticket },
                         taps,
                     });
                 }
@@ -1533,8 +1945,53 @@ impl super::super::super::Inner {
         })
     }
 
-    /// Commit an open scheduled solo CUDA VerifyTree cycle and flush updated
-    /// caches + pool writes + draft context asynchronously on CUDA.
+    fn abort_uncommitted_chain32(&mut self, seq_id: SeqId, total: usize) {
+        crate::array::synchronize();
+        if let Some(adapter) = self.decoder.paged.as_mut() {
+            adapter.discard_pending_pool_writes();
+            if adapter.activate_request(seq_id).is_ok() {
+                let _ = adapter.rollback_last_tokens(total as u32);
+            }
+        }
+        if let Some(slot) = self.draft.as_mut()
+            && let Some(lane) = slot.lanes.get_mut(&seq_id)
+        {
+            lane.last_full_accept = false;
+        }
+    }
+
+    fn abort_pending_solo_tree(&mut self, pending: PendingScheduledSoloTree) {
+        let seq_id = pending.seq_id;
+        match pending.ticket {
+            SoloPendingTicket::Tree { ticket, .. } => {
+                let total = ticket.tree_tokens.len();
+                if self.activate_paged_seq(seq_id).is_ok() {
+                    self.decoder.abort_tree_deferred(ticket);
+                } else {
+                    crate::array::synchronize();
+                    if let Some(adapter) = self.decoder.paged.as_mut() {
+                        adapter.discard_pending_pool_writes();
+                        if adapter.activate_request(seq_id).is_ok() {
+                            let _ = adapter.rollback_last_tokens(total as u32);
+                        }
+                    }
+                }
+                if let Some(slot) = self.draft.as_mut()
+                    && let Some(lane) = slot.lanes.get_mut(&seq_id)
+                {
+                    lane.last_full_accept = false;
+                }
+            }
+            SoloPendingTicket::Chain32 { ticket } => {
+                let total = ticket.tokens.len();
+                drop(ticket);
+                self.abort_uncommitted_chain32(seq_id, total);
+            }
+        }
+    }
+
+    /// Commit an open scheduled solo CUDA VerifyTree (or Chain-32) cycle and flush
+    /// updated caches + pool writes + draft context asynchronously on CUDA.
     pub(in super::super::super) fn commit_scheduled_solo_verify_tree_impl(
         &mut self,
         seq_id: SeqId,
@@ -1554,152 +2011,377 @@ impl super::super::super::Inner {
             })?;
         if pending.seq_id != seq_id {
             let other_seq = pending.seq_id;
-            if self.activate_paged_seq(other_seq).is_ok() {
-                self.decoder.abort_tree_deferred(pending.ticket);
-            }
+            self.abort_pending_solo_tree(pending);
             return Err(Error::from_reason(format!(
                 "Qwen4 scheduled solo commit_tree seq mismatch ({seq_id} != {other_seq})"
             )));
         }
         let keep = keep_nodes.len();
-        let total = pending.ticket.tree_tokens.len();
-        if keep == 0
-            || keep > total
-            || keep_nodes[0] != 0
-            || keep_nodes.iter().any(|&idx| idx >= total)
-        {
-            if self.activate_paged_seq(seq_id).is_ok() {
-                self.decoder.abort_tree_deferred(pending.ticket);
-            } else {
-                crate::array::synchronize();
-                if let Some(adapter) = self.decoder.paged.as_mut() {
-                    adapter.discard_pending_pool_writes();
-                    if adapter.activate_request(seq_id).is_ok() {
-                        let _ = adapter.rollback_last_tokens(total as u32);
-                    }
-                }
-            }
-            return Err(Error::from_reason(format!(
-                "Qwen4 scheduled solo commit_tree invalid keep_nodes={keep_nodes:?} for T={total}"
-            )));
-        }
-        let accepted_tokens: Vec<u32> = keep_nodes
-            .iter()
-            .map(|&idx| pending.ticket.tree_tokens[idx])
-            .collect();
-        self.in_decode_pass(|inner| {
-            if let Err(err) = inner.activate_paged_seq(seq_id) {
-                crate::array::synchronize();
-                if let Some(adapter) = inner.decoder.paged.as_mut() {
-                    adapter.discard_pending_pool_writes();
-                    if adapter.activate_request(seq_id).is_ok() {
-                        let _ = adapter.rollback_last_tokens(total as u32);
-                    }
-                }
-                return Err(err);
-            }
-            let mut boundary_capture: Option<(usize, super::super::super::prefix_state::Cell)> =
-                None;
-            if inner.design_b_bf16_enabled() {
-                let base_len = pending.position;
-                let end_len = base_len + keep;
-                let stride = super::super::super::Inner::bf16_decode_checkpoint_stride();
-                if base_len / stride < end_len / stride && !end_len.is_multiple_of(stride) {
-                    let boundary = (end_len / stride) * stride;
-                    let keep_b = boundary - base_len;
-                    if inner.preflight_bf16_decode_checkpoint(seq_id, boundary) {
-                        let grid = inner.decoder.prefill_slice_size();
-                        if let Ok(Some(cell)) = inner.decoder.cell_from_tree_prefix(
-                            &pending.ticket,
-                            &keep_nodes[..keep_b],
-                            is_contiguous_prefix,
-                            grid,
-                        ) {
-                            boundary_capture = Some((boundary, cell));
+        // Require `offered_depth >= 3` so shallow depth-1/2 branching trees
+        // never spuriously arm Chain-32 (Chain-32 itself always has depth >= 16).
+        let full_accept =
+            pending.offered_depth >= 3 && keep.saturating_sub(1) >= pending.offered_depth;
+
+        match pending.ticket {
+            SoloPendingTicket::Tree {
+                is_chain,
+                mut ticket,
+            } => {
+                let total = ticket.tree_tokens.len();
+                if keep == 0
+                    || keep > total
+                    || keep_nodes[0] != 0
+                    || keep_nodes.iter().any(|&idx| idx >= total)
+                {
+                    if self.activate_paged_seq(seq_id).is_ok() {
+                        self.decoder.abort_tree_deferred(ticket);
+                    } else {
+                        crate::array::synchronize();
+                        if let Some(adapter) = self.decoder.paged.as_mut() {
+                            adapter.discard_pending_pool_writes();
+                            if adapter.activate_request(seq_id).is_ok() {
+                                let _ = adapter.rollback_last_tokens(total as u32);
+                            }
                         }
                     }
+                    if let Some(slot) = self.draft.as_mut()
+                        && let Some(lane) = slot.lanes.get_mut(&seq_id)
+                    {
+                        lane.last_full_accept = false;
+                    }
+                    return Err(Error::from_reason(format!(
+                        "Qwen4 scheduled solo commit_tree invalid keep_nodes={keep_nodes:?} for T={total}"
+                    )));
                 }
-            }
-            let rows = match tapped_tree_rows(
-                &pending.taps,
-                pending.position,
-                keep_nodes,
-                is_contiguous_prefix,
-            ) {
-                Ok(rows) => rows,
-                Err(err) => {
-                    inner.decoder.abort_tree_deferred(pending.ticket);
-                    return Err(err);
-                }
-            };
-            inner.decoder.commit_tree_deferred(
-                pending.ticket,
-                keep_nodes,
-                is_contiguous_prefix,
-                pending.is_chain,
-            )?;
-            let post_commit = (|| -> Result<()> {
-                let mut flush_extra: Vec<MxArray> = Vec::new();
-                if let Some(slot) = inner.draft.as_mut()
-                    && let Some(lane) = slot.lanes.get_mut(&seq_id)
-                {
-                    let fused = slot.model.fuse_context(&rows)?;
-                    lane.context.append(
-                        &slot.model,
-                        &fused,
-                        pending.position as i32,
-                        &accepted_tokens,
-                    )?;
-                    let mut ctx_refs: Vec<&MxArray> = Vec::new();
-                    lane.context.collect_arrays(&mut ctx_refs);
-                    flush_extra.extend(ctx_refs.into_iter().cloned());
-                }
-                if let Some(adapter) = inner.decoder.paged.as_ref() {
-                    flush_extra.extend(adapter.pending_pool_write_arrays_for_eval());
-                }
-                let mut to_flush: Vec<&MxArray> = inner
-                    .decoder
-                    .caches
+                let accepted_tokens: Vec<u32> = keep_nodes
                     .iter()
-                    .flat_map(LayerCache::arrays)
+                    .map(|&idx| ticket.tree_tokens[idx])
                     .collect();
-                to_flush.extend(flush_extra.iter());
-                MxArray::async_eval_arrays_with_context(
-                    &to_flush,
-                    "qwen4::draft::commit_solo_tree",
-                )?;
-                if let Some(adapter) = inner.decoder.paged.as_mut() {
-                    adapter.mark_pending_pool_writes_submitted();
+                self.in_decode_pass(|inner| {
+                    if let Err(err) = inner.activate_paged_seq(seq_id) {
+                        crate::array::synchronize();
+                        if let Some(adapter) = inner.decoder.paged.as_mut() {
+                            adapter.discard_pending_pool_writes();
+                            if adapter.activate_request(seq_id).is_ok() {
+                                let _ = adapter.rollback_last_tokens(total as u32);
+                            }
+                        }
+                        if let Some(slot) = inner.draft.as_mut()
+                            && let Some(lane) = slot.lanes.get_mut(&seq_id)
+                        {
+                            lane.last_full_accept = false;
+                        }
+                        return Err(err);
+                    }
+                    let mut boundary_capture: Option<(
+                        usize,
+                        super::super::super::prefix_state::Cell,
+                    )> = None;
+                    if inner.design_b_bf16_enabled() {
+                        let base_len = pending.position;
+                        let end_len = base_len + keep;
+                        let stride = super::super::super::Inner::bf16_decode_checkpoint_stride();
+                        if base_len / stride < end_len / stride && !end_len.is_multiple_of(stride) {
+                            let boundary = (end_len / stride) * stride;
+                            let keep_b = boundary - base_len;
+                            if inner.preflight_bf16_decode_checkpoint(seq_id, boundary) {
+                                let grid = inner.decoder.prefill_slice_size();
+                                if let Ok(Some(cell)) = inner.decoder.cell_from_tree_prefix(
+                                    &ticket,
+                                    &keep_nodes[..keep_b],
+                                    is_contiguous_prefix,
+                                    grid,
+                                ) {
+                                    boundary_capture = Some((boundary, cell));
+                                }
+                            }
+                        }
+                    }
+                    let rows = match tapped_tree_rows(
+                        &pending.taps,
+                        pending.position,
+                        keep_nodes,
+                        is_contiguous_prefix,
+                    ) {
+                        Ok(rows) => rows,
+                        Err(err) => {
+                            inner.decoder.abort_tree_deferred(ticket);
+                            if let Some(slot) = inner.draft.as_mut()
+                                && let Some(lane) = slot.lanes.get_mut(&seq_id)
+                            {
+                                lane.last_full_accept = false;
+                            }
+                            return Err(err);
+                        }
+                    };
+                    let qsa_block_sel = ticket.qsa_block_selection.take();
+                    let last_accepted_row = keep_nodes.last().copied().unwrap_or(0);
+                    inner.decoder.commit_tree_deferred(
+                        ticket,
+                        keep_nodes,
+                        is_contiguous_prefix,
+                        is_chain,
+                    )?;
+                    let mut refreshed_blocks: Option<usize> = None;
+                    let post_commit = (|| -> Result<()> {
+                        let mut flush_extra: Vec<MxArray> = Vec::new();
+                        if let Some(slot) = inner.draft.as_mut()
+                            && let Some(lane) = slot.lanes.get_mut(&seq_id)
+                        {
+                            let fused = slot.model.fuse_context(&rows)?;
+                            lane.context.append(
+                                &slot.model,
+                                &fused,
+                                pending.position as i32,
+                                &accepted_tokens,
+                            )?;
+                            if lane.context.needs_virtual_refresh()
+                                && let Some((ref sel, row_off)) = qsa_block_sel
+                            {
+                                match extract_row_qsa_blocks(sel, row_off + last_accepted_row)? {
+                                    Some(row_blocks) => {
+                                        if lane.context.maybe_refresh_virtual_window(
+                                            &slot.model,
+                                            &row_blocks,
+                                        )? {
+                                            refreshed_blocks =
+                                                Some(lane.context.last_retrieved_blocks());
+                                        }
+                                    }
+                                    None => {
+                                        lane.context.note_virtual_refresh_skipped();
+                                    }
+                                }
+                            }
+                            let mut ctx_refs: Vec<&MxArray> = Vec::new();
+                            lane.context.collect_arrays(&mut ctx_refs);
+                            flush_extra.extend(ctx_refs.into_iter().cloned());
+                        }
+                        if let Some(adapter) = inner.decoder.paged.as_ref() {
+                            flush_extra.extend(adapter.pending_pool_write_arrays_for_eval());
+                        }
+                        let mut to_flush: Vec<&MxArray> = inner
+                            .decoder
+                            .caches
+                            .iter()
+                            .flat_map(LayerCache::arrays)
+                            .collect();
+                        to_flush.extend(flush_extra.iter());
+                        MxArray::async_eval_arrays_with_context(
+                            &to_flush,
+                            "qwen4::draft::commit_solo_tree",
+                        )?;
+                        if let Some(adapter) = inner.decoder.paged.as_mut() {
+                            adapter.mark_pending_pool_writes_submitted();
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = post_commit {
+                        crate::array::synchronize();
+                        if let Some(slot) = inner.draft.as_mut()
+                            && let Some(lane) = slot.lanes.get_mut(&seq_id)
+                        {
+                            lane.last_full_accept = false;
+                        }
+                        if let Some(adapter) = inner.decoder.paged.as_mut() {
+                            adapter.discard_pending_pool_writes();
+                        }
+                        return Err(err);
+                    }
+                    if let Some(slot) = inner.draft.as_mut()
+                        && let Some(lane) = slot.lanes.get_mut(&seq_id)
+                    {
+                        lane.last_full_accept = full_accept;
+                    }
+                    if let Some((boundary, cell)) = boundary_capture {
+                        inner.store_bf16_decode_checkpoint(seq_id, boundary, cell);
+                    } else {
+                        inner.maybe_capture_bf16_decode_checkpoint(seq_id);
+                    }
+                    let commit_ms = commit_started.elapsed().as_secs_f64() * 1e3;
+                    inner
+                        .decoder
+                        .weights
+                        .live
+                        .record_solo_tree_commit(commit_ms);
+                    if let Some(slot) = inner.draft.as_mut() {
+                        slot.solo_tree_stats
+                            .record_commit(keep, !is_contiguous_prefix, commit_ms);
+                        if let Some(ret_blks) = refreshed_blocks {
+                            slot.solo_tree_stats.record_archive_refresh(ret_blks);
+                        }
+                    }
+                    Ok(())
+                })
+            }
+            SoloPendingTicket::Chain32 { ticket } => {
+                let total = ticket.tokens.len();
+                let valid_prefix = keep > 0
+                    && keep <= total
+                    && is_contiguous_prefix
+                    && keep_nodes.iter().enumerate().all(|(idx, &n)| idx == n);
+                if !valid_prefix {
+                    drop(ticket);
+                    self.abort_uncommitted_chain32(seq_id, total);
+                    return Err(Error::from_reason(format!(
+                        "Qwen4 scheduled solo Chain-32 commit invalid keep_nodes={keep_nodes:?} (contig={is_contiguous_prefix}) for T={total}"
+                    )));
                 }
-                Ok(())
-            })();
-            if let Err(err) = post_commit {
-                crate::array::synchronize();
-                if let Some(adapter) = inner.decoder.paged.as_mut() {
-                    adapter.discard_pending_pool_writes();
-                }
-                return Err(err);
+                let accepted_tokens = ticket.tokens[..keep].to_vec();
+                self.in_decode_pass(|inner| {
+                    if let Err(err) = inner.activate_paged_seq(seq_id) {
+                        drop(ticket);
+                        inner.abort_uncommitted_chain32(seq_id, total);
+                        return Err(err);
+                    }
+                    let mut boundary_capture: Option<(
+                        usize,
+                        super::super::super::prefix_state::Cell,
+                    )> = None;
+                    if inner.design_b_bf16_enabled() {
+                        let base_len = pending.position;
+                        let end_len = base_len + keep;
+                        let stride = super::super::super::Inner::bf16_decode_checkpoint_stride();
+                        if base_len / stride < end_len / stride && !end_len.is_multiple_of(stride) {
+                            let boundary = (end_len / stride) * stride;
+                            let keep_b = boundary - base_len;
+                            if inner.preflight_bf16_decode_checkpoint(seq_id, boundary) {
+                                let grid = inner.decoder.prefill_slice_size();
+                                if let Ok(prep_b) = ticket.prepare_commit(
+                                    &inner.decoder.caches,
+                                    keep_b,
+                                    &inner.decoder.config,
+                                ) && let Ok(Some(cell)) =
+                                    inner.decoder.cell_from_prepared_commit(prep_b, grid)
+                                {
+                                    boundary_capture = Some((boundary, cell));
+                                }
+                            }
+                        }
+                    }
+                    let prepared = match ticket.prepare_commit(
+                        &inner.decoder.caches,
+                        keep,
+                        &inner.decoder.config,
+                    ) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            drop(ticket);
+                            inner.abort_uncommitted_chain32(seq_id, total);
+                            return Err(err);
+                        }
+                    };
+                    let rows =
+                        match tapped_tree_rows(&pending.taps, pending.position, keep_nodes, true) {
+                            Ok(rows) => rows,
+                            Err(err) => {
+                                drop(prepared);
+                                drop(ticket);
+                                inner.abort_uncommitted_chain32(seq_id, total);
+                                return Err(err);
+                            }
+                        };
+                    if let Err(err) = inner
+                        .decoder
+                        .paged
+                        .as_mut()
+                        .ok_or_else(|| {
+                            Error::from_reason("Qwen4 Chain-32 commit missing paged cache")
+                        })
+                        .and_then(|adapter| {
+                            adapter
+                                .rollback_last_tokens((total - keep) as u32)
+                                .map_err(Error::from_reason)
+                        })
+                    {
+                        drop(prepared);
+                        drop(ticket);
+                        inner.abort_uncommitted_chain32(seq_id, total);
+                        return Err(err);
+                    }
+                    prepared.apply_to_decoder(&mut inner.decoder);
+                    inner.sync_saved_history_from_decoder();
+                    let post_commit = (|| -> Result<()> {
+                        let mut flush_extra: Vec<MxArray> = Vec::new();
+                        if let Some(slot) = inner.draft.as_mut()
+                            && let Some(lane) = slot.lanes.get_mut(&seq_id)
+                        {
+                            let fused = slot.model.fuse_context(&rows)?;
+                            lane.context.append(
+                                &slot.model,
+                                &fused,
+                                pending.position as i32,
+                                &accepted_tokens,
+                            )?;
+                            let mut ctx_refs: Vec<&MxArray> = Vec::new();
+                            lane.context.collect_arrays(&mut ctx_refs);
+                            flush_extra.extend(ctx_refs.into_iter().cloned());
+                        }
+                        if let Some(adapter) = inner.decoder.paged.as_ref() {
+                            flush_extra.extend(adapter.pending_pool_write_arrays_for_eval());
+                        }
+                        let mut to_flush: Vec<&MxArray> = inner
+                            .decoder
+                            .caches
+                            .iter()
+                            .flat_map(LayerCache::arrays)
+                            .chain(
+                                inner
+                                    .decoder
+                                    .metal_pending_gdn
+                                    .iter()
+                                    .flatten()
+                                    .flat_map(super::super::MetalPendingGdn::arrays),
+                            )
+                            .collect();
+                        to_flush.extend(flush_extra.iter());
+                        MxArray::async_eval_arrays_with_context(
+                            &to_flush,
+                            "qwen4::draft::commit_solo_chain32",
+                        )?;
+                        if let Some(adapter) = inner.decoder.paged.as_mut() {
+                            adapter.mark_pending_pool_writes_submitted();
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = post_commit {
+                        crate::array::synchronize();
+                        if let Some(slot) = inner.draft.as_mut()
+                            && let Some(lane) = slot.lanes.get_mut(&seq_id)
+                        {
+                            lane.last_full_accept = false;
+                        }
+                        if let Some(adapter) = inner.decoder.paged.as_mut() {
+                            adapter.discard_pending_pool_writes();
+                        }
+                        return Err(err);
+                    }
+                    if let Some(slot) = inner.draft.as_mut()
+                        && let Some(lane) = slot.lanes.get_mut(&seq_id)
+                    {
+                        lane.last_full_accept = full_accept;
+                    }
+                    if let Some((boundary, cell)) = boundary_capture {
+                        inner.store_bf16_decode_checkpoint(seq_id, boundary, cell);
+                    } else {
+                        inner.maybe_capture_bf16_decode_checkpoint(seq_id);
+                    }
+                    let commit_ms = commit_started.elapsed().as_secs_f64() * 1e3;
+                    inner
+                        .decoder
+                        .weights
+                        .live
+                        .record_solo_tree_commit(commit_ms);
+                    if let Some(slot) = inner.draft.as_mut() {
+                        slot.solo_tree_stats.record_commit(keep, false, commit_ms);
+                    }
+                    Ok(())
+                })
             }
-            if let Some((boundary, cell)) = boundary_capture {
-                inner.store_bf16_decode_checkpoint(seq_id, boundary, cell);
-            } else {
-                inner.maybe_capture_bf16_decode_checkpoint(seq_id);
-            }
-            let commit_ms = commit_started.elapsed().as_secs_f64() * 1e3;
-            inner
-                .decoder
-                .weights
-                .live
-                .record_solo_tree_commit(commit_ms);
-            if let Some(slot) = inner.draft.as_mut() {
-                slot.solo_tree_stats
-                    .record_commit(keep, !is_contiguous_prefix, commit_ms);
-            }
-            Ok(())
-        })
+        }
     }
 
-    /// Abort an uncommitted scheduled solo CUDA VerifyTree cycle (if any) for `seq_id`.
+    /// Abort an uncommitted scheduled solo CUDA VerifyTree (or Chain-32) cycle (if any) for `seq_id`.
     pub(in super::super::super) fn abort_scheduled_solo_verify_tree_impl(&mut self, seq_id: SeqId) {
         let pending = self.draft.as_mut().and_then(|s| {
             if s.pending_solo_tree
@@ -1712,11 +2394,7 @@ impl super::super::super::Inner {
             }
         });
         if let Some(pending) = pending {
-            if self.activate_paged_seq(seq_id).is_ok() {
-                self.decoder.abort_tree_deferred(pending.ticket);
-            } else {
-                crate::array::synchronize();
-            }
+            self.abort_pending_solo_tree(pending);
         }
     }
 
@@ -2649,11 +3327,16 @@ impl super::super::super::Inner {
                 rollback_reservations(inner);
                 return Err(err);
             }
+            let export_multi_blocks = inner
+                .draft
+                .as_ref()
+                .is_some_and(|s| s.draft_archive_multi_lane);
             let verify_started = std::time::Instant::now();
-            let forward_res = inner.decoder.verify_lanes_tree_deferred(
+            let forward_res = inner.decoder.verify_lanes_tree_deferred_with_export(
                 &mut vlanes,
                 capture_taps,
                 use_fused_greedy,
+                export_multi_blocks,
             );
             let forward_ms = verify_started.elapsed().as_secs_f64() * 1e3;
             let out = match forward_res {
@@ -2666,14 +3349,15 @@ impl super::super::super::Inner {
                     return Err(err);
                 }
             };
-            let mut open_entries: Vec<PendingScheduledSoloTree> = Vec::with_capacity(num_lanes);
+            let mut open_entries: Vec<PendingScheduledMultiLaneTreeEntry> =
+                Vec::with_capacity(num_lanes);
             for (idx, mut lane) in vlanes.into_iter().enumerate() {
                 inner.rows.insert(lane.seq, lane.state);
                 let ticket = lane.ticket.take().ok_or_else(|| {
                     Error::from_reason("Qwen4 verify_lanes_tree_deferred did not produce a ticket")
                 })?;
                 let taps = lane.taps.take().into_iter().collect();
-                open_entries.push(PendingScheduledSoloTree {
+                open_entries.push(PendingScheduledMultiLaneTreeEntry {
                     seq_id: lane.seq,
                     position: lanes[idx].first_position as usize,
                     is_chain: final_trees[idx].is_chain(),
@@ -2682,7 +3366,7 @@ impl super::super::super::Inner {
                 });
             }
 
-            let abort_all_open = |inner: &mut Self, entries: Vec<PendingScheduledSoloTree>| {
+            let abort_all_open = |inner: &mut Self, entries: Vec<PendingScheduledMultiLaneTreeEntry>| {
                 for entry in entries {
                     let total = entry.ticket.tree_tokens.len();
                     if inner.activate_paged_seq(entry.seq_id).is_ok() {
@@ -3031,7 +3715,7 @@ impl super::super::super::Inner {
             let mut results_vec: Vec<Result<ScheduledSoloTreeVerifyResult>> =
                 Vec::with_capacity(num_lanes);
             let mut pending_map = std::collections::HashMap::with_capacity(num_lanes);
-            let mut failed_entries: Vec<PendingScheduledSoloTree> = Vec::new();
+            let mut failed_entries: Vec<PendingScheduledMultiLaneTreeEntry> = Vec::new();
             for (((idx, req), entry), drawn_res) in lanes
                 .iter()
                 .enumerate()
@@ -3167,6 +3851,10 @@ impl super::super::super::Inner {
         let mut results: Vec<Result<()>> = Vec::with_capacity(commits.len());
         let mut committed_seqs: Vec<SeqId> = Vec::with_capacity(commits.len());
         let mut tap_flush_by_seq: Vec<(SeqId, Vec<MxArray>)> = Vec::with_capacity(commits.len());
+        let mut block_sels_by_seq: std::collections::HashMap<
+            SeqId,
+            (crate::kernels::qwen4::PagedQsaBlockSelection, usize),
+        > = std::collections::HashMap::with_capacity(commits.len());
         let mut any_war_eval = false;
         let mut committed_keep_sum = 0usize;
         let mut committed_draft_accepted_sum = 0usize;
@@ -3197,7 +3885,7 @@ impl super::super::super::Inner {
                     .as_ref()
                     .map(crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::snapshot_pending_pool_writes);
                 let res = (|| -> Result<()> {
-                    let pending = inner
+                    let mut pending = inner
                         .draft
                         .as_mut()
                         .and_then(|s| s.pending_multi_lane_tree.as_mut())
@@ -3207,6 +3895,8 @@ impl super::super::super::Inner {
                                 "Qwen4 scheduled multi-lane commit_tree without open verify tree for seq {seq_id}"
                             ))
                         })?;
+                    // Multi-lane verify-tree cycles never count as solo full-accept for Chain-32.
+                    inner.reset_lane_last_full_accept(seq_id);
                     let keep = commit.keep_nodes.len();
                     let total = pending.ticket.tree_tokens.len();
                     if keep == 0
@@ -3285,6 +3975,8 @@ impl super::super::super::Inner {
                     } else {
                         None
                     };
+                    let qsa_block_sel = pending.ticket.qsa_block_selection.take();
+                    let last_accepted_row = commit.keep_nodes.last().copied().unwrap_or(0);
                     let needs_war_eval = inner.decoder.commit_tree_deferred_inner(
                         pending.ticket,
                         commit.keep_nodes,
@@ -3293,6 +3985,9 @@ impl super::super::super::Inner {
                         true,
                     )?;
                     any_war_eval |= needs_war_eval;
+                    if let Some((sel, row_off)) = qsa_block_sel {
+                        block_sels_by_seq.insert(seq_id, (sel, row_off + last_accepted_row));
+                    }
                     inner.sync_saved_history_from_decoder();
                     if let Some(rows) = compacted_rows {
                         tap_flush_by_seq.push((seq_id, rows.clone()));
@@ -3519,7 +4214,36 @@ impl super::super::super::Inner {
                                     .collect();
                                 DFlash2ContextCache::append_batched(&model, &fused, &mut refs)
                             });
+                            let allow_multi_refresh = slot.draft_archive_multi_lane;
+                            let mut refreshed_counts: Vec<usize> = Vec::new();
                             let draft_res = batch_res.and_then(|()| {
+                                if allow_multi_refresh {
+                                    for (seq, lane, _, _) in &mut extracted {
+                                        if lane.context.needs_virtual_refresh()
+                                            && let Some((sel, abs_row)) = block_sels_by_seq.get(seq)
+                                        {
+                                            match extract_row_qsa_blocks(sel, *abs_row) {
+                                                Ok(Some(row_blocks)) => {
+                                                    if lane
+                                                        .context
+                                                        .maybe_refresh_virtual_window(
+                                                            &model,
+                                                            &row_blocks,
+                                                        )
+                                                        .unwrap_or(false)
+                                                    {
+                                                        refreshed_counts.push(
+                                                            lane.context.last_retrieved_blocks(),
+                                                        );
+                                                    }
+                                                }
+                                                Ok(None) | Err(_) => {
+                                                    lane.context.note_virtual_refresh_skipped();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 let mut draft_flush: Vec<&MxArray> = Vec::new();
                                 for (_, lane, _, _) in &extracted {
                                     lane.context.collect_arrays(&mut draft_flush);
@@ -3532,6 +4256,12 @@ impl super::super::super::Inner {
                             });
                             match draft_res {
                                 Ok(()) => {
+                                    if let Some(lanes) = wave_lanes {
+                                        for ret_blks in refreshed_counts {
+                                            slot.multi_tree_stats
+                                                .record_archive_refresh(lanes, ret_blks);
+                                        }
+                                    }
                                     for (seq, mut lane, _, _) in extracted {
                                         lane.pending_taps.clear();
                                         lane.pre_propose_rollback = None;
@@ -3621,6 +4351,7 @@ impl super::super::super::Inner {
             }
         }
         for entry in to_abort {
+            self.reset_lane_last_full_accept(entry.seq_id);
             if self.activate_paged_seq(entry.seq_id).is_ok() {
                 self.decoder.abort_tree_deferred(entry.ticket);
             } else {

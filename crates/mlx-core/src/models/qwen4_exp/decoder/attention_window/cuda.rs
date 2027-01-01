@@ -2185,7 +2185,11 @@ impl Decoder {
         projections: &AttentionProjections,
         lanes: &mut [VerifyTreeLane<'_>],
         plan: &PagedMultiLaneTreeQsaPlan,
-    ) -> Result<MxArray> {
+        export_blocks: bool,
+    ) -> Result<(
+        MxArray,
+        Option<crate::kernels::qwen4::PagedQsaBlockSelection>,
+    )> {
         let num_lanes = lanes.len();
         let total_rows = plan.total_rows;
         let c = self.config.clone();
@@ -2501,31 +2505,62 @@ impl Decoder {
             &fallback_lane_nb
         };
 
-        let out = crate::kernels::qwen4::paged_qsa_attention_batch_lanes_tree_cuda(
-            &q_all,
-            iq_rot.as_ref(),
-            None,
-            &k_pool_out,
-            &v_pool_out,
-            k_scale_out.as_ref(),
-            v_scale_out.as_ref(),
-            index_pool.as_ref(),
-            &plan.bt,
-            &plan.r2l,
-            &plan.qends,
-            lane_nb,
-            Some(&plan.tree_mask),
-            Some(&plan.lane_tree_base_pos),
-            Some(&plan.lane_tree_len),
-            scale,
-            topk,
-            tree_extra,
-        )?
-        .ok_or_else(|| {
-            Error::from_reason(
-                "Qwen4 CUDA paged_qsa_attention_batch_lanes_tree_cuda(multi-lane tree) failed",
-            )
-        })?;
+        let (out, block_selection) = if export_blocks && plan.need_indexer {
+            let (out, sel) =
+                crate::kernels::qwen4::paged_qsa_attention_batch_lanes_tree_with_blocks_cuda(
+                    &q_all,
+                    iq_rot.as_ref(),
+                    None,
+                    &k_pool_out,
+                    &v_pool_out,
+                    k_scale_out.as_ref(),
+                    v_scale_out.as_ref(),
+                    index_pool.as_ref(),
+                    &plan.bt,
+                    &plan.r2l,
+                    &plan.qends,
+                    lane_nb,
+                    Some(&plan.tree_mask),
+                    Some(&plan.lane_tree_base_pos),
+                    Some(&plan.lane_tree_len),
+                    scale,
+                    topk,
+                    tree_extra,
+                )?
+                .ok_or_else(|| {
+                    Error::from_reason(
+                        "Qwen4 CUDA paged_qsa_attention_batch_lanes_tree_with_blocks_cuda(multi-lane tree) failed",
+                    )
+                })?;
+            (out, Some(sel))
+        } else {
+            let out = crate::kernels::qwen4::paged_qsa_attention_batch_lanes_tree_cuda(
+                &q_all,
+                iq_rot.as_ref(),
+                None,
+                &k_pool_out,
+                &v_pool_out,
+                k_scale_out.as_ref(),
+                v_scale_out.as_ref(),
+                index_pool.as_ref(),
+                &plan.bt,
+                &plan.r2l,
+                &plan.qends,
+                lane_nb,
+                Some(&plan.tree_mask),
+                Some(&plan.lane_tree_base_pos),
+                Some(&plan.lane_tree_len),
+                scale,
+                topk,
+                tree_extra,
+            )?
+            .ok_or_else(|| {
+                Error::from_reason(
+                    "Qwen4 CUDA paged_qsa_attention_batch_lanes_tree_cuda(multi-lane tree) failed",
+                )
+            })?;
+            (out, None)
+        };
         let branch = math::attention_output(&out, &qg_all)?;
         for (l_idx, (lane, pre_index_tail)) in lanes.iter_mut().zip(lane_pre_tails).enumerate() {
             if let Some(ticket) = lane.ticket.as_mut() {
@@ -2537,9 +2572,12 @@ impl Decoder {
                     ik_row_len: lane.tree.len(),
                     tree_slots: plan.lane_tree_slots[l_idx].clone(),
                 });
+                if let Some(ref sel) = block_selection {
+                    ticket.qsa_block_selection = Some((sel.clone(), plan.lane_row_offsets[l_idx]));
+                }
             }
         }
-        Ok(branch)
+        Ok((branch, block_selection))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2552,7 +2590,12 @@ impl Decoder {
         tree: &crate::models::qwen3_5::verify_tree::VerifyTree,
         views: &crate::models::qwen3_5::verify_tree::TreeDeviceViews,
         paged_plan: Option<&PagedTreeQsaPlan>,
-    ) -> Result<(MxArray, VerifyAttnLayerTape)> {
+        export_blocks: bool,
+    ) -> Result<(
+        MxArray,
+        VerifyAttnLayerTape,
+        Option<crate::kernels::qwen4::PagedQsaBlockSelection>,
+    )> {
         let t = tree.len();
         let c = self.config.clone();
         if !super::super::super::cuda_qwen4_fast_enabled()
@@ -2850,31 +2893,62 @@ impl Decoder {
                 fallback_lane_nb = MxArray::from_int32(&[cache.index_blocks as i32], &[1])?;
                 &fallback_lane_nb
             };
-            let out = crate::kernels::qwen4::paged_qsa_attention_batch_lanes_tree_cuda(
-                &q,
-                iq_rot.as_ref(),
-                None,
-                &k_pool_out,
-                &v_pool_out,
-                k_scale_out.as_ref(),
-                v_scale_out.as_ref(),
-                index_pool.as_ref(),
-                &plan.bt,
-                &plan.r2l,
-                &plan.qends,
-                lane_nb,
-                Some(&views.mask_u32),
-                Some(&plan.lane_tree_base_pos),
-                Some(&plan.lane_tree_len),
-                scale,
-                topk,
-                tree_extra,
-            )?
-            .ok_or_else(|| {
-                Error::from_reason(
-                    "Qwen4 CUDA paged_qsa_attention_batch_lanes_tree_cuda(tree) failed",
-                )
-            })?;
+            let (out, block_selection) = if export_blocks && plan.need_indexer {
+                let (out, sel) =
+                    crate::kernels::qwen4::paged_qsa_attention_batch_lanes_tree_with_blocks_cuda(
+                        &q,
+                        iq_rot.as_ref(),
+                        None,
+                        &k_pool_out,
+                        &v_pool_out,
+                        k_scale_out.as_ref(),
+                        v_scale_out.as_ref(),
+                        index_pool.as_ref(),
+                        &plan.bt,
+                        &plan.r2l,
+                        &plan.qends,
+                        lane_nb,
+                        Some(&views.mask_u32),
+                        Some(&plan.lane_tree_base_pos),
+                        Some(&plan.lane_tree_len),
+                        scale,
+                        topk,
+                        tree_extra,
+                    )?
+                    .ok_or_else(|| {
+                        Error::from_reason(
+                            "Qwen4 CUDA paged_qsa_attention_batch_lanes_tree_with_blocks_cuda(tree) failed",
+                        )
+                    })?;
+                (out, Some(sel))
+            } else {
+                let out = crate::kernels::qwen4::paged_qsa_attention_batch_lanes_tree_cuda(
+                    &q,
+                    iq_rot.as_ref(),
+                    None,
+                    &k_pool_out,
+                    &v_pool_out,
+                    k_scale_out.as_ref(),
+                    v_scale_out.as_ref(),
+                    index_pool.as_ref(),
+                    &plan.bt,
+                    &plan.r2l,
+                    &plan.qends,
+                    lane_nb,
+                    Some(&views.mask_u32),
+                    Some(&plan.lane_tree_base_pos),
+                    Some(&plan.lane_tree_len),
+                    scale,
+                    topk,
+                    tree_extra,
+                )?
+                .ok_or_else(|| {
+                    Error::from_reason(
+                        "Qwen4 CUDA paged_qsa_attention_batch_lanes_tree_cuda(tree) failed",
+                    )
+                })?;
+                (out, None)
+            };
             let branch = math::attention_output(&out, &qg)?;
             return Ok((
                 branch,
@@ -2886,6 +2960,7 @@ impl Decoder {
                     ik_row_len: t,
                     tree_slots: plan.tree_slots.clone(),
                 },
+                block_selection,
             ));
         }
 
@@ -3015,6 +3090,7 @@ impl Decoder {
                 ik_row_len: t,
                 tree_slots: Vec::new(),
             },
+            None,
         ))
     }
 

@@ -407,6 +407,116 @@ pub fn hc_up_mix_bf16_cuda(
     }
 }
 
+/// Fused mHC v2 `down_proj` (`[rank, W/4]` u32 + `[rank, W/32]` u8 MXFP8) + `0.25x` + `SiLU`
+/// and optional `inject_proj` (MXFP8 or dense BF16/FP16/FP32) + `0.25x` + `2*sigmoid` on CUDA.
+/// Supports both `(H=2048, W=8192, rank=256)` and `(H=2560, W=10240, rank=320)` across `M >= 1`
+/// (`M == 1` streaming u4, `M >= 2` BF16 TC MMA).
+#[inline]
+#[allow(dead_code)]
+pub fn hc_down_act_mxfp8_cuda(
+    normed: &MxArray,
+    w_down: &MxArray,
+    s_down: &MxArray,
+    inject: Qwen4HcInjectWeight<'_>,
+    mxfp8_inject: Option<(&MxArray, &MxArray)>,
+) -> Result<Option<(MxArray, Option<MxArray>)>> {
+    if active_backend() != ActiveBackend::CudaGpu {
+        return Ok(None);
+    }
+    let (w_inj, s_inj, inj_mode) = match (mxfp8_inject, inject) {
+        (Some((w, s)), Qwen4HcInjectWeight::None) => (w.as_raw_ptr(), s.as_raw_ptr(), 1),
+        (Some(_), _) => return Ok(None),
+        (None, Qwen4HcInjectWeight::None) => (std::ptr::null_mut(), std::ptr::null_mut(), 0),
+        (None, Qwen4HcInjectWeight::Q8_0Bias { .. }) => return Ok(None),
+        (None, Qwen4HcInjectWeight::DenseBf16(w)) => (w.as_raw_ptr(), std::ptr::null_mut(), 2),
+        (None, Qwen4HcInjectWeight::DenseFp16(w)) => (w.as_raw_ptr(), std::ptr::null_mut(), 3),
+        (None, Qwen4HcInjectWeight::DenseFp32(w)) => (w.as_raw_ptr(), std::ptr::null_mut(), 4),
+    };
+    let mut out_down: *mut sys::mlx_array = std::ptr::null_mut();
+    let mut out_inj: *mut sys::mlx_array = std::ptr::null_mut();
+    let out_inj_ptr = if inj_mode != 0 {
+        &mut out_inj as *mut *mut sys::mlx_array
+    } else {
+        std::ptr::null_mut()
+    };
+    let ok = unsafe {
+        sys::mlx_qwen4_hc_down_act_cuda(
+            normed.as_raw_ptr(),
+            w_down.as_raw_ptr(),
+            s_down.as_raw_ptr(),
+            std::ptr::null_mut(),
+            w_inj,
+            s_inj,
+            std::ptr::null_mut(),
+            inj_mode,
+            &mut out_down,
+            out_inj_ptr,
+        )
+    };
+    if !ok || out_down.is_null() || (inj_mode != 0 && out_inj.is_null()) {
+        unsafe {
+            if !out_down.is_null() {
+                sys::mlx_array_delete(out_down);
+            }
+            if !out_inj.is_null() {
+                sys::mlx_array_delete(out_inj);
+            }
+        }
+        return Ok(None);
+    }
+    let down = match MxArray::from_handle(out_down, "qwen4_hc_down_act_mxfp8_cuda:down") {
+        Ok(arr) => arr,
+        Err(err) => {
+            if !out_inj.is_null() {
+                unsafe { sys::mlx_array_delete(out_inj) };
+            }
+            return Err(err);
+        }
+    };
+    let inj = if inj_mode != 0 {
+        Some(MxArray::from_handle(
+            out_inj,
+            "qwen4_hc_down_act_mxfp8_cuda:inj",
+        )?)
+    } else {
+        None
+    };
+    Ok(Some((down, inj)))
+}
+
+/// Fused mHC v2 `up_proj` (`[W, rank/4]` u32 + `[W, rank/32]` u8 MXFP8) + `sigmoid` +
+/// 4-stream weighted mix -> `[.., H]` BF16 across `M >= 1` without materializing `[M, W]` to DRAM.
+/// Supports both `(H=2048, W=8192, rank=256)` and `(H=2560, W=10240, rank=320)`.
+#[inline]
+#[allow(dead_code)]
+pub fn hc_up_mix_mxfp8_cuda(
+    down_act: &MxArray,
+    normed: &MxArray,
+    w_up: &MxArray,
+    s_up: &MxArray,
+) -> Result<Option<MxArray>> {
+    if active_backend() != ActiveBackend::CudaGpu {
+        return Ok(None);
+    }
+    let handle = unsafe {
+        sys::mlx_qwen4_hc_up_mix_cuda(
+            down_act.as_raw_ptr(),
+            normed.as_raw_ptr(),
+            w_up.as_raw_ptr(),
+            s_up.as_raw_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(MxArray::from_handle(
+            handle,
+            "qwen4_hc_up_mix_mxfp8_cuda",
+        )?))
+    }
+}
+
 /// Fused mHC v2 `up_proj` (`[W, rank]` Q8_0Bias) + `sigmoid` + 4-stream weighted mix
 /// -> `[.., H]` BF16 (`M >= 1`). Supports `(H=2048, rank=256)` and `(H=2560, rank=320)`.
 #[inline]
@@ -1547,6 +1657,177 @@ pub fn paged_qsa_attention_batch_lanes_tree_cuda(
         handle,
         "qwen4_paged_qsa_attention_batch_cuda",
     )?))
+}
+
+#[derive(Clone)]
+pub struct PagedQsaBlockSelection {
+    /// `[T_tot, top_k_blocks]` Int32 selected 4-token block IDs (ascending for `0..num_selected[r]`).
+    pub block_ids: MxArray,
+    /// `[T_tot]` Int32 valid block count per row (`0` when row was dense).
+    pub num_selected: MxArray,
+    /// `[T_tot]` Int32 `1` if row took dense path, `0` if sparse top-k ran.
+    pub row_is_dense: MxArray,
+}
+
+/// Variant of [`paged_qsa_attention_batch_lanes_tree_cuda`] that also exports the
+/// already-computed 4-token sparse indexer top-K selection (`block_ids`, `num_selected`,
+/// `row_is_dense`) directly from the GPU primitive with zero extra copies.
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn paged_qsa_attention_batch_lanes_tree_with_blocks_cuda(
+    q: &MxArray,
+    iq: Option<&MxArray>,
+    iw: Option<&MxArray>,
+    k_pool: &MxArray,
+    v_pool: &MxArray,
+    k_scales: Option<&MxArray>,
+    v_scales: Option<&MxArray>,
+    index_pool: Option<&MxArray>,
+    block_table: &MxArray,
+    row_to_lane: &MxArray,
+    query_ends: &MxArray,
+    lane_num_blocks: &MxArray,
+    tree_mask: Option<&MxArray>,
+    lane_tree_base_pos: Option<&MxArray>,
+    lane_tree_len: Option<&MxArray>,
+    scale: f32,
+    top_k_blocks: usize,
+    tree_extra: Option<PagedQsaTreeExtra<'_>>,
+) -> Result<Option<(MxArray, PagedQsaBlockSelection)>> {
+    if active_backend() != ActiveBackend::CudaGpu || top_k_blocks > i32::MAX as usize {
+        return Ok(None);
+    }
+    let iq_ptr = iq.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let iw_ptr = iw.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let ks_ptr = k_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let vs_ptr = v_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let ip_ptr = index_pool.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let tm_ptr = tree_mask.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let ltbase_ptr = lane_tree_base_pos.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let ltlen_ptr = lane_tree_len.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let (eik_ptr, eks_ptr, reid_ptr, rcnt_ptr, tlm_ptr) = match tree_extra {
+        Some(ref ex) => (
+            ex.extra_index_keys.as_raw_ptr(),
+            ex.extra_kv_slots.as_raw_ptr(),
+            ex.row_extra_ids.as_raw_ptr(),
+            ex.row_extra_cnt.as_raw_ptr(),
+            ex.tail_mask.as_raw_ptr(),
+        ),
+        None => (
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ),
+    };
+    let mut out_attn: *mut sys::mlx_array = std::ptr::null_mut();
+    let mut out_block_ids: *mut sys::mlx_array = std::ptr::null_mut();
+    let mut out_num_selected: *mut sys::mlx_array = std::ptr::null_mut();
+    let mut out_row_is_dense: *mut sys::mlx_array = std::ptr::null_mut();
+    let ok = unsafe {
+        sys::mlx_qwen4_paged_qsa_attention_batch_with_blocks_cuda(
+            q.as_raw_ptr(),
+            iq_ptr,
+            iw_ptr,
+            k_pool.as_raw_ptr(),
+            v_pool.as_raw_ptr(),
+            ks_ptr,
+            vs_ptr,
+            ip_ptr,
+            block_table.as_raw_ptr(),
+            row_to_lane.as_raw_ptr(),
+            query_ends.as_raw_ptr(),
+            lane_num_blocks.as_raw_ptr(),
+            tm_ptr,
+            ltbase_ptr,
+            ltlen_ptr,
+            scale,
+            top_k_blocks as i32,
+            eik_ptr,
+            eks_ptr,
+            reid_ptr,
+            rcnt_ptr,
+            tlm_ptr,
+            &mut out_attn,
+            &mut out_block_ids,
+            &mut out_num_selected,
+            &mut out_row_is_dense,
+        )
+    };
+    if !ok
+        || out_attn.is_null()
+        || out_block_ids.is_null()
+        || out_num_selected.is_null()
+        || out_row_is_dense.is_null()
+    {
+        unsafe {
+            if !out_attn.is_null() {
+                sys::mlx_array_delete(out_attn);
+            }
+            if !out_block_ids.is_null() {
+                sys::mlx_array_delete(out_block_ids);
+            }
+            if !out_num_selected.is_null() {
+                sys::mlx_array_delete(out_num_selected);
+            }
+            if !out_row_is_dense.is_null() {
+                sys::mlx_array_delete(out_row_is_dense);
+            }
+        }
+        return Ok(None);
+    }
+    let attn = match MxArray::from_handle(
+        out_attn,
+        "qwen4_paged_qsa_attention_batch_with_blocks_cuda:attn",
+    ) {
+        Ok(arr) => arr,
+        Err(err) => {
+            unsafe {
+                sys::mlx_array_delete(out_block_ids);
+                sys::mlx_array_delete(out_num_selected);
+                sys::mlx_array_delete(out_row_is_dense);
+            }
+            return Err(err);
+        }
+    };
+    let block_ids = match MxArray::from_handle(
+        out_block_ids,
+        "qwen4_paged_qsa_attention_batch_with_blocks_cuda:block_ids",
+    ) {
+        Ok(arr) => arr,
+        Err(err) => {
+            unsafe {
+                sys::mlx_array_delete(out_num_selected);
+                sys::mlx_array_delete(out_row_is_dense);
+            }
+            return Err(err);
+        }
+    };
+    let num_selected = match MxArray::from_handle(
+        out_num_selected,
+        "qwen4_paged_qsa_attention_batch_with_blocks_cuda:num_selected",
+    ) {
+        Ok(arr) => arr,
+        Err(err) => {
+            unsafe {
+                sys::mlx_array_delete(out_row_is_dense);
+            }
+            return Err(err);
+        }
+    };
+    let row_is_dense = MxArray::from_handle(
+        out_row_is_dense,
+        "qwen4_paged_qsa_attention_batch_with_blocks_cuda:row_is_dense",
+    )?;
+    Ok(Some((
+        attn,
+        PagedQsaBlockSelection {
+            block_ids,
+            num_selected,
+            row_is_dense,
+        },
+    )))
 }
 
 /// Solo-lane (`L == 1`) convenience facade for [`paged_qsa_attention_batch_lanes_tree_cuda`]

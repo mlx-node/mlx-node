@@ -13621,3 +13621,566 @@ fn qwen4_gdn_verify_tree_deferred_metal_inplace_donation_and_safety() {
         );
     }
 }
+
+#[test]
+fn qwen4_mhc_mxfp8_cuda_parity() {
+    if !cuda_available() {
+        return;
+    }
+    use mlx_core::nn::Activations;
+
+    fn quantize_mxfp8(w: &MxArray) -> (MxArray, MxArray) {
+        let mut out_q: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+        let mut out_s: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+        let mut out_b: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+        let ok = unsafe {
+            mlx_sys::mlx_quantize(
+                w.as_raw_ptr(),
+                32,
+                8,
+                c"mxfp8".as_ptr(),
+                &mut out_q,
+                &mut out_s,
+                &mut out_b,
+            )
+        };
+        assert!(ok, "mlx_quantize mxfp8 failed");
+        assert!(out_b.is_null(), "mxfp8 quantize must not return biases");
+        (
+            MxArray::from_handle(out_q, "mxfp8_q").unwrap(),
+            MxArray::from_handle(out_s, "mxfp8_s").unwrap(),
+        )
+    }
+
+    fn qmm_mxfp8(x: &MxArray, w: &MxArray, s: &MxArray) -> MxArray {
+        let h = unsafe {
+            mlx_sys::mlx_quantized_matmul(
+                x.as_raw_ptr(),
+                w.as_raw_ptr(),
+                s.as_raw_ptr(),
+                std::ptr::null_mut(),
+                true,
+                32,
+                8,
+                c"mxfp8".as_ptr(),
+            )
+        };
+        assert!(!h.is_null(), "mlx_quantized_matmul mxfp8 failed");
+        MxArray::from_handle(h, "mxfp8_qmm").unwrap()
+    }
+
+    const HC: usize = 4;
+    let mut rng = Rng::new(0x4D58_4650);
+
+    for (h, rank) in [(2048usize, 256usize), (2560usize, 320usize)] {
+        let w = h * HC;
+
+        // Build MXFP8 down/up/inject weights, including an explicit all-zero
+        // group to exercise UE8M0 scale == 0 (2^-127).
+        let mut wd_vals: Vec<f32> = (0..rank * w)
+            .map(|_| f32_round_bf16(rng.uniform(-0.04, 0.04)))
+            .collect();
+        wd_vals[0..32].fill(0.0);
+        let wd_bf16 = bf16_array(&wd_vals, &[rank as i64, w as i64]);
+        let (wd_q, wd_s) = quantize_mxfp8(&wd_bf16);
+
+        let mut wu_vals: Vec<f32> = (0..w * rank)
+            .map(|_| f32_round_bf16(rng.uniform(-0.08, 0.08)))
+            .collect();
+        wu_vals[0..32].fill(0.0);
+        let wu_bf16 = bf16_array(&wu_vals, &[w as i64, rank as i64]);
+        let (wu_q, wu_s) = quantize_mxfp8(&wu_bf16);
+
+        let mut wi_vals: Vec<f32> = (0..HC * w)
+            .map(|_| f32_round_bf16(rng.uniform(-0.04, 0.04)))
+            .collect();
+        wi_vals[0..32].fill(0.0);
+        let wi_bf16 = bf16_array(&wi_vals, &[HC as i64, w as i64]);
+        let wi_fp16_bits: Vec<u16> = wi_vals
+            .iter()
+            .copied()
+            .map(|v| f16::from_f32(v).to_bits())
+            .collect();
+        let wi_fp16 = MxArray::from_float16(&wi_fp16_bits, &[HC as i64, w as i64]).unwrap();
+        let wi_fp32 = MxArray::from_float32(&wi_vals, &[HC as i64, w as i64]).unwrap();
+        let (wi_q, wi_s) = quantize_mxfp8(&wi_bf16);
+        let wi_bf16_t = wi_bf16.transpose(Some(&[1, 0])).unwrap();
+
+        for m in [1usize, 2, 3, 4, 8, 9, 16, 17, 32, 64] {
+            let norm_vals: Vec<f32> = (0..m * w)
+                .map(|_| f32_round_bf16(rng.uniform(-1.5, 1.5)))
+                .collect();
+            let norm_in = bf16_array(&norm_vals, &[1, m as i64, w as i64]);
+            let norm_2d = norm_in.reshape(&[m as i64, w as i64]).unwrap();
+
+            // Unfused MLX MXFP8 reference for down_act and inject_gate
+            let ref_down_raw = qmm_mxfp8(&norm_in, &wd_q, &wd_s);
+            let ref_down_arr = Activations::silu(&ref_down_raw.div_scalar(4.0).unwrap()).unwrap();
+            let ref_down = read_bf16_f32(&ref_down_arr);
+
+            let ref_inj_mxfp8_raw = qmm_mxfp8(&norm_in, &wi_q, &wi_s);
+            let ref_inj_mxfp8_arr =
+                Activations::sigmoid(&ref_inj_mxfp8_raw.div_scalar(4.0).unwrap())
+                    .unwrap()
+                    .mul_scalar(2.0)
+                    .unwrap();
+            let ref_inj_mxfp8 = read_bf16_f32(&ref_inj_mxfp8_arr);
+
+            let ref_inj_dense_raw = norm_2d.matmul(&wi_bf16_t).unwrap();
+            let ref_inj_dense_arr =
+                Activations::sigmoid(&ref_inj_dense_raw.div_scalar(4.0).unwrap())
+                    .unwrap()
+                    .mul_scalar(2.0)
+                    .unwrap();
+            let ref_inj_dense = read_bf16_f32(&ref_inj_dense_arr);
+
+            // 1. inj_mode = 0 (None)
+            let (got_d0, got_i0) =
+                hc_down_act_mxfp8_cuda(&norm_in, &wd_q, &wd_s, Qwen4HcInjectWeight::None, None)
+                    .unwrap()
+                    .expect("hc_down_act_mxfp8(None) admitted");
+            assert!(got_i0.is_none());
+            assert_close(
+                &format!("mxfp8 hc_down_act(H={h}, M={m}, None) down"),
+                &read_bf16_f32(&got_d0),
+                &ref_down,
+                5e-2,
+                5e-3,
+            );
+
+            // 2. inj_mode = 1 (MXFP8 inject)
+            let (got_d1, got_i1) = hc_down_act_mxfp8_cuda(
+                &norm_in,
+                &wd_q,
+                &wd_s,
+                Qwen4HcInjectWeight::None,
+                Some((&wi_q, &wi_s)),
+            )
+            .unwrap()
+            .expect("hc_down_act_mxfp8(MXFP8) admitted");
+            assert_close(
+                &format!("mxfp8 hc_down_act(H={h}, M={m}, MXFP8) down"),
+                &read_bf16_f32(&got_d1),
+                &ref_down,
+                5e-2,
+                5e-3,
+            );
+            assert_close(
+                &format!("mxfp8 hc_down_act(H={h}, M={m}, MXFP8) inj"),
+                &read_bf16_f32(got_i1.as_ref().unwrap()),
+                &ref_inj_mxfp8,
+                5e-2,
+                5e-3,
+            );
+
+            // 3. inj_mode = 2 (DenseBf16), 3 (DenseFp16), 4 (DenseFp32)
+            for (tag_i, inj_w) in [
+                ("DenseBf16", Qwen4HcInjectWeight::DenseBf16(&wi_bf16)),
+                ("DenseFp16", Qwen4HcInjectWeight::DenseFp16(&wi_fp16)),
+                ("DenseFp32", Qwen4HcInjectWeight::DenseFp32(&wi_fp32)),
+            ] {
+                let (got_dd, got_id) = hc_down_act_mxfp8_cuda(&norm_in, &wd_q, &wd_s, inj_w, None)
+                    .unwrap()
+                    .expect("hc_down_act_mxfp8(Dense) admitted");
+                assert_close(
+                    &format!("mxfp8 hc_down_act(H={h}, M={m}, {tag_i}) down"),
+                    &read_bf16_f32(&got_dd),
+                    &ref_down,
+                    5e-2,
+                    5e-3,
+                );
+                assert_close(
+                    &format!("mxfp8 hc_down_act(H={h}, M={m}, {tag_i}) inj"),
+                    &read_bf16_f32(got_id.as_ref().unwrap()),
+                    &ref_inj_dense,
+                    5e-2,
+                    5e-3,
+                );
+            }
+
+            // 4. hc_up_mix_mxfp8_cuda vs unfused MLX qmm_mxfp8 + sigmoid * normed -> mean(-2)
+            let got_mix = hc_up_mix_mxfp8_cuda(&ref_down_arr, &norm_in, &wu_q, &wu_s)
+                .unwrap()
+                .expect("hc_up_mix_mxfp8 admitted");
+            let ref_up = qmm_mxfp8(&ref_down_arr, &wu_q, &wu_s);
+            let ref_mix_arr = Activations::sigmoid(&ref_up)
+                .unwrap()
+                .mul(&norm_in)
+                .unwrap()
+                .reshape(&[1, m as i64, HC as i64, h as i64])
+                .unwrap()
+                .mean(Some(&[-2]), Some(false))
+                .unwrap();
+            assert_close(
+                &format!("mxfp8 hc_up_mix(H={h}, M={m})"),
+                &read_bf16_f32(&got_mix),
+                &read_bf16_f32(&ref_mix_arr),
+                5e-2,
+                5e-3,
+            );
+        }
+
+        // Larger prefill/batch sizes dispatched to `hc_up_mix_mxfp8_cuda` (up to M = 128).
+        for m in [65usize, 128] {
+            let norm_vals: Vec<f32> = (0..m * w)
+                .map(|_| f32_round_bf16(rng.uniform(-1.5, 1.5)))
+                .collect();
+            let norm_in = bf16_array(&norm_vals, &[1, m as i64, w as i64]);
+            let ref_down_raw = qmm_mxfp8(&norm_in, &wd_q, &wd_s);
+            let ref_down_arr = Activations::silu(&ref_down_raw.div_scalar(4.0).unwrap()).unwrap();
+
+            let got_mix = hc_up_mix_mxfp8_cuda(&ref_down_arr, &norm_in, &wu_q, &wu_s)
+                .unwrap()
+                .expect("hc_up_mix_mxfp8(65/128) admitted");
+            let ref_up = qmm_mxfp8(&ref_down_arr, &wu_q, &wu_s);
+            let ref_mix_arr = Activations::sigmoid(&ref_up)
+                .unwrap()
+                .mul(&norm_in)
+                .unwrap()
+                .reshape(&[1, m as i64, HC as i64, h as i64])
+                .unwrap()
+                .mean(Some(&[-2]), Some(false))
+                .unwrap();
+            assert_close(
+                &format!("mxfp8 hc_up_mix(H={h}, M={m})"),
+                &read_bf16_f32(&got_mix),
+                &read_bf16_f32(&ref_mix_arr),
+                5e-2,
+                5e-3,
+            );
+        }
+
+        // Contract guard: conflicting dense + MXFP8 inject must decline cleanly.
+        let norm_1 = bf16_array(&vec![0.25f32; w], &[1, 1, w as i64]);
+        assert!(
+            hc_down_act_mxfp8_cuda(
+                &norm_1,
+                &wd_q,
+                &wd_s,
+                Qwen4HcInjectWeight::DenseBf16(&wi_bf16),
+                Some((&wi_q, &wi_s)),
+            )
+            .unwrap()
+            .is_none(),
+            "conflicting dense + MXFP8 inject must decline cleanly"
+        );
+    }
+}
+
+#[test]
+fn qwen4_paged_qsa_batch_with_blocks_cuda_parity() {
+    if !cuda_available() {
+        eprintln!("skipping qwen4_paged_qsa_batch_with_blocks_cuda_parity: no CUDA GPU");
+        return;
+    }
+    use mlx_core::kernels::qwen4::cuda::{
+        PagedQsaBlockSelection, paged_qsa_attention_batch_lanes_tree_cuda,
+        paged_qsa_attention_batch_lanes_tree_with_blocks_cuda,
+    };
+
+    const HKV: usize = 2;
+    const HQ: usize = 8;
+    const D: usize = 256;
+    const PAGE: usize = 32;
+    const ID: usize = 128;
+    const IH: usize = 4;
+    const TOPK: usize = 512;
+    const SPARSE_PAGES: usize = 80; // 80 * 32 = 2560 tokens, 640 index blocks > 512
+    const SPARSE_IDX_BLOCKS: usize = SPARSE_PAGES * 8;
+    const T_TOT: usize = 4;
+    let scale = (D as f32).powf(-0.5);
+
+    let mut rng = Rng::new(0xB10C_4E57);
+    let k_pool_vals: Vec<f32> = (0..SPARSE_PAGES * HKV * PAGE * D)
+        .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+        .collect();
+    let v_pool_vals: Vec<f32> = (0..SPARSE_PAGES * HKV * PAGE * D)
+        .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+        .collect();
+    let idx_pool_vals: Vec<f32> = (0..SPARSE_PAGES * 8 * ID)
+        .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+        .collect();
+    let q_vals: Vec<f32> = (0..HQ * T_TOT * D)
+        .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+        .collect();
+    let iq_vals: Vec<f32> = (0..T_TOT * IH * ID)
+        .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+        .collect();
+
+    let k_pool = bf16_array(
+        &k_pool_vals,
+        &[SPARSE_PAGES as i64, HKV as i64, PAGE as i64, D as i64],
+    );
+    let v_pool = bf16_array(
+        &v_pool_vals,
+        &[SPARSE_PAGES as i64, HKV as i64, PAGE as i64, D as i64],
+    );
+    let idx_pool = bf16_array(&idx_pool_vals, &[SPARSE_PAGES as i64, 8, ID as i64]);
+    let q = bf16_array(&q_vals, &[1, HQ as i64, T_TOT as i64, D as i64]);
+    let iq = bf16_array(&iq_vals, &[T_TOT as i64, IH as i64, ID as i64]);
+
+    // -------------------------------------------------------------------------
+    // 1. Sparse case: ctx = 2560 > top_k_blocks * 4 (= 2048)
+    // -------------------------------------------------------------------------
+    {
+        let pages: Vec<i32> = (0..SPARSE_PAGES as i32).collect();
+        let bt = MxArray::from_int32(&pages, &[1, SPARSE_PAGES as i64]).unwrap();
+        let r2l = MxArray::zeros(&[T_TOT as i64], Some(DType::Int32)).unwrap();
+        let qends_host = [2557i32, 2558, 2559, 2560];
+        let qends = MxArray::from_int32(&qends_host, &[T_TOT as i64]).unwrap();
+        let lnb = MxArray::from_int32(&[SPARSE_IDX_BLOCKS as i32], &[1]).unwrap();
+
+        let ref_attn = paged_qsa_attention_batch_lanes_tree_cuda(
+            &q,
+            Some(&iq),
+            None,
+            &k_pool,
+            &v_pool,
+            None,
+            None,
+            Some(&idx_pool),
+            &bt,
+            &r2l,
+            &qends,
+            &lnb,
+            None,
+            None,
+            None,
+            scale,
+            TOPK,
+            None,
+        )
+        .unwrap()
+        .expect("sparse paged QSA baseline must be admitted");
+
+        let (got_attn, sel): (MxArray, PagedQsaBlockSelection) =
+            paged_qsa_attention_batch_lanes_tree_with_blocks_cuda(
+                &q,
+                Some(&iq),
+                None,
+                &k_pool,
+                &v_pool,
+                None,
+                None,
+                Some(&idx_pool),
+                &bt,
+                &r2l,
+                &qends,
+                &lnb,
+                None,
+                None,
+                None,
+                scale,
+                TOPK,
+                None,
+            )
+            .unwrap()
+            .expect("sparse paged QSA with_blocks must be admitted");
+
+        assert_eq!(
+            got_attn.to_uint16_native().unwrap(),
+            ref_attn.to_uint16_native().unwrap(),
+            "sparse out_attn must be bit-identical"
+        );
+        assert_eq!(
+            sel.block_ids.shape().unwrap().as_ref(),
+            &[T_TOT as i64, TOPK as i64]
+        );
+        assert_eq!(sel.block_ids.dtype().unwrap(), DType::Int32);
+        assert_eq!(sel.num_selected.shape().unwrap().as_ref(), &[T_TOT as i64]);
+        assert_eq!(sel.num_selected.dtype().unwrap(), DType::Int32);
+        assert_eq!(sel.row_is_dense.shape().unwrap().as_ref(), &[T_TOT as i64]);
+        assert_eq!(sel.row_is_dense.dtype().unwrap(), DType::Int32);
+
+        let block_ids = sel.block_ids.to_int32().unwrap();
+        let num_selected = sel.num_selected.to_int32().unwrap();
+        let row_is_dense = sel.row_is_dense.to_int32().unwrap();
+        for r in 0..T_TOT {
+            assert_eq!(
+                row_is_dense[r], 0,
+                "sparse row {r} must have row_is_dense==0"
+            );
+            assert_eq!(
+                num_selected[r], TOPK as i32,
+                "sparse row {r} must select exactly {TOPK} blocks"
+            );
+            let complete = (qends_host[r] / 4).min(SPARSE_IDX_BLOCKS as i32);
+            let row_slice = &block_ids[r * TOPK..(r + 1) * TOPK];
+            for i in 0..TOPK {
+                let b = row_slice[i];
+                assert!(
+                    b >= 0 && b < complete && b < SPARSE_IDX_BLOCKS as i32,
+                    "sparse row {r} slot {i}: invalid block id {b} (complete={complete})"
+                );
+                if i > 0 {
+                    assert!(
+                        row_slice[i - 1] < b,
+                        "sparse row {r} block_ids must be strictly ascending: [{}]={} >= [{}]={}",
+                        i - 1,
+                        row_slice[i - 1],
+                        i,
+                        b
+                    );
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Dense case: ctx = 512 <= top_k_blocks * 4 (= 2048), all_dense == true
+    // -------------------------------------------------------------------------
+    {
+        const DENSE_PAGES: usize = 16; // 16 * 32 = 512 tokens, 128 blocks <= 512
+        let pages: Vec<i32> = (0..DENSE_PAGES as i32).collect();
+        let bt = MxArray::from_int32(&pages, &[1, DENSE_PAGES as i64]).unwrap();
+        let r2l = MxArray::zeros(&[T_TOT as i64], Some(DType::Int32)).unwrap();
+        let qends = MxArray::from_int32(&[509, 510, 511, 512], &[T_TOT as i64]).unwrap();
+        let lnb = MxArray::from_int32(&[(DENSE_PAGES * 8) as i32], &[1]).unwrap();
+
+        let ref_attn = paged_qsa_attention_batch_lanes_tree_cuda(
+            &q, None, None, &k_pool, &v_pool, None, None, None, &bt, &r2l, &qends, &lnb, None,
+            None, None, scale, TOPK, None,
+        )
+        .unwrap()
+        .expect("dense paged QSA baseline must be admitted");
+
+        let (got_attn, sel) = paged_qsa_attention_batch_lanes_tree_with_blocks_cuda(
+            &q, None, None, &k_pool, &v_pool, None, None, None, &bt, &r2l, &qends, &lnb, None,
+            None, None, scale, TOPK, None,
+        )
+        .unwrap()
+        .expect("dense paged QSA with_blocks must be admitted");
+
+        assert_eq!(
+            got_attn.to_uint16_native().unwrap(),
+            ref_attn.to_uint16_native().unwrap(),
+            "dense out_attn must be bit-identical"
+        );
+        assert_eq!(
+            sel.block_ids.shape().unwrap().as_ref(),
+            &[T_TOT as i64, TOPK as i64]
+        );
+        assert_eq!(sel.block_ids.dtype().unwrap(), DType::Int32);
+        assert_eq!(sel.num_selected.shape().unwrap().as_ref(), &[T_TOT as i64]);
+        assert_eq!(sel.num_selected.dtype().unwrap(), DType::Int32);
+        assert_eq!(sel.row_is_dense.shape().unwrap().as_ref(), &[T_TOT as i64]);
+        assert_eq!(sel.row_is_dense.dtype().unwrap(), DType::Int32);
+
+        let block_ids = sel.block_ids.to_int32().unwrap();
+        let num_selected = sel.num_selected.to_int32().unwrap();
+        let row_is_dense = sel.row_is_dense.to_int32().unwrap();
+        for r in 0..T_TOT {
+            assert_eq!(
+                row_is_dense[r], 1,
+                "dense row {r} must have row_is_dense==1"
+            );
+            assert_eq!(
+                num_selected[r], 0,
+                "dense row {r} must have num_selected==0"
+            );
+            assert!(
+                block_ids[r * TOPK..(r + 1) * TOPK].iter().all(|&b| b == 0),
+                "dense row {r} block_ids must be zero-filled"
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Mixed-lane case: lane 0 dense (ctx=128), lane 1 sparse (ctx=2560)
+    // -------------------------------------------------------------------------
+    {
+        let mut bt_flat = vec![-1i32; 2 * SPARSE_PAGES];
+        for p in 0..4 {
+            bt_flat[p] = p as i32;
+        }
+        for p in 0..SPARSE_PAGES {
+            bt_flat[SPARSE_PAGES + p] = p as i32;
+        }
+        let bt = MxArray::from_int32(&bt_flat, &[2, SPARSE_PAGES as i64]).unwrap();
+        let r2l = MxArray::from_int32(&[0, 0, 1, 1], &[T_TOT as i64]).unwrap();
+        let qends_host = [127i32, 128, 2559, 2560];
+        let qends = MxArray::from_int32(&qends_host, &[T_TOT as i64]).unwrap();
+        let lnb = MxArray::from_int32(&[32, SPARSE_IDX_BLOCKS as i32], &[2]).unwrap();
+
+        let ref_attn = paged_qsa_attention_batch_lanes_tree_cuda(
+            &q,
+            Some(&iq),
+            None,
+            &k_pool,
+            &v_pool,
+            None,
+            None,
+            Some(&idx_pool),
+            &bt,
+            &r2l,
+            &qends,
+            &lnb,
+            None,
+            None,
+            None,
+            scale,
+            TOPK,
+            None,
+        )
+        .unwrap()
+        .expect("mixed paged QSA baseline must be admitted");
+
+        let (got_attn, sel) = paged_qsa_attention_batch_lanes_tree_with_blocks_cuda(
+            &q,
+            Some(&iq),
+            None,
+            &k_pool,
+            &v_pool,
+            None,
+            None,
+            Some(&idx_pool),
+            &bt,
+            &r2l,
+            &qends,
+            &lnb,
+            None,
+            None,
+            None,
+            scale,
+            TOPK,
+            None,
+        )
+        .unwrap()
+        .expect("mixed paged QSA with_blocks must be admitted");
+
+        assert_eq!(
+            got_attn.to_uint16_native().unwrap(),
+            ref_attn.to_uint16_native().unwrap(),
+            "mixed out_attn must be bit-identical"
+        );
+        let block_ids = sel.block_ids.to_int32().unwrap();
+        let num_selected = sel.num_selected.to_int32().unwrap();
+        let row_is_dense = sel.row_is_dense.to_int32().unwrap();
+        for r in 0..2 {
+            assert_eq!(
+                row_is_dense[r], 1,
+                "mixed dense row {r} must have row_is_dense==1"
+            );
+            assert_eq!(
+                num_selected[r], 0,
+                "mixed dense row {r} must have num_selected==0"
+            );
+        }
+        for r in 2..4 {
+            assert_eq!(
+                row_is_dense[r], 0,
+                "mixed sparse row {r} must have row_is_dense==0"
+            );
+            assert_eq!(num_selected[r], TOPK as i32);
+            let complete = (qends_host[r] / 4).min(SPARSE_IDX_BLOCKS as i32);
+            let row_slice = &block_ids[r * TOPK..(r + 1) * TOPK];
+            for i in 0..TOPK {
+                let b = row_slice[i];
+                assert!(b >= 0 && b < complete);
+                if i > 0 {
+                    assert!(row_slice[i - 1] < b);
+                }
+            }
+        }
+    }
+}

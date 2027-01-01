@@ -677,6 +677,17 @@ impl LookupIndex {
         self.proposal_slice(max_count).to_vec()
     }
 
+    /// Propose a 1D SAM continuation chain of up to `max_len` tokens (e.g.
+    /// [`super::MAX_LOOKUP_CHAIN_32`] = 31 for solo CUDA Chain-32 verification)
+    /// when a suffix match of length `>= MIN_MATCH` exists. Returns
+    /// `(match_len, proposals)`.
+    pub fn propose_chain(&self, max_len: usize) -> (usize, Vec<u32>) {
+        if self.match_len < Self::MIN_MATCH || max_len == 0 {
+            return (0, Vec::new());
+        }
+        (self.match_len, self.proposals(max_len))
+    }
+
     #[inline]
     fn slot_hash(from: u32, token: u32) -> u64 {
         let mut key = (u64::from(from) << 32) | u64::from(token);

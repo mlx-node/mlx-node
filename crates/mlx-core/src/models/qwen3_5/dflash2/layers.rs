@@ -239,16 +239,21 @@ pub struct DFlash2Attention {
 }
 
 impl DFlash2Attention {
-    /// `rope(k_norm(keys))` as `[B, HK, T, D]` from `[B, T, HK * D]` rows.
-    fn finish_keys(&self, keys: &MxArray, base: i32) -> Result<MxArray> {
+    /// `k_norm(keys)` as `[B, HK, T, D]` (pre-RoPE) from `[B, T, HK * D]` rows.
+    pub fn finish_keys_pre_rope(&self, keys: &MxArray) -> Result<MxArray> {
         let keys = keys.reshape(&[
             keys.shape_at(0)?,
             keys.shape_at(1)?,
             self.num_kv_heads,
             self.head_dim,
         ])?;
-        let keys = self.k_norm.forward(&keys)?.transpose(Some(&[0, 2, 1, 3]))?;
-        self.rope.forward(&keys, Some(base))
+        self.k_norm.forward(&keys)?.transpose(Some(&[0, 2, 1, 3]))
+    }
+
+    /// `rope(k_norm(keys))` as `[B, HK, T, D]` from `[B, T, HK * D]` rows.
+    fn finish_keys(&self, keys: &MxArray, base: i32) -> Result<MxArray> {
+        let pre_rope = self.finish_keys_pre_rope(keys)?;
+        self.rope.forward(&pre_rope, Some(base))
     }
 
     /// `[B, HK, T, D]` values from `[B, T, HK * D]` rows.
@@ -286,6 +291,29 @@ impl DFlash2Attention {
             keys,
             self.finish_values(value_prefix.as_ref().unwrap_or(&projected_values))?,
         ))
+    }
+
+    /// Single-pass `k_proj + k_norm` + `v_proj` returning
+    /// `(k_pre_rope, k_post_rope, v)` as `[B, HK, T, D]` with zero extra matmuls.
+    pub fn project_context_rows_with_pre_rope(
+        &self,
+        x: &MxArray,
+        base: i32,
+        retained_rows: Option<i64>,
+    ) -> Result<(MxArray, MxArray, MxArray)> {
+        let projected_keys = self.k_proj.forward(x)?;
+        let key_prefix = retained_rows
+            .map(|rows| projected_keys.slice_axis(1, 0, rows))
+            .transpose()?;
+        let k_pre_rope =
+            self.finish_keys_pre_rope(key_prefix.as_ref().unwrap_or(&projected_keys))?;
+        let k_post_rope = self.rope.forward(&k_pre_rope, Some(base))?;
+        let projected_values = self.v_proj.forward(x)?;
+        let value_prefix = retained_rows
+            .map(|rows| projected_values.slice_axis(1, 0, rows))
+            .transpose()?;
+        let values = self.finish_values(value_prefix.as_ref().unwrap_or(&projected_values))?;
+        Ok((k_pre_rope, k_post_rope, values))
     }
 
     /// Whether Q/K projections use GGUF interleaved RoPE (`traditional = true`)

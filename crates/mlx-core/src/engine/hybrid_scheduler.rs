@@ -1232,7 +1232,12 @@ pub trait HybridSchedulerBackend: PagedBackend + Sized {
     /// that mutated recurrent state in-place can quarantine affected lanes
     /// before rolling back KV pages.
     fn note_scheduled_verify_failed(&mut self, _seq_ids: &[SeqId], _reason: &str) {}
-    /// Attempt a single-cycle solo verify-tree step (up to `max_nodes <= 16` nodes)
+    /// Maximum nodes one solo verify-tree step may verify (defaults to `16`;
+    /// Qwen4 CUDA Chain-32 overrides to `32`).
+    fn solo_tree_max_nodes(&self) -> usize {
+        16
+    }
+    /// Attempt a single-cycle solo verify-tree step (up to `max_nodes <= solo_tree_max_nodes()`)
     /// when only one speculative decode row is active in the current scheduler step.
     ///
     /// Returning `Ok(None)` falls back seamlessly to the existing 1D speculative wave

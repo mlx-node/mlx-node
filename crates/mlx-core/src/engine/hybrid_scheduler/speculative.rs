@@ -408,8 +408,19 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             #[cfg(not(any(test, feature = "test-hooks")))]
             let has_test_hooks = false;
 
-            let tree_max_nodes: usize = 16;
-            let tree_max_depth: usize = work[0].remaining.saturating_sub(1).min(15);
+            let backend_max_nodes = self.inner.solo_tree_max_nodes().clamp(16, 32);
+            let mut tree_max_nodes: usize = backend_max_nodes;
+            let mut tree_max_depth: usize = work[0]
+                .remaining
+                .saturating_sub(1)
+                .min(tree_max_nodes.saturating_sub(1));
+            if let Some(cut) = work[0].cut.as_ref()
+                && tree_max_nodes > 16
+                && cut.touches(tree_max_depth)
+            {
+                tree_max_nodes = 16;
+                tree_max_depth = work[0].remaining.saturating_sub(1).min(15);
+            }
             let solo_tree_eligible = !has_test_hooks
                 && work[0].cap >= 1
                 && work[0].remaining > 1

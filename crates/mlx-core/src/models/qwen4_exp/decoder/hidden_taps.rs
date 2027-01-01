@@ -46,6 +46,7 @@ pub(super) fn to_bf16(x: &MxArray) -> Result<MxArray> {
 }
 
 /// The taps of one finished pass.
+#[derive(Clone)]
 pub struct TappedRows {
     /// The sequence row of the pass's first row.
     pub first: usize,

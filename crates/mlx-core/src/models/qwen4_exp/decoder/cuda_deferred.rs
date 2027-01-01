@@ -401,6 +401,11 @@ pub struct TreeVerifyTicket {
     pub(in super::super) gdn_tapes: Vec<Option<VerifyGdnLayerTape>>,
     pub(in super::super) ple_tapes: Vec<Option<VerifyPleLayerTape>>,
     pub(in super::super) attn_tapes: Vec<Option<VerifyAttnLayerTape>>,
+    /// Layer 39 (last QSA layer) sparse block selection exported when
+    /// `plan.need_indexer` is true, plus this lane's starting row offset inside
+    /// the wave-shared `[T_tot, ...]` selection tensors (`0` for solo).
+    pub(in super::super) qsa_block_selection:
+        Option<(crate::kernels::qwen4::PagedQsaBlockSelection, usize)>,
 }
 
 impl Decoder {
