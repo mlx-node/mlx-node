@@ -1438,6 +1438,16 @@ impl DFlash2ContextCache {
         }
     }
 
+    pub fn async_eval(&self) -> Result<()> {
+        let mut arrays = Vec::new();
+        self.collect_arrays(&mut arrays);
+        if arrays.is_empty() {
+            Ok(())
+        } else {
+            MxArray::async_eval_arrays_with_context(&arrays, "dflash2::context_cache_async_eval")
+        }
+    }
+
     /// Splash `QwenStateStorage::restore` with the draft side: the ring
     /// of a state at `lineage.len()`, whose newest rows (at most the ring's
     /// `sliding_window - 1`) are projected again from `window`'s 4-bit rows
@@ -1449,7 +1459,7 @@ impl DFlash2ContextCache {
         window: &DraftContextWindow,
         lineage: &[u32],
     ) -> Result<DFlash2ContextCache> {
-        Self::restore_inner(ring, model, window, lineage)
+        Self::restore_inner(ring, model, window, lineage, false)
     }
 
     #[cfg(feature = "test-hooks")]
@@ -1460,7 +1470,36 @@ impl DFlash2ContextCache {
         window: &DraftContextWindow,
         lineage: &[u32],
     ) -> Result<DFlash2ContextCache> {
-        Self::restore_inner(ring, model, window, lineage)
+        Self::restore_inner(ring, model, window, lineage, false)
+    }
+
+    /// Async counterpart to [`Self::restore`]: submits the restored draft KV
+    /// ring asynchronously on overlap-capable GPU backends (Metal / CUDA) so
+    /// prefix-hit Turn 2+ restore overlaps with subsequent suffix prefill or
+    /// decode without stalling the host thread.
+    ///
+    /// Callers restoring from a live mutable [`DraftContextWindow`] MUST first
+    /// freeze a read-only snapshot via `DraftContextWindow::detach_snapshot()`
+    /// so later `store_rows` writes cannot race with the in-flight async reads.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn restore_async(
+        ring: DFlash2ContextCache,
+        model: &DFlash2Model,
+        window: &DraftContextWindow,
+        lineage: &[u32],
+    ) -> Result<DFlash2ContextCache> {
+        Self::restore_inner(ring, model, window, lineage, true)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn restore_async(
+        ring: DFlash2ContextCache,
+        model: &DFlash2Model,
+        window: &DraftContextWindow,
+        lineage: &[u32],
+    ) -> Result<DFlash2ContextCache> {
+        Self::restore_inner(ring, model, window, lineage, true)
     }
 
     fn restore_inner(
@@ -1468,6 +1507,7 @@ impl DFlash2ContextCache {
         model: &DFlash2Model,
         window: &DraftContextWindow,
         lineage: &[u32],
+        async_eval: bool,
     ) -> Result<DFlash2ContextCache> {
         let depth = u32::try_from(lineage.len())
             .map_err(|_| Error::from_reason("DFlash2 state lineage exceeds u32"))?;
@@ -1499,7 +1539,14 @@ impl DFlash2ContextCache {
             let fused = rows.reshape(&[1, i64::from(depth - first), i64::from(window.width())])?;
             let projected = ring.project(model, &fused, first as i32)?;
             ring.append_projected(projected, &lineage[first as usize..])?;
-            ring.eval()?;
+            if async_eval
+                && (crate::accelerator::supports_async_overlap()
+                    || crate::accelerator::cuda_ops_available())
+            {
+                ring.async_eval()?;
+            } else {
+                ring.eval()?;
+            }
         }
         ring.clear_pre_propose_handles();
         Ok(ring)

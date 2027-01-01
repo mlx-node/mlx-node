@@ -6,10 +6,9 @@ use napi::bindgen_prelude::*;
 
 use super::cache::DFlash2ContextCache;
 use super::layers::{DraftLayerOutput, DraftResidual};
-use super::selector::{SelectorPath, apply_post_edge_softcap};
+use super::selector::SelectorPath;
 use super::spanned_head::{
     DraftAf4G64CacheEntry, ResolvedDraftHead, SpannedDraftHeads, SpannedVocabLayout,
-    remap_spanned_candidate_ids,
 };
 use super::{DFlash2Model, EmbeddedLmHead};
 use crate::array::{DType, MxArray};
@@ -1194,35 +1193,56 @@ impl DFlash2Model {
                 let draft_hidden = hidden.slice_axis(1, 1, rows)?;
                 let mut confidence = None;
                 let anchor = args[0].slice_axis(1, 0, 1)?.reshape(&[1])?;
-                let logits = if let Some(head) = draft_head {
-                    head.forward_proposal_logits(&hidden, &draft_hidden, 1, rows)?
-                } else if self.compiled.project_proposals_only
-                    || crate::accelerator::cuda_ops_available()
-                {
-                    // Project only the proposal rows (skipping anchor row 0) when
-                    // the target opts into proposal-only projection (e.g. Muse-Glimmer
-                    // with Metal Q4K/Q6K M=4..8 NAX) or on CUDA.
-                    match target_lm_head {
-                        Some(head) => head.forward_logits(&draft_hidden)?,
-                        None => target_embedding.as_linear(&draft_hidden)?,
-                    }
+                let (candidates, scores) = if let Some((topk_ids, topk_vals)) = self
+                    .try_fused_q4k_draft_topk(
+                        target_lm_head.map(EmbeddedLmHead::Proj),
+                        draft_head,
+                        &draft_hidden,
+                    )? {
+                    self.selector.select_lattice_arrays_from_topk(
+                        &draft_hidden,
+                        topk_ids,
+                        topk_vals,
+                        &anchor,
+                        None,
+                        Some(DType::Float32),
+                    )?
                 } else {
-                    // Match `propose_with`: run the full-vocab head on the whole
-                    // block (anchor + proposals, 8 rows) so Metal keeps its
-                    // K-quant M = 8 NAX route and eager/compiled stay bit-identical.
-                    let full_logits = match target_lm_head {
-                        Some(head) => head.forward_logits(&hidden)?,
-                        None => target_embedding.as_linear(&hidden)?,
+                    let logits = if let Some(head) = draft_head {
+                        head.forward_proposal_logits(&hidden, &draft_hidden, 1, rows)?
+                    } else if self.compiled.project_proposals_only
+                        || crate::accelerator::cuda_ops_available()
+                    {
+                        // Project only the proposal rows (skipping anchor row 0) when
+                        // the target opts into proposal-only projection (e.g. Muse-Glimmer
+                        // with Metal Q4K/Q6K M=4..8 NAX) or on CUDA.
+                        match target_lm_head {
+                            Some(head) => head.forward_logits(&draft_hidden)?,
+                            None => target_embedding.as_linear(&draft_hidden)?,
+                        }
+                    } else {
+                        // Match `propose_with`: run the full-vocab head on the whole
+                        // block (anchor + proposals, 8 rows) so Metal keeps its
+                        // K-quant M = 8 NAX route and eager/compiled stay bit-identical.
+                        let full_logits = match target_lm_head {
+                            Some(head) => head.forward_logits(&hidden)?,
+                            None => target_embedding.as_linear(&hidden)?,
+                        };
+                        full_logits.slice_axis(1, 1, rows)?
                     };
-                    full_logits.slice_axis(1, 1, rows)?
+                    self.selector.select_lattice_arrays(
+                        &draft_hidden,
+                        &logits,
+                        &anchor,
+                        spanned_layout,
+                    )?
                 };
-                let (path, _) = self.selector.select_with_anchor(
-                    &draft_hidden,
-                    &logits,
-                    &anchor,
+                let (path, _) = self.selector.select_from_lattice(
+                    &candidates,
+                    &scores,
+                    (rows - 1) as usize,
                     0.0,
                     true,
-                    spanned_layout,
                     with_confidence.then_some(&mut confidence),
                     &mut rand::rng(),
                 )?;
@@ -1377,25 +1397,43 @@ impl DFlash2Model {
                 let hidden = output.hidden_and_normalized(&self.norm)?.1;
                 let draft_hidden = hidden.slice_axis(1, 1, 1 + head_rows)?;
                 let mut confidence = None;
-                let logits = if let Some(head) = draft_head {
-                    head.forward_proposal_logits(&hidden, &draft_hidden, 1, 1 + head_rows)?
-                } else if crate::accelerator::cuda_ops_available() {
-                    target_lm_head.forward_logits(&draft_hidden)?
+                let (candidates, scores) = if let Some((topk_ids, topk_vals)) =
+                    self.try_fused_q4k_draft_topk(Some(target_lm_head), draft_head, &draft_hidden)?
+                {
+                    self.selector.select_lattice_arrays_from_topk(
+                        &draft_hidden,
+                        topk_ids,
+                        topk_vals,
+                        &args[2],
+                        None,
+                        Some(DType::Float32),
+                    )?
                 } else {
-                    // Match `propose_with` / `propose_compiled`: run the full-vocab head
-                    // on the whole block (anchor + proposals, M=8) so Metal keeps its
-                    // K-quant M = 8 NAX route and eager/compiled stay bit-identical.
-                    target_lm_head
-                        .forward_logits(&hidden)?
-                        .slice_axis(1, 1, 1 + head_rows)?
+                    let logits = if let Some(head) = draft_head {
+                        head.forward_proposal_logits(&hidden, &draft_hidden, 1, 1 + head_rows)?
+                    } else if crate::accelerator::cuda_ops_available() {
+                        target_lm_head.forward_logits(&draft_hidden)?
+                    } else {
+                        // Match `propose_with` / `propose_compiled`: run the full-vocab head
+                        // on the whole block (anchor + proposals, M=8) so Metal keeps its
+                        // K-quant M = 8 NAX route and eager/compiled stay bit-identical.
+                        target_lm_head
+                            .forward_logits(&hidden)?
+                            .slice_axis(1, 1, 1 + head_rows)?
+                    };
+                    self.selector.select_lattice_arrays(
+                        &draft_hidden,
+                        &logits,
+                        &args[2],
+                        spanned_layout,
+                    )?
                 };
-                let (path, _) = self.selector.select_with_anchor(
-                    &draft_hidden,
-                    &logits,
-                    &args[2],
+                let (path, _) = self.selector.select_from_lattice(
+                    &candidates,
+                    &scores,
+                    head_rows as usize,
                     0.0,
                     true,
-                    spanned_layout,
                     with_confidence.then_some(&mut confidence),
                     &mut rand::rng(),
                 )?;
@@ -1532,33 +1570,49 @@ impl DFlash2Model {
             let hidden = output.hidden_and_normalized(&self.norm)?.1;
             let draft_hidden = hidden.slice_axis(1, 1, rows)?;
             let anchor = args[0].slice_axis(1, 0, 1)?.reshape(&[1])?;
-            let logits = if let Some(head) = draft_head {
-                head.forward_proposal_logits(&hidden, &draft_hidden, 1, rows)?
-            } else if self.compiled.project_proposals_only
-                || crate::accelerator::cuda_ops_available()
-            {
-                // Project only the proposal rows (skipping anchor row 0) when
-                // the target opts into proposal-only projection or on CUDA.
-                match target_lm_head {
-                    Some(head) => head.forward_logits(&draft_hidden)?,
-                    None => target_embedding.as_linear(&draft_hidden)?,
-                }
+            let (candidates, scores) = if let Some((topk_ids, topk_vals)) = self
+                .try_fused_q4k_draft_topk(
+                    target_lm_head.map(EmbeddedLmHead::Proj),
+                    draft_head,
+                    &draft_hidden,
+                )? {
+                self.selector.select_lattice_arrays_from_topk(
+                    &draft_hidden,
+                    topk_ids,
+                    topk_vals,
+                    &anchor,
+                    None,
+                    Some(DType::Float32),
+                )?
             } else {
-                // Match `propose_tree_lattice_arrays`: run the full-vocab head on
-                // the whole block (anchor + proposals) so Metal keeps its K-quant
-                // M = 8 NAX route and eager/compiled stay bit-identical.
-                let full_logits = match target_lm_head {
-                    Some(head) => head.forward_logits(&hidden)?,
-                    None => target_embedding.as_linear(&hidden)?,
+                let logits = if let Some(head) = draft_head {
+                    head.forward_proposal_logits(&hidden, &draft_hidden, 1, rows)?
+                } else if self.compiled.project_proposals_only
+                    || crate::accelerator::cuda_ops_available()
+                {
+                    // Project only the proposal rows (skipping anchor row 0) when
+                    // the target opts into proposal-only projection or on CUDA.
+                    match target_lm_head {
+                        Some(head) => head.forward_logits(&draft_hidden)?,
+                        None => target_embedding.as_linear(&draft_hidden)?,
+                    }
+                } else {
+                    // Match `propose_tree_lattice_arrays`: run the full-vocab head on
+                    // the whole block (anchor + proposals) so Metal keeps its K-quant
+                    // M = 8 NAX route and eager/compiled stay bit-identical.
+                    let full_logits = match target_lm_head {
+                        Some(head) => head.forward_logits(&hidden)?,
+                        None => target_embedding.as_linear(&hidden)?,
+                    };
+                    full_logits.slice_axis(1, 1, rows)?
                 };
-                full_logits.slice_axis(1, 1, rows)?
+                self.selector.select_lattice_arrays(
+                    &draft_hidden,
+                    &logits,
+                    &anchor,
+                    spanned_layout,
+                )?
             };
-            let (candidates, scores) = self.selector.select_lattice_arrays(
-                &draft_hidden,
-                &logits,
-                &anchor,
-                spanned_layout,
-            )?;
             let mut outputs = vec![candidates, scores];
             outputs.extend(buffers);
             Ok(outputs)
@@ -1725,31 +1779,44 @@ impl DFlash2Model {
                 pending.ok_or_else(|| Error::from_reason("compiled draft has no layers"))?;
             let hidden = output.hidden_and_normalized(&self.norm)?.1;
             let draft_hidden = hidden.slice_axis(1, 1, rows)?;
-            let logits = if let Some(head) = draft_head {
-                // Use `forward_proposal_logits` so Metal NAX tiled `a4g64@t64`
-                // keeps its M = 8 `qmm_m8_nax_t64` route on 7-proposal blocks,
-                // staying bit-identical with eager `propose_tree_lattice_arrays_embedded`.
-                head.forward_proposal_logits(&hidden, &draft_hidden, 1, rows)?
-            } else if proposals_only {
-                // Project only the `block_size` proposal rows (skipping unused
-                // anchor row 0) when the target requests proposal-only logits
-                // or on CUDA.
-                target_lm_head.forward_logits(&draft_hidden)?
+            let (candidates, scores) = if let Some((topk_ids, topk_vals)) =
+                self.try_fused_q4k_draft_topk(Some(target_lm_head), draft_head, &draft_hidden)?
+            {
+                self.selector.select_lattice_arrays_from_topk(
+                    &draft_hidden,
+                    topk_ids,
+                    topk_vals,
+                    &args[2],
+                    None,
+                    Some(DType::Float32),
+                )?
             } else {
-                // Match `propose_compiled` / `propose_tree_lattice_compiled`: run the
-                // full-vocab head on the whole block (anchor + proposals, M=8) so
-                // Metal keeps its K-quant M = 8 NAX route and eager/compiled stay
-                // bit-identical.
-                target_lm_head
-                    .forward_logits(&hidden)?
-                    .slice_axis(1, 1, rows)?
+                let logits = if let Some(head) = draft_head {
+                    // Use `forward_proposal_logits` so Metal NAX tiled `a4g64@t64`
+                    // keeps its M = 8 `qmm_m8_nax_t64` route on 7-proposal blocks,
+                    // staying bit-identical with eager `propose_tree_lattice_arrays_embedded`.
+                    head.forward_proposal_logits(&hidden, &draft_hidden, 1, rows)?
+                } else if proposals_only {
+                    // Project only the `block_size` proposal rows (skipping unused
+                    // anchor row 0) when the target requests proposal-only logits
+                    // or on CUDA.
+                    target_lm_head.forward_logits(&draft_hidden)?
+                } else {
+                    // Match `propose_compiled` / `propose_tree_lattice_compiled`: run the
+                    // full-vocab head on the whole block (anchor + proposals, M=8) so
+                    // Metal keeps its K-quant M = 8 NAX route and eager/compiled stay
+                    // bit-identical.
+                    target_lm_head
+                        .forward_logits(&hidden)?
+                        .slice_axis(1, 1, rows)?
+                };
+                self.selector.select_lattice_arrays(
+                    &draft_hidden,
+                    &logits,
+                    &args[2],
+                    spanned_layout,
+                )?
             };
-            let (candidates, scores) = self.selector.select_lattice_arrays(
-                &draft_hidden,
-                &logits,
-                &args[2],
-                spanned_layout,
-            )?;
             let mut outputs = vec![candidates, scores];
             outputs.extend(buffers);
             Ok(outputs)
@@ -2158,16 +2225,11 @@ impl DFlash2Model {
             return Ok(Vec::new());
         }
         let n_i64 = n as i64;
-        let length = hidden.shape_at(1)? as usize;
-        let len_i64 = length as i64;
+        let len_i64 = hidden.shape_at(1)?;
         let top_k = self.selector.top_k;
         let k_i64 = top_k as i64;
         let logits_vocab = logits.shape_at(2)? as usize;
-        let active_vocab = self
-            .selector
-            .valid_vocab_size
-            .unwrap_or(self.selector.vocab_size)
-            .min(self.selector.vocab_size);
+        let active_vocab = self.selector.effective_valid_vocab_size();
         let logits_sliced;
         let active_logits = if spanned_layout.is_none() && logits_vocab > active_vocab {
             logits_sliced = logits.slice_axis(2, 0, active_vocab as i64)?;
@@ -2189,162 +2251,15 @@ impl DFlash2Model {
             let unary = active_logits.take_along_axis(&candidates, -1)?;
             (candidates, unary)
         };
-        let rank_i64 = self.selector.rank as i64;
-        let all_candidates = if all_candidates.dtype()? == DType::Int32 {
-            all_candidates
-        } else {
-            all_candidates.astype(DType::Int32)?
-        };
-        let all_candidates = if let Some(layout) = spanned_layout {
-            remap_spanned_candidate_ids(&all_candidates, layout)?
-        } else {
-            all_candidates
-        };
-        let all_projected = self.selector.hidden_projection.forward(hidden)?; // [N, L, rank]
-
-        let softcap = self
-            .selector
-            .post_softcap
-            .filter(|&c| c > 0.0)
-            .unwrap_or(0.0);
-        let use_cuda = crate::accelerator::cuda_ops_available();
-        let use_metal = !use_cuda
-            && (softcap > 0.0
-                || !matches!(
-                    std::env::var("MLX_DFLASH2_SELECTOR_EDGES_FP32")
-                        .ok()
-                        .as_deref()
-                        .map(str::trim),
-                    Some("0" | "false" | "FALSE" | "off" | "OFF")
-                ))
-            && unsafe { sys::mlx_metal_is_available() && sys::mlx_default_device() == 1 };
-        let has_dense_codebooks = matches!(
-            self.selector.predecessor_codebook.raw_view(),
-            Some(EmbeddingRawView::Dense(_))
-        ) && matches!(
-            self.selector.successor_codebook.raw_view(),
-            Some(EmbeddingRawView::Dense(_))
-        );
-        if top_k == 16
-            && self.selector.rank == 256
-            && (use_cuda || use_metal)
-            && has_dense_codebooks
-        {
-            let predecessor = self.selector.predecessor_codebook.get_weight();
-            let successor = self.selector.successor_codebook.get_weight();
-            let unary_arg;
-            let unary_ref = if use_cuda || all_unary.dtype()? == DType::Float32 {
-                &all_unary
-            } else {
-                unary_arg = all_unary.astype(DType::Float32)?;
-                &unary_arg
-            };
-            if use_metal
-                && n > 1
-                && let Some(all_scores) = crate::kernels::dflash2::selector_edges(
-                    &all_candidates,
-                    unary_ref,
-                    &all_projected,
-                    &predecessor,
-                    &successor,
-                    anchor_ids,
-                    softcap,
-                )
-            {
-                let cand_bounds: Vec<i64> = (1..n_i64).collect();
-                let score_bounds: Vec<i64> = (1..n_i64).map(|i| i * len_i64).collect();
-                let cand_lanes = all_candidates.split_sections(&cand_bounds, 0)?;
-                let score_lanes = all_scores
-                    .reshape(&[n_i64 * len_i64, k_i64, k_i64])?
-                    .split_sections(&score_bounds, 0)?;
-                return Ok(cand_lanes.into_iter().zip(score_lanes).collect());
-            }
-            let mut pairs = Vec::with_capacity(n);
-            let mut all_ok = true;
-            for i in 0..n {
-                let bi = i as i64;
-                let cand_i = all_candidates.slice_axis(0, bi, bi + 1)?;
-                let unary_i = unary_ref.slice_axis(0, bi, bi + 1)?;
-                let proj_i = all_projected
-                    .slice_axis(0, bi, bi + 1)?
-                    .reshape(&[len_i64, 1, rank_i64])?;
-                let anchor_i = anchor_ids.slice_axis(0, bi, bi + 1)?;
-                if let Some(scores) = crate::kernels::dflash2::selector_edges(
-                    &cand_i,
-                    &unary_i,
-                    &proj_i,
-                    &predecessor,
-                    &successor,
-                    &anchor_i,
-                    softcap,
-                ) {
-                    pairs.push((cand_i, scores));
-                } else {
-                    all_ok = false;
-                    break;
-                }
-            }
-            if all_ok {
-                return Ok(pairs);
-            }
-        }
-
-        // Batched MLX fallback path (exact match to `edge_scores_batched_anchors`,
-        // consuming the traced `[N]` Int32 `anchor_ids` tensor directly).
-        let candidate_flat = all_candidates.reshape(&[n_i64 * len_i64 * k_i64])?;
-        let successors = self
-            .selector
-            .successor_codebook
-            .forward(&candidate_flat)?
-            .reshape(&[n_i64, len_i64, k_i64, rank_i64])?;
-        let anchor_embeddings = self
-            .selector
-            .predecessor_codebook
-            .forward(anchor_ids)?
-            .reshape(&[n_i64, 1, 1, rank_i64])?
-            .broadcast_to(&[n_i64, 1, k_i64, rank_i64])?;
-        let predecessors = if length > 1 {
-            let prev_ids = all_candidates.slice_axis(1, 0, len_i64 - 1)?;
-            let previous = self
-                .selector
-                .predecessor_codebook
-                .forward(&prev_ids.reshape(&[n_i64 * (len_i64 - 1) * k_i64])?)?
-                .reshape(&[n_i64, len_i64 - 1, k_i64, rank_i64])?;
-            MxArray::concatenate(&anchor_embeddings, &previous, 1)?
-        } else {
-            anchor_embeddings
-        };
-        let proj_4d = all_projected.reshape(&[n_i64, len_i64, 1, rank_i64])?;
-        let edges = predecessors
-            .mul(&proj_4d)?
-            .matmul(&successors.transpose(Some(&[0, 1, 3, 2]))?)?;
-        let unary_4d = all_unary.reshape(&[n_i64, len_i64, 1, k_i64])?;
-        let all_scores = if softcap > 0.0 {
-            let unary_f32 = if unary_4d.dtype()? == DType::Float32 {
-                unary_4d
-            } else {
-                unary_4d.astype(DType::Float32)?
-            };
-            let scores_f32 = edges.astype(DType::Float32)?.add(&unary_f32)?;
-            apply_post_edge_softcap(&scores_f32, softcap)?
-        } else {
-            let unary_native = if unary_4d.dtype()? != logits_dtype {
-                unary_4d.astype(logits_dtype)?
-            } else {
-                unary_4d
-            };
-            edges.add(&unary_native)?.astype(DType::Float32)?
-        };
-        let mut pairs = Vec::with_capacity(n);
-        for i in 0..n {
-            let bi = i as i64;
-            let cands = all_candidates.slice_axis(0, bi, bi + 1)?;
-            let scores = all_scores
-                .slice_axis(0, bi, bi + 1)?
-                .reshape(&[len_i64, k_i64, k_i64])?;
-            pairs.push((cands, scores));
-        }
-        Ok(pairs)
+        self.selector
+            .select_lattice_arrays_batched_tensor_from_topk(
+                hidden,
+                all_candidates,
+                all_unary,
+                anchor_ids,
+                spanned_layout,
+                Some(logits_dtype),
+            )
     }
 
     /// Compiled multi-lane tree-lattice head + `TopK16` + spanned remap +
@@ -2398,26 +2313,40 @@ impl DFlash2Model {
             let block_hidden = &args[0];
             let anchor_tensor = &args[1];
             let draft_hidden = block_hidden.slice_axis(1, 1, rows)?;
-            let draft_logits = if let Some(head) = draft_head {
-                head.forward_proposal_logits(block_hidden, &draft_hidden, 1, rows)?
+            let pairs = if let Some((topk_ids, topk_vals)) =
+                self.try_fused_q4k_draft_topk(target_lm_head, draft_head, &draft_hidden)?
+            {
+                self.selector
+                    .select_lattice_arrays_batched_tensor_from_topk(
+                        &draft_hidden,
+                        topk_ids,
+                        topk_vals,
+                        anchor_tensor,
+                        None,
+                        Some(DType::Float32),
+                    )?
             } else {
-                let target_head = target_lm_head.ok_or_else(|| {
-                    Error::from_reason("compiled batched lattice head missing target lm_head")
-                })?;
-                if proposals_only {
-                    target_head.forward_logits(&draft_hidden)?
+                let draft_logits = if let Some(head) = draft_head {
+                    head.forward_proposal_logits(block_hidden, &draft_hidden, 1, rows)?
                 } else {
-                    target_head
-                        .forward_logits(block_hidden)?
-                        .slice_axis(1, 1, rows)?
-                }
+                    let target_head = target_lm_head.ok_or_else(|| {
+                        Error::from_reason("compiled batched lattice head missing target lm_head")
+                    })?;
+                    if proposals_only {
+                        target_head.forward_logits(&draft_hidden)?
+                    } else {
+                        target_head
+                            .forward_logits(block_hidden)?
+                            .slice_axis(1, 1, rows)?
+                    }
+                };
+                self.select_lattice_arrays_batched_tensor(
+                    &draft_hidden,
+                    &draft_logits,
+                    anchor_tensor,
+                    spanned_layout,
+                )?
             };
-            let pairs = self.select_lattice_arrays_batched_tensor(
-                &draft_hidden,
-                &draft_logits,
-                anchor_tensor,
-                spanned_layout,
-            )?;
             let mut outputs = Vec::with_capacity(n * 2);
             for (cands, scores) in pairs {
                 outputs.push(cands);

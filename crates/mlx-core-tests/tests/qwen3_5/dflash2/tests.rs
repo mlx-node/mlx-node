@@ -1876,14 +1876,18 @@ fn merged_draft_projections_match_separate_bits() {
     //   dropping gen-18+): below both `model.merged_rows()` (the M = 8 NAX
     //   tier, whose split-K follows N) and the split-K GEMM limit
     //   (`mlx_test_kquant_qmv_vector_limit`), `qmv_wide_t64` reduces each
-    //   row identically at any width. At T = 1 (`qmv_t64`),
-    //   `tiled_qmv_rows` uses `N / 16 >= 16 * cores`, so widths
-    //   {1024, 4096, 6144, 8192} all share `rows = 8` only when
+    //   row identically at any width unless Apple10+ `a4g64_matrix_nax` is
+    //   active at M = 2..=7 (where merged `N = 6144` runs `a4g64_matrix_nax`
+    //   while separate `k_proj`/`v_proj` at `N = 1024` has `32 < cores` or
+    //   splits K, just like M = 8). At T = 1 (`qmv_t64` or `a4g64_col_m1`
+    //   with `splits = 1`), `tiled_qmv_rows` uses `N / 16 >= 16 * cores`, so
+    //   widths {1024, 4096, 6144, 8192} all share `rows = 8` only when
     //   `cores >= 33`.
     // - Non-NAX GPUs pair different kernels / split counts across the
     //   merged widths and differ in ulps (bounded by `assert_bits_match`).
     let nax_exact = unsafe { mlx_sys::mlx_metal_is_nax_available() };
     let qmv_t64_exact = unsafe { mlx_sys::mlx_gpu_core_count() } >= 33;
+    let a4g64_matrix_m2_7 = unsafe { mlx_sys::mlx_kquant_q4k_matrix_nax_supported() };
     let qmv_limit = i64::from(unsafe { mlx_sys::mlx_test_kquant_qmv_vector_limit(5120, 8192) });
     for (x, (per_layer, context)) in inputs.iter().zip(&want) {
         let seq = x.shape_at(1).unwrap();
@@ -1891,7 +1895,8 @@ fn merged_draft_projections_match_separate_bits() {
             || (nax_exact
                 && seq < model.merged_rows()
                 && seq < qmv_limit
-                && (seq != 1 || qmv_t64_exact));
+                && (seq != 1 || qmv_t64_exact)
+                && !(a4g64_matrix_m2_7 && (2..=7).contains(&seq)));
         for (index, layer) in model.layers.iter().enumerate() {
             assert!(layer.attention.qkv_proj.is_some(), "q|k|v merge");
             assert!(layer.mlp.gate_up.is_some(), "gate|up merge");
@@ -2605,8 +2610,8 @@ fn draft_context_kv_bits_follow_append_width_not_slot_or_padding() {
         fc_classes,
         [
             vec![1],
-            vec![2, 3, 7],
-            vec![8, 9, 15, 16, 17, 32],
+            vec![2],
+            vec![3, 7, 8, 9, 15, 16, 17, 32],
             vec![33, 64],
             vec![
                 65, 128, 129, 224, 225, 255, 256, 257, 288, 548, 1024, 1500, 2047, 2048
@@ -2617,8 +2622,9 @@ fn draft_context_kv_bits_follow_append_width_not_slot_or_padding() {
         projection_classes,
         [
             vec![1],
-            vec![2, 3, 7, 9],
-            vec![8],
+            vec![2],
+            vec![3, 7, 8],
+            vec![9],
             vec![15, 16, 17, 32],
             vec![33, 64],
             vec![
@@ -2630,8 +2636,8 @@ fn draft_context_kv_bits_follow_append_width_not_slot_or_padding() {
         tail_classes,
         [
             vec![1],
-            vec![2, 3, 7],
-            vec![8],
+            vec![2],
+            vec![3, 7, 8],
             vec![9],
             vec![15, 16, 17, 32],
             vec![33, 64],
@@ -2643,7 +2649,7 @@ fn draft_context_kv_bits_follow_append_width_not_slot_or_padding() {
     // keep: merged == full-width prefix, merged == per-layer,
     // per-layer == per-layer at 9 rows, per-layer == per-layer at 2048.
     // Note: at keep = 1, merged (`rows=16`) and per-layer (`rows=8`) run
-    // different `qmv_t64` K-chunk counts that differ at FP32 ULP level, so an
+    // different `qmv_t64` K-chunk counts (or `a4g64_col_m1` on Apple10+), so an
     // element near a BF16 rounding midpoint may differ by 1 BF16 ULP; verify
     // `<= 1` BF16 ULP directly alongside the deterministic route invariants.
     let r0 = route_table[0];
@@ -2656,10 +2662,12 @@ fn draft_context_kv_bits_follow_append_width_not_slot_or_padding() {
         keep1_merged_vs_per_layer_max_ulp <= 1,
         "keep=1 merged vs per-layer exceeded 1 BF16 ULP: {keep1_merged_vs_per_layer_max_ulp}"
     );
-    let mut want_routes: Vec<(i64, bool, bool, bool, bool)> = (2..=7)
-        .map(|keep| (keep, false, true, true, false))
-        .collect();
-    want_routes.push((8, true, false, true, false));
+    // At keep = 2, merged `context_kv` (N=10240) uses `a4g64_col_m2` while
+    // full-width (M=8) uses `a4g64_m8` and per-layer (N=1024, 32 < 40 cores)
+    // stays on `qmv_wide_t64`. At keep = 3..=8, merged `context_kv` uses
+    // `a4g64_m8` (`splits=1`), matching the 8-row full-width prefix bit-exact.
+    let mut want_routes: Vec<(i64, bool, bool, bool, bool)> = vec![(2, false, false, true, false)];
+    want_routes.extend((3..=8).map(|keep| (keep, true, false, true, false)));
     assert_eq!(&route_table[1..], want_routes.as_slice());
 }
 
@@ -5668,4 +5676,557 @@ fn append_context_batched_store_batches_five_layers_into_one_kv_store_dispatch()
     oracle.append(&model, &f5, 19, &t5).unwrap();
     oracle.eval().unwrap();
     assert_caches_match("step5-postwrap", &batched, &oracle);
+}
+
+#[test]
+fn q4k_draft_lm_head_fused_topk_matches_fp32_and_compiled_batched() {
+    use mlx_core::models::quant_dispatch::{KQuantLayout, parse_mode_str};
+    use mlx_core::models::quantized_linear::try_build_kquant_quantized_linear_tiled;
+    use mlx_core::utils::gguf::GgufTensorType;
+    use mlx_core::utils::gguf_kquant::{KQuantScales, repack_kquant};
+    use mlx_core::utils::gguf_test_fixtures::fixture_payload;
+    use std::collections::HashMap;
+
+    struct KQuantCountGuard;
+    impl Drop for KQuantCountGuard {
+        fn drop(&mut self) {
+            unsafe { mlx_sys::mlx_test_kquant_counting(false) };
+        }
+    }
+
+    const VOCAB: i64 = 1024;
+    const VALID_VOCAB: usize = 900;
+    const HIDDEN: i64 = 256;
+    const TOP_K: usize = 16;
+
+    // Build a deterministic `q4k@t64` draft `lm_head` with explicit tied rows
+    // and boosted tail rows `[VALID_VOCAB..VOCAB)` to verify `valid_vocab` clamping.
+    let format = GgufTensorType::Q4K
+        .k_quant_format()
+        .expect("Q4K format available");
+    let payload = fixture_payload(GgufTensorType::Q4K, (VOCAB * HIDDEN) as usize, 0xD4F2_0001);
+    let mut arrays = repack_kquant(format, &payload, VOCAB as usize, HIDDEN as usize).unwrap();
+    let ku = HIDDEN as usize;
+    let w_cols = format.weight_cols(ku);
+    let s_cols = format.scales_cols(ku);
+    let b_cols = format.biases_cols(ku);
+    for (i, b) in arrays.biases.iter_mut().enumerate() {
+        *b = 0x2400u16 + ((i as u16) & 0x01FFu16);
+    }
+    // Boost out-of-range tail rows `[VALID_VOCAB..VOCAB)` so any vocab leak dominates top-K.
+    for row in VALID_VOCAB..(VOCAB as usize) {
+        let base = row * b_cols;
+        for j in (0..b_cols).step_by(2) {
+            arrays.biases[base + j] = 0x4800u16;
+            arrays.biases[base + j + 1] = 0x0000u16;
+        }
+    }
+    // Copy exact row parameters so multiple columns tie bit-for-bit.
+    for &(src, dst) in &[(19usize, 92usize), (19, 165), (19, 238)] {
+        let src_w = arrays.weight[src * w_cols..(src + 1) * w_cols].to_vec();
+        arrays.weight[dst * w_cols..(dst + 1) * w_cols].copy_from_slice(&src_w);
+        if let KQuantScales::Unsigned(ref mut sc) = arrays.scales {
+            let src_s = sc[src * s_cols..(src + 1) * s_cols].to_vec();
+            sc[dst * s_cols..(dst + 1) * s_cols].copy_from_slice(&src_s);
+        }
+        let src_b = arrays.biases[src * b_cols..(src + 1) * b_cols].to_vec();
+        arrays.biases[dst * b_cols..(dst + 1) * b_cols].copy_from_slice(&src_b);
+    }
+    let weight = MxArray::from_uint32(&arrays.weight, &[VOCAB, w_cols as i64]).unwrap();
+    let scales = match &arrays.scales {
+        KQuantScales::Unsigned(v) => MxArray::from_uint8(v, &[VOCAB, s_cols as i64]).unwrap(),
+        KQuantScales::Signed(_) => unreachable!("Q4K scales are unsigned"),
+    };
+    let biases = MxArray::from_float16(&arrays.biases, &[VOCAB, b_cols as i64]).unwrap();
+    let qparams = HashMap::from([
+        ("lm_head.weight".to_string(), weight),
+        ("lm_head.scales".to_string(), scales),
+        ("lm_head.biases".to_string(), biases),
+    ]);
+    let mut tiled_list = Vec::new();
+    let mode = parse_mode_str(Some("q4k")).expect("q4k mode");
+    let ql = try_build_kquant_quantized_linear_tiled(
+        &qparams,
+        "lm_head",
+        mode,
+        KQuantLayout::RowMajor,
+        "qwen3_5",
+        &mut tiled_list,
+    )
+    .unwrap()
+    .expect("q4k@t64 quantized linear built");
+    ql.eval_packed_arrays("q4k_draft_lm_head_test").unwrap();
+    let lm_head_proj = LinearProj::Quantized(ql);
+
+    let target = mlx_core::models::qwen3_5::config::Qwen3_5Config {
+        rope_scaling: None,
+        qwen35_gguf_gdn_layout: None,
+        kv_format: None,
+        vocab_size: VOCAB as i32,
+        hidden_size: HIDDEN as i32,
+        num_layers: 4,
+        num_heads: 2,
+        num_kv_heads: 1,
+        intermediate_size: 512,
+        rms_norm_eps: 1e-6,
+        head_dim: 128,
+        tie_word_embeddings: false,
+        attention_bias: false,
+        max_position_embeddings: 512,
+        pad_token_id: 0,
+        eos_token_id: 2,
+        bos_token_id: 1,
+        linear_num_value_heads: 2,
+        linear_num_key_heads: 2,
+        linear_key_head_dim: 8,
+        linear_value_head_dim: 8,
+        linear_conv_kernel_dim: 4,
+        full_attention_interval: 4,
+        partial_rotary_factor: 0.25,
+        rope_theta: 10_000.0,
+        paged_cache_memory_mb: None,
+        paged_block_size: None,
+        n_mtp_layers: 0,
+    };
+    let mut model = super::tiny_dflash2_model_with_block(&target, 7).unwrap();
+    model.config.sliding_window = 64;
+    model.config.valid_vocab_size = Some(VALID_VOCAB);
+    model.selector.valid_vocab_size = Some(VALID_VOCAB);
+    model.selector.top_k = TOP_K;
+    model.execution_policy = model
+        .execution_policy
+        .with_inkling2_metal_profile(true, false);
+    model.set_project_proposals_only(true);
+
+    // Guard rejections must hold on every host (CPU / CUDA / Metal).
+    let f32_in = MxArray::zeros(&[1, 7, HIDDEN], Some(DType::Float32)).unwrap();
+    assert!(
+        model
+            .try_fused_q4k_draft_topk(
+                Some(super::EmbeddedLmHead::Proj(&lm_head_proj)),
+                None,
+                &f32_in,
+            )
+            .unwrap()
+            .is_none(),
+        "non-BF16 input must decline fused q4k topk"
+    );
+    let over_m = MxArray::zeros(&[5, 7, HIDDEN], Some(DType::BFloat16)).unwrap();
+    assert!(
+        model
+            .try_fused_q4k_draft_topk(
+                Some(super::EmbeddedLmHead::Proj(&lm_head_proj)),
+                None,
+                &over_m,
+            )
+            .unwrap()
+            .is_none(),
+        "M=35 > 32 must decline fused q4k topk"
+    );
+    let bf16_m7 = MxArray::random_normal(&[1, 7, HIDDEN], 0.0, 0.5, Some(DType::BFloat16)).unwrap();
+    assert!(
+        model
+            .try_fused_q4k_draft_topk(None, None, &bf16_m7)
+            .unwrap()
+            .is_none(),
+        "missing target lm_head must return None"
+    );
+
+    if !unsafe {
+        mlx_sys::mlx_metal_is_available() && mlx_sys::mlx_kquant_q4k_matrix_nax_supported()
+    } {
+        return;
+    }
+
+    // 1. Direct `try_fused_q4k_draft_topk` parity vs FP32 reference across M=7 and M=28
+    //    (verifying ascending order, valid_vocab clamping, and tie-breaking).
+    let LinearProj::Quantized(ref ql_ref) = lm_head_proj else {
+        unreachable!();
+    };
+    let w_f32 = ql_ref
+        .dequantized_weight()
+        .unwrap()
+        .astype(DType::Float32)
+        .unwrap()
+        .transpose(None)
+        .unwrap();
+    w_f32.eval();
+
+    for batch in [1i64, 4] {
+        let x =
+            MxArray::random_normal(&[batch, 7, HIDDEN], 0.0, 0.5, Some(DType::BFloat16)).unwrap();
+        x.eval();
+        let (got_ids, got_vals) = model
+            .try_fused_q4k_draft_topk(Some(super::EmbeddedLmHead::Proj(&lm_head_proj)), None, &x)
+            .unwrap()
+            .expect("Metal NAX q4k@t64 must take fused topk");
+        MxArray::eval_arrays(&[&got_ids, &got_vals]).unwrap();
+        assert_eq!(got_ids.shape().unwrap().as_ref(), &[batch, 7, TOP_K as i64]);
+        assert_eq!(
+            got_vals.shape().unwrap().as_ref(),
+            &[batch, 7, TOP_K as i64]
+        );
+        assert_eq!(got_ids.dtype().unwrap(), DType::Int32);
+        assert_eq!(got_vals.dtype().unwrap(), DType::Float32);
+
+        let ids_host = got_ids.to_int32().unwrap();
+        let vals_host = got_vals.to_float32().unwrap();
+
+        // Batched `try_fused_q4k_draft_topk([4, 7, H])` must match 4 solo `[1, 7, H]` calls.
+        if batch == 4 {
+            for lane in 0..4i64 {
+                let x_lane = x.slice_axis(0, lane, lane + 1).unwrap();
+                let (s_ids, s_vals) = model
+                    .try_fused_q4k_draft_topk(
+                        Some(super::EmbeddedLmHead::Proj(&lm_head_proj)),
+                        None,
+                        &x_lane,
+                    )
+                    .unwrap()
+                    .expect("solo lane fused topk");
+                MxArray::eval_arrays(&[&s_ids, &s_vals]).unwrap();
+                let off = (lane as usize) * 7 * TOP_K;
+                assert_eq!(
+                    &ids_host[off..off + 7 * TOP_K],
+                    s_ids.to_int32().unwrap().as_ref(),
+                    "batched lane {lane} fused topk ids must match solo"
+                );
+                assert_eq!(
+                    &vals_host[off..off + 7 * TOP_K],
+                    s_vals.to_float32().unwrap().as_ref(),
+                    "batched lane {lane} fused topk vals must match solo"
+                );
+            }
+        }
+
+        let flat_x = x.reshape(&[batch * 7, HIDDEN]).unwrap();
+        let ref_logits = match ql_ref.try_q4k_head_f32(&flat_x).unwrap() {
+            Some(f32_head) => f32_head,
+            None => flat_x
+                .astype(DType::Float32)
+                .unwrap()
+                .matmul(&w_f32)
+                .unwrap(),
+        };
+        let ref_host = ref_logits.to_float32().unwrap();
+
+        for row in 0..(batch * 7) as usize {
+            let row_logits =
+                &ref_host[row * (VOCAB as usize)..row * (VOCAB as usize) + VALID_VOCAB];
+            let mut pairs: Vec<(f32, i32)> = row_logits
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (v, i as i32))
+                .collect();
+            // Sort descending by `(val DESC, id ASC)`, take top K, then reverse to
+            // ascending `(val ASC, id DESC)` so `(max, smallest-id)` lands at K - 1.
+            pairs.sort_by(|(va, ia), (vb, ib)| vb.total_cmp(va).then_with(|| ia.cmp(ib)));
+            pairs.truncate(TOP_K);
+            pairs.reverse();
+
+            let row_ids = &ids_host[row * TOP_K..(row + 1) * TOP_K];
+            let row_vals = &vals_host[row * TOP_K..(row + 1) * TOP_K];
+            for k in 0..TOP_K {
+                assert!(
+                    (0..VALID_VOCAB as i32).contains(&row_ids[k]),
+                    "batch={batch} row={row} k={k}: vocab leak id={}",
+                    row_ids[k]
+                );
+                if k + 1 < TOP_K {
+                    assert!(
+                        row_vals[k] <= row_vals[k + 1],
+                        "batch={batch} row={row}: topk values must be ascending: {row_vals:?}"
+                    );
+                }
+                assert_eq!(
+                    row_ids[k], pairs[k].1,
+                    "batch={batch} row={row} k={k}: id mismatch got={row_ids:?} want={pairs:?}"
+                );
+                assert!(
+                    (row_vals[k] - pairs[k].0).abs() <= 1e-4,
+                    "batch={batch} row={row} k={k}: val mismatch {} vs {}",
+                    row_vals[k],
+                    pairs[k].0
+                );
+            }
+        }
+    }
+
+    // Exact all-zero tie-breaking: every token in `[0..VALID_VOCAB)` ties at `0.0`,
+    // so ascending order with smallest-id at `K - 1` must yield `[15, 14, ..., 1, 0]`.
+    let zero_x = MxArray::zeros(&[1, 7, HIDDEN], Some(DType::BFloat16)).unwrap();
+    let (tie_ids, tie_vals) = model
+        .try_fused_q4k_draft_topk(
+            Some(super::EmbeddedLmHead::Proj(&lm_head_proj)),
+            None,
+            &zero_x,
+        )
+        .unwrap()
+        .expect("zero-input tie check must use fused topk");
+    MxArray::eval_arrays(&[&tie_ids, &tie_vals]).unwrap();
+    let expected_tie: Vec<i32> = (0..TOP_K as i32).rev().collect();
+    let tie_ids_host = tie_ids.to_int32().unwrap();
+    let tie_vals_host = tie_vals.to_float32().unwrap();
+    assert!(
+        tie_vals_host.iter().all(|&v| v == 0.0),
+        "zero input must yield exact 0.0 topk logits"
+    );
+    for row in 0..7 {
+        let got = &tie_ids_host[row * TOP_K..(row + 1) * TOP_K];
+        assert_eq!(
+            got,
+            expected_tie.as_slice(),
+            "zero tie row {row}: max+smallest-id must sit at K-1"
+        );
+    }
+
+    // 2. End-to-end Solo Compiled == Solo Eager & Batched Compiled == Batched Eager == Solo.
+    struct Q4kTargetView<'a> {
+        embedding: &'a Embedding,
+        lm_head: &'a LinearProj,
+    }
+    impl super::DFlash2TargetView for Q4kTargetView<'_> {
+        fn embed(&mut self, block: &MxArray, _ids: &[i32]) -> napi::Result<MxArray> {
+            self.embedding.forward(block)
+        }
+        fn logits(&mut self, hidden: &MxArray) -> napi::Result<MxArray> {
+            self.lm_head.forward_logits(hidden)
+        }
+        fn traced(&self) -> Option<(&Embedding, Option<&LinearProj>)> {
+            Some((self.embedding, Some(self.lm_head)))
+        }
+        fn target_lm_head_proj(&self) -> Option<&LinearProj> {
+            Some(self.lm_head)
+        }
+        fn project_proposals_only(&self) -> bool {
+            true
+        }
+    }
+
+    let mut embedding = Embedding::new(VOCAB as u32, HIDDEN as u32).unwrap();
+    embedding
+        .load_weight(
+            &MxArray::random_normal(&[VOCAB, HIDDEN], 0.0, 0.5, Some(DType::BFloat16)).unwrap(),
+        )
+        .unwrap();
+
+    let make_ctx = |len: i64, seed: u64| -> DFlash2ContextCache {
+        unsafe { mlx_sys::mlx_seed(seed) };
+        let fused =
+            MxArray::random_normal(&[1, len, HIDDEN], 0.0, 0.5, Some(DType::BFloat16)).unwrap();
+        let toks: Vec<u32> = (0..len as u32).map(|i| 1 + (i * 17) % 800).collect();
+        let mut ctx = DFlash2ContextCache::new(&model.config);
+        ctx.append(&model, &fused, 0, &toks).unwrap();
+        ctx.eval().unwrap();
+        ctx
+    };
+
+    let base_ctxs: Vec<DFlash2ContextCache> = [
+        make_ctx(10, 0xA101),
+        make_ctx(12, 0xA102),
+        make_ctx(14, 0xA103),
+        make_ctx(16, 0xA104),
+    ]
+    .into_iter()
+    .collect();
+    let anchors = [11u32, 23, 37, 53];
+    let mut view = Q4kTargetView {
+        embedding: &embedding,
+        lm_head: &lm_head_proj,
+    };
+
+    // Warmup so `compiled.prepared = true`.
+    let mut warm_ctx = base_ctxs[0].clone();
+    let _ = model
+        .propose_tree_lattice(
+            &embedding,
+            Some(&lm_head_proj),
+            &mut warm_ctx,
+            anchors[0],
+            7,
+        )
+        .unwrap();
+    assert!(model.compiled.prepared.load(super::Ordering::Relaxed));
+
+    // Solo traced compiled vs solo traced eager (exact match + fused topk64 dispatched).
+    let mut ctx_solo_c = base_ctxs[0].clone();
+    let mut ctx_solo_e = base_ctxs[0].clone();
+    let solo_compiled = {
+        let _guard = KQuantCountGuard;
+        unsafe { mlx_sys::mlx_test_kquant_counting(true) };
+        let lat = model
+            .propose_tree_lattice(
+                &embedding,
+                Some(&lm_head_proj),
+                &mut ctx_solo_c,
+                anchors[0],
+                7,
+            )
+            .unwrap();
+        let p2_count = unsafe {
+            mlx_sys::mlx_test_kquant_family_count(c"qmm_matrix_nax_t64_topk64_p2".as_ptr())
+        };
+        assert_eq!(
+            p2_count, 1,
+            "solo compiled tree lattice must dispatch fused q4k topk64 once, got {p2_count}"
+        );
+        lat
+    };
+    model
+        .compiled
+        .disabled
+        .store(true, super::Ordering::Relaxed);
+    let solo_eager = model
+        .propose_tree_lattice(
+            &embedding,
+            Some(&lm_head_proj),
+            &mut ctx_solo_e,
+            anchors[0],
+            7,
+        )
+        .unwrap();
+    model
+        .compiled
+        .disabled
+        .store(false, super::Ordering::Relaxed);
+    assert_eq!(solo_compiled.ids, solo_eager.ids);
+    assert_eq!(solo_compiled.probs, solo_eager.probs);
+    assert_eq!(solo_compiled.top_candidate, solo_eager.top_candidate);
+
+    // Solo embedded compiled vs solo embedded eager.
+    let mut ctx_emb_c = base_ctxs[1].clone();
+    let mut ctx_emb_e = base_ctxs[1].clone();
+    let (emb_c_ids, emb_c_scores) = {
+        let _guard = KQuantCountGuard;
+        unsafe { mlx_sys::mlx_test_kquant_counting(true) };
+        let pair = model
+            .propose_tree_lattice_arrays_embedded(&mut view, &mut ctx_emb_c, anchors[1], 7)
+            .unwrap();
+        MxArray::eval_arrays(&[&pair.0, &pair.1]).unwrap();
+        let p2_count = unsafe {
+            mlx_sys::mlx_test_kquant_family_count(c"qmm_matrix_nax_t64_topk64_p2".as_ptr())
+        };
+        assert_eq!(
+            p2_count, 1,
+            "solo embedded compiled must dispatch fused q4k topk64 once, got {p2_count}"
+        );
+        pair
+    };
+    model
+        .compiled
+        .disabled
+        .store(true, super::Ordering::Relaxed);
+    let (emb_e_ids, emb_e_scores) = model
+        .propose_tree_lattice_arrays_embedded(&mut view, &mut ctx_emb_e, anchors[1], 7)
+        .unwrap();
+    MxArray::eval_arrays(&[&emb_e_ids, &emb_e_scores]).unwrap();
+    model
+        .compiled
+        .disabled
+        .store(false, super::Ordering::Relaxed);
+    assert_eq!(
+        emb_c_ids.to_int32().unwrap().as_ref(),
+        emb_e_ids.to_int32().unwrap().as_ref()
+    );
+    assert_eq!(
+        emb_c_scores.to_float32().unwrap().as_ref(),
+        emb_e_scores.to_float32().unwrap().as_ref()
+    );
+
+    // Batched compiled (N=2 -> M=14 and N=4 -> M=28) == Batched eager & matches solo per-lane!
+    for n in [2usize, 4] {
+        let mut ctxs_bc: Vec<DFlash2ContextCache> = base_ctxs[..n].to_vec();
+        let mut ctxs_be: Vec<DFlash2ContextCache> = base_ctxs[..n].to_vec();
+        let mut refs_bc: Vec<&mut DFlash2ContextCache> = ctxs_bc.iter_mut().collect();
+        let batched_c: Vec<(MxArray, MxArray)> = {
+            let _guard = KQuantCountGuard;
+            unsafe { mlx_sys::mlx_test_kquant_counting(true) };
+            let res: Vec<(MxArray, MxArray)> = model
+                .propose_tree_lattice_arrays_batched(&mut view, &mut refs_bc, &anchors[..n], 7)
+                .into_iter()
+                .map(napi::Result::unwrap)
+                .collect();
+            let eval_refs: Vec<&MxArray> = res.iter().flat_map(|(c, s)| [c, s]).collect();
+            MxArray::eval_arrays(&eval_refs).unwrap();
+            let p2_count = unsafe {
+                mlx_sys::mlx_test_kquant_family_count(c"qmm_matrix_nax_t64_topk64_p2".as_ptr())
+            };
+            assert_eq!(
+                p2_count, 1,
+                "batched N={n} compiled must dispatch ONE fused q4k topk64, got {p2_count}"
+            );
+            res
+        };
+
+        model
+            .compiled
+            .disabled
+            .store(true, super::Ordering::Relaxed);
+        let mut refs_be: Vec<&mut DFlash2ContextCache> = ctxs_be.iter_mut().collect();
+        let batched_e: Vec<(MxArray, MxArray)> = model
+            .propose_tree_lattice_arrays_batched(&mut view, &mut refs_be, &anchors[..n], 7)
+            .into_iter()
+            .map(napi::Result::unwrap)
+            .collect();
+        let eval_refs: Vec<&MxArray> = batched_e.iter().flat_map(|(c, s)| [c, s]).collect();
+        MxArray::eval_arrays(&eval_refs).unwrap();
+        model
+            .compiled
+            .disabled
+            .store(false, super::Ordering::Relaxed);
+
+        for lane in 0..n {
+            let bc_ids = batched_c[lane].0.to_int32().unwrap();
+            let be_ids = batched_e[lane].0.to_int32().unwrap();
+            let bc_scores = batched_c[lane].1.to_float32().unwrap();
+            let be_scores = batched_e[lane].1.to_float32().unwrap();
+            assert_eq!(
+                bc_ids.as_ref(),
+                be_ids.as_ref(),
+                "batched N={n} lane={lane}: compiled vs eager ids mismatch"
+            );
+            assert_eq!(
+                bc_scores.as_ref(),
+                be_scores.as_ref(),
+                "batched N={n} lane={lane}: compiled vs eager scores mismatch"
+            );
+
+            // Also cross-check against independent solo on the exact same lane context.
+            let mut ctx_solo = base_ctxs[lane].clone();
+            let (s_ids, s_scores) = model
+                .propose_tree_lattice_arrays_embedded(&mut view, &mut ctx_solo, anchors[lane], 7)
+                .unwrap();
+            MxArray::eval_arrays(&[&s_ids, &s_scores]).unwrap();
+            let s_ids_host = s_ids.to_int32().unwrap();
+            let s_scores_host = s_scores.to_float32().unwrap();
+            assert!(
+                bc_ids
+                    .iter()
+                    .all(|&id| (0..VALID_VOCAB as i32).contains(&id)),
+                "batched N={n} lane={lane}: candidate leaked outside valid_vocab"
+            );
+            for pos in 0..7 {
+                let row_off = pos * TOP_K;
+                let bc_row = &bc_ids[row_off..row_off + TOP_K];
+                let solo_row = &s_ids_host[row_off..row_off + TOP_K];
+                let overlap = bc_row.iter().filter(|id| solo_row.contains(id)).count();
+                assert!(
+                    overlap >= TOP_K - 2,
+                    "batched N={n} lane={lane} pos={pos}: top-K overlap {overlap}/{TOP_K} too low"
+                );
+                let bc_row_max = bc_scores[pos * TOP_K * TOP_K..(pos + 1) * TOP_K * TOP_K]
+                    .iter()
+                    .copied()
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let solo_row_max = s_scores_host[pos * TOP_K * TOP_K..(pos + 1) * TOP_K * TOP_K]
+                    .iter()
+                    .copied()
+                    .fold(f32::NEG_INFINITY, f32::max);
+                assert!(
+                    (bc_row_max - solo_row_max).abs() < 5e-2,
+                    "batched N={n} lane={lane} pos={pos}: max score diverged ({bc_row_max} vs {solo_row_max})"
+                );
+            }
+        }
+    }
 }

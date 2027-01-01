@@ -634,19 +634,31 @@ std::optional<array> quantized_matmul_q4k_argmax(
     const array &x, const array &w, const array &scales, const array &biases,
     float softcap = 0.0f, StreamOrDevice s = {});
 
+// Option bitmask for `quantized_matmul_q4k_topk64` / `KQuantMatmulQ4KTopK64`:
+//   - `kTopK64FlagSkipMass`: skip full-vocab online-softmax mass computation in
+//     Stage 1 and Stage 2, writing deterministic zeros `{0, 0, 0}` to `outputs[2]`.
+//   - `kTopK64FlagAscending`: emit `(out_ids, out_vals)` in ascending
+//     `(val ASC, id DESC)` order (putting max / smallest-id tie at `top_k - 1`),
+//     matching `desc.take(rev_idx, -1)` bit-for-bit without extra `take` ops.
+constexpr uint32_t kTopK64FlagSkipMass = 1u << 0;
+constexpr uint32_t kTopK64FlagAscending = 1u << 1;
+constexpr uint32_t kTopK64ValidFlagsMask =
+    kTopK64FlagSkipMass | kTopK64FlagAscending;
+
 // Fused 2-stage zero-DRAM Tiled64 Q4_K (general or uniform `q4ku`,
 // `1 <= M <= 32`, `N % 64 == 0`, `K % 256 == 0`, `1 <= valid_vocab <= N`,
 // `1 <= top_k <= 64`, bfloat16 `x`) softcap + suppressed-token mask +
-// full-vocab online-softmax mass + top-K returning
+// optional full-vocab online-softmax mass + top-K returning
 // `(top_ids [M, top_k] int32, top_vals [M, top_k] f32, row_masses [M, 3] uint32)`
-// (`uint32`: bit-packed `(max_bits, sum_bits, admissible_count)`)
-// in descending `(val DESC, id ASC)` order for direct consumption by
-// `dflash2_rows_tree_select_sparse`. `suppressed_token == UINT32_MAX` disables
-// token suppression; `valid_vocab == 0` uses full `N`.
+// (`uint32`: bit-packed `(max_bits, sum_bits, admissible_count)`, or all zeros
+// when `kTopK64FlagSkipMass` is set) in descending `(val DESC, id ASC)` order
+// by default (or ascending `(val ASC, id DESC)` when `kTopK64FlagAscending` is
+// set). `suppressed_token == UINT32_MAX` disables token suppression;
+// `valid_vocab == 0` uses full `N`.
 std::optional<std::tuple<array, array, array>> quantized_matmul_q4k_topk64(
     const array &x, const array &w, const array &scales, const array &biases,
     int valid_vocab, int top_k, float softcap, uint32_t suppressed_token,
-    StreamOrDevice s = {});
+    uint32_t flags = 0, StreamOrDevice s = {});
 
 #ifdef MLX_NODE_CUDA_ENABLED
 // Direct FP32-output Tiled64 Q4_K (standard or uniform) matmul on CUDA
@@ -683,9 +695,10 @@ private:
 class KQuantMatmulQ4KTopK64 : public Primitive {
 public:
   KQuantMatmulQ4KTopK64(Stream stream, int valid_vocab, int top_k,
-                        float softcap, uint32_t suppressed_token)
+                        float softcap, uint32_t suppressed_token,
+                        uint32_t flags = 0)
       : Primitive(stream), valid_vocab_(valid_vocab), top_k_(top_k),
-        softcap_(softcap), suppressed_token_(suppressed_token) {}
+        softcap_(softcap), suppressed_token_(suppressed_token), flags_(flags) {}
 
   void eval_cpu(const std::vector<array> &inputs,
                 std::vector<array> &outputs) override;
@@ -701,6 +714,7 @@ private:
   int top_k_;
   float softcap_;
   uint32_t suppressed_token_;
+  uint32_t flags_;
 };
 
 // `x @ w.T` on a Tiled64 weight using pre-quantized `(xq, x_sa, x_ysum)` from

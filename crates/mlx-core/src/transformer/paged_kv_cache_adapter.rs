@@ -13123,6 +13123,19 @@ impl PagedKVCacheAdapter {
         self.allocator_guard().all_cached(hashes)
     }
 
+    /// Whether every hash in each chain of `chains` is currently held in the
+    /// prefix cache, checked under a single allocator lock acquisition.
+    pub fn all_prefix_cached_batch(&self, chains: &[&[u64]]) -> Vec<bool> {
+        if chains.is_empty() {
+            return Vec::new();
+        }
+        let alloc = self.allocator_guard();
+        chains
+            .iter()
+            .map(|&chain| alloc.all_cached(chain))
+            .collect()
+    }
+
     /// Number of leading contiguous hashes in `hashes` currently held in the
     /// prefix cache, checked under a single allocator lock acquisition.
     pub fn prefix_cached_len(&self, hashes: &[u64]) -> usize {

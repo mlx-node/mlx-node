@@ -3822,37 +3822,459 @@ mod state_disk_breakpoint_tests {
     #[test]
     fn contended_metal_window_sizing_and_known_heavy_preserve_double_buffering() {
         use mlx_core::models::muse_glimmer::model::{
-            contended_metal_window_layers, contended_window_known_heavy,
+            contended_metal_subslice_tokens, contended_metal_window_layers,
+            contended_window_known_heavy,
         };
 
-        // 52-layer Muse-Glimmer: keep 4-layer windows (one [S,S,S,F] cycle, 8 layers per
-        // 2-window double-buffered pass) through `sub_end < 98_304` (96K), dropping to
-        // 2-layer windows only for `sub_end >= 98_304` where 4 layers would approach ~240-300 ms.
+        // 52-layer Muse-Glimmer: keep uniform 4-layer windows (one full [S,S,S,F] cycle)
+        // across ALL context lengths — never splitting into uneven [S,S] vs [S,F] 2-layer
+        // windows — while tiny 4-layer synthetic test models stay at 1 layer so mid-layer
+        // pause checks remain reachable.
         assert_eq!(contended_metal_window_layers(52, 2048, 2048), 4);
         assert_eq!(contended_metal_window_layers(52, 2048, 65_536), 4);
         assert_eq!(contended_metal_window_layers(52, 512, 16_384), 4);
         assert_eq!(contended_metal_window_layers(52, 2048, 98_303), 4);
-        assert_eq!(contended_metal_window_layers(52, 2048, 98_304), 2);
-        assert_eq!(contended_metal_window_layers(52, 512, 131_072), 2);
+        assert_eq!(contended_metal_window_layers(52, 2048, 98_304), 4);
+        assert_eq!(contended_metal_window_layers(52, 512, 131_072), 4);
+        assert_eq!(contended_metal_window_layers(52, 512, 262_144), 4);
         assert_eq!(contended_metal_window_layers(52, 1024, 4096), 4);
         assert_eq!(contended_metal_window_layers(52, 512, 2048), 4);
+        assert_eq!(contended_metal_window_layers(8, 2048, 131_072), 4);
         assert_eq!(contended_metal_window_layers(4, 32, 32), 1);
 
-        // `budget = 120 ms`: `double_buf_cap_ms = min(420.0, 400.0) = 400.0 ms`.
-        // Short/mid M=2048 (4 layers = ~148 ms), 64K M=2048 (4 layers = ~180 ms), and
-        // 96K+ M=2048 (2 layers = ~140 ms) all double-buffer cleanly (~6-7 drains per 2K
-        // chunk) instead of collapsing into single-window sync drains.
-        assert!(!contended_window_known_heavy(1.0, Some(148.0), 120.0));
-        assert!(!contended_window_known_heavy(1.0, Some(180.0), 120.0));
+        // Contended Metal sub-slice pacing shrinks rows by context depth so uniform
+        // 4-layer [S,S,S,F] windows stay under decode-pacing budgets across mid and
+        // deep context (and cross-session 512 -> 1024 upscales stay within 2x).
+        assert_eq!(contended_metal_subslice_tokens(0), 2048);
+        assert_eq!(contended_metal_subslice_tokens(16_383), 2048);
+        assert_eq!(contended_metal_subslice_tokens(16_384), 1024);
+        assert_eq!(contended_metal_subslice_tokens(65_536), 1024);
+        assert_eq!(contended_metal_subslice_tokens(131_071), 1024);
+        assert_eq!(contended_metal_subslice_tokens(131_072), 512);
+        assert_eq!(contended_metal_subslice_tokens(262_144), 512);
 
-        // Extreme deep context (window = 210 ms -> 2 windows = 421 ms >= 400 ms)
-        // trips the safety valve and pauses after 1 window to avoid decode stalls.
+        // Tightened `qwen4_exp`-aligned Window-0 pause thresholds:
+        // At `budget = 120 ms`: `0.75 * budget = 90 ms`, `1.35 * budget = 162 ms`.
+        // Sub-80 ms windows double-buffer cleanly; heavier windows pause after Window 0.
+        assert!(!contended_window_known_heavy(1.0, Some(70.0), 120.0));
+        assert!(!contended_window_known_heavy(1.0, Some(80.0), 120.0));
+        assert!(contended_window_known_heavy(1.0, Some(81.0), 120.0));
+        assert!(contended_window_known_heavy(1.0, Some(89.0), 120.0));
+        assert!(contended_window_known_heavy(1.0, Some(148.0), 120.0));
         assert!(contended_window_known_heavy(1.0, Some(210.0), 120.0));
 
-        // Zero budget or elapsed >= 0.75 * budget (90 ms at budget = 120 ms) pauses immediately.
+        // Zero budget or `elapsed >= 0.75 * budget` / `elapsed + w >= 0.75 * budget` pauses.
         assert!(contended_window_known_heavy(0.0, None, 0.0));
         assert!(contended_window_known_heavy(90.0, Some(10.0), 120.0));
-        assert!(!contended_window_known_heavy(89.0, Some(10.0), 120.0));
+        assert!(contended_window_known_heavy(89.0, Some(10.0), 120.0));
+        assert!(!contended_window_known_heavy(79.0, Some(10.0), 120.0));
+
+        // Large budget `<= DECODE_GAP_MS` (500 ms) still caps double-buffering at
+        // `0.80 * DECODE_GAP_MS` (400 ms); budgets strictly above `DECODE_GAP_MS` do not.
+        assert!(contended_window_known_heavy(1.0, Some(200.0), 450.0));
+        assert!(!contended_window_known_heavy(1.0, Some(199.0), 450.0));
+        assert!(!contended_window_known_heavy(1.0, Some(200.0), 600.0));
+    }
+
+    #[test]
+    fn contended_final_capture_window_and_subslice_async_rollover_guards() {
+        use mlx_core::models::muse_glimmer::model::{
+            MusePrefillRun, contended_metal_subslice_tokens, contended_window_known_heavy,
+            scaled_contended_window_ms,
+        };
+
+        // 1. Final-window synchronous boundary capture guard (`should_pause_before_final_capture_window`):
+        //    On 52-layer Muse-Glimmer (4-layer windows), finishing `44..48` (`next_layer == 48`)
+        //    must pause BEFORE `48..52 + draft.fc + ~87.3 MiB capture` whenever the sub-slice
+        //    will capture synchronously, while a fresh pass starting at `48` (`layers_this_pass == 0`)
+        //    must NOT pause so strict forward progress is preserved.
+        assert!(MusePrefillRun::should_pause_before_final_capture_window(
+            48, 4, 52, 4, true
+        ));
+        assert!(MusePrefillRun::should_pause_before_final_capture_window(
+            48, 4, 52, 8, true
+        ));
+        assert!(!MusePrefillRun::should_pause_before_final_capture_window(
+            48, 4, 52, 0, true
+        ));
+        assert!(!MusePrefillRun::should_pause_before_final_capture_window(
+            48, 4, 52, 4, false
+        ));
+        assert!(!MusePrefillRun::should_pause_before_final_capture_window(
+            44, 4, 52, 4, true
+        ));
+        assert!(!MusePrefillRun::should_pause_before_final_capture_window(
+            52, 4, 52, 4, true
+        ));
+        assert!(!MusePrefillRun::should_pause_before_final_capture_window(
+            48, 0, 52, 4, true
+        ));
+
+        // 4-layer synthetic test model (`window_layers == 1`):
+        assert!(!MusePrefillRun::should_pause_before_final_capture_window(
+            2, 1, 4, 1, true
+        ));
+        assert!(MusePrefillRun::should_pause_before_final_capture_window(
+            3, 1, 4, 1, true
+        ));
+        assert!(!MusePrefillRun::should_pause_before_final_capture_window(
+            3, 1, 4, 0, true
+        ));
+
+        // 2. Inter-subslice pause guard (`should_pause_between_subslices`):
+        //    a) Aligned with `contended_window_known_heavy` (`1.35 * budget` and
+        //       `0.80 * DECODE_GAP_MS` caps on Metal).
+        assert!(!MusePrefillRun::should_pause_between_subslices(
+            false,
+            1.0,
+            Some(80.0),
+            120.0,
+            false,
+            1024
+        ));
+        assert!(MusePrefillRun::should_pause_between_subslices(
+            false,
+            1.0,
+            Some(81.0),
+            120.0,
+            false,
+            1024
+        ));
+        assert!(!MusePrefillRun::should_pause_between_subslices(
+            false,
+            1.0,
+            Some(199.0),
+            450.0,
+            false,
+            1024
+        ));
+        assert!(MusePrefillRun::should_pause_between_subslices(
+            false,
+            1.0,
+            Some(200.0),
+            450.0,
+            false,
+            1024
+        ));
+        assert!(!MusePrefillRun::should_pause_between_subslices(
+            false,
+            1.0,
+            Some(200.0),
+            600.0,
+            false,
+            1024
+        ));
+
+        //    b) Async rollover guard: an unsettled async tail with no valid estimate
+        //       must NEVER roll straight into a `>= 1024`-row sub-slice.
+        assert!(MusePrefillRun::should_pause_between_subslices(
+            false, 1.0, None, 120.0, true, 1024
+        ));
+        assert!(MusePrefillRun::should_pause_between_subslices(
+            false, 1.0, None, 120.0, true, 2048
+        ));
+        assert!(MusePrefillRun::should_pause_between_subslices(
+            false,
+            1.0,
+            Some(f64::NAN),
+            120.0,
+            true,
+            1024
+        ));
+        assert!(MusePrefillRun::should_pause_between_subslices(
+            false,
+            1.0,
+            Some(0.0),
+            120.0,
+            true,
+            1024
+        ));
+        assert!(!MusePrefillRun::should_pause_between_subslices(
+            false, 1.0, None, 120.0, true, 1023
+        ));
+        assert!(!MusePrefillRun::should_pause_between_subslices(
+            false, 1.0, None, 120.0, true, 512
+        ));
+        assert!(!MusePrefillRun::should_pause_between_subslices(
+            false, 1.0, None, 120.0, false, 2048
+        ));
+        assert!(!MusePrefillRun::should_pause_between_subslices(
+            false,
+            1.0,
+            Some(50.0),
+            120.0,
+            true,
+            2048
+        ));
+
+        //    c) CUDA keeps its `elapsed_ms >= 0.75 * budget_ms` check.
+        assert!(!MusePrefillRun::should_pause_between_subslices(
+            true,
+            89.0,
+            Some(200.0),
+            120.0,
+            true,
+            2048
+        ));
+        assert!(MusePrefillRun::should_pause_between_subslices(
+            true, 90.0, None, 120.0, false, 16
+        ));
+
+        // 3. Cross-session scaling check: dropping the 1024-row Metal threshold to 16K
+        //    keeps deep-context `512` (`>= 128K`) -> mid-context `1024` (`[16K, 128K)`)
+        //    within the 2x upscale bound in `scaled_contended_window_ms`.
+        let deep_rows = contended_metal_subslice_tokens(131_072);
+        let mid_rows = contended_metal_subslice_tokens(16_384);
+        assert_eq!((deep_rows, mid_rows), (512, 1024));
+        let scaled = scaled_contended_window_ms(Some(85.0), deep_rows, 4, mid_rows, 4);
+        assert_eq!(scaled, Some(170.0));
+        assert!(contended_window_known_heavy(1.0, scaled, 120.0));
+
+        // 4. Live Metal end-to-end verification of `pause_before_final_capture`:
+        //    Even with a generous 60s budget, a capturing sub-slice (structural boundary
+        //    or folded junction) pauses BEFORE the final layer (`next_layer == 3` on the
+        //    4-layer fixture) both when `prev_barrier` is open and when resuming directly
+        //    into the penultimate layer, then makes strict forward progress on resume;
+        //    non-capturing sub-slices finish in one pass without pausing.
+        #[cfg(target_os = "macos")]
+        if mlx_core::accelerator::supports_async_overlap() {
+            use mlx_core::engine::hybrid_scheduler::ScheduledPrefillPass;
+            use mlx_core::models::muse_glimmer::model::scheduled_dflash::tests::seeded_inner;
+
+            let Some(mut inner) = seeded_inner(2056) else {
+                return;
+            };
+            let _cp_guard = CheckpointIntervalGuard::set(Some(4096));
+            inner.set_prefill_chunk_size_for_test(64);
+
+            let work = std::env::temp_dir().join(format!(
+                "mlx-muse-final-capture-guard-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            let cache_dir = work.join("cache");
+            let model_dir = work.join("model");
+            std::fs::create_dir_all(&model_dir).unwrap();
+            assert_eq!(
+                inner
+                    .attach_persistent_state_disk_for_test(&cache_dir, &model_dir)
+                    .unwrap(),
+                0
+            );
+            let gpu_stream = Stream::default(DeviceType::Gpu);
+
+            // 4a. Structural capture at 32 with open `prev_barrier` (fresh pass on `[0..32)`):
+            //     must pause at `next_layer == 3` before synchronous boundary capture.
+            let prompt_a: Vec<u32> = (1..=72).map(|t| (t % 55) as u32 + 1).collect();
+            let seq_a = 60u32;
+            inner.set_seq_prefix_breakpoints(seq_a, prompt_a.len() as u32, &[32]);
+            let prefix_a = match inner
+                .prepare_scheduled_prefix(seq_a, &prompt_a, &[], true, 1001, 8)
+                .unwrap()
+            {
+                ScheduledPrefixAdmission::Ready(p) => p,
+                ScheduledPrefixAdmission::Waiting { .. } => panic!("expected Ready"),
+            };
+            assert_eq!(prefix_a.effective_cached_prefix_len(), 0);
+            inner.activate_paged_seq(seq_a).unwrap();
+            let pass_a1 = inner
+                .run_scheduled_prefill_pass(
+                    seq_a,
+                    &prompt_a,
+                    &prefix_a,
+                    0,
+                    32,
+                    gpu_stream,
+                    true,
+                    Some(60_000.0),
+                )
+                .unwrap();
+            assert!(
+                matches!(pass_a1, ScheduledPrefillPass::Paused),
+                "capturing sub-slice must pause before final layer even with large budget"
+            );
+            let (s_a, e_a, nl_a, _, _, _) = inner.prefill_run_progress_for_test(seq_a).unwrap();
+            assert_eq!((s_a, e_a, nl_a), (0, 32, 3));
+            assert!(
+                inner.state_store_entry_summary_for_test().is_empty(),
+                "boundary 32 must not be captured before final-layer pass runs"
+            );
+            let pass_a2 = inner
+                .run_scheduled_prefill_pass(
+                    seq_a,
+                    &prompt_a,
+                    &prefix_a,
+                    0,
+                    32,
+                    gpu_stream,
+                    true,
+                    Some(60_000.0),
+                )
+                .unwrap();
+            assert!(matches!(pass_a2, ScheduledPrefillPass::Done(None)));
+            assert_eq!(
+                inner.state_store_entry_summary_for_test(),
+                vec![(32, false, true)]
+            );
+            inner.scheduled_turn_closed(seq_a);
+            inner.release_scheduled_cache(seq_a).unwrap();
+
+            // 4b. Structural capture at 32 resuming directly at layer 2 (`prev_barrier == None`):
+            //     layer 2 still pauses at `next_layer == 3`, then pass 3 finishes and captures.
+            let prompt_b: Vec<u32> = (10..82).map(|t| (t % 55) as u32 + 1).collect();
+            let seq_b = 61u32;
+            inner.set_seq_prefix_breakpoints(seq_b, prompt_b.len() as u32, &[32]);
+            let prefix_b = match inner
+                .prepare_scheduled_prefix(seq_b, &prompt_b, &[], true, 1002, 8)
+                .unwrap()
+            {
+                ScheduledPrefixAdmission::Ready(p) => p,
+                ScheduledPrefixAdmission::Waiting { .. } => panic!("expected Ready"),
+            };
+            assert_eq!(prefix_b.effective_cached_prefix_len(), 0);
+            inner.activate_paged_seq(seq_b).unwrap();
+            assert!(matches!(
+                inner
+                    .run_scheduled_prefill_pass(
+                        seq_b,
+                        &prompt_b,
+                        &prefix_b,
+                        0,
+                        32,
+                        gpu_stream,
+                        true,
+                        Some(0.0),
+                    )
+                    .unwrap(),
+                ScheduledPrefillPass::Paused
+            ));
+            let (_, _, nl_b1, _, _, _) = inner.prefill_run_progress_for_test(seq_b).unwrap();
+            assert_eq!(nl_b1, 2);
+            let pass_b2 = inner
+                .run_scheduled_prefill_pass(
+                    seq_b,
+                    &prompt_b,
+                    &prefix_b,
+                    0,
+                    32,
+                    gpu_stream,
+                    true,
+                    Some(60_000.0),
+                )
+                .unwrap();
+            assert!(
+                matches!(pass_b2, ScheduledPrefillPass::Paused),
+                "penultimate window without prev_barrier must still pause before final capture layer"
+            );
+            let (_, _, nl_b2, _, _, _) = inner.prefill_run_progress_for_test(seq_b).unwrap();
+            assert_eq!(nl_b2, 3);
+            let pass_b3 = inner
+                .run_scheduled_prefill_pass(
+                    seq_b,
+                    &prompt_b,
+                    &prefix_b,
+                    0,
+                    32,
+                    gpu_stream,
+                    true,
+                    Some(60_000.0),
+                )
+                .unwrap();
+            assert!(matches!(pass_b3, ScheduledPrefillPass::Done(None)));
+            inner.scheduled_turn_closed(seq_b);
+            inner.release_scheduled_cache(seq_b).unwrap();
+
+            // 4c. Folded-junction final sub-slice (`len = 35`, `bs = 8` -> `folded_junction = Some(32)`):
+            //     must pause at `next_layer == 3`, then resume to `Done(Some(logits))` and capture 32.
+            let prompt_c: Vec<u32> = (20..55).map(|t| (t % 55) as u32 + 1).collect();
+            let seq_c = 62u32;
+            let prefix_c = match inner
+                .prepare_scheduled_prefix(seq_c, &prompt_c, &[], true, 1003, 8)
+                .unwrap()
+            {
+                ScheduledPrefixAdmission::Ready(p) => p,
+                ScheduledPrefixAdmission::Waiting { .. } => panic!("expected Ready"),
+            };
+            assert_eq!(prefix_c.effective_cached_prefix_len(), 0);
+            inner.activate_paged_seq(seq_c).unwrap();
+            let pass_c1 = inner
+                .run_scheduled_prefill_pass(
+                    seq_c,
+                    &prompt_c,
+                    &prefix_c,
+                    0,
+                    prompt_c.len(),
+                    gpu_stream,
+                    true,
+                    Some(60_000.0),
+                )
+                .unwrap();
+            assert!(
+                matches!(pass_c1, ScheduledPrefillPass::Paused),
+                "folded-junction sub-slice must pause before final layer"
+            );
+            let (s_c, e_c, nl_c, _, _, _) = inner.prefill_run_progress_for_test(seq_c).unwrap();
+            assert_eq!((s_c, e_c, nl_c), (0, 35, 3));
+            let pass_c2 = inner
+                .run_scheduled_prefill_pass(
+                    seq_c,
+                    &prompt_c,
+                    &prefix_c,
+                    0,
+                    prompt_c.len(),
+                    gpu_stream,
+                    true,
+                    Some(60_000.0),
+                )
+                .unwrap();
+            let logits_c = match pass_c2 {
+                ScheduledPrefillPass::Done(Some(logits)) => logits,
+                ScheduledPrefillPass::Done(None) => {
+                    panic!("expected Done(Some(logits)), got Done(None)")
+                }
+                ScheduledPrefillPass::Paused => {
+                    panic!("expected Done(Some(logits)), got Paused")
+                }
+            };
+            logits_c.eval();
+            assert_eq!(inner.scheduled_prefix_probe(&prompt_c, 1003), 32);
+            inner.scheduled_turn_closed(seq_c);
+            inner.release_scheduled_cache(seq_c).unwrap();
+
+            // 4d. Non-capturing sub-slice (`reuse_cache = false`) must NOT pause at layer 3.
+            let prompt_d: Vec<u32> = (30..102).map(|t| (t % 55) as u32 + 1).collect();
+            let seq_d = 63u32;
+            let prefix_d = match inner
+                .prepare_scheduled_prefix(seq_d, &prompt_d, &[], false, 1004, 8)
+                .unwrap()
+            {
+                ScheduledPrefixAdmission::Ready(p) => p,
+                ScheduledPrefixAdmission::Waiting { .. } => panic!("expected Ready"),
+            };
+            inner.activate_paged_seq(seq_d).unwrap();
+            let pass_d = inner
+                .run_scheduled_prefill_pass(
+                    seq_d,
+                    &prompt_d,
+                    &prefix_d,
+                    0,
+                    32,
+                    gpu_stream,
+                    true,
+                    Some(60_000.0),
+                )
+                .unwrap();
+            assert!(
+                matches!(pass_d, ScheduledPrefillPass::Done(None)),
+                "non-capturing sub-slice must finish in one pass without pausing before final layer"
+            );
+            inner.scheduled_turn_closed(seq_d);
+            inner.release_scheduled_cache(seq_d).unwrap();
+
+            let _ = inner.close_state_disk_for_test(Instant::now() + Duration::from_secs(10));
+            drop(inner);
+            let _ = std::fs::remove_dir_all(&work);
+        }
     }
 
     #[test]
@@ -7303,6 +7725,264 @@ mod state_disk_breakpoint_tests {
             assert_eq!(full.block_telemetry().unwrap().allocated_blocks, 0);
             let swa_tel = swa.block_telemetry().unwrap();
             assert_eq!(swa_tel.free_blocks, swa_tel.total_blocks - 1);
+        }
+    }
+
+    #[test]
+    fn persistent_last_contended_prefill_window_seeds_fresh_run_and_skips_errors() {
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::tests::seeded_inner;
+
+        let Some(mut inner) = seeded_inner(2056) else {
+            return;
+        };
+
+        // 1. Recorder rejects short tails (< 256 rows) and invalid values, and accepts >= 256 rows.
+        assert_eq!(inner.last_contended_prefill_window_for_test(), None);
+        inner.record_contended_prefill_window_for_test(90.0, 255, 4);
+        assert_eq!(inner.last_contended_prefill_window_for_test(), None);
+        inner.record_contended_prefill_window_for_test(f64::NAN, 256, 4);
+        inner.record_contended_prefill_window_for_test(0.0, 256, 4);
+        inner.record_contended_prefill_window_for_test(-1.0, 256, 4);
+        inner.record_contended_prefill_window_for_test(90.0, 256, 0);
+        assert_eq!(inner.last_contended_prefill_window_for_test(), None);
+        inner.record_contended_prefill_window_for_test(95.0, 256, 4);
+        assert_eq!(
+            inner.last_contended_prefill_window_for_test(),
+            Some((95.0, 256, 4))
+        );
+        // Short tails must never overwrite an established full-chunk timing.
+        inner.record_contended_prefill_window_for_test(4.0, 32, 4);
+        assert_eq!(
+            inner.last_contended_prefill_window_for_test(),
+            Some((95.0, 256, 4))
+        );
+
+        // 2. Live Metal seeding + publishing + fail-closed error preservation.
+        #[cfg(target_os = "macos")]
+        if mlx_core::accelerator::supports_async_overlap() {
+            use mlx_core::engine::hybrid_scheduler::ScheduledPrefillPass;
+            use mlx_core::models::muse_glimmer::model::scheduled_dflash::tests::seeded_d128_tree_inner;
+
+            let gpu_stream = Stream::default(DeviceType::Gpu);
+            let prompt_32: Vec<u32> = (1..=32).map(|t| (t % 55) as u32 + 1).collect();
+
+            // Seed a heavy timing on `inner` and start a brand-new `MusePrefillRun`:
+            // Window 0 must inherit the seeded timing and pause immediately at layer 2
+            // instead of double-buffering Window 1.
+            inner.set_last_contended_prefill_window_for_test(Some((210.0, 32, 1)));
+            let seq_seed = 42u32;
+            let prefix_seed = match inner
+                .prepare_scheduled_prefix(seq_seed, &prompt_32, &[], false, 0, 8)
+                .unwrap()
+            {
+                ScheduledPrefixAdmission::Ready(p) => p,
+                ScheduledPrefixAdmission::Waiting { .. } => panic!("expected Ready"),
+            };
+            inner.activate_paged_seq(seq_seed).unwrap();
+            let step = inner
+                .run_scheduled_prefill_pass(
+                    seq_seed,
+                    &prompt_32,
+                    &prefix_seed,
+                    0,
+                    prompt_32.len(),
+                    gpu_stream,
+                    true,
+                    Some(120.0),
+                )
+                .unwrap();
+            assert!(
+                matches!(step, ScheduledPrefillPass::Paused),
+                "fresh MusePrefillRun seeded from last_contended_prefill_window must pause at Window 0"
+            );
+            let (sub_start, sub_end, next_layer, _, _, _) =
+                inner.prefill_run_progress_for_test(seq_seed).unwrap();
+            assert_eq!(
+                (sub_start, sub_end, next_layer),
+                (0, 32, 2),
+                "seeded fresh run must pause at Window 0 (layer 2 of 4)"
+            );
+            // The 32-row window (< 256) must not overwrite `last_contended_prefill_window`.
+            assert_eq!(
+                inner.last_contended_prefill_window_for_test(),
+                Some((210.0, 32, 1))
+            );
+            inner.scheduled_turn_closed(seq_seed);
+
+            // A real >=256-row contended pass publishes measured `(ms, 256, 1)` on `Paused`/`Done`,
+            // while a pass returning `Err` must never mutate `last_contended_prefill_window`.
+            if let Some(mut d128) = seeded_d128_tree_inner(2057, false, false) {
+                let prompt_256: Vec<u32> = (1..=256).map(|t| (t % 55) as u32 + 1).collect();
+                let seq_pub = 43u32;
+                let prefix_pub = match d128
+                    .prepare_scheduled_prefix(seq_pub, &prompt_256, &[], false, 0, 8)
+                    .unwrap()
+                {
+                    ScheduledPrefixAdmission::Ready(p) => p,
+                    ScheduledPrefixAdmission::Waiting { .. } => panic!("expected Ready"),
+                };
+                d128.activate_paged_seq(seq_pub).unwrap();
+                let paused = d128
+                    .run_scheduled_prefill_pass(
+                        seq_pub,
+                        &prompt_256,
+                        &prefix_pub,
+                        0,
+                        prompt_256.len(),
+                        gpu_stream,
+                        true,
+                        Some(0.0),
+                    )
+                    .unwrap();
+                assert!(matches!(paused, ScheduledPrefillPass::Paused));
+                let (pub_ms, pub_rows, pub_layers) = d128
+                    .last_contended_prefill_window_for_test()
+                    .expect("256-row contended pause must publish last_contended_prefill_window");
+                assert!(pub_ms.is_finite() && pub_ms > 0.0);
+                assert_eq!((pub_rows, pub_layers), (256, 1));
+                d128.scheduled_turn_closed(seq_pub);
+
+                // Error path must NEVER publish/overwrite `last_contended_prefill_window`.
+                let sentinel = Some((123.45, 256, 4));
+                d128.set_last_contended_prefill_window_for_test(sentinel);
+                let seq_err = 44u32;
+                let prefix_err = match d128
+                    .prepare_scheduled_prefix(seq_err, &prompt_256, &[], false, 0, 8)
+                    .unwrap()
+                {
+                    ScheduledPrefixAdmission::Ready(p) => p,
+                    ScheduledPrefixAdmission::Waiting { .. } => panic!("expected Ready"),
+                };
+                d128.activate_paged_seq(seq_err).unwrap();
+                let res = {
+                    let _fail = mlx_core::array::fail_native_call_at(
+                        "muse_prefill_pass_pause",
+                        "simulated contended prefill pause failure",
+                    );
+                    d128.run_scheduled_prefill_pass(
+                        seq_err,
+                        &prompt_256,
+                        &prefix_err,
+                        0,
+                        prompt_256.len(),
+                        gpu_stream,
+                        true,
+                        Some(0.0),
+                    )
+                };
+                assert!(res.is_err(), "injected pause fault must fail pass");
+                assert_eq!(
+                    d128.last_contended_prefill_window_for_test(),
+                    sentinel,
+                    "failed prefill pass must never overwrite last_contended_prefill_window"
+                );
+                d128.scheduled_turn_closed(seq_err);
+            }
+        }
+    }
+
+    #[test]
+    fn batched_greedy_decode_matches_batched_logits_argmax_single_and_multi_lane() {
+        use mlx_core::array::DType;
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::tests::seeded_inner;
+
+        let (Some(mut ref_inner), Some(mut greedy_inner)) =
+            (seeded_inner(2058), seeded_inner(2058))
+        else {
+            return;
+        };
+        assert!(HybridSchedulerBackend::supports_greedy_scheduled_decode(
+            &greedy_inner
+        ));
+
+        let gpu_stream = Stream::default(DeviceType::Gpu);
+        let prompt1: Vec<u32> = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let prompt2: Vec<u32> = vec![15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4];
+        let (seq1, seq2) = (50u32, 51u32);
+
+        for inner in [&mut ref_inner, &mut greedy_inner] {
+            for (seq, prompt) in [(seq1, &prompt1), (seq2, &prompt2)] {
+                let prefix = match inner
+                    .prepare_scheduled_prefix(seq, prompt, &[], false, 0, 16)
+                    .unwrap()
+                {
+                    ScheduledPrefixAdmission::Ready(p) => p,
+                    ScheduledPrefixAdmission::Waiting { .. } => panic!("expected Ready"),
+                };
+                inner.activate_paged_seq(seq).unwrap();
+                let logits = inner
+                    .run_scheduled_prefill_slice(
+                        seq,
+                        prompt,
+                        &prefix,
+                        0,
+                        prompt.len(),
+                        gpu_stream,
+                        true,
+                    )
+                    .unwrap()
+                    .expect("final prefill slice logits");
+                logits.eval();
+            }
+        }
+
+        // 1. Single-row (B = 1) greedy decode parity.
+        let ref_logits1 = ref_inner
+            .run_paged_decode_step_batched(&[(seq1, 11)])
+            .unwrap();
+        let ref_ids1 = ref_logits1
+            .argmax(-1, Some(false))
+            .unwrap()
+            .astype(DType::Int32)
+            .unwrap();
+        ref_ids1.eval();
+        let greedy_ids1 = greedy_inner
+            .run_paged_decode_step_batched_greedy(&[(seq1, 11)])
+            .unwrap();
+        greedy_ids1.eval();
+        assert_eq!(greedy_ids1.dtype().unwrap(), DType::Int32);
+        assert_eq!(greedy_ids1.shape().unwrap().as_ref(), &[1]);
+        let got1 = greedy_ids1.to_int32().unwrap();
+        let want1 = ref_ids1.to_int32().unwrap();
+        assert_eq!(
+            got1.as_ref(),
+            want1.as_ref(),
+            "B=1 run_paged_decode_step_batched_greedy must match logits argmax"
+        );
+        ref_inner
+            .finish_scheduled_decode_batch(&[(seq1, 11)])
+            .unwrap();
+        greedy_inner
+            .finish_scheduled_decode_batch(&[(seq1, 11)])
+            .unwrap();
+
+        // 2. Multi-lane (B = 2) greedy decode parity via HybridSchedulerBackend hook.
+        let next_tok1 = got1[0] as u32;
+        let batch = [(seq1, next_tok1), (seq2, 16)];
+        let ref_logits2 =
+            HybridSchedulerBackend::run_paged_decode_step_batched(&mut ref_inner, &batch).unwrap();
+        let ref_ids2 = ref_logits2
+            .argmax(-1, Some(false))
+            .unwrap()
+            .astype(DType::Int32)
+            .unwrap();
+        ref_ids2.eval();
+        let greedy_ids2 =
+            HybridSchedulerBackend::run_scheduled_decode_greedy(&mut greedy_inner, &batch).unwrap();
+        greedy_ids2.eval();
+        assert_eq!(greedy_ids2.dtype().unwrap(), DType::Int32);
+        assert_eq!(greedy_ids2.shape().unwrap().as_ref(), &[2]);
+        assert_eq!(
+            greedy_ids2.to_int32().unwrap().as_ref(),
+            ref_ids2.to_int32().unwrap().as_ref(),
+            "B=2 run_scheduled_decode_greedy must match batched logits argmax"
+        );
+        ref_inner.finish_scheduled_decode_batch(&batch).unwrap();
+        greedy_inner.finish_scheduled_decode_batch(&batch).unwrap();
+
+        for inner in [&mut ref_inner, &mut greedy_inner] {
+            inner.release_scheduled_cache(seq1).unwrap();
+            inner.release_scheduled_cache(seq2).unwrap();
         }
     }
 }

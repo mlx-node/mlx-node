@@ -1872,9 +1872,9 @@ mod tests {
             );
         }
 
-        // 5. Group 0 upfront initial blocks scale gently on generous budgets (64g/128g)
-        //    to avoid repeated mid-session pool grows while keeping 32g compact and
-        //    preserving `global_runway_blocks` as the pressure shrink floor.
+        // 5. Group 0 upfront initial blocks scale gently on generous budgets (1 GiB cap
+        //    on 64 GB, 4 GiB cap on 128 GB+ hosts with >= 32 GiB dynamic budget) while
+        //    keeping 32 GB compact and preserving `global_runway_blocks` as the shrink floor.
         assert_eq!(
             plan_32_int8.global_initial_blocks, plan_32_int8.global_runway_blocks,
             "32g INT8 tight dynamic budget must stay at compact runway"
@@ -1882,6 +1882,14 @@ mod tests {
         assert_eq!(
             plan_32_bf16.global_initial_blocks, plan_32_bf16.global_runway_blocks,
             "32g BF16 tight dynamic budget must stay at compact runway"
+        );
+        let init_64_int8_bytes = u64::from(plan_64_int8.global_initial_blocks)
+            .saturating_mul(plan_64_int8.global_bytes_per_block);
+        assert!(
+            plan_64_int8.global_initial_blocks > plan_64_int8.global_runway_blocks
+                && init_64_int8_bytes
+                    <= (1u64 << 30).saturating_add(plan_64_int8.global_bytes_per_block),
+            "64g INT8 upfront Group 0 allocation ({init_64_int8_bytes} B) must stay within the 1 GiB mid-RAM cap"
         );
         assert!(
             plan_128_int8.global_initial_blocks > plan_128_int8.global_runway_blocks,
@@ -1891,14 +1899,58 @@ mod tests {
         );
         let init_128_int8_bytes = u64::from(plan_128_int8.global_initial_blocks)
             .saturating_mul(plan_128_int8.global_bytes_per_block);
+        let init_128_bf16_bytes = u64::from(plan_128_bf16.global_initial_blocks)
+            .saturating_mul(plan_128_bf16.global_bytes_per_block);
         assert!(
-            init_128_int8_bytes >= (512u64 << 20),
-            "128g INT8 upfront Group 0 allocation ({init_128_int8_bytes} B) should be >= 512 MiB"
+            init_128_int8_bytes >= (4u64 << 30)
+                && init_128_int8_bytes
+                    <= (4u64 << 30).saturating_add(plan_128_int8.global_bytes_per_block),
+            "128g INT8 upfront Group 0 allocation ({init_128_int8_bytes} B) should use the 4 GiB high-RAM cap"
+        );
+        assert!(
+            init_128_bf16_bytes >= (4u64 << 30)
+                && init_128_bf16_bytes
+                    <= (4u64 << 30).saturating_add(plan_128_bf16.global_bytes_per_block),
+            "128g BF16 upfront Group 0 allocation ({init_128_bf16_bytes} B) should use the 4 GiB high-RAM cap"
         );
         assert!(
             plan_128_int8.global_initial_blocks < plan_128_int8.global_max_blocks,
             "128g INT8 global_initial_blocks must stay strictly below global_max_blocks"
         );
+
+        // 6. Group 1 SWA upfront `swa_initial_blocks` stays compact on 32 GB (261 blocks at
+        //    max_chunk=2048) and pre-sizes to full multi-lane capacity (`swa_max_blocks`,
+        //    1,041 blocks at max_chunk=2048) on 64 GB and 128 GB hosts.
+        assert_eq!(
+            plan_32_int8.swa_initial_blocks, plan_32_int8.swa_runway_blocks,
+            "32g INT8 SWA initial blocks must stay at compact runway"
+        );
+        assert_eq!(
+            plan_32_bf16.swa_initial_blocks, plan_32_bf16.swa_runway_blocks,
+            "32g BF16 SWA initial blocks must stay at compact runway"
+        );
+        for (name, plan) in [
+            ("64g int8", &plan_64_int8),
+            ("64g bf16", &plan_64_bf16),
+            ("128g int8", &plan_128_int8),
+            ("128g bf16", &plan_128_bf16),
+        ] {
+            assert_eq!(
+                plan.swa_initial_blocks, plan.swa_max_blocks,
+                "{name}: SWA initial blocks must pre-size to full multi-lane swa_max_blocks"
+            );
+            assert!(
+                plan.swa_initial_blocks > plan.swa_runway_blocks,
+                "{name}: SWA initial blocks ({}) must exceed shrink floor runway ({})",
+                plan.swa_initial_blocks,
+                plan.swa_runway_blocks
+            );
+        }
+        if plan_32_int8.max_chunk == 2048 {
+            assert_eq!(plan_32_int8.swa_initial_blocks, 261);
+            assert_eq!(plan_64_int8.swa_initial_blocks, 1041);
+            assert_eq!(plan_128_int8.swa_initial_blocks, 1041);
+        }
     }
 
     #[test]
@@ -2051,6 +2103,36 @@ mod tests {
             (1024, 1024)
         );
 
+        // High-RAM SWA pre-sized to full capacity (`swa_initial_blocks == swa_max_blocks == 1041`
+        // while `swa_runway_blocks == 261 < 1041`): CUDA VMM MUST still clamp Group 1 to `(256, 256)`
+        // because the guard checks `runway_blocks >= max_blocks`, not `initial_blocks >= max_blocks`.
+        assert_eq!(
+            clamp_cuda_vmm_pool_blocks(
+                AttentionKind::SlidingWindow {
+                    sliding_window: 2048
+                },
+                KvFormat::Bf16,
+                1041,
+                261,
+                1041,
+                true,
+            ),
+            (256, 256)
+        );
+        assert_eq!(
+            clamp_cuda_vmm_pool_blocks(
+                AttentionKind::SlidingWindow {
+                    sliding_window: 2048
+                },
+                KvFormat::Bf16,
+                1041,
+                261,
+                1041,
+                false,
+            ),
+            (1041, 261)
+        );
+
         // Safely clamps growable pools when `max_blocks < target` or `runway_blocks < target`.
         assert_eq!(
             clamp_cuda_vmm_pool_blocks(AttentionKind::Full, KvFormat::Bf16, 64, 128, 128, true),
@@ -2073,5 +2155,110 @@ mod tests {
             ),
             (160, 160)
         );
+    }
+
+    #[test]
+    fn hybrid_coordinator_pool_grow_totals_sums_group0_and_group1() {
+        use std::sync::{Arc, Mutex};
+
+        use mlx_core::profiling::PoolGrowStats;
+        use mlx_core::transformer::HybridKVCacheCoordinator;
+        use mlx_core::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter;
+        use mlx_paged_attn::metal::MetalDtype;
+        use mlx_paged_attn::{BlockAllocator, LayerKVPool, PagedAttentionConfig};
+
+        // 1. Unit-check `PoolGrowStats::add_stats` saturation and non-negative clamping.
+        let mut acc = PoolGrowStats {
+            count: u32::MAX,
+            total_ms: 10.0,
+            drain_ms: 2.0,
+            grow_ms: 8.0,
+            alloc_ms: 3.0,
+            copy_ms: 4.0,
+            sync_ms: 1.0,
+            oom_retries: u32::MAX - 1,
+        };
+        acc.add_stats(PoolGrowStats {
+            count: 5,
+            total_ms: 5.5,
+            drain_ms: -1.0,
+            grow_ms: 4.5,
+            alloc_ms: f64::NAN,
+            copy_ms: 1.5,
+            sync_ms: 0.5,
+            oom_retries: 10,
+        });
+        assert_eq!(acc.count, u32::MAX);
+        assert_eq!(acc.oom_retries, u32::MAX);
+        assert!((acc.total_ms - 15.5).abs() < 1e-9);
+        assert!((acc.drain_ms - 2.0).abs() < 1e-9);
+        assert!((acc.grow_ms - 12.5).abs() < 1e-9);
+        assert!((acc.alloc_ms - 3.0).abs() < 1e-9);
+        assert!((acc.copy_ms - 5.5).abs() < 1e-9);
+        assert!((acc.sync_ms - 1.5).abs() < 1e-9);
+
+        // 2. Live 2-group coordinator: grow Group 0 (Full) and Group 1 (SWA) and verify
+        //    `HybridKVCacheCoordinator::pool_grow_totals()` sums both groups.
+        let cfg = MuseGlimmerConfig::from_json_str(&config_json(&text_config_json(4)))
+            .expect("4-layer Muse-Glimmer fixture must validate");
+        let bs = 8u32;
+        let specs = compute_layer_kv_cache_specs(&cfg, bs, KVCacheDType::BFloat16).unwrap();
+        let groups = compute_layer_kv_cache_groups(&cfg, bs, KVCacheDType::BFloat16, 64).unwrap();
+        assert_eq!(groups.len(), 2);
+
+        let mut adapters = Vec::with_capacity(groups.len());
+        for group in &groups {
+            let num_layers = group.physical_layer_indices.len() as u32;
+            let pool_cfg = PagedAttentionConfig {
+                block_size: bs,
+                num_kv_heads: group.physical_layout.num_kv_heads,
+                head_size: group.physical_layout.head_size,
+                num_layers,
+                ..PagedAttentionConfig::default()
+            };
+            let Ok(pool) = LayerKVPool::new(pool_cfg, 4, 12, MetalDtype::BFloat16) else {
+                return;
+            };
+            let allocator = Arc::new(Mutex::new(BlockAllocator::new(4, 12, bs)));
+            let mut adapter = match group.attention_kind {
+                AttentionKind::Full => PagedKVCacheAdapter::new(allocator, Arc::new(pool), bs),
+                AttentionKind::SlidingWindow { sliding_window } => {
+                    PagedKVCacheAdapter::new_sliding(
+                        allocator,
+                        Arc::new(pool),
+                        bs,
+                        sliding_window,
+                        256,
+                    )
+                }
+            }
+            .unwrap();
+            adapter.set_extent_growth(2);
+            adapter.set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+            adapters.push(adapter);
+        }
+
+        let mut coord = HybridKVCacheCoordinator::new(&specs, groups, adapters, 2).unwrap();
+        assert_eq!(coord.pool_grow_totals(), PoolGrowStats::default());
+
+        assert!(coord.full_adapter_mut().try_grow_pool(2));
+        let g0 = coord.full_adapter().pool_grow_totals();
+        assert_eq!(g0.count, 1);
+        assert_eq!(coord.pool_grow_totals(), g0);
+
+        assert!(coord.sliding_adapter_mut().unwrap().try_grow_pool(2));
+        let g1 = coord.sliding_adapter().unwrap().pool_grow_totals();
+        assert_eq!(g1.count, 1);
+
+        let combined = coord.pool_grow_totals();
+        assert_eq!(combined.count, g0.count + g1.count);
+        assert_eq!(combined.count, 2);
+        assert!((combined.total_ms - (g0.total_ms + g1.total_ms)).abs() < 1e-9);
+        assert!((combined.drain_ms - (g0.drain_ms + g1.drain_ms)).abs() < 1e-9);
+        assert!((combined.grow_ms - (g0.grow_ms + g1.grow_ms)).abs() < 1e-9);
+        assert!((combined.alloc_ms - (g0.alloc_ms + g1.alloc_ms)).abs() < 1e-9);
+        assert!((combined.copy_ms - (g0.copy_ms + g1.copy_ms)).abs() < 1e-9);
+        assert!((combined.sync_ms - (g0.sync_ms + g1.sync_ms)).abs() < 1e-9);
+        assert_eq!(combined.oom_retries, g0.oom_retries + g1.oom_retries);
     }
 }
