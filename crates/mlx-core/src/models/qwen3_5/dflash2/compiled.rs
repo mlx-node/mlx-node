@@ -2041,6 +2041,7 @@ impl DFlash2Model {
             }
         }
         let windows_at = inputs.len();
+        #[allow(clippy::needless_range_loop)]
         for layer_idx in 0..num_layers {
             for lane_idx in 0..n {
                 let window = &contexts[lane_idx].active_windows()[layer_idx];

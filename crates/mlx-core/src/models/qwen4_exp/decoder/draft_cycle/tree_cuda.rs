@@ -5242,8 +5242,8 @@ impl super::super::super::Inner {
                 let is_contiguous_prefix = lane.deferred.is_contiguous_prefix;
                 any_war_eval |= lane.deferred.needs_war_eval;
 
-                if let Some(adapter) = inner.decoder.paged.as_mut() {
-                    if let Err(err) = (|| -> Result<()> {
+                if let Some(adapter) = inner.decoder.paged.as_mut()
+                    && let Err(err) = (|| -> Result<()> {
                         adapter
                             .activate_request(seq_id)
                             .map_err(Error::from_reason)?;
@@ -5259,24 +5259,24 @@ impl super::super::super::Inner {
                                 .map_err(Error::from_reason)?;
                         }
                         Ok(())
-                    })() {
-                        // Isolate any unexpected Phase 3 paged error to THIS
-                        // lane only: never discard healthy peers' Phase 2 pool
-                        // writes or skip Phase 3 cleanup for remaining lanes.
-                        tracing::error!(
-                            "Qwen4Exp: multi-lane tree commit Phase 3 paged finalize failed for seq {seq_id} ({err}); quarantining lane and continuing healthy peers"
-                        );
-                        inner
-                            .decoder
-                            .mark_tree_commit_failed(seq_id, err.reason.clone());
-                        if let Some(slot) = inner.draft.as_mut()
-                            && let Some(draft_lane) = slot.lanes.get_mut(&seq_id)
-                        {
-                            draft_lane.tree_decode_ahead = None;
-                        }
-                        results[lane.commit_idx] = Err(err);
-                        continue;
+                    })()
+                {
+                    // Isolate any unexpected Phase 3 paged error to THIS
+                    // lane only: never discard healthy peers' Phase 2 pool
+                    // writes or skip Phase 3 cleanup for remaining lanes.
+                    tracing::error!(
+                        "Qwen4Exp: multi-lane tree commit Phase 3 paged finalize failed for seq {seq_id} ({err}); quarantining lane and continuing healthy peers"
+                    );
+                    inner
+                        .decoder
+                        .mark_tree_commit_failed(seq_id, err.reason.clone());
+                    if let Some(slot) = inner.draft.as_mut()
+                        && let Some(draft_lane) = slot.lanes.get_mut(&seq_id)
+                    {
+                        draft_lane.tree_decode_ahead = None;
                     }
+                    results[lane.commit_idx] = Err(err);
+                    continue;
                 }
                 if let Some((boundary, cell)) = lane.boundary_capture {
                     if inner.activate_paged_seq(seq_id).is_ok() {

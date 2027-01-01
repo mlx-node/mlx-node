@@ -3193,13 +3193,16 @@ impl Decoder {
         let total_new_blocks = (tail + keep) / ratio;
         if total_new_blocks == 0 {
             let mut next_tail = tape.pre_index_tail;
-            for r in 0..keep {
-                let src_row = if is_contiguous_prefix {
-                    (tape.ik_row_offset + r) as i64
-                } else {
-                    (tape.ik_row_offset + accepted_nodes[r]) as i64
-                };
-                next_tail.push(tape.ik_rows.slice_axis(0, src_row, src_row + 1)?);
+            if is_contiguous_prefix {
+                for r in 0..keep {
+                    let src_row = (tape.ik_row_offset + r) as i64;
+                    next_tail.push(tape.ik_rows.slice_axis(0, src_row, src_row + 1)?);
+                }
+            } else {
+                for &node in accepted_nodes.iter().take(keep) {
+                    let src_row = (tape.ik_row_offset + node) as i64;
+                    next_tail.push(tape.ik_rows.slice_axis(0, src_row, src_row + 1)?);
+                }
             }
             cache.index_tail = next_tail;
             return Ok(());
