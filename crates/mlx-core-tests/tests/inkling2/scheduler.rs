@@ -8511,6 +8511,9 @@ mod tests {
 
         impl GovernorIo for LocalPoolIo {
             fn stats(&self) -> MemoryStats {
+                // Metal frees a finished command's buffers later, on its own thread. Without this wait
+                // the captures' conv buffers can leave `active` after the baseline, and e1 alone is enough.
+                mlx_core::array::memory::synchronize_checked("LocalPoolIo::stats").unwrap();
                 MemoryStats {
                     active: mlx_core::array::memory::active_memory_bytes(),
                     pools: self.local_limit.registered_pool_bytes(),
