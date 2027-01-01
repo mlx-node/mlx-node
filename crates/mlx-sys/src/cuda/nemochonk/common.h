@@ -336,8 +336,7 @@ bool gdp_verify_deferred_lanes(
     mlx_array** out_y,
     mlx_array** out_k_hat_tape,
     mlx_array** out_v_tape,
-    mlx_array** out_g_beta_tape,
-    mlx_array** out_conv_tape);
+    mlx_array** out_g_beta_tape);
 
 mlx_array* gdp_replay_commit(
     mlx_array* rec_state_in,
@@ -360,7 +359,7 @@ bool gdp_replay_commit_lanes(
     mlx_array* k_hat_tape,
     mlx_array* v_tape,
     mlx_array* g_beta_tape,
-    mlx_array* conv_state_tape,
+    mlx_array* qkv_gate,
     const uint32_t* keep_steps,
     size_t b,
     mlx_array** out_conv_states,

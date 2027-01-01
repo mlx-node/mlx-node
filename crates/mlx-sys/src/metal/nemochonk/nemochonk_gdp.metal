@@ -947,7 +947,7 @@ struct GdpVsplit4Shared {
 
 // ============================================================================
 // 3b. Zero-Copy Multi-Lane Deferred-Fold Verify (`nemochonk_gdp_verify_deferred_lanes`)
-//     Grid: (H * 4, L, 1), TG: (128, 1, 1), L in 1..=8 (27 Metal buffers <= 31).
+//     Grid: (H * 4, L, 1), TG: (128, 1, 1), L in 1..=8 (26 Metal buffers <= 31).
 //     p.B = L, p.t_offset = b0. Reads each lane's standalone conv_in [3, C_conv] &
 //     rec_in [H, 64, 128] directly (zero stack_batch copy), writes exact same
 //     o_tmp & compact tapes as `nemochonk_gdp_verify_deferred` (0.0 bit-exact!).
@@ -978,8 +978,7 @@ struct GdpVsplit4Shared {
     device float* k_hat_tape [[buffer(22)]],           // [B_total, K, H, n_H, 128] F32
     device float* v_tape [[buffer(23)]],               // [B_total, K, H, n_H, 64] F32
     device float* g_beta_tape [[buffer(24)]],          // [B_total, K, H, 1 + n_H]
-    device bfloat* conv_state_tape [[buffer(25)]],     // [B_total, K, 3, C_conv]
-    constant NemochonkGdpParams& p [[buffer(26)]],
+    constant NemochonkGdpParams& p [[buffer(25)]],
     uint2 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
@@ -1058,7 +1057,6 @@ struct GdpVsplit4Shared {
 
   for (uint t = 0u; t < K; ++t) {
     const ulong step_bth = (ulong(global_b) * ulong(K) + ulong(t)) * ulong(H) + ulong(h);
-    const ulong ct_step_base = (ulong(global_b) * ulong(K) + ulong(t)) * 3ul * ulong(C_conv);
 
     for (uint vec = sg; vec < qk_vecs; vec += 4u) {
       const ulong c0 = (vec == 0u)
@@ -1075,12 +1073,6 @@ struct GdpVsplit4Shared {
         const float acc =
             float(x0[e]) * w.x + float(x1[e]) * w.y + float(x2[e]) * w.z + float(x3[e]) * w.w;
         act[e] = nc_gdp_silu_f32(acc);
-      }
-      if (v_split == 0u) {
-        *reinterpret_cast<device bfloat4*>(conv_state_tape + ct_step_base + c0) = x1;
-        *reinterpret_cast<device bfloat4*>(conv_state_tape + ct_step_base + ulong(C_conv) + c0) = x2;
-        *reinterpret_cast<device bfloat4*>(
-            conv_state_tape + ct_step_base + 2ul * ulong(C_conv) + c0) = x3;
       }
       const float sum_sq = simd_sum(dot(act, act));
       if (vec == 0u) {
@@ -1118,10 +1110,6 @@ struct GdpVsplit4Shared {
         const ulong v_dst =
             (step_bth * ulong(n_H) + ulong(m)) * ulong(kGdpDv) + ulong(v_base + lane * 4u);
         *reinterpret_cast<device float4*>(v_tape + v_dst) = act;
-        *reinterpret_cast<device bfloat4*>(conv_state_tape + ct_step_base + c0) = x1;
-        *reinterpret_cast<device bfloat4*>(conv_state_tape + ct_step_base + ulong(C_conv) + c0) = x2;
-        *reinterpret_cast<device bfloat4*>(
-            conv_state_tape + ct_step_base + 2ul * ulong(C_conv) + c0) = x3;
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1260,7 +1248,7 @@ struct GdpVsplit4Shared {
     const device float* k_hat_tape [[buffer(0)]],      // [B_total, K, H, n_H, 128] F32
     const device float* v_tape [[buffer(1)]],          // [B_total, K, H, n_H, 64] F32
     const device float* g_beta_tape [[buffer(2)]],     // [B_total, K, H, 1 + n_H] F32
-    const device bfloat* conv_state_tape [[buffer(3)]],// [B_total, K, 3, C_conv] BF16
+    const device bfloat* qkv_gate [[buffer(3)]],       // [B_total, K, C_all] BF16
     const device bfloat* conv_in_0 [[buffer(4)]],      // [3, C_conv]
     const device bfloat* conv_in_1 [[buffer(5)]],
     const device bfloat* conv_in_2 [[buffer(6)]],
@@ -1312,21 +1300,59 @@ struct GdpVsplit4Shared {
   const uint H = p.H;
   const uint n_H = p.n_H;
   const uint C_conv = p.C_conv;
+  const uint C_all = p.C_all;
   const uint keep = metal::min(keep_raw, K);
   const uint v_row0 = v_split * 16u + sg * 4u;
 
-  // Part 1: Coalesced uint4 copy of standalone conv_state_out [3, C_conv] BF16 across all H*4 TGs.
-  // C_conv = H * (128 + 192 * n_H) is always a multiple of 64, so 3 * C_conv is a multiple of 8 bf16 (16B).
-  const device uint4* conv_src_u4 = reinterpret_cast<const device uint4*>(
-      (keep == 0u)
-          ? conv_state_in
-          : (conv_state_tape +
-             (ulong(global_b) * ulong(K) + ulong(keep - 1u)) * 3ul * ulong(C_conv)));
-  device uint4* conv_dst_u4 = reinterpret_cast<device uint4*>(conv_state_out);
-  const ulong total_conv_u4 = (3ul * ulong(C_conv)) >> 3u;
-  const ulong conv_stride = ulong(H * 4u) * 128ul;
-  for (ulong idx = ulong(group.x) * 128ul + ulong(tid); idx < total_conv_u4; idx += conv_stride) {
-    conv_dst_u4[idx] = conv_src_u4[idx];
+  // Part 1: Race-free column-owned register load-before-store rebuild of conv_state_out [3, C_conv] BF16.
+  // In-place aliasing safe even when conv_state_out == conv_state_in and keep in {1, 2}.
+  if (keep > 0u || conv_state_out != conv_state_in) {
+    const int keep_i = int(keep);
+    const int s0 = keep_i - 3;
+    const int s1 = keep_i - 2;
+    const int s2 = keep_i - 1;
+    const ulong qkv_b_base = ulong(global_b) * ulong(K) * ulong(C_all);
+    const device bfloat* row_src0 = (s0 < 0)
+        ? (conv_state_in + ulong(s0 + 3) * ulong(C_conv))
+        : (qkv_gate + qkv_b_base + ulong(s0) * ulong(C_all));
+    const device bfloat* row_src1 = (s1 < 0)
+        ? (conv_state_in + ulong(s1 + 3) * ulong(C_conv))
+        : (qkv_gate + qkv_b_base + ulong(s1) * ulong(C_all));
+    const device bfloat* row_src2 = (s2 < 0)
+        ? (conv_state_in + ulong(s2 + 3) * ulong(C_conv))
+        : (qkv_gate + qkv_b_base + ulong(s2) * ulong(C_all));
+
+    const ulong conv_stride = ulong(H * 4u) * 128ul;
+    if (((C_conv & 7u) == 0u) && ((C_all & 7u) == 0u)) {
+      const ulong cols_u4 = ulong(C_conv) >> 3u;
+      const device uint4* src0_u4 = reinterpret_cast<const device uint4*>(row_src0);
+      const device uint4* src1_u4 = reinterpret_cast<const device uint4*>(row_src1);
+      const device uint4* src2_u4 = reinterpret_cast<const device uint4*>(row_src2);
+      device uint4* dst0_u4 = reinterpret_cast<device uint4*>(conv_state_out);
+      device uint4* dst1_u4 = reinterpret_cast<device uint4*>(conv_state_out + ulong(C_conv));
+      device uint4* dst2_u4 = reinterpret_cast<device uint4*>(conv_state_out + 2ul * ulong(C_conv));
+      for (ulong col = ulong(group.x) * 128ul + ulong(tid); col < cols_u4; col += conv_stride) {
+        const uint4 r0 = src0_u4[col];
+        const uint4 r1 = src1_u4[col];
+        const uint4 r2 = src2_u4[col];
+        dst0_u4[col] = r0;
+        dst1_u4[col] = r1;
+        dst2_u4[col] = r2;
+      }
+    } else {
+      const ulong cols = ulong(C_conv);
+      device bfloat* dst0 = conv_state_out;
+      device bfloat* dst1 = conv_state_out + ulong(C_conv);
+      device bfloat* dst2 = conv_state_out + 2ul * ulong(C_conv);
+      for (ulong col = ulong(group.x) * 128ul + ulong(tid); col < cols; col += conv_stride) {
+        const bfloat r0 = row_src0[col];
+        const bfloat r1 = row_src1[col];
+        const bfloat r2 = row_src2[col];
+        dst0[col] = r0;
+        dst1[col] = r1;
+        dst2[col] = r2;
+      }
+    }
   }
 
   // Part 2: Replay 0..keep steps on standalone rec_state_in [H, 64, 128] -> rec_state_out [H, 64, 128].

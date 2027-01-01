@@ -439,6 +439,239 @@ fn forward_mtp_lane_dsa_attn_q1(
     }
 }
 
+/// Per-MTP-layer staged batched overlay for zero-`concatenate` multi-lane CUDA rollout
+/// (`1 <= B <= 8`, `ov_len` grows `1..=max_depth` across draft steps).
+struct BatchedMtpOverlayLayer {
+    /// Per-lane read-only committed base KV views (`len == B`): each `[base_lens[i], 256]` BF16.
+    k_base: Vec<MxArray>,
+    v_base: Vec<MxArray>,
+    /// Per-lane read-only committed base indexer key views (`len == B`) when indexer is present:
+    /// each `[base_lens[i], 128]` BF16 or FP8 E4M3FN UInt8.
+    idx_k_base: Option<Vec<MxArray>>,
+    /// Per-lane read-only committed base FP8 indexer scale views (`len == B`) when `is_fp8_index`:
+    /// each `[base_lens[i], 1]` UE8M0 UInt8.
+    idx_ks_base: Option<Vec<MxArray>>,
+    /// Per-lane committed base lengths (`len == B`).
+    base_lens: Vec<i32>,
+    /// Whether all tracked lanes store native FP8 E4M3FN+UE8M0 index keys.
+    is_fp8_index: bool,
+    /// Staged draft step K tensors (`ov_len <= max_depth`): each `[B, 256]` BF16.
+    ov_k_steps: Vec<MxArray>,
+    /// Staged draft step V tensors (`ov_len <= max_depth`): each `[B, 256]` BF16.
+    ov_v_steps: Vec<MxArray>,
+    /// Staged draft step indexer K tensors (`ov_len <= max_depth`): each `[B, 128]` BF16 or UInt8.
+    ov_idx_k_steps: Vec<MxArray>,
+    /// Staged draft step FP8 indexer scale tensors (`ov_len <= max_depth`): each `[B, 1]` UInt8.
+    ov_idx_ks_steps: Vec<MxArray>,
+}
+
+/// Multi-layer staged batched overlay shared across `0..max_depth` draft steps inside
+/// [`propose_mtp_batch_lazy`]. Avoids `4 * B` per-step `concatenate` launches and runs
+/// ONE batched CUDA indexer + ONE batched CUDA MQA kernel per draft step across `1..=8` lanes.
+struct BatchedMtpOverlayState {
+    active_lanes: Vec<usize>,
+    layers: Vec<BatchedMtpOverlayLayer>,
+}
+
+impl BatchedMtpOverlayState {
+    fn try_new(
+        weights: &NemoChonkWeights,
+        lanes: &[MtpBatchProposalLane<'_>],
+        first_active: &[usize],
+        dsa_mode: DsaMode,
+        fp8_indexer: bool,
+        topk: usize,
+    ) -> Result<Option<Self>> {
+        if !crate::accelerator::cuda_ops_available() || !nc_kernels::cuda_kernels_available() {
+            return Ok(None);
+        }
+        if weights.config.head_dim != 256 || first_active.is_empty() || first_active.len() > 8 {
+            return Ok(None);
+        }
+        if matches!(dsa_mode, DsaMode::Full) && i32::try_from(topk).is_err() {
+            return Ok(None);
+        }
+        let Some(mtp) = weights.mtp.as_ref() else {
+            return Ok(None);
+        };
+
+        let b = first_active.len();
+        let mut layers = Vec::with_capacity(mtp.layers.len());
+        for (li, layer) in mtp.layers.iter().enumerate() {
+            let is_fp8_index = lanes[first_active[0]].state.dsa_caches[li].uses_fp8_index();
+            if is_fp8_index && !fp8_indexer {
+                // Contrived mismatch (native FP8 storage without FP8 Q rounding): keep per-lane fallback.
+                return Ok(None);
+            }
+            let has_indexer = layer.dsa.indexer.is_some();
+            let mut k_base = Vec::with_capacity(b);
+            let mut v_base = Vec::with_capacity(b);
+            let mut idx_k_base = if has_indexer {
+                Some(Vec::with_capacity(b))
+            } else {
+                None
+            };
+            let mut idx_ks_base = if has_indexer && is_fp8_index {
+                Some(Vec::with_capacity(b))
+            } else {
+                None
+            };
+            let mut base_lens = Vec::with_capacity(b);
+
+            for &lane_i in first_active {
+                let cache = &lanes[lane_i].state.dsa_caches[li];
+                if cache.uses_fp8_index() != is_fp8_index
+                    || cache.base_len() == 0
+                    || cache.overlay_len() != 0
+                {
+                    return Ok(None);
+                }
+                let Ok(bl_i32) = i32::try_from(cache.base_len()) else {
+                    return Ok(None);
+                };
+                let Some((kb, vb)) = cache.active_base_kv()? else {
+                    return Ok(None);
+                };
+                k_base.push(kb);
+                v_base.push(vb);
+                base_lens.push(bl_i32);
+
+                if let Some(ref mut ik_vec) = idx_k_base {
+                    let Some(ik) = cache.active_base_index_keys()? else {
+                        return Ok(None);
+                    };
+                    ik_vec.push(ik);
+                }
+                if let Some(ref mut iks_vec) = idx_ks_base {
+                    let Some(iks) = cache.active_base_index_scales()? else {
+                        return Ok(None);
+                    };
+                    iks_vec.push(iks);
+                }
+            }
+
+            layers.push(BatchedMtpOverlayLayer {
+                k_base,
+                v_base,
+                idx_k_base,
+                idx_ks_base,
+                base_lens,
+                is_fp8_index,
+                ov_k_steps: Vec::with_capacity(3),
+                ov_v_steps: Vec::with_capacity(3),
+                ov_idx_k_steps: Vec::with_capacity(3),
+                ov_idx_ks_steps: Vec::with_capacity(3),
+            });
+        }
+
+        Ok(Some(Self {
+            active_lanes: first_active.to_vec(),
+            layers,
+        }))
+    }
+
+    /// Shrink tracked lanes in-place when heterogeneous `max_drafts` drops finished lanes
+    /// between steps. Returns `Ok(true)` on success (no-op when `active` is unchanged).
+    fn restrict_to_active(&mut self, active: &[usize]) -> Result<bool> {
+        if self.active_lanes == active {
+            return Ok(true);
+        }
+        if active.is_empty() || active.len() > self.active_lanes.len() {
+            return Ok(false);
+        }
+        let mut keep_pos = Vec::with_capacity(active.len());
+        for &lane_i in active {
+            let Some(pos) = self.active_lanes.iter().position(|&x| x == lane_i) else {
+                return Ok(false);
+            };
+            keep_pos.push(pos);
+        }
+        let new_b = keep_pos.len();
+        let is_prefix = keep_pos.iter().enumerate().all(|(i, &p)| i == p);
+        let gather_idx = if is_prefix {
+            None
+        } else {
+            let idx_i32: Vec<i32> = keep_pos.iter().map(|&p| p as i32).collect();
+            Some(MxArray::from_int32(&idx_i32, &[new_b as i64])?)
+        };
+
+        let shrink_steps = |steps: &mut Vec<MxArray>| -> Result<()> {
+            for arr in steps.iter_mut() {
+                *arr = if let Some(ref idx) = gather_idx {
+                    arr.take(idx, 0)?
+                } else {
+                    arr.slice_axis(0, 0, new_b as i64)?
+                };
+            }
+            Ok(())
+        };
+
+        for layer in &mut self.layers {
+            layer.k_base = keep_pos.iter().map(|&p| layer.k_base[p].clone()).collect();
+            layer.v_base = keep_pos.iter().map(|&p| layer.v_base[p].clone()).collect();
+            layer.base_lens = keep_pos.iter().map(|&p| layer.base_lens[p]).collect();
+            if let Some(ref mut ik) = layer.idx_k_base {
+                *ik = keep_pos.iter().map(|&p| ik[p].clone()).collect();
+            }
+            if let Some(ref mut iks) = layer.idx_ks_base {
+                *iks = keep_pos.iter().map(|&p| iks[p].clone()).collect();
+            }
+            shrink_steps(&mut layer.ov_k_steps)?;
+            shrink_steps(&mut layer.ov_v_steps)?;
+            shrink_steps(&mut layer.ov_idx_k_steps)?;
+            shrink_steps(&mut layer.ov_idx_ks_steps)?;
+        }
+        self.active_lanes = active.to_vec();
+        Ok(true)
+    }
+
+    /// Losslessly replay all staged overlay steps into `states` before falling back to
+    /// the per-lane flat+overlay loop.
+    fn flush_to_states(&self, states: &mut [&mut NemoChonkMtpState]) -> Result<()> {
+        let b = states.len();
+        for (li, layer) in self.layers.iter().enumerate() {
+            let n_steps = layer.ov_k_steps.len();
+            for s in 0..n_steps {
+                let k_step = &layer.ov_k_steps[s];
+                let v_step = &layer.ov_v_steps[s];
+                let ik_step = layer.ov_idx_k_steps.get(s);
+                let iks_step = layer.ov_idx_ks_steps.get(s);
+                for (lane_idx, st) in states.iter_mut().enumerate() {
+                    let i_i64 = lane_idx as i64;
+                    let (k_i, v_i, ik_i, iks_i) = if b == 1 {
+                        (
+                            k_step.clone(),
+                            v_step.clone(),
+                            ik_step.cloned(),
+                            iks_step.cloned(),
+                        )
+                    } else {
+                        (
+                            k_step.slice_axis(0, i_i64, i_i64 + 1)?,
+                            v_step.slice_axis(0, i_i64, i_i64 + 1)?,
+                            match ik_step {
+                                Some(a) => Some(a.slice_axis(0, i_i64, i_i64 + 1)?),
+                                None => None,
+                            },
+                            match iks_step {
+                                Some(a) => Some(a.slice_axis(0, i_i64, i_i64 + 1)?),
+                                None => None,
+                            },
+                        )
+                    };
+                    st.dsa_caches[li].append_with_scales(
+                        &k_i,
+                        &v_i,
+                        ik_i.as_ref(),
+                        iks_i.as_ref(),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Batched multi-lane single-token MTP trunk pass:
 /// `mtp_norm_e`/`mtp_norm_h` -> `mtp_linear` -> `mtp_layers` -> `mtp_norm`.
 ///
@@ -462,7 +695,7 @@ pub fn forward_mtp_trunk_batched(
     hidden_hs: &MxArray,
     states: &mut [&mut NemoChonkMtpState],
 ) -> Result<MxArray> {
-    forward_mtp_trunk_batched_with_meta(weights, embs, hidden_hs, states, None, None, None)
+    forward_mtp_trunk_batched_with_meta(weights, embs, hidden_hs, states, None, None, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -474,6 +707,7 @@ fn forward_mtp_trunk_batched_with_meta(
     prebuilt_block_tables_1: Option<&MxArray>,
     prebuilt_q_seq_ids_1: Option<&MxArray>,
     prebuilt_q_positions: Option<&[Vec<Option<&MxArray>>]>,
+    mut batched_overlay: Option<&mut Option<BatchedMtpOverlayState>>,
 ) -> Result<MxArray> {
     let b = states.len();
     if b == 0 {
@@ -501,6 +735,7 @@ fn forward_mtp_trunk_batched_with_meta(
         && prebuilt_block_tables_1.is_none()
         && prebuilt_q_seq_ids_1.is_none()
         && prebuilt_q_positions.is_none()
+        && batched_overlay.as_ref().is_none_or(|o| o.is_none())
     {
         return forward_mtp_trunk(weights, embs, hidden_hs, states[0]);
     }
@@ -619,7 +854,16 @@ fn forward_mtp_trunk_batched_with_meta(
         // the sparse DSA regime (`total_len > topk` after appending this step).
         let any_need_sparse = config.head_dim == 256
             && matches!(dsa_mode, DsaMode::Full)
-            && states.iter().any(|st| st.dsa_caches[li].len() + 1 > topk);
+            && if let Some(Some(ov_state)) = batched_overlay.as_deref() {
+                let ov_layer = &ov_state.layers[li];
+                let next_ov = ov_layer.ov_k_steps.len() + 1;
+                ov_layer
+                    .base_lens
+                    .iter()
+                    .any(|&bl| (bl as usize) + next_ov > topk)
+            } else {
+                states.iter().any(|st| st.dsa_caches[li].len() + 1 > topk)
+            };
         let q_idx_all_opt = if any_need_sparse {
             let idx_w = layer.dsa.indexer.as_ref().ok_or_else(|| {
                 Error::from_reason("forward_mtp_trunk_batched: Full DSA missing indexer")
@@ -639,104 +883,234 @@ fn forward_mtp_trunk_batched_with_meta(
             None
         };
 
-        // Per-lane KV/index append + flat/overlay single-query DSA attention.
-        let mut lane_attns: Vec<MxArray> = Vec::with_capacity(b);
-        for (lane_idx, st) in states.iter_mut().enumerate() {
-            let i_i64 = lane_idx as i64;
-            let lane_fp8_idx = st.dsa_caches[li].uses_fp8_index();
-            let (q_i, k_i, v_i, k_idx_i, k_idx_s_i, w_proj_i, q_idx_i) = if b == 1 {
-                let (ki_i, kis_i) = if lane_fp8_idx {
-                    match k_idx_fp8_all_opt.as_ref() {
-                        Some((kq, ks)) => (Some(kq.clone()), Some(ks.clone())),
-                        None => (None, None),
+        // CUDA zero-`concatenate` batched multi-lane flat+overlay fast path (`1 <= B <= 8`):
+        // stages each draft step's `[B, 256]` K/V and `[B, 128]` indexer K (+ optional `[B, 1]`
+        // FP8 scale) in lightweight `Vec<MxArray>` and dispatches ONE indexer + ONE MQA kernel
+        // across all `B` lanes. Falls back losslessly to the per-lane loop if either wrapper
+        // returns `Ok(None)`.
+        let mut batched_attn_flat: Option<MxArray> = None;
+        let mut fallback_flush_needed = false;
+        if let Some(Some(ov_state)) = batched_overlay.as_deref_mut() {
+            let ov_layer = &mut ov_state.layers[li];
+            let next_ov_len = ov_layer.ov_k_steps.len() + 1;
+            let k_base_refs: Vec<&MxArray> = ov_layer.k_base.iter().collect();
+            let v_base_refs: Vec<&MxArray> = ov_layer.v_base.iter().collect();
+            let mut ov_k_refs: Vec<&MxArray> = Vec::with_capacity(next_ov_len);
+            ov_k_refs.extend(ov_layer.ov_k_steps.iter());
+            ov_k_refs.push(&k_all);
+            let mut ov_v_refs: Vec<&MxArray> = Vec::with_capacity(next_ov_len);
+            ov_v_refs.extend(ov_layer.ov_v_steps.iter());
+            ov_v_refs.push(&v_all);
+
+            let topk_result: Option<Option<MxArray>> = if any_need_sparse {
+                let q_idx_all = q_idx_all_opt.as_ref().ok_or_else(|| {
+                    Error::from_reason("forward_mtp_trunk_batched: missing q_idx_all")
+                })?;
+                let w_proj_all = w_proj_all_opt.as_ref().ok_or_else(|| {
+                    Error::from_reason("forward_mtp_trunk_batched: missing w_proj_all")
+                })?;
+                let q_idx_rounded;
+                let q_idx_in = if !ov_layer.is_fp8_index && fp8_indexer {
+                    q_idx_rounded = nc_kernels::fp8_roundtrip_128(q_idx_all)?;
+                    &q_idx_rounded
+                } else {
+                    q_idx_all
+                };
+                if let Some(ref ik_base_vec) = ov_layer.idx_k_base {
+                    let idx_k_base_refs: Vec<&MxArray> = ik_base_vec.iter().collect();
+                    let idx_ks_base_refs: Option<Vec<&MxArray>> =
+                        ov_layer.idx_ks_base.as_ref().map(|v| v.iter().collect());
+                    let cur_idx_k = if ov_layer.is_fp8_index {
+                        k_idx_fp8_all_opt.as_ref().map(|(kq, _)| kq)
+                    } else {
+                        k_idx_bf16_all_opt.as_ref()
+                    };
+                    let cur_idx_ks = if ov_layer.is_fp8_index {
+                        k_idx_fp8_all_opt.as_ref().map(|(_, ks)| ks)
+                    } else {
+                        None
+                    };
+                    if let Some(cur_ik) = cur_idx_k {
+                        let mut ov_ik_refs: Vec<&MxArray> = Vec::with_capacity(next_ov_len);
+                        ov_ik_refs.extend(ov_layer.ov_idx_k_steps.iter());
+                        ov_ik_refs.push(cur_ik);
+                        let ov_iks_refs: Option<Vec<&MxArray>> = if ov_layer.is_fp8_index {
+                            cur_idx_ks.map(|cur_iks| {
+                                let mut v = Vec::with_capacity(next_ov_len);
+                                v.extend(ov_layer.ov_idx_ks_steps.iter());
+                                v.push(cur_iks);
+                                v
+                            })
+                        } else {
+                            None
+                        };
+                        nc_kernels::dsa_flat_overlay_indexer_topk_lanes_cuda(
+                            q_idx_in,
+                            w_proj_all,
+                            &idx_k_base_refs,
+                            idx_ks_base_refs.as_deref(),
+                            &ov_ik_refs,
+                            ov_iks_refs.as_deref(),
+                            &ov_layer.base_lens,
+                            topk as i32,
+                            ov_layer.is_fp8_index,
+                        )?
+                        .map(Some)
+                    } else {
+                        None
                     }
                 } else {
-                    (k_idx_bf16_all_opt.clone(), None)
-                };
-                (
-                    q_all.clone(),
-                    k_all.clone(),
-                    v_all.clone(),
-                    ki_i,
-                    kis_i,
-                    w_proj_all_opt.clone(),
-                    q_idx_all_opt.clone(),
-                )
+                    None
+                }
             } else {
-                let (ki_i, kis_i) = if lane_fp8_idx {
-                    match k_idx_fp8_all_opt.as_ref() {
-                        Some((kq, ks)) => (
-                            Some(kq.slice(&[i_i64, 0], &[i_i64 + 1, idx_dim])?),
-                            Some(ks.slice(&[i_i64, 0], &[i_i64 + 1, 1])?),
-                        ),
-                        None => (None, None),
-                    }
-                } else {
-                    (
-                        match k_idx_bf16_all_opt.as_ref() {
-                            Some(ki) => Some(ki.slice(&[i_i64, 0], &[i_i64 + 1, idx_dim])?),
-                            None => None,
-                        },
-                        None,
-                    )
-                };
-                (
-                    q_all.slice(&[i_i64, 0, 0], &[i_i64 + 1, h_q, hd])?,
-                    k_all.slice(&[i_i64, 0], &[i_i64 + 1, hd])?,
-                    v_all.slice(&[i_i64, 0], &[i_i64 + 1, hd])?,
-                    ki_i,
-                    kis_i,
-                    match w_proj_all_opt.as_ref() {
-                        Some(wp) => Some(wp.slice(&[i_i64, 0], &[i_i64 + 1, idx_heads])?),
-                        None => None,
-                    },
-                    match q_idx_all_opt.as_ref() {
-                        Some(qi) => {
-                            Some(qi.slice(&[i_i64, 0, 0], &[i_i64 + 1, idx_heads, idx_dim])?)
-                        }
-                        None => None,
-                    },
-                )
+                Some(None)
             };
 
-            let dsa_cache = &mut st.dsa_caches[li];
-            let start_pos = dsa_cache.len();
-            dsa_cache.append_with_scales(&k_i, &v_i, k_idx_i.as_ref(), k_idx_s_i.as_ref())?;
-            let total_len = dsa_cache.len();
-            let q_pos_i = prebuilt_q_positions
-                .and_then(|layers| layers.get(li))
-                .and_then(|lanes| lanes.get(lane_idx))
-                .and_then(|opt| *opt);
-
-            let attn_i = forward_mtp_lane_dsa_attn_q1(
-                &q_i,
-                dsa_cache,
-                dsa_mode,
-                h_q,
-                hd,
-                start_pos,
-                total_len,
-                sm_scale,
-                idx_dim,
-                idx_heads,
-                idx_scale,
-                fp8_indexer,
-                topk,
-                w_proj_i.as_ref(),
-                q_idx_i.as_ref(),
-                block_tables_1,
-                q_seq_ids_1,
-                q_pos_i,
-            )?;
-            lane_attns.push(attn_i.reshape(&[1, q_dim])?);
+            if let Some(topk_indices_opt) = topk_result {
+                let eff_topk = if matches!(dsa_mode, DsaMode::Full) {
+                    topk as i32
+                } else {
+                    let max_base = ov_layer.base_lens.iter().copied().max().unwrap_or(0);
+                    max_base.saturating_add(next_ov_len as i32).max(1)
+                };
+                if let Some(attn_out) = nc_kernels::dsa_flat_overlay_mqa_lanes_cuda(
+                    &q_all,
+                    &k_base_refs,
+                    &v_base_refs,
+                    &ov_k_refs,
+                    &ov_v_refs,
+                    topk_indices_opt.as_ref(),
+                    &ov_layer.base_lens,
+                    eff_topk,
+                    sm_scale,
+                )? {
+                    ov_layer.ov_k_steps.push(k_all.clone());
+                    ov_layer.ov_v_steps.push(v_all.clone());
+                    if ov_layer.is_fp8_index {
+                        if let Some((ref kq, ref ks)) = k_idx_fp8_all_opt {
+                            ov_layer.ov_idx_k_steps.push(kq.clone());
+                            ov_layer.ov_idx_ks_steps.push(ks.clone());
+                        }
+                    } else if let Some(ref ki) = k_idx_bf16_all_opt {
+                        ov_layer.ov_idx_k_steps.push(ki.clone());
+                    }
+                    batched_attn_flat = Some(attn_out.reshape(&[b_i64, q_dim])?);
+                } else {
+                    fallback_flush_needed = true;
+                }
+            } else {
+                fallback_flush_needed = true;
+            }
+        }
+        if fallback_flush_needed
+            && let Some(ov_slot) = batched_overlay.as_deref_mut()
+            && let Some(ov_state) = ov_slot.take()
+        {
+            ov_state.flush_to_states(states)?;
         }
 
         // Batched `wo`, residual add, and MoE/Dense FFN across [B, D].
-        let attn_flat = if lane_attns.len() == 1 {
-            lane_attns.swap_remove(0)
+        let attn_flat = if let Some(flat) = batched_attn_flat {
+            flat
         } else {
-            let attn_refs: Vec<&MxArray> = lane_attns.iter().collect();
-            MxArray::concatenate_many(attn_refs, Some(0))? // [B, q_dim]
+            // Per-lane KV/index append + flat/overlay single-query DSA attention.
+            let mut lane_attns: Vec<MxArray> = Vec::with_capacity(b);
+            for (lane_idx, st) in states.iter_mut().enumerate() {
+                let i_i64 = lane_idx as i64;
+                let lane_fp8_idx = st.dsa_caches[li].uses_fp8_index();
+                let (q_i, k_i, v_i, k_idx_i, k_idx_s_i, w_proj_i, q_idx_i) = if b == 1 {
+                    let (ki_i, kis_i) = if lane_fp8_idx {
+                        match k_idx_fp8_all_opt.as_ref() {
+                            Some((kq, ks)) => (Some(kq.clone()), Some(ks.clone())),
+                            None => (None, None),
+                        }
+                    } else {
+                        (k_idx_bf16_all_opt.clone(), None)
+                    };
+                    (
+                        q_all.clone(),
+                        k_all.clone(),
+                        v_all.clone(),
+                        ki_i,
+                        kis_i,
+                        w_proj_all_opt.clone(),
+                        q_idx_all_opt.clone(),
+                    )
+                } else {
+                    let (ki_i, kis_i) = if lane_fp8_idx {
+                        match k_idx_fp8_all_opt.as_ref() {
+                            Some((kq, ks)) => (
+                                Some(kq.slice(&[i_i64, 0], &[i_i64 + 1, idx_dim])?),
+                                Some(ks.slice(&[i_i64, 0], &[i_i64 + 1, 1])?),
+                            ),
+                            None => (None, None),
+                        }
+                    } else {
+                        (
+                            match k_idx_bf16_all_opt.as_ref() {
+                                Some(ki) => Some(ki.slice(&[i_i64, 0], &[i_i64 + 1, idx_dim])?),
+                                None => None,
+                            },
+                            None,
+                        )
+                    };
+                    (
+                        q_all.slice(&[i_i64, 0, 0], &[i_i64 + 1, h_q, hd])?,
+                        k_all.slice(&[i_i64, 0], &[i_i64 + 1, hd])?,
+                        v_all.slice(&[i_i64, 0], &[i_i64 + 1, hd])?,
+                        ki_i,
+                        kis_i,
+                        match w_proj_all_opt.as_ref() {
+                            Some(wp) => Some(wp.slice(&[i_i64, 0], &[i_i64 + 1, idx_heads])?),
+                            None => None,
+                        },
+                        match q_idx_all_opt.as_ref() {
+                            Some(qi) => {
+                                Some(qi.slice(&[i_i64, 0, 0], &[i_i64 + 1, idx_heads, idx_dim])?)
+                            }
+                            None => None,
+                        },
+                    )
+                };
+
+                let dsa_cache = &mut st.dsa_caches[li];
+                let start_pos = dsa_cache.len();
+                dsa_cache.append_with_scales(&k_i, &v_i, k_idx_i.as_ref(), k_idx_s_i.as_ref())?;
+                let total_len = dsa_cache.len();
+                let q_pos_i = prebuilt_q_positions
+                    .and_then(|layers| layers.get(li))
+                    .and_then(|lanes| lanes.get(lane_idx))
+                    .and_then(|opt| *opt);
+
+                let attn_i = forward_mtp_lane_dsa_attn_q1(
+                    &q_i,
+                    dsa_cache,
+                    dsa_mode,
+                    h_q,
+                    hd,
+                    start_pos,
+                    total_len,
+                    sm_scale,
+                    idx_dim,
+                    idx_heads,
+                    idx_scale,
+                    fp8_indexer,
+                    topk,
+                    w_proj_i.as_ref(),
+                    q_idx_i.as_ref(),
+                    block_tables_1,
+                    q_seq_ids_1,
+                    q_pos_i,
+                )?;
+                lane_attns.push(attn_i.reshape(&[1, q_dim])?);
+            }
+
+            if lane_attns.len() == 1 {
+                lane_attns.swap_remove(0)
+            } else {
+                let attn_refs: Vec<&MxArray> = lane_attns.iter().collect();
+                MxArray::concatenate_many(attn_refs, Some(0))? // [B, q_dim]
+            }
         };
         let u_attn = layer.dsa.wo.forward(&attn_flat)?; // [B, D]
         let res_mid = res.add(&u_attn)?;
@@ -770,8 +1144,12 @@ fn forward_mtp_trunk_batched_with_meta(
 
     // 3. Final MTP RMSNorm on [B, D].
     let h_draft = rms_norm_scaled(&res, &mtp.norm_w, eps)?;
-    for st in states.iter_mut() {
-        if let Some(c0) = st.dsa_caches.first() {
+    for (lane_idx, st) in states.iter_mut().enumerate() {
+        if let Some(Some(ov_state)) = batched_overlay.as_deref() {
+            if let Some(l0) = ov_state.layers.first() {
+                st.committed_len = l0.base_lens[lane_idx] as usize + l0.ov_k_steps.len();
+            }
+        } else if let Some(c0) = st.dsa_caches.first() {
             st.committed_len = c0.len();
         }
     }
@@ -1893,6 +2271,24 @@ pub fn propose_mtp_batch_lazy(
     // the exact same active lane set (avoids slicing + `Concatenate` between steps).
     let mut carryover_batch: Option<(MxArray, MxArray)> = None;
 
+    // On CUDA with `1 <= B <= 8` and `head_dim == 256`, stage per-step `[B, 256]` K/V and
+    // `[B, 128]` indexer K (+ optional `[B, 1]` FP8 scale) in lightweight `Vec<MxArray>`
+    // (zero `concatenate` launches!) and dispatch ONE batched CUDA indexer + ONE batched
+    // CUDA MQA kernel per draft step across all `B` lanes.
+    let fp8_indexer = mtp_dsa_cfg.is_some_and(|d| d.fp8_indexer);
+    let mut batched_overlay = if let Some(first_sp) = step_plans.first() {
+        BatchedMtpOverlayState::try_new(
+            weights,
+            lanes,
+            &first_sp.active,
+            dsa_mode,
+            fp8_indexer,
+            topk,
+        )?
+    } else {
+        None
+    };
+
     for (step, sp) in step_plans.iter().enumerate() {
         let active = &sp.active;
         let b_act = active.len();
@@ -1944,6 +2340,14 @@ pub fn propose_mtp_batch_lazy(
                 Error::from_reason("propose_mtp_batch_lazy: missing draft MTP state")
             })?);
         }
+        let keep_overlay = match batched_overlay.as_mut() {
+            Some(ov) => ov.restrict_to_active(active)?,
+            None => false,
+        };
+        if !keep_overlay && let Some(ov_dropped) = batched_overlay.take() {
+            let mut state_refs: Vec<&mut NemoChonkMtpState> = active_states.iter_mut().collect();
+            ov_dropped.flush_to_states(&mut state_refs)?;
+        }
         let step_q_pos_refs: Vec<Vec<Option<&MxArray>>> = sp
             .q_pos_slots
             .iter()
@@ -1964,6 +2368,7 @@ pub fn propose_mtp_batch_lazy(
                 block_tables_1,
                 q_seq_ids_1,
                 Some(&step_q_pos_refs),
+                Some(&mut batched_overlay),
             )?
         };
         for (&i, st) in active.iter().zip(active_states) {
@@ -2284,4 +2689,741 @@ pub fn propose_mtp_batch_lazy(
     }
 
     Ok(proposals)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+        fn next_u32(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 32) as u32
+        }
+        fn f32_range(&mut self, lo: f32, hi: f32) -> f32 {
+            let u = (self.next_u32() as f64) / (u32::MAX as f64);
+            lo + (hi - lo) * (u as f32)
+        }
+        fn vec_f32(&mut self, n: usize, lo: f32, hi: f32) -> Vec<f32> {
+            (0..n).map(|_| self.f32_range(lo, hi)).collect()
+        }
+    }
+
+    fn bf16_from_f32(vals: &[f32], shape: &[i64]) -> MxArray {
+        MxArray::from_float32(vals, shape)
+            .expect("from_float32")
+            .astype(DType::BFloat16)
+            .expect("astype bf16")
+    }
+
+    fn eval_f32_vec(a: &MxArray) -> Vec<f32> {
+        a.astype(DType::Float32)
+            .expect("astype f32")
+            .to_float32_vec()
+            .expect("to_float32_vec")
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let xf = f64::from(x);
+            let yf = f64::from(y);
+            dot += xf * yf;
+            na += xf * xf;
+            nb += yf * yf;
+        }
+        dot / (na.sqrt() * nb.sqrt()).max(1e-12)
+    }
+
+    /// GPU parity test comparing the batched multi-lane CUDA flat+overlay indexer + MQA
+    /// (`dsa_flat_overlay_indexer_topk_lanes_cuda` + `dsa_flat_overlay_mqa_lanes_cuda`)
+    /// against the existing per-lane flat+overlay path (`dsa_indexer_topk_with_overlay` +
+    /// `dsa_flat_overlay_mqa`) across:
+    /// - `B = 2, 4`
+    /// - mixed dense + sparse lanes (including a lane transitioning dense -> sparse as `ov_len` grows)
+    ///   plus all-dense (`topk_indices = None`)
+    /// - `ov_len = 1, 2, 3`
+    /// - both BF16 (`is_fp8 = false`) and native FP8 E4M3FN+UE8M0 (`is_fp8 = true`) indexers
+    #[test]
+    fn batched_flat_overlay_dsa_lanes_cuda_parity() {
+        let mut rng = Lcg::new(0xB2B2_5151);
+        let h_q = 16usize;
+        let h_idx = 4usize;
+        let hd = 256usize;
+        let idx_dim = 128usize;
+        let topk = 64usize;
+        let sm_scale = (hd as f32).sqrt().recip();
+        let idx_scale = ((idx_dim * h_idx) as f32).sqrt().recip();
+
+        let cuda_active =
+            crate::accelerator::cuda_ops_available() && nc_kernels::cuda_kernels_available();
+
+        let bt_1 = MxArray::zeros(&[1, 1], Some(DType::Int32)).expect("bt_1");
+        let sid_1 = MxArray::zeros(&[1], Some(DType::Int32)).expect("sid_1");
+
+        // Mixed dense + sparse configurations for B = 2 and B = 4:
+        // - B = 2: lane 0 dense (32 + ov <= 64), lane 1 sparse (160 + ov > 64)
+        // - B = 4: lane 0 dense (24), lane 1 sparse (140), lane 2 crosses 64 at ov_len=3 (62+3=65), lane 3 sparse (220)
+        // - All-dense cases for B = 2 ([20, 48]) and B = 4 ([12, 28, 44, 60])
+        let mixed_cases: &[&[i32]] = &[&[32, 160], &[24, 140, 62, 220]];
+        let all_dense_cases: &[&[i32]] = &[&[20, 48], &[12, 28, 44, 60]];
+
+        for &base_lens in mixed_cases {
+            let b = base_lens.len();
+            let b_i64 = b as i64;
+            for &is_fp8 in &[false, true] {
+                let mut k_bases = Vec::with_capacity(b);
+                let mut v_bases = Vec::with_capacity(b);
+                let mut ik_bases = Vec::with_capacity(b);
+                let mut iks_bases = Vec::with_capacity(b);
+
+                for &bl in base_lens {
+                    let bl_u = bl as usize;
+                    let bl_i64 = i64::from(bl);
+                    k_bases.push(bf16_from_f32(
+                        &rng.vec_f32(bl_u * hd, -0.7, 0.7),
+                        &[bl_i64, hd as i64],
+                    ));
+                    v_bases.push(bf16_from_f32(
+                        &rng.vec_f32(bl_u * hd, -0.7, 0.7),
+                        &[bl_i64, hd as i64],
+                    ));
+                    let ik_bf16 = bf16_from_f32(
+                        &rng.vec_f32(bl_u * idx_dim, -0.8, 0.8),
+                        &[bl_i64, idx_dim as i64],
+                    );
+                    if is_fp8 {
+                        let (kq, ks) = nc_kernels::fp8_quantize_128(&ik_bf16).expect("fp8 base");
+                        ik_bases.push(kq);
+                        iks_bases.push(ks);
+                    } else {
+                        ik_bases.push(ik_bf16);
+                    }
+                }
+
+                let mut ov_k_all = Vec::with_capacity(3);
+                let mut ov_v_all = Vec::with_capacity(3);
+                let mut ov_ik_all = Vec::with_capacity(3);
+                let mut ov_iks_all = Vec::with_capacity(3);
+                for _ in 0..3 {
+                    ov_k_all.push(bf16_from_f32(
+                        &rng.vec_f32(b * hd, -0.7, 0.7),
+                        &[b_i64, hd as i64],
+                    ));
+                    ov_v_all.push(bf16_from_f32(
+                        &rng.vec_f32(b * hd, -0.7, 0.7),
+                        &[b_i64, hd as i64],
+                    ));
+                    let ik_step = bf16_from_f32(
+                        &rng.vec_f32(b * idx_dim, -0.8, 0.8),
+                        &[b_i64, idx_dim as i64],
+                    );
+                    if is_fp8 {
+                        let (kq, ks) = nc_kernels::fp8_quantize_128(&ik_step).expect("fp8 ov");
+                        ov_ik_all.push(kq);
+                        ov_iks_all.push(ks);
+                    } else {
+                        ov_ik_all.push(ik_step);
+                    }
+                }
+
+                for ov_len in 1..=3usize {
+                    let q = bf16_from_f32(
+                        &rng.vec_f32(b * h_q * hd, -0.7, 0.7),
+                        &[b_i64, h_q as i64, hd as i64],
+                    );
+                    let q_idx = bf16_from_f32(
+                        &rng.vec_f32(b * h_idx * idx_dim, -0.8, 0.8),
+                        &[b_i64, h_idx as i64, idx_dim as i64],
+                    );
+                    let weights =
+                        bf16_from_f32(&rng.vec_f32(b * h_idx, 0.1, 1.5), &[b_i64, h_idx as i64]);
+
+                    let k_base_refs: Vec<&MxArray> = k_bases.iter().collect();
+                    let v_base_refs: Vec<&MxArray> = v_bases.iter().collect();
+                    let ik_base_refs: Vec<&MxArray> = ik_bases.iter().collect();
+                    let iks_base_refs: Option<Vec<&MxArray>> = if is_fp8 {
+                        Some(iks_bases.iter().collect())
+                    } else {
+                        None
+                    };
+                    let ov_k_refs: Vec<&MxArray> = ov_k_all[..ov_len].iter().collect();
+                    let ov_v_refs: Vec<&MxArray> = ov_v_all[..ov_len].iter().collect();
+                    let ov_ik_refs: Vec<&MxArray> = ov_ik_all[..ov_len].iter().collect();
+                    let ov_iks_refs: Option<Vec<&MxArray>> = if is_fp8 {
+                        Some(ov_iks_all[..ov_len].iter().collect())
+                    } else {
+                        None
+                    };
+
+                    let tk_opt = nc_kernels::dsa_flat_overlay_indexer_topk_lanes_cuda(
+                        &q_idx,
+                        &weights,
+                        &ik_base_refs,
+                        iks_base_refs.as_deref(),
+                        &ov_ik_refs,
+                        ov_iks_refs.as_deref(),
+                        base_lens,
+                        topk as i32,
+                        is_fp8,
+                    )
+                    .expect("indexer wrapper call");
+
+                    if !cuda_active {
+                        assert!(tk_opt.is_none(), "expected None off CUDA");
+                        let mqa_opt = nc_kernels::dsa_flat_overlay_mqa_lanes_cuda(
+                            &q,
+                            &k_base_refs,
+                            &v_base_refs,
+                            &ov_k_refs,
+                            &ov_v_refs,
+                            None,
+                            base_lens,
+                            topk as i32,
+                            sm_scale,
+                        )
+                        .expect("mqa wrapper call");
+                        assert!(mqa_opt.is_none(), "expected None off CUDA");
+                        continue;
+                    }
+
+                    let tk_batched = tk_opt.expect("CUDA indexer lanes returned None");
+                    let out_batched = nc_kernels::dsa_flat_overlay_mqa_lanes_cuda(
+                        &q,
+                        &k_base_refs,
+                        &v_base_refs,
+                        &ov_k_refs,
+                        &ov_v_refs,
+                        Some(&tk_batched),
+                        base_lens,
+                        topk as i32,
+                        sm_scale,
+                    )
+                    .expect("mqa wrapper call")
+                    .expect("CUDA MQA lanes returned None");
+
+                    let tk_batched_i32 = tk_batched.to_int32().expect("tk_batched i32");
+                    let out_batched_f32 = eval_f32_vec(&out_batched);
+
+                    for lane in 0..b {
+                        let li = lane as i64;
+                        let bl = base_lens[lane] as usize;
+                        let bl_i64 = bl as i64;
+                        let total_len = bl + ov_len;
+                        let start_pos = total_len - 1;
+
+                        let q_i = q
+                            .slice(&[li, 0, 0], &[li + 1, h_q as i64, hd as i64])
+                            .expect("q_i");
+                        let k_ov_parts: Vec<MxArray> = (0..ov_len)
+                            .map(|s| ov_k_all[s].slice_axis(0, li, li + 1).expect("k_ov"))
+                            .collect();
+                        let v_ov_parts: Vec<MxArray> = (0..ov_len)
+                            .map(|s| ov_v_all[s].slice_axis(0, li, li + 1).expect("v_ov"))
+                            .collect();
+                        let k_ov_i = concat_axis0(&k_ov_parts).expect("cat k_ov");
+                        let v_ov_i = concat_axis0(&v_ov_parts).expect("cat v_ov");
+
+                        let ref_out = if total_len > topk {
+                            let q_idx_i = q_idx
+                                .slice(&[li, 0, 0], &[li + 1, h_idx as i64, idx_dim as i64])
+                                .expect("q_idx_i");
+                            let w_i = weights
+                                .slice(&[li, 0], &[li + 1, h_idx as i64])
+                                .expect("w_i");
+                            let ik_ov_parts: Vec<MxArray> = (0..ov_len)
+                                .map(|s| ov_ik_all[s].slice_axis(0, li, li + 1).expect("ik_ov"))
+                                .collect();
+                            let ik_ov_i = concat_axis0(&ik_ov_parts).expect("cat ik_ov");
+                            let iks_ov_i = if is_fp8 {
+                                let parts: Vec<MxArray> = (0..ov_len)
+                                    .map(|s| {
+                                        ov_iks_all[s].slice_axis(0, li, li + 1).expect("iks_ov")
+                                    })
+                                    .collect();
+                                Some(concat_axis0(&parts).expect("cat iks_ov"))
+                            } else {
+                                None
+                            };
+                            let idx_base_view = ik_bases[lane]
+                                .reshape(&[1, bl_i64, idx_dim as i64])
+                                .expect("idx_base_view");
+                            let idx_scales_view = if is_fp8 {
+                                Some(
+                                    iks_bases[lane]
+                                        .reshape(&[1, bl_i64, 1])
+                                        .expect("idx_scales_view"),
+                                )
+                            } else {
+                                None
+                            };
+                            let qpos_i =
+                                MxArray::from_int32(&[start_pos as i32], &[1]).expect("qpos_i");
+                            let tk_ref_i = nc_kernels::dsa_indexer_topk_with_overlay(
+                                &q_idx_i,
+                                &w_i,
+                                &idx_base_view,
+                                idx_scales_view.as_ref(),
+                                Some(&ik_ov_i),
+                                iks_ov_i.as_ref(),
+                                &bt_1,
+                                &sid_1,
+                                &qpos_i,
+                                topk as u32,
+                                idx_scale,
+                                is_fp8,
+                                Some(total_len as u32),
+                            )
+                            .expect("ref indexer");
+
+                            let tk_ref_vec = tk_ref_i.to_int32().expect("tk_ref i32");
+                            let tk_got_slice = &tk_batched_i32[lane * topk..(lane + 1) * topk];
+                            let mut ref_sorted = tk_ref_vec.to_vec();
+                            let mut got_sorted = tk_got_slice.to_vec();
+                            ref_sorted.sort_unstable();
+                            got_sorted.sort_unstable();
+                            let overlap = got_sorted
+                                .iter()
+                                .filter(|&&x| x >= 0 && ref_sorted.binary_search(&x).is_ok())
+                                .count();
+                            assert!(
+                                overlap >= topk - 2,
+                                "indexer topk mismatch B={b} ov={ov_len} fp8={is_fp8} lane={lane}: overlap={overlap}/{topk}"
+                            );
+
+                            nc_kernels::dsa_flat_overlay_mqa(
+                                &q_i,
+                                &k_bases[lane],
+                                &v_bases[lane],
+                                Some(&k_ov_i),
+                                Some(&v_ov_i),
+                                Some(&tk_ref_i),
+                                start_pos as u32,
+                                sm_scale,
+                            )
+                            .expect("ref sparse mqa")
+                        } else {
+                            nc_kernels::dsa_flat_overlay_mqa(
+                                &q_i,
+                                &k_bases[lane],
+                                &v_bases[lane],
+                                Some(&k_ov_i),
+                                Some(&v_ov_i),
+                                None,
+                                start_pos as u32,
+                                sm_scale,
+                            )
+                            .expect("ref dense mqa")
+                        };
+
+                        let ref_f32 = eval_f32_vec(&ref_out);
+                        let lane_elems = h_q * hd;
+                        let got_f32 = &out_batched_f32[lane * lane_elems..(lane + 1) * lane_elems];
+                        let diff = max_abs_diff(got_f32, &ref_f32);
+                        let cos = cosine_sim(got_f32, &ref_f32);
+                        assert!(
+                            diff <= 2e-2 && cos > 0.999,
+                            "batched flat+overlay MQA mismatch B={b} ov={ov_len} fp8={is_fp8} lane={lane} (total={total_len}): diff={diff} cos={cos}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // All-dense parity (`topk_indices = None`) for B = 2, 4 and ov_len = 1, 2, 3.
+        if cuda_active {
+            for &base_lens in all_dense_cases {
+                let b = base_lens.len();
+                let b_i64 = b as i64;
+                let mut k_bases = Vec::with_capacity(b);
+                let mut v_bases = Vec::with_capacity(b);
+                for &bl in base_lens {
+                    let bl_u = bl as usize;
+                    let bl_i64 = i64::from(bl);
+                    k_bases.push(bf16_from_f32(
+                        &rng.vec_f32(bl_u * hd, -0.7, 0.7),
+                        &[bl_i64, hd as i64],
+                    ));
+                    v_bases.push(bf16_from_f32(
+                        &rng.vec_f32(bl_u * hd, -0.7, 0.7),
+                        &[bl_i64, hd as i64],
+                    ));
+                }
+                let mut ov_k_all = Vec::with_capacity(3);
+                let mut ov_v_all = Vec::with_capacity(3);
+                for _ in 0..3 {
+                    ov_k_all.push(bf16_from_f32(
+                        &rng.vec_f32(b * hd, -0.7, 0.7),
+                        &[b_i64, hd as i64],
+                    ));
+                    ov_v_all.push(bf16_from_f32(
+                        &rng.vec_f32(b * hd, -0.7, 0.7),
+                        &[b_i64, hd as i64],
+                    ));
+                }
+                for ov_len in 1..=3usize {
+                    let q = bf16_from_f32(
+                        &rng.vec_f32(b * h_q * hd, -0.7, 0.7),
+                        &[b_i64, h_q as i64, hd as i64],
+                    );
+                    let k_base_refs: Vec<&MxArray> = k_bases.iter().collect();
+                    let v_base_refs: Vec<&MxArray> = v_bases.iter().collect();
+                    let ov_k_refs: Vec<&MxArray> = ov_k_all[..ov_len].iter().collect();
+                    let ov_v_refs: Vec<&MxArray> = ov_v_all[..ov_len].iter().collect();
+                    let out_batched = nc_kernels::dsa_flat_overlay_mqa_lanes_cuda(
+                        &q,
+                        &k_base_refs,
+                        &v_base_refs,
+                        &ov_k_refs,
+                        &ov_v_refs,
+                        None,
+                        base_lens,
+                        topk as i32,
+                        sm_scale,
+                    )
+                    .expect("dense mqa wrapper")
+                    .expect("CUDA dense MQA lanes returned None");
+                    let out_batched_f32 = eval_f32_vec(&out_batched);
+                    for lane in 0..b {
+                        let li = lane as i64;
+                        let start_pos = base_lens[lane] as usize + ov_len - 1;
+                        let q_i = q
+                            .slice(&[li, 0, 0], &[li + 1, h_q as i64, hd as i64])
+                            .expect("q_i");
+                        let k_ov_i = concat_axis0(
+                            &(0..ov_len)
+                                .map(|s| ov_k_all[s].slice_axis(0, li, li + 1).expect("k_ov"))
+                                .collect::<Vec<_>>(),
+                        )
+                        .expect("cat k_ov");
+                        let v_ov_i = concat_axis0(
+                            &(0..ov_len)
+                                .map(|s| ov_v_all[s].slice_axis(0, li, li + 1).expect("v_ov"))
+                                .collect::<Vec<_>>(),
+                        )
+                        .expect("cat v_ov");
+                        let ref_out = nc_kernels::dsa_flat_overlay_mqa(
+                            &q_i,
+                            &k_bases[lane],
+                            &v_bases[lane],
+                            Some(&k_ov_i),
+                            Some(&v_ov_i),
+                            None,
+                            start_pos as u32,
+                            sm_scale,
+                        )
+                        .expect("ref dense mqa");
+                        let ref_f32 = eval_f32_vec(&ref_out);
+                        let lane_elems = h_q * hd;
+                        let got_f32 = &out_batched_f32[lane * lane_elems..(lane + 1) * lane_elems];
+                        let diff = max_abs_diff(got_f32, &ref_f32);
+                        let cos = cosine_sim(got_f32, &ref_f32);
+                        assert!(
+                            diff <= 1.5e-2 && cos > 0.9995,
+                            "all-dense batched flat+overlay MQA mismatch B={b} ov={ov_len} lane={lane}: diff={diff} cos={cos}"
+                        );
+                    }
+                }
+            }
+
+            // 2-stage partitioned radix-11 long-context parity (`max_sparse_keys > 16384` and
+            // `>= 2 * topk_long`) mixing 3 long sparse lanes with 1 dense lane (`512 + ov <= 2048`)
+            // across both BF16 and native FP8 E4M3FN+UE8M0 indexers.
+            let topk_long = 2048usize;
+            let base_lens_long: &[i32] = &[24_576, 512, 20_480, 18_000];
+            let b_long = base_lens_long.len();
+            let b_long_i64 = b_long as i64;
+
+            let mut k_bases_long = Vec::with_capacity(b_long);
+            let mut v_bases_long = Vec::with_capacity(b_long);
+            let mut ik_bf16_bases_long = Vec::with_capacity(b_long);
+            for &bl in base_lens_long {
+                let bl_u = bl as usize;
+                let bl_i64 = i64::from(bl);
+                k_bases_long.push(bf16_from_f32(
+                    &rng.vec_f32(bl_u * hd, -0.7, 0.7),
+                    &[bl_i64, hd as i64],
+                ));
+                v_bases_long.push(bf16_from_f32(
+                    &rng.vec_f32(bl_u * hd, -0.7, 0.7),
+                    &[bl_i64, hd as i64],
+                ));
+                ik_bf16_bases_long.push(bf16_from_f32(
+                    &rng.vec_f32(bl_u * idx_dim, -0.8, 0.8),
+                    &[bl_i64, idx_dim as i64],
+                ));
+            }
+            let mut ov_k_long = Vec::with_capacity(2);
+            let mut ov_v_long = Vec::with_capacity(2);
+            let mut ov_ik_bf16_long = Vec::with_capacity(2);
+            for _ in 0..2 {
+                ov_k_long.push(bf16_from_f32(
+                    &rng.vec_f32(b_long * hd, -0.7, 0.7),
+                    &[b_long_i64, hd as i64],
+                ));
+                ov_v_long.push(bf16_from_f32(
+                    &rng.vec_f32(b_long * hd, -0.7, 0.7),
+                    &[b_long_i64, hd as i64],
+                ));
+                ov_ik_bf16_long.push(bf16_from_f32(
+                    &rng.vec_f32(b_long * idx_dim, -0.8, 0.8),
+                    &[b_long_i64, idx_dim as i64],
+                ));
+            }
+
+            let k_base_long_refs: Vec<&MxArray> = k_bases_long.iter().collect();
+            let v_base_long_refs: Vec<&MxArray> = v_bases_long.iter().collect();
+
+            for &is_fp8 in &[false, true] {
+                let mut ik_bases = Vec::with_capacity(b_long);
+                let mut iks_bases = Vec::with_capacity(b_long);
+                for ik_bf16 in &ik_bf16_bases_long {
+                    if is_fp8 {
+                        let (kq, ks) =
+                            nc_kernels::fp8_quantize_128(ik_bf16).expect("fp8 base long");
+                        ik_bases.push(kq);
+                        iks_bases.push(ks);
+                    } else {
+                        ik_bases.push(ik_bf16.clone());
+                    }
+                }
+                let mut ov_ik_all = Vec::with_capacity(2);
+                let mut ov_iks_all = Vec::with_capacity(2);
+                for ik_step in &ov_ik_bf16_long {
+                    if is_fp8 {
+                        let (kq, ks) = nc_kernels::fp8_quantize_128(ik_step).expect("fp8 ov long");
+                        ov_ik_all.push(kq);
+                        ov_iks_all.push(ks);
+                    } else {
+                        ov_ik_all.push(ik_step.clone());
+                    }
+                }
+
+                let ik_base_refs: Vec<&MxArray> = ik_bases.iter().collect();
+                let iks_base_refs: Option<Vec<&MxArray>> = if is_fp8 {
+                    Some(iks_bases.iter().collect())
+                } else {
+                    None
+                };
+
+                for ov_len in [1usize, 2usize] {
+                    let q = bf16_from_f32(
+                        &rng.vec_f32(b_long * h_q * hd, -0.7, 0.7),
+                        &[b_long_i64, h_q as i64, hd as i64],
+                    );
+                    let q_idx = bf16_from_f32(
+                        &rng.vec_f32(b_long * h_idx * idx_dim, -0.8, 0.8),
+                        &[b_long_i64, h_idx as i64, idx_dim as i64],
+                    );
+                    let weights = bf16_from_f32(
+                        &rng.vec_f32(b_long * h_idx, 0.1, 1.5),
+                        &[b_long_i64, h_idx as i64],
+                    );
+
+                    let ov_k_refs: Vec<&MxArray> = ov_k_long[..ov_len].iter().collect();
+                    let ov_v_refs: Vec<&MxArray> = ov_v_long[..ov_len].iter().collect();
+                    let ov_ik_refs: Vec<&MxArray> = ov_ik_all[..ov_len].iter().collect();
+                    let ov_iks_refs: Option<Vec<&MxArray>> = if is_fp8 {
+                        Some(ov_iks_all[..ov_len].iter().collect())
+                    } else {
+                        None
+                    };
+
+                    let tk_batched = nc_kernels::dsa_flat_overlay_indexer_topk_lanes_cuda(
+                        &q_idx,
+                        &weights,
+                        &ik_base_refs,
+                        iks_base_refs.as_deref(),
+                        &ov_ik_refs,
+                        ov_iks_refs.as_deref(),
+                        base_lens_long,
+                        topk_long as i32,
+                        is_fp8,
+                    )
+                    .expect("2-stage long indexer wrapper call")
+                    .expect("CUDA 2-stage indexer lanes returned None");
+
+                    let out_batched = nc_kernels::dsa_flat_overlay_mqa_lanes_cuda(
+                        &q,
+                        &k_base_long_refs,
+                        &v_base_long_refs,
+                        &ov_k_refs,
+                        &ov_v_refs,
+                        Some(&tk_batched),
+                        base_lens_long,
+                        topk_long as i32,
+                        sm_scale,
+                    )
+                    .expect("2-stage long mqa wrapper call")
+                    .expect("CUDA 2-stage MQA lanes returned None");
+
+                    let tk_batched_i32 = tk_batched.to_int32().expect("tk_batched long i32");
+                    let out_batched_f32 = eval_f32_vec(&out_batched);
+
+                    for lane in 0..b_long {
+                        let li = lane as i64;
+                        let bl = base_lens_long[lane] as usize;
+                        let bl_i64 = bl as i64;
+                        let total_len = bl + ov_len;
+                        let start_pos = total_len - 1;
+
+                        let q_i = q
+                            .slice(&[li, 0, 0], &[li + 1, h_q as i64, hd as i64])
+                            .expect("q_i long");
+                        let k_ov_i = concat_axis0(
+                            &(0..ov_len)
+                                .map(|s| ov_k_long[s].slice_axis(0, li, li + 1).expect("k_ov long"))
+                                .collect::<Vec<_>>(),
+                        )
+                        .expect("cat k_ov long");
+                        let v_ov_i = concat_axis0(
+                            &(0..ov_len)
+                                .map(|s| ov_v_long[s].slice_axis(0, li, li + 1).expect("v_ov long"))
+                                .collect::<Vec<_>>(),
+                        )
+                        .expect("cat v_ov long");
+
+                        let tk_got_slice =
+                            &tk_batched_i32[lane * topk_long..(lane + 1) * topk_long];
+                        let ref_out = if total_len > topk_long {
+                            let q_idx_i = q_idx
+                                .slice(&[li, 0, 0], &[li + 1, h_idx as i64, idx_dim as i64])
+                                .expect("q_idx_i long");
+                            let w_i = weights
+                                .slice(&[li, 0], &[li + 1, h_idx as i64])
+                                .expect("w_i long");
+                            let ik_ov_i = concat_axis0(
+                                &(0..ov_len)
+                                    .map(|s| {
+                                        ov_ik_all[s].slice_axis(0, li, li + 1).expect("ik_ov long")
+                                    })
+                                    .collect::<Vec<_>>(),
+                            )
+                            .expect("cat ik_ov long");
+                            let iks_ov_i = if is_fp8 {
+                                Some(
+                                    concat_axis0(
+                                        &(0..ov_len)
+                                            .map(|s| {
+                                                ov_iks_all[s]
+                                                    .slice_axis(0, li, li + 1)
+                                                    .expect("iks_ov long")
+                                            })
+                                            .collect::<Vec<_>>(),
+                                    )
+                                    .expect("cat iks_ov long"),
+                                )
+                            } else {
+                                None
+                            };
+                            let idx_base_view = ik_bases[lane]
+                                .reshape(&[1, bl_i64, idx_dim as i64])
+                                .expect("idx_base_view long");
+                            let idx_scales_view = if is_fp8 {
+                                Some(
+                                    iks_bases[lane]
+                                        .reshape(&[1, bl_i64, 1])
+                                        .expect("idx_scales_view long"),
+                                )
+                            } else {
+                                None
+                            };
+                            let qpos_i = MxArray::from_int32(&[start_pos as i32], &[1])
+                                .expect("qpos_i long");
+                            let tk_ref_i = nc_kernels::dsa_indexer_topk_with_overlay(
+                                &q_idx_i,
+                                &w_i,
+                                &idx_base_view,
+                                idx_scales_view.as_ref(),
+                                Some(&ik_ov_i),
+                                iks_ov_i.as_ref(),
+                                &bt_1,
+                                &sid_1,
+                                &qpos_i,
+                                topk_long as u32,
+                                idx_scale,
+                                is_fp8,
+                                Some(total_len as u32),
+                            )
+                            .expect("ref long indexer");
+
+                            let tk_ref_vec = tk_ref_i.to_int32().expect("tk_ref long i32");
+                            let mut ref_sorted = tk_ref_vec.to_vec();
+                            let mut got_sorted = tk_got_slice.to_vec();
+                            ref_sorted.sort_unstable();
+                            got_sorted.sort_unstable();
+                            let overlap = got_sorted
+                                .iter()
+                                .filter(|&&x| x >= 0 && ref_sorted.binary_search(&x).is_ok())
+                                .count();
+                            assert!(
+                                overlap >= topk_long - 2,
+                                "2-stage long indexer topk mismatch ov={ov_len} fp8={is_fp8} lane={lane} (total={total_len}): overlap={overlap}/{topk_long}"
+                            );
+
+                            nc_kernels::dsa_flat_overlay_mqa(
+                                &q_i,
+                                &k_bases_long[lane],
+                                &v_bases_long[lane],
+                                Some(&k_ov_i),
+                                Some(&v_ov_i),
+                                Some(&tk_ref_i),
+                                start_pos as u32,
+                                sm_scale,
+                            )
+                            .expect("ref sparse long mqa")
+                        } else {
+                            for (i, &got_idx) in tk_got_slice.iter().enumerate() {
+                                let expected_idx = if i < total_len { i as i32 } else { -1 };
+                                assert_eq!(
+                                    got_idx, expected_idx,
+                                    "2-stage dense-lane topk index mismatch ov={ov_len} fp8={is_fp8} lane={lane} pos={i}"
+                                );
+                            }
+                            nc_kernels::dsa_flat_overlay_mqa(
+                                &q_i,
+                                &k_bases_long[lane],
+                                &v_bases_long[lane],
+                                Some(&k_ov_i),
+                                Some(&v_ov_i),
+                                None,
+                                start_pos as u32,
+                                sm_scale,
+                            )
+                            .expect("ref dense long mqa")
+                        };
+
+                        let ref_f32 = eval_f32_vec(&ref_out);
+                        let lane_elems = h_q * hd;
+                        let got_f32 = &out_batched_f32[lane * lane_elems..(lane + 1) * lane_elems];
+                        let diff = max_abs_diff(got_f32, &ref_f32);
+                        let cos = cosine_sim(got_f32, &ref_f32);
+                        assert!(
+                            diff <= 2e-2 && cos > 0.999,
+                            "2-stage long batched flat+overlay MQA mismatch ov={ov_len} fp8={is_fp8} lane={lane} (total={total_len}): diff={diff} cos={cos}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

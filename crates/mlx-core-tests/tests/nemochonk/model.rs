@@ -1911,8 +1911,9 @@ fn test_gdp_tape_and_scatter_batch_compact_residency() {
             let k_hat_tape = MxArray::zeros(&[b, k, h, n_h, dk], Some(DType::Float32)).unwrap();
             let v_tape = MxArray::zeros(&[b, k, h, n_h, dv], Some(DType::Float32)).unwrap();
             let g_beta_tape = MxArray::from_float32(&g_beta_vals, &[b, k, h, 1 + n_h]).unwrap();
-            let conv_state_tape = MxArray::full(
-                &[b, k, 3, c_conv],
+            let c_all = c_conv + h * dv;
+            let qkv_gate = MxArray::full(
+                &[b, k, c_all],
                 napi::Either::A(f64::from(fill_val)),
                 Some(DType::BFloat16),
             )
@@ -1920,14 +1921,14 @@ fn test_gdp_tape_and_scatter_batch_compact_residency() {
             k_hat_tape.eval();
             v_tape.eval();
             g_beta_tape.eval();
-            conv_state_tape.eval();
+            qkv_gate.eval();
             layers.push(NemoChonkGdpDeferredLayerTape {
                 rec_states_in,
                 conv_states_in,
                 k_hat_tape,
                 v_tape,
                 g_beta_tape,
-                conv_state_tape,
+                qkv_gate,
             });
         }
         let tape = NemoChonkGdpDeferredTape { layers };

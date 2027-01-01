@@ -99,6 +99,10 @@ __device__ __forceinline__ void ptx_st_cs_u4(uint4* ptr, uint4 v) {
       :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
 }
 
+__device__ __forceinline__ void ptx_prefetch_l2(const void* ptr) {
+  asm volatile("prefetch.global.L2 [%0];\n" :: "l"(ptr));
+}
+
 __device__ __forceinline__ int ptx_dp4a_s32(unsigned int a, unsigned int b, int c) {
   int d;
   asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));

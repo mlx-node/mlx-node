@@ -1053,6 +1053,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void nc_moe_plan(
     unsigned int write_inv_map) {
   __shared__ unsigned int s_counts[2048];
   __shared__ unsigned int s_cursors[2048];
+  __shared__ unsigned int s_sort[2048];
   __shared__ unsigned int s_act_tot[8];
   __shared__ unsigned int s_tile_tot[8];
   __shared__ unsigned int s_slot_tot[8];
@@ -1074,6 +1075,40 @@ extern "C" __global__ __launch_bounds__(256, 1) void nc_moe_plan(
   }
   __syncthreads();
 
+  // LPT descending-cnt bitonic sort so hot MMA experts schedule first and cold
+  // GEMV experts cluster at the tail (deterministic tie-break by smaller expert ID).
+  const bool do_lpt_sort = (E > 1u) && (E <= 2048u) && (total_routes < (1u << 21u));
+  if (do_lpt_sort) {
+    unsigned int sort_n = 1u;
+    while (sort_n < E && sort_n < 2048u) {
+      sort_n <<= 1u;
+    }
+    for (unsigned int i = tid; i < sort_n; i += 256u) {
+      const unsigned int c = (i < E) ? s_counts[i] : 0u;
+      s_sort[i] = (c > 0u) ? ((c << 11u) | (2047u - i)) : 0u;
+    }
+    __syncthreads();
+
+    const unsigned int half_n = sort_n >> 1u;
+    for (unsigned int k = 2u; k <= sort_n; k <<= 1u) {
+      for (unsigned int j = k >> 1u; j > 0u; j >>= 1u) {
+        for (unsigned int p = tid; p < half_n; p += 256u) {
+          const unsigned int low = p & (j - 1u);
+          const unsigned int i = ((p - low) << 1u) | low;
+          const unsigned int ixj = i | j;
+          const unsigned int a = s_sort[i];
+          const unsigned int b = s_sort[ixj];
+          const bool want_desc = ((i & k) == 0u);
+          if (want_desc ? (a < b) : (a > b)) {
+            s_sort[i] = b;
+            s_sort[ixj] = a;
+          }
+        }
+        __syncthreads();
+      }
+    }
+  }
+
   unsigned int base_act = 0u;
   unsigned int base_tile = 0u;
   unsigned int base_slot = 0u;
@@ -1081,9 +1116,21 @@ extern "C" __global__ __launch_bounds__(256, 1) void nc_moe_plan(
   const unsigned int bm_shift =
       bm_pow2 ? (static_cast<unsigned int>(__ffs(static_cast<int>(tile_bm))) - 1u) : 0u;
 
-  for (unsigned int e_base = 0u; e_base < E; e_base += 256u) {
-    const unsigned int e = e_base + tid;
-    const unsigned int c = (e < E) ? s_counts[e] : 0u;
+  for (unsigned int idx_base = 0u; idx_base < E; idx_base += 256u) {
+    const unsigned int idx = idx_base + tid;
+    unsigned int e = idx;
+    unsigned int c = 0u;
+    if (idx < E) {
+      if (do_lpt_sort) {
+        const unsigned int key = s_sort[idx];
+        if (key != 0u) {
+          e = 2047u - (key & 2047u);
+          c = key >> 11u;
+        }
+      } else {
+        c = s_counts[e];
+      }
+    }
     const unsigned int is_act = (c > 0u) ? 1u : 0u;
     const unsigned int nt = (c > 0u)
         ? (bm_pow2 ? ((c + tile_bm - 1u) >> bm_shift) : ((c + tile_bm - 1u) / tile_bm))
@@ -1129,15 +1176,13 @@ extern "C" __global__ __launch_bounds__(256, 1) void nc_moe_plan(
     const unsigned int tile_start = base_tile + sg_t + t_off;
     const unsigned int slot_start = base_slot + sg_s + s_off;
 
-    if (e < E) {
+    if (idx < E && c > 0u) {
       s_cursors[e] = slot_start;
-      if (c > 0u) {
-        const unsigned int tflags = (nt == 1u && c <= 4u) ? 1u : 0u;
-        for (unsigned int ti = 0u; ti < nt; ++ti) {
-          const unsigned int ti_off = bm_pow2 ? (ti << bm_shift) : (ti * tile_bm);
-          const unsigned int live = min(tile_bm, c - ti_off);
-          tiles[tile_start + ti] = make_uint4(e, slot_start + ti_off, live, tflags);
-        }
+      const unsigned int tflags = (nt == 1u && c <= 4u) ? 1u : 0u;
+      for (unsigned int ti = 0u; ti < nt; ++ti) {
+        const unsigned int ti_off = bm_pow2 ? (ti << bm_shift) : (ti * tile_bm);
+        const unsigned int live = min(tile_bm, c - ti_off);
+        tiles[tile_start + ti] = make_uint4(e, slot_start + ti_off, live, tflags);
       }
     }
     base_act += pass_a;
@@ -1424,6 +1469,27 @@ extern "C" __global__ __launch_bounds__(128, 6) void nc_mxfp4_moe_grouped_w1_act
         }
       }
     }
+    const unsigned int next_unit = unit + gridDim.x;
+    if (next_unit < total_units) {
+      const unsigned int next_tile_id = next_unit / n_blocks;
+      const unsigned int next_n_block = next_unit - next_tile_id * n_blocks;
+      const uint4 next_tile = __ldg(tiles + next_tile_id);
+      const unsigned int next_out_row0 = next_n_block * 64u + warp * 16u + r_id * 4u;
+      if (next_out_row0 < I_exp) {
+        const size_t next_exp_base =
+            static_cast<size_t>(next_tile.x) * static_cast<size_t>(I_exp) * n_groups;
+        const unsigned int last_row = I_exp - 1u;
+        const unsigned int rr = k_lane & 3u;
+        const unsigned int g_off = (k_lane < 4u) ? 0u : 8u;
+        if (g_off < n_groups) {
+          const unsigned int row = min(next_out_row0 + rr, last_row);
+          ptx_prefetch_l2(w1_q + next_exp_base + static_cast<size_t>(row) * n_groups + g_off);
+        }
+        if (k_lane == 0u) {
+          ptx_prefetch_l2(w1_s + next_exp_base + static_cast<size_t>(next_out_row0) * n_groups);
+        }
+      }
+    }
     __syncthreads();
   }
 }
@@ -1525,6 +1591,30 @@ extern "C" __global__ __launch_bounds__(128, 6) void nc_mxfp4_moe_grouped_w2(
           default:
             nc_grouped_w2_nr<8>(h_mid, w2_q, w2_s, h2_out, expert, d0, n_groups, D_lat, lane, s_routes);
             break;
+        }
+      }
+    }
+    const unsigned int next_unit = unit + gridDim.x;
+    if (next_unit < total_units) {
+      const unsigned int next_tile_id = next_unit / n_blocks;
+      const unsigned int next_n_block = next_unit - next_tile_id * n_blocks;
+      const uint4 next_tile = __ldg(tiles + next_tile_id);
+      const unsigned int next_d0 = next_n_block * 16u + warp * 4u;
+      if (next_d0 < D_lat) {
+        const size_t next_exp_base =
+            static_cast<size_t>(next_tile.x) * static_cast<size_t>(D_lat) * n_groups;
+        const unsigned int last_d = D_lat - 1u;
+        if (lane < 16u) {
+          const unsigned int rr = lane >> 2u;
+          const unsigned int g_off = (lane & 3u) * 8u;
+          if (g_off < n_groups) {
+            const unsigned int d = min(next_d0 + rr, last_d);
+            ptx_prefetch_l2(w2_q + next_exp_base + static_cast<size_t>(d) * n_groups + g_off);
+          }
+        } else if (lane < 20u) {
+          const unsigned int rr = lane - 16u;
+          const unsigned int d = min(next_d0 + rr, last_d);
+          ptx_prefetch_l2(w2_s + next_exp_base + static_cast<size_t>(d) * n_groups);
         }
       }
     }
@@ -2158,6 +2248,41 @@ R"cuda(
       __syncthreads();
       if (step + 1u < k_steps) {
         load_stage(nxt, step + 1u);
+      } else {
+        const unsigned long long next_unit =
+            unit + static_cast<unsigned long long>(gridDim.x);
+        if (next_unit < total_units) {
+          const unsigned int next_tile_id =
+              static_cast<unsigned int>(next_unit / n_blocks);
+          const unsigned int next_n_block = static_cast<unsigned int>(
+              next_unit - static_cast<unsigned long long>(next_tile_id) * n_blocks);
+          const uint4 next_tile = __ldg(tiles + next_tile_id);
+          const unsigned int next_cnt = next_tile.z;
+          if (next_cnt > 0u) {
+            const unsigned int next_col0 = next_n_block * 64u;
+            const size_t next_exp_row0 =
+                static_cast<size_t>(next_tile.x) * N + next_col0;
+            if (BM == 32 || tid < 128u) {
+              ptx_prefetch_l2(w_u4 + (next_exp_row0 + wr) * k_w_u4 + wc);
+            }
+            if (tid < 64u) {
+              ptx_prefetch_l2(ws_u16 + (next_exp_row0 + tid) * k_steps);
+            }
+            if constexpr (!DO_ACT) {
+              if (next_tile_id != tile_id) {
+                const unsigned int next_slot_base = next_tile.y;
+                if (xr0 < next_cnt) {
+                  ptx_prefetch_l2(
+                      x_u4 + static_cast<size_t>(next_slot_base + xr0) * k_x_u4 + xc);
+                }
+                if (xr1 < next_cnt) {
+                  ptx_prefetch_l2(
+                      x_u4 + static_cast<size_t>(next_slot_base + xr1) * k_x_u4 + xc);
+                }
+              }
+            }
+          }
+        }
       }
 
       const PfStage& p = sh.st[cur];

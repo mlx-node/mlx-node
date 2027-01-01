@@ -10338,6 +10338,42 @@ unsafe extern "C" {
         keep_steps: u32,
     ) -> *mut mlx_array;
 
+    /// Batched multi-lane flat+overlay DSA Lightning Indexer score + GPU 11-bit radix top-k
+    /// (`num_lanes` in `1..=8`, `ov_len` in `0..=3`, FP8 uint8 or BF16) -> `[B, topk]` Int32.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_nemochonk_dsa_flat_overlay_indexer_topk_lanes_cuda(
+        q_idx: *mut mlx_array,
+        weights: *mut mlx_array,
+        k_base_ptrs: *const *mut mlx_array,
+        ks_base_ptrs: *const *mut mlx_array,
+        ov_k_steps: *const *mut mlx_array,
+        ov_ks_steps: *const *mut mlx_array,
+        base_lens: *const i32,
+        ov_len: i32,
+        num_lanes: i32,
+        topk: i32,
+        is_fp8: bool,
+        out_indices: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Batched multi-lane flat+overlay Split-K MQA for MTP draft rollout
+    /// (`num_lanes` in `1..=8`, `ov_len` in `0..=3`, BF16 base & overlay) -> `[B, H_q, 256]` BF16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_nemochonk_dsa_flat_overlay_mqa_lanes_cuda(
+        q: *mut mlx_array,
+        k_base_ptrs: *const *mut mlx_array,
+        v_base_ptrs: *const *mut mlx_array,
+        ov_k_steps: *const *mut mlx_array,
+        ov_v_steps: *const *mut mlx_array,
+        topk_indices: *mut mlx_array,
+        base_lens: *const i32,
+        ov_len: i32,
+        num_lanes: i32,
+        topk: i32,
+        scale: f32,
+        out: *mut *mut mlx_array,
+    ) -> bool;
+
     /// Flat base + overlay split-K MQA for MTP draft steps (`dense` or `sparse`) -> `[Q, H_q, 256]` BF16.
     #[allow(clippy::too_many_arguments)]
     pub fn mlx_nemochonk_dsa_flat_overlay_mqa(
@@ -10488,11 +10524,11 @@ unsafe extern "C" {
         out_k_hat_tape: *mut *mut mlx_array,
         out_v_tape: *mut *mut mlx_array,
         out_g_beta_tape: *mut *mut mlx_array,
-        out_conv_tape: *mut *mut mlx_array,
     ) -> bool;
 
-    /// Zero-copy multi-lane deferred GDP replay commit (`B >= 1`, chunked by 4 lanes):
-    /// writes `B` standalone `[3, C_conv]` BF16 conv states and `B` standalone `[H, 64, 128]` F32 rec states.
+    /// Zero-copy multi-lane deferred GDP replay commit (`B >= 1`, chunked by 4/8 lanes):
+    /// rebuilds `B` standalone `[3, C_conv]` BF16 conv states from `(conv_states_in, qkv_gate)`
+    /// and replays `B` standalone `[H, 64, 128]` F32 rec states.
     #[allow(clippy::too_many_arguments)]
     pub fn mlx_nemochonk_gdp_replay_commit_lanes(
         rec_states_in: *const *mut mlx_array,
@@ -10500,7 +10536,7 @@ unsafe extern "C" {
         k_hat_tape: *mut mlx_array,
         v_tape: *mut mlx_array,
         g_beta_tape: *mut mlx_array,
-        conv_state_tape: *mut mlx_array,
+        qkv_gate: *mut mlx_array,
         keep_steps: *const u32,
         b: usize,
         out_conv_states: *mut *mut mlx_array,

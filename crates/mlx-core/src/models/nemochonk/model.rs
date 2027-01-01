@@ -59,9 +59,9 @@ use crate::disk_tier::prefix_disk::{Closer, DiskRead, DiskTelemetry};
 use crate::disk_tier::state_disk::{HeldTier, Tick};
 use crate::disk_tier::store::{EntryId, Lineage, StateClass};
 use crate::engine::backend::{
-    ChatBackend, DecodeStep, DsparkProposal, FinalizeArgs, MtpBackend, MtpStepper, MtpTurnSetup,
-    PagedBackend, PagedPrefix, PagedSpeculativeArgs, ResetScope, SaveStateArgs, SpecFrontier,
-    StreamEmitter, TurnOutput, TurnSetup, WholeTurnArgs,
+    ChatBackend, DecodeStep, DsparkProposal, DsparkTreeGreedyResult, FinalizeArgs, MtpBackend,
+    MtpStepper, MtpTurnSetup, PagedBackend, PagedPrefix, PagedSpeculativeArgs, ResetScope,
+    SaveStateArgs, SpecFrontier, StreamEmitter, TurnOutput, TurnSetup, WholeTurnArgs,
 };
 use crate::engine::cmd::ChatCmd;
 use crate::engine::decode::{TurnStreaming, run_decode_loop};
@@ -81,8 +81,8 @@ use crate::engine::governor::ledger::{
 use crate::engine::hybrid_scheduler::{
     HybridSchedulerBackend, HybridSchedulerState, HybridStepExecutor, NoRestoreTicket,
     ScheduledPrefillPass, ScheduledPrefixAdmission, ScheduledProposalRequest,
-    ScheduledVerifyCommit, ScheduledVerifyRow, SchedulerOwnerContext, StepClaims,
-    execute_exclusive_owner_barrier,
+    ScheduledSoloTreeVerifyRequest, ScheduledSoloTreeVerifyResult, ScheduledVerifyCommit,
+    ScheduledVerifyRow, SchedulerOwnerContext, StepClaims, execute_exclusive_owner_barrier,
 };
 use crate::engine::memory_plan::{
     KvLayout, LaneShape, LiveMemory, Margin, MemoryFootprint, MemoryPlan, PlanError, PoolInput,
@@ -100,6 +100,7 @@ use crate::engine::params::{
 };
 use crate::engine::penalties::{
     ReasoningTracker, apply_all_penalties_with_prompt_len, apply_suppressed_open_token,
+    mask_suppressed_token,
 };
 use crate::engine::plan::{
     DecoderPlan, ExecutionPlan, MediaCapabilities, MediaPlan, PagedAttentionPlan, SpeculativeKind,
@@ -112,12 +113,18 @@ use crate::engine::scheduler::{
 };
 use crate::engine::types::{ChatConfig, ChatResult};
 use crate::models::forward::PREFILL_CANCELLED;
+use crate::models::qwen3_5::verify_tree::LookupIndex;
+use crate::models::qwen3_5::verify_tree::sampled::{
+    SAMPLED_TREE_MAX_TOP_K, sampled_tree_active, submit_sampled_point_mass_chain_rows,
+    walk_sampled_chain,
+};
 use crate::nn::Embedding;
 use crate::sampling;
 use crate::stream::{DeviceType, Stream, StreamContext, WiredLimitContext, WiredResidency};
 use crate::tokenizer::tekken::{
-    TEKKEN_BEGIN_THINK_ID, TEKKEN_END_THINK_ID, TEKKEN_EOS_ID, apply_image_order,
-    chat_image_order_v15,
+    TEKKEN_ARGS_ID, TEKKEN_BEGIN_INST_ID, TEKKEN_BEGIN_THINK_ID, TEKKEN_BEGIN_TOOL_RESULTS_ID,
+    TEKKEN_END_INST_ID, TEKKEN_END_THINK_ID, TEKKEN_END_TOOL_RESULTS_ID, TEKKEN_EOS_ID,
+    TEKKEN_TOOL_CALLS_ID, apply_image_order, chat_image_order_v15,
 };
 use crate::tokenizer::{ChatMessage, Qwen3Tokenizer};
 use crate::tools::mistral::{MistralStreamEmitter, parse_mistral_output, parse_mistral_tokens};
@@ -135,6 +142,10 @@ pub const PREFILL_CHUNK_TOKENS: usize = 2048;
 pub const DEFAULT_MTP_DEPTH: usize = 3;
 pub const MAX_MTP_DEPTH: usize = 3;
 
+/// Maximum verify-path token width (`<= BLOCK_ROWS = 32`), preserving the
+/// at-most-1 32-token block boundary crossing invariant per verify commit.
+pub const MAX_VERIFY_WIDTH: usize = 32;
+
 /// Maximum duration deferred SSD flushes may wait during continuous multi-agent
 /// bursts (`open_turns.len() > 1`) or alongside a long-running decoder before a
 /// turn completion or regular scheduler disk tick (`Tick::Full`) runs one
@@ -147,7 +158,64 @@ const DEFERRED_DISK_STALE_INTERVAL: Duration = Duration::from_secs(30);
 /// active peer decode lanes with unbounded D2H across open cursors.
 const STALE_CLOSED_STEP_MAX_BLOCKS: usize = 32;
 
-/// Per-sequence scheduled MTP drafting state.
+/// Incremental O(1)-amortized forward tracker for whether `token_history` is
+/// currently inside an open `[TOOL_CALLS] ... [ARGS]` payload.
+///
+/// Matches the exact semantics of backward-scanning for the most recent `[ARGS]`
+/// preceded by `[TOOL_CALLS]` within 64 tokens with no intervening turn boundary
+/// (`</s>`, `[INST]`, `[/INST]`, `[TOOL_RESULTS]`, `[/TOOL_RESULTS]`) or earlier
+/// `[ARGS]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ToolArgsTracker {
+    scanned_len: usize,
+    last_tool_calls_idx: Option<usize>,
+    open_args_start: Option<usize>,
+    ids: (u32, u32, u32),
+}
+
+impl ToolArgsTracker {
+    pub(crate) fn reset(&mut self) {
+        self.scanned_len = 0;
+        self.last_tool_calls_idx = None;
+        self.open_args_start = None;
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        token_history: &[u32],
+        tool_calls_id: u32,
+        args_id: u32,
+        eos_id: u32,
+    ) -> Option<usize> {
+        const MAX_TOOL_NAME_TOKENS: usize = 64;
+        let ids = (tool_calls_id, args_id, eos_id);
+        if self.scanned_len > token_history.len() || self.ids != ids {
+            self.reset();
+            self.ids = ids;
+        }
+        let start = self.scanned_len;
+        for (offset, &tok) in token_history[start..].iter().enumerate() {
+            let idx = start + offset;
+            if tok == args_id {
+                self.open_args_start = self
+                    .last_tool_calls_idx
+                    .filter(|&tc_idx| idx.saturating_sub(tc_idx) <= MAX_TOOL_NAME_TOKENS)
+                    .map(|_| idx + 1);
+                self.last_tool_calls_idx = None;
+            } else if tok == tool_calls_id {
+                self.last_tool_calls_idx = Some(idx);
+                self.open_args_start = None;
+            } else if is_tool_args_turn_boundary(tok, eos_id) {
+                self.last_tool_calls_idx = None;
+                self.open_args_start = None;
+            }
+        }
+        self.scanned_len = token_history.len();
+        self.open_args_start
+    }
+}
+
+/// Per-sequence scheduled MTP drafting & solo SAM lookup state.
 #[derive(Clone)]
 pub struct NemoChonkMtpLane {
     /// Target token frontier (number of tokens committed in target KV + GDP).
@@ -156,6 +224,55 @@ pub struct NemoChonkMtpLane {
     pub seed_hidden: Option<MxArray>,
     /// 1-layer flat DSA cache holding `frontier - 1` committed shifted pairs.
     pub mtp_state: NemoChonkMtpState,
+    /// Online suffix-automaton (SAM) prompt lookup index (128K trailing window).
+    pub(crate) lookup_index: LookupIndex,
+    /// Logical `token_history.len()` last verified against `lookup_index` for O(1) sync.
+    pub(crate) lookup_synced_len: usize,
+    /// Whether the most recent solo SAM chain verify accepted its full offered chain (`keep == K`).
+    pub(crate) last_full_accept: bool,
+    /// Lazily cached decoded text mirror `(source_token_len, text)` capped at the
+    /// trailing 256 KiB of prompt / tool-result text for JSON-escaped
+    /// `[TOOL_CALLS]...[ARGS]` lookup. Cleared on reset/evict/park.
+    pub(crate) decoded_text_mirror: Option<(usize, String)>,
+    /// Incremental JSON string quote-parity cache `(args_start, synced_len, in_string, escaped)`
+    /// for long `[TOOL_CALLS]...[ARGS]` payloads (> 48 tokens after `[ARGS]`).
+    pub(crate) json_args_parity: Option<(usize, usize, bool, bool)>,
+    /// Incremental O(1)-amortized tracker for open `[TOOL_CALLS]...[ARGS]` regions.
+    pub(crate) tool_args_tracker: ToolArgsTracker,
+}
+
+impl NemoChonkMtpLane {
+    pub(crate) fn new(
+        frontier: u32,
+        seed_hidden: Option<MxArray>,
+        mtp_state: NemoChonkMtpState,
+    ) -> Self {
+        Self {
+            frontier,
+            seed_hidden,
+            mtp_state,
+            lookup_index: LookupIndex::new(),
+            lookup_synced_len: 0,
+            last_full_accept: false,
+            decoded_text_mirror: None,
+            json_args_parity: None,
+            tool_args_tracker: ToolArgsTracker::default(),
+        }
+    }
+}
+
+/// Open uncommitted solo SAM chain verify state held between
+/// [`HybridSchedulerBackend::try_verify_scheduled_solo_tree`] and
+/// [`HybridSchedulerBackend::commit_scheduled_solo_verify_tree_with_continue`] /
+/// [`HybridSchedulerBackend::abort_scheduled_solo_verify_tree`].
+struct PendingSoloChainVerify {
+    seq_id: SeqId,
+    anchor_pos: u32,
+    chain_tokens: Vec<u32>,
+    tape: Arc<NemoChonkGdpDeferredTape>,
+    /// `[K, D]` BFloat16 post-final-norm target hiddens for this solo chain.
+    verify_hiddens: MxArray,
+    saved_pool_snapshot: Option<PendingPoolWritesSnapshot>,
 }
 
 /// Deferred or single-step GDP recurrent state held between `run_scheduled_verify(_device)`
@@ -284,6 +401,7 @@ pub struct NemoChonkInner {
     pub(crate) seq_mtp: HashMap<SeqId, NemoChonkMtpLane>,
     pending_verify: HashMap<SeqId, PendingVerifyLane>,
     pending_verify_pool_snapshot: Option<PendingPoolWritesSnapshot>,
+    pending_solo_verify: Option<PendingSoloChainVerify>,
 
     // Pending seed handed from `prefill_flat_mtp` / `admit_paged_speculative_decode`
     // to `MtpBackend::begin_mtp_decode`.
@@ -1158,6 +1276,7 @@ impl NemoChonkInner {
             seq_mtp: HashMap::new(),
             pending_verify: HashMap::new(),
             pending_verify_pool_snapshot: None,
+            pending_solo_verify: None,
             pending_mtp_seed: None,
             pending_image_order: RefCell::new(None),
             seq_published_rows: HashMap::new(),
@@ -1592,6 +1711,7 @@ impl NemoChonkInner {
         if !self.open_turns.is_empty()
             || !self.active_scheduled_seqs.is_empty()
             || !self.pending_verify.is_empty()
+            || self.pending_solo_verify.is_some()
             || !self.prefill_runs.is_empty()
             || !self.pending_prefill_publishes.is_empty()
         {
@@ -1630,6 +1750,7 @@ impl NemoChonkInner {
             || !self.open_turns.is_empty()
             || !self.active_scheduled_seqs.is_empty()
             || !self.pending_verify.is_empty()
+            || self.pending_solo_verify.is_some()
             || !self.prefill_runs.is_empty()
         {
             return;
@@ -1716,7 +1837,7 @@ impl NemoChonkInner {
 
     #[inline]
     pub(crate) fn has_pending_verify(&self) -> bool {
-        !self.pending_verify.is_empty()
+        !self.pending_verify.is_empty() || self.pending_solo_verify.is_some()
     }
 
     #[inline]
@@ -1888,6 +2009,7 @@ impl NemoChonkInner {
                     self.seq_recurrent.retain(|&id, _| id == seq);
                     self.seq_mtp.clear();
                     self.pending_verify.clear();
+                    self.pending_solo_verify = None;
                     self.prefill_runs.clear();
                     return Ok(false);
                 }
@@ -1974,6 +2096,7 @@ impl NemoChonkInner {
                     self.seq_recurrent.clear();
                     self.seq_mtp.clear();
                     self.pending_verify.clear();
+                    self.pending_solo_verify = None;
                     self.prefill_runs.clear();
                     return Ok(false);
                 }
@@ -2027,6 +2150,7 @@ impl NemoChonkInner {
         self.seq_mtp.clear();
         self.pending_verify.clear();
         self.pending_verify_pool_snapshot = None;
+        self.pending_solo_verify = None;
         self.pending_mtp_seed = None;
         self.seq_published_rows.clear();
         self.seq_boundary_candidate.clear();
@@ -2362,6 +2486,7 @@ impl NemoChonkInner {
         self.seq_mtp.clear();
         self.pending_verify.clear();
         self.pending_verify_pool_snapshot = None;
+        self.pending_solo_verify = None;
         self.pending_mtp_seed = None;
         self.prefill_runs.clear();
         self.seq_published_rows.clear();
@@ -2700,6 +2825,7 @@ impl NemoChonkInner {
     fn release_seq_state(&mut self, seq_id: SeqId) {
         self.end_seq_used_state(seq_id);
         self.rollback_paused_prefill(seq_id);
+        self.abort_scheduled_solo_verify_tree_impl(seq_id);
         self.seq_recurrent.remove(&seq_id);
         self.seq_mtp.remove(&seq_id);
         self.pending_verify.remove(&seq_id);
@@ -5361,7 +5487,7 @@ impl NemoChonkInner {
                 rows.len()
             )));
         }
-        if !self.pending_verify.is_empty() {
+        if !self.pending_verify.is_empty() || self.pending_solo_verify.is_some() {
             return Err(Error::from_reason(
                 "nemochonk run_scheduled_verify: previous verify wave still open",
             ));
@@ -5380,7 +5506,7 @@ impl NemoChonkInner {
                         r.seq_id
                     )));
                 }
-                if r.tokens.is_empty() || r.tokens.len() > MAX_MTP_DEPTH + 1 {
+                if r.tokens.is_empty() || r.tokens.len() > MAX_VERIFY_WIDTH {
                     return Err(Error::from_reason(format!(
                         "nemochonk verify wave: invalid token count {} for seq {}",
                         r.tokens.len(),
@@ -5465,7 +5591,7 @@ impl NemoChonkInner {
                 HostRange(i64, i64),
                 Dev(&'a MxArray),
             }
-            let placeholders = [u32::MAX; MAX_MTP_DEPTH + 1];
+            let placeholders = [u32::MAX; MAX_VERIFY_WIDTH];
 
             for (k_steps, indices) in &bucket_list {
                 let k_steps = *k_steps;
@@ -5760,10 +5886,16 @@ impl NemoChonkInner {
         &mut self,
         commits: &[ScheduledVerifyCommit],
     ) -> Result<Vec<Result<()>>> {
+        struct NextMtpCommit {
+            frontier: u32,
+            seed_hidden: MxArray,
+            mtp_state: NemoChonkMtpState,
+        }
+
         struct ReadyCommit {
             next_rec: NemoChonkRecurrentState,
             next_boundary: Option<(usize, NemoChonkRecurrentState, bool)>,
-            next_mtp: Option<NemoChonkMtpLane>,
+            next_mtp: Option<NextMtpCommit>,
         }
 
         struct StagedCommitLane {
@@ -6194,9 +6326,9 @@ impl NemoChonkInner {
                 match single_res {
                     Ok(()) => {
                         if let Ok(Some(ready)) = &mut staged[upd.commit_idx].outcome {
-                            ready.next_mtp = Some(NemoChonkMtpLane {
+                            ready.next_mtp = Some(NextMtpCommit {
                                 frontier: upd.new_frontier,
-                                seed_hidden: Some(upd.new_seed_hidden),
+                                seed_hidden: upd.new_seed_hidden,
                                 mtp_state: upd.scratch_mtp_state,
                             });
                         }
@@ -6229,9 +6361,9 @@ impl NemoChonkInner {
                 Ok(()) => {
                     for upd in pending_mtp {
                         if let Ok(Some(ready)) = &mut staged[upd.commit_idx].outcome {
-                            ready.next_mtp = Some(NemoChonkMtpLane {
+                            ready.next_mtp = Some(NextMtpCommit {
                                 frontier: upd.new_frontier,
-                                seed_hidden: Some(upd.new_seed_hidden),
+                                seed_hidden: upd.new_seed_hidden,
                                 mtp_state: upd.scratch_mtp_state,
                             });
                         }
@@ -6239,7 +6371,7 @@ impl NemoChonkInner {
                 }
                 Err(_) => {
                     for upd in pending_mtp {
-                        let retry_res = (|| -> Result<NemoChonkMtpLane> {
+                        let retry_res = (|| -> Result<NextMtpCommit> {
                             let orig = self.seq_mtp.get(&upd.seq_id).ok_or_else(|| {
                                 Error::from_reason(format!(
                                     "nemochonk commit: seq {} missing MTP lane during fallback",
@@ -6256,16 +6388,16 @@ impl NemoChonkInner {
                                 None => &upd.prev_h,
                             };
                             forward_mtp_kv_only(&self.weights, &upd.tokens, h_ref, &mut scratch)?;
-                            Ok(NemoChonkMtpLane {
+                            Ok(NextMtpCommit {
                                 frontier: upd.new_frontier,
-                                seed_hidden: Some(upd.new_seed_hidden),
+                                seed_hidden: upd.new_seed_hidden,
                                 mtp_state: scratch,
                             })
                         })();
                         match retry_res {
-                            Ok(lane) => {
+                            Ok(next_mtp) => {
                                 if let Ok(Some(ready)) = &mut staged[upd.commit_idx].outcome {
-                                    ready.next_mtp = Some(lane);
+                                    ready.next_mtp = Some(next_mtp);
                                 }
                             }
                             Err(err) => {
@@ -6313,9 +6445,7 @@ impl NemoChonkInner {
                         eval_refs.push(l.conv_state.clone());
                     }
                     if let Some(mtp) = &ready.next_mtp {
-                        if let Some(h) = &mtp.seed_hidden {
-                            eval_refs.push(h.clone());
-                        }
+                        eval_refs.push(mtp.seed_hidden.clone());
                         let mut mtp_refs: Vec<&MxArray> =
                             Vec::with_capacity(mtp.mtp_state.dsa_caches.len() * 6);
                         for c in &mtp.mtp_state.dsa_caches {
@@ -6453,8 +6583,23 @@ impl NemoChonkInner {
                                 .insert(stage.seq_id, (row, snap));
                         }
                     }
-                    if let Some(lane) = ready.next_mtp {
-                        self.seq_mtp.insert(stage.seq_id, lane);
+                    if let Some(next_mtp) = ready.next_mtp {
+                        if let Some(lane) = self.seq_mtp.get_mut(&stage.seq_id) {
+                            lane.frontier = next_mtp.frontier;
+                            lane.seed_hidden = Some(next_mtp.seed_hidden);
+                            lane.mtp_state = next_mtp.mtp_state;
+                            // Reset solo-chain full-accept streak after a standard MTP-3 cycle.
+                            lane.last_full_accept = false;
+                        } else {
+                            self.seq_mtp.insert(
+                                stage.seq_id,
+                                NemoChonkMtpLane::new(
+                                    next_mtp.frontier,
+                                    Some(next_mtp.seed_hidden),
+                                    next_mtp.mtp_state,
+                                ),
+                            );
+                        }
                     }
                     Ok(())
                 })(),
@@ -6499,6 +6644,887 @@ impl NemoChonkInner {
         }
 
         Ok(results)
+    }
+
+    // -----------------------------------------------------------------------
+    // Solo Chain-16/32 SAM Verify + JSON-Escaped `[TOOL_CALLS]...[ARGS]` Lookup
+    // -----------------------------------------------------------------------
+
+    /// Lazily maintain a capped (trailing 256 KiB) decoded text mirror of
+    /// `token_history[..args_start]` on `lane` and attempt JSON-escaped
+    /// `[TOOL_CALLS]...[ARGS]` reverse lookup when raw SAM missed (`match_len < 6`).
+    ///
+    /// Returns `Some((matched_json_escaped_bytes, continuation_tokens))` on a clean
+    /// alignment ending at `anchor`, or `None` to fall back cleanly to MTP-3.
+    fn try_json_escaped_tool_args_lookup(
+        &mut self,
+        seq_id: SeqId,
+        token_history: &[u32],
+        anchor: u32,
+    ) -> Option<(usize, Vec<u32>)> {
+        let (tool_calls_id, args_id, eos_id) = match self.tokenizer.tekken() {
+            Some(t) => {
+                let sp = t.special_ids();
+                (
+                    sp.tool_calls.unwrap_or(TEKKEN_TOOL_CALLS_ID),
+                    sp.args.unwrap_or(TEKKEN_ARGS_ID),
+                    t.eos_token_id(),
+                )
+            }
+            None => (TEKKEN_TOOL_CALLS_ID, TEKKEN_ARGS_ID, TEKKEN_EOS_ID),
+        };
+        let args_start = self.seq_mtp.get_mut(&seq_id)?.tool_args_tracker.update(
+            token_history,
+            tool_calls_id,
+            args_id,
+            eos_id,
+        )?;
+        let hist_len = token_history.len();
+        if args_start >= hist_len {
+            return None;
+        }
+        let after_args_len = hist_len - args_start;
+        let tokenizer = Arc::clone(&self.tokenizer);
+
+        // Step 1: confirm odd unescaped `"` count after `[ARGS]` (inside a JSON string value)
+        // and extract the trailing escaped string slice.
+        let escaped_str_tail: String = if after_args_len <= JSON_LOOKUP_TAIL_TOKENS {
+            let tail_text = tokenizer
+                .decode_sync(&token_history[args_start..], true)
+                .ok()?;
+            let mut in_string = false;
+            let mut escaped = false;
+            let last_open = update_json_string_state(&tail_text, &mut in_string, &mut escaped);
+            if let Some(lane) = self.seq_mtp.get_mut(&seq_id) {
+                lane.json_args_parity = Some((args_start, hist_len, in_string, escaped));
+            }
+            if !in_string || escaped {
+                return None;
+            }
+            tail_text[last_open.unwrap_or(0)..].to_string()
+        } else {
+            // Long `[ARGS]` payload (> 48 tokens): maintain quote parity incrementally in O(1)
+            // so deep multi-hundred-token `write_file`/`edit_file` payloads keep hitting.
+            const MAX_COLD_PARITY_SCAN_TOKENS: usize = 8192;
+            let prev_parity = self
+                .seq_mtp
+                .get(&seq_id)
+                .and_then(|l| l.json_args_parity)
+                .filter(|&(p_start, p_len, _, _)| p_start == args_start && p_len <= hist_len);
+            let (in_string, escaped) = match prev_parity {
+                Some((_, synced_len, prev_in, prev_esc)) => {
+                    let mut s_in = prev_in;
+                    let mut s_esc = prev_esc;
+                    if synced_len < hist_len {
+                        let delta = tokenizer
+                            .decode_sync(&token_history[synced_len..], true)
+                            .ok()?;
+                        update_json_string_state(&delta, &mut s_in, &mut s_esc);
+                    }
+                    (s_in, s_esc)
+                }
+                None => {
+                    if after_args_len > MAX_COLD_PARITY_SCAN_TOKENS {
+                        return None;
+                    }
+                    let full_args = tokenizer
+                        .decode_sync(&token_history[args_start..], true)
+                        .ok()?;
+                    let mut s_in = false;
+                    let mut s_esc = false;
+                    update_json_string_state(&full_args, &mut s_in, &mut s_esc);
+                    (s_in, s_esc)
+                }
+            };
+            if let Some(lane) = self.seq_mtp.get_mut(&seq_id) {
+                lane.json_args_parity = Some((args_start, hist_len, in_string, escaped));
+            }
+            if !in_string || escaped {
+                return None;
+            }
+            let tail_start = hist_len.saturating_sub(JSON_LOOKUP_TAIL_TOKENS);
+            let tail_text = tokenizer
+                .decode_sync(&token_history[tail_start..], true)
+                .ok()?;
+            match last_unescaped_quote(&tail_text) {
+                Some(q_pos) => tail_text[q_pos + 1..].to_string(),
+                None => tail_text,
+            }
+        };
+
+        // Step 2: JSON-unescape trailing 20..=128 escaped bytes into raw `needle`.
+        let (escaped_window, needle) = json_unescape_tail(&escaped_str_tail)?;
+        let matched_json_bytes = escaped_window.len();
+
+        // Step 3: Lazily build/update the capped trailing 256 KiB decoded text mirror
+        // covering prompt / tool-result tokens strictly before `[ARGS]`.
+        let need_rebuild = match self
+            .seq_mtp
+            .get(&seq_id)
+            .and_then(|l| l.decoded_text_mirror.as_ref())
+        {
+            Some((cached_len, _)) if *cached_len == args_start => None,
+            Some((cached_len, _))
+                if *cached_len < args_start
+                    && args_start - *cached_len <= JSON_MIRROR_MAX_TOKENS / 4 =>
+            {
+                Some(Some(*cached_len))
+            }
+            _ => Some(None),
+        };
+        if let Some(incremental_from) = need_rebuild {
+            match incremental_from {
+                Some(prev_len) => {
+                    let delta = tokenizer
+                        .decode_sync(&token_history[prev_len..args_start], true)
+                        .ok()?;
+                    if let Some(lane) = self.seq_mtp.get_mut(&seq_id)
+                        && let Some((cached_len, text)) = lane.decoded_text_mirror.as_mut()
+                    {
+                        text.push_str(&delta);
+                        trim_front_to_max_bytes(text, JSON_MIRROR_MAX_BYTES);
+                        *cached_len = args_start;
+                    }
+                }
+                None => {
+                    let decode_start = args_start.saturating_sub(JSON_MIRROR_MAX_TOKENS);
+                    let mut text = tokenizer
+                        .decode_sync(&token_history[decode_start..args_start], true)
+                        .ok()?;
+                    trim_front_to_max_bytes(&mut text, JSON_MIRROR_MAX_BYTES);
+                    if let Some(lane) = self.seq_mtp.get_mut(&seq_id) {
+                        lane.decoded_text_mirror = Some((args_start, text));
+                    }
+                }
+            }
+        }
+
+        // Step 4: Reverse-search the mirror (most recent match wins), JSON-escape
+        // ~16 raw prefix chars + ~240 raw suffix chars, re-tokenize, and verify
+        // clean token alignment ending at `anchor`.
+        let (esc_prefix, esc_suffix) = {
+            let lane = self.seq_mtp.get(&seq_id)?;
+            let (_, mirror_text) = lane.decoded_text_mirror.as_ref()?;
+            find_json_escaped_lookup_window(mirror_text, &needle, escaped_window)?
+        };
+        let continuations = align_json_escaped_continuations(
+            &esc_prefix,
+            &esc_suffix,
+            token_history,
+            anchor,
+            |s| tokenizer.encode_sync(s, Some(false)),
+        )?;
+        Some((matched_json_bytes, continuations))
+    }
+
+    /// Attempt a single-lane CUDA solo SAM Chain-8/16/32 verify step
+    /// (`K in {8, 16, 32}`, skipping MTP-3 drafting completely when SAM or
+    /// JSON-escaped `[TOOL_CALLS]...[ARGS]` lookup yields `>= 7` valid continuations).
+    ///
+    /// Returns `Ok(None)` cleanly (without consuming `req.rng` or mutating KV/GDP)
+    /// whenever disabled, ineligible, lookup misses, or KV reservation refuses —
+    /// falling straight through to zero-sync MTP-3.
+    fn try_verify_scheduled_solo_tree_impl(
+        &mut self,
+        req: ScheduledSoloTreeVerifyRequest<'_>,
+    ) -> Result<Option<ScheduledSoloTreeVerifyResult>> {
+        if !nemochonk_chain32_enabled() {
+            return Ok(None);
+        }
+        if !req.params.enable_mtp
+            || !self.pending_verify.is_empty()
+            || self.pending_solo_verify.is_some()
+            || self.paged_adapter.is_none()
+            || self.ssd_kv.is_some()
+        {
+            return Ok(None);
+        }
+        if req.params.repetition_penalty != 1.0
+            || req.params.presence_penalty != 0.0
+            || req.params.frequency_penalty != 0.0
+        {
+            return Ok(None);
+        }
+
+        let sampling_cfg = req.params.sampling_config.unwrap_or_default();
+        let temperature = sampling_cfg.temperature.unwrap_or(1.0);
+        let greedy = sampling::is_greedy_temperature(temperature);
+        if !greedy {
+            let top_k = sampling_cfg.top_k.unwrap_or(0);
+            let top_p = sampling_cfg.top_p.unwrap_or(1.0);
+            let min_p = sampling_cfg.min_p.unwrap_or(0.0);
+            if !temperature.is_finite()
+                || !(temperature as f32).is_finite()
+                || !top_p.is_finite()
+                || !(top_p as f32).is_finite()
+                || !min_p.is_finite()
+                || !(min_p as f32).is_finite()
+                || !(0..=SAMPLED_TREE_MAX_TOP_K).contains(&top_k)
+                || !sampling::default_filter_order()
+                || !sampled_tree_active()
+            {
+                return Ok(None);
+            }
+        }
+
+        if req.token_history.last() != Some(&req.anchor) {
+            return Ok(None);
+        }
+        let seq_id = req.seq_id;
+        let first_pos = req.first_position as usize;
+        {
+            let Some(adapter) = self.paged_adapter.as_ref() else {
+                return Ok(None);
+            };
+            if adapter.current_token_count_for(seq_id) != Some(req.first_position) {
+                return Ok(None);
+            }
+            let Some(rec) = self.seq_recurrent.get(&seq_id) else {
+                return Ok(None);
+            };
+            if rec.seq_len != first_pos {
+                return Ok(None);
+            }
+            let Some(lane) = self.seq_mtp.get(&seq_id) else {
+                return Ok(None);
+            };
+            if lane.frontier != req.first_position || lane.seed_hidden.is_none() {
+                return Ok(None);
+            }
+        }
+
+        // O(1) amortized SAM sync (fast path for both already-synced solo commits
+        // and <= 64-token incremental appends across MTP-3 fallback cycles).
+        let (raw_match_len, raw_proposals, last_full_accept) = {
+            let Some(lane) = self.seq_mtp.get_mut(&seq_id) else {
+                return Ok(None);
+            };
+            let did_full_sync = sync_lookup_index_incremental(
+                &mut lane.lookup_index,
+                &mut lane.lookup_synced_len,
+                req.token_history,
+            );
+            if did_full_sync {
+                lane.tool_args_tracker.reset();
+            }
+            let (ml, props) = lane.lookup_index.propose_chain(MAX_VERIFY_WIDTH - 1);
+            (ml, props, lane.last_full_accept)
+        };
+
+        let avail_window = (self
+            .effective_window_tokens
+            .min(self.physical_window_tokens) as usize)
+            .saturating_sub(first_pos);
+        let vocab_size = self.weights.config.vocab_size;
+
+        let chain_tokens = if raw_match_len >= 6 {
+            plan_nemochonk_sam_chain(
+                SamChainSource::RawTokens(raw_match_len),
+                last_full_accept,
+                &raw_proposals,
+                req.anchor,
+                req.max_nodes,
+                req.max_depth,
+                avail_window,
+                vocab_size,
+                req.stop_tokens,
+            )
+        } else {
+            // Raw SAM missed (< 6 tokens): try JSON-escaped `[TOOL_CALLS]...[ARGS]` lookup.
+            match self.try_json_escaped_tool_args_lookup(seq_id, req.token_history, req.anchor) {
+                Some((json_bytes, json_proposals)) => plan_nemochonk_sam_chain(
+                    SamChainSource::JsonEscapedBytes(json_bytes),
+                    last_full_accept,
+                    &json_proposals,
+                    req.anchor,
+                    req.max_nodes,
+                    req.max_depth,
+                    avail_window,
+                    vocab_size,
+                    req.stop_tokens,
+                ),
+                None => None,
+            }
+        };
+
+        let Some(chain_tokens) = chain_tokens else {
+            return Ok(None);
+        };
+        let k_steps = chain_tokens.len();
+        debug_assert!(k_steps == 8 || k_steps == 16 || k_steps == 32);
+
+        // Reserve `K` KV slots BEFORE touching RNG or launching GPU forward;
+        // if KV pressure refuses, decline cleanly back to MTP-3.
+        {
+            let _gov_scope = self.ensure_governor_scope();
+            let Some(adapter) = self.paged_adapter.as_mut() else {
+                return Ok(None);
+            };
+            if adapter
+                .check_wave_fits(&[(seq_id, k_steps as u32)])
+                .is_err()
+            {
+                return Ok(None);
+            }
+            if adapter.reserve_rows_for(seq_id, k_steps as u32).is_err() {
+                return Ok(None);
+            }
+        }
+
+        self.last_prefill_slice_synced = false;
+        let saved_pool_snapshot = self
+            .paged_adapter
+            .as_ref()
+            .map(PagedKVCacheAdapter::snapshot_pending_pool_writes);
+        let mut recorded_kv = false;
+        let mut gpu_work_launched = false;
+        let use_fused_greedy = greedy && req.suppressed_open_token.is_none();
+        let lm_head_mode = if use_fused_greedy {
+            LmHeadMode::GreedyArgmax
+        } else {
+            LmHeadMode::LogitsF32
+        };
+
+        let verify_res = (|| -> Result<(
+            Arc<NemoChonkGdpDeferredTape>,
+            MxArray,
+            Vec<usize>,
+            Vec<u32>,
+            Option<String>,
+        )> {
+            {
+                let _gov_scope = self.ensure_governor_scope();
+                let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
+                    Error::from_reason("nemochonk solo chain: paged adapter unavailable")
+                })?;
+                adapter
+                    .record_tokens_for(seq_id, &chain_tokens)
+                    .map_err(Error::from_reason)?;
+                recorded_kv = true;
+            }
+            let mut scratch_state = self
+                .seq_recurrent
+                .get(&seq_id)
+                .ok_or_else(|| {
+                    Error::from_reason(format!(
+                        "nemochonk solo chain: missing GDP state for seq {seq_id}"
+                    ))
+                })?
+                .clone();
+
+            let host_i32: Vec<i32> = chain_tokens.iter().map(|&t| t as i32).collect();
+            let toks_flat = MxArray::from_int32(&host_i32, &[k_steps as i64])?;
+            let out = {
+                let mut state_refs = [&mut scratch_state];
+                let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
+                    Error::from_reason("nemochonk solo chain: paged adapter unavailable")
+                })?;
+                gpu_work_launched = true;
+                forward_decode_paged_batched_device_cached(
+                    &self.weights,
+                    &toks_flat,
+                    1,
+                    k_steps,
+                    &[seq_id],
+                    &[first_pos],
+                    adapter,
+                    &mut state_refs,
+                    true,
+                    lm_head_mode,
+                    Some(&mut self.block_table_cache),
+                )?
+            };
+
+            let tape = Arc::new(out.gdp_tape.ok_or_else(|| {
+                Error::from_reason("nemochonk solo chain: forward returned no GDP tape")
+            })?);
+            let k_i64 = k_steps as i64;
+            let d_i64 = self.weights.config.dim as i64;
+            let verify_hiddens = out.hidden_h_final.reshape(&[k_i64, d_i64])?;
+
+            if greedy {
+                let argmax = if use_fused_greedy {
+                    let reshaped = out.head_output.reshape(&[k_i64])?;
+                    if reshaped.dtype()? == DType::Int32 {
+                        reshaped
+                    } else {
+                        reshaped.astype(DType::Int32)?
+                    }
+                } else {
+                    let logits_2d = out.head_output.reshape(&[k_i64, -1])?;
+                    let masked = match req.suppressed_open_token {
+                        Some(open_id) => mask_suppressed_token(&logits_2d, open_id)?,
+                        None => logits_2d,
+                    };
+                    masked.argmax(-1, None)?.astype(DType::Int32)?
+                };
+                MxArray::eval_arrays_with_context(&[&argmax], "nemochonk::solo_chain_greedy")?;
+                let raw = argmax.to_int32()?;
+                if raw.len() != k_steps {
+                    return Err(Error::from_reason(format!(
+                        "nemochonk solo chain greedy argmax len {} != K={k_steps}",
+                        raw.len()
+                    )));
+                }
+                let mut accepted_nodes = Vec::with_capacity(k_steps);
+                let mut emitted_tokens = Vec::with_capacity(k_steps);
+                accepted_nodes.push(0);
+                for r in 0..k_steps {
+                    let tok = raw[r] as u32;
+                    emitted_tokens.push(tok);
+                    if req.stop_tokens.contains(&tok) {
+                        break;
+                    }
+                    if r + 1 < k_steps && tok == chain_tokens[r + 1] {
+                        accepted_nodes.push(r + 1);
+                    } else {
+                        break;
+                    }
+                }
+                Ok((tape, verify_hiddens, accepted_nodes, emitted_tokens, None))
+            } else {
+                let logits_2d = out.head_output.reshape(&[k_i64, -1])?;
+                let masked = match req.suppressed_open_token {
+                    Some(open_id) => mask_suppressed_token(&logits_2d, open_id)?,
+                    None => logits_2d,
+                };
+                let drawn_arr = submit_sampled_point_mass_chain_rows(
+                    &masked,
+                    &chain_tokens,
+                    sampling_cfg,
+                    req.rng,
+                )?;
+                MxArray::eval_arrays_with_context(&[&drawn_arr], "nemochonk::solo_chain_sampled")?;
+                let raw = drawn_arr.to_int32()?;
+                if raw.len() != k_steps {
+                    return Err(Error::from_reason(format!(
+                        "nemochonk solo chain sampled drawn len {} != K={k_steps}",
+                        raw.len()
+                    )));
+                }
+                let walked = walk_sampled_chain(&chain_tokens, raw.as_ref(), req.stop_tokens)?;
+                Ok((
+                    tape,
+                    verify_hiddens,
+                    walked.walk.accepted_nodes,
+                    walked.walk.emitted_tokens,
+                    walked.trailing_empty_row_error,
+                ))
+            }
+        })();
+
+        let (tape, verify_hiddens, accepted_nodes, emitted_tokens, trailing_empty_row_error) =
+            match verify_res {
+                Ok(tuple) => tuple,
+                Err(err) => {
+                    if gpu_work_launched {
+                        crate::array::synchronize();
+                    }
+                    if let Some(adapter) = self.paged_adapter.as_mut() {
+                        if let Some(saved) = saved_pool_snapshot {
+                            adapter.restore_pending_pool_writes(saved);
+                        }
+                        if recorded_kv {
+                            let _ = adapter.rollback_last_tokens_for(seq_id, k_steps as u32);
+                        }
+                    }
+                    if let Some(lane) = self.seq_mtp.get_mut(&seq_id) {
+                        lane.last_full_accept = false;
+                    }
+                    return Err(err);
+                }
+            };
+
+        let accepted_draft_count = accepted_nodes.len().saturating_sub(1);
+        let draft_count = k_steps.saturating_sub(1);
+        self.pending_solo_verify = Some(PendingSoloChainVerify {
+            seq_id,
+            anchor_pos: req.first_position,
+            chain_tokens,
+            tape,
+            verify_hiddens,
+            saved_pool_snapshot,
+        });
+
+        Ok(Some(ScheduledSoloTreeVerifyResult {
+            tree: DsparkTreeGreedyResult {
+                accepted_nodes,
+                emitted_tokens,
+                is_contiguous_prefix: true,
+                draft_count,
+                tree_nodes: k_steps,
+                accepted_draft_count,
+            },
+            trailing_empty_row_error,
+        }))
+    }
+
+    /// Commit the clamped contiguous prefix from [`Self::try_verify_scheduled_solo_tree_impl`]:
+    /// replays the GDP tape, updates `seq_mtp` via `forward_mtp_kv_only` so the next cycle's
+    /// MTP-3 fallback stays 100% synced, rolls back rejected KV slots, captures any crossed
+    /// 32-token boundary snapshot (and rolling decode checkpoint if due), and appends
+    /// `emitted_tokens` to `lane.lookup_index` in O(1), keeping `next_rec` and `seq_mtp`
+    /// lazy into the next step so `can_donate_inplace` sees refcount 1.
+    fn commit_scheduled_solo_verify_tree_impl(
+        &mut self,
+        seq_id: SeqId,
+        keep_nodes: &[usize],
+        is_contiguous_prefix: bool,
+        emitted_tokens: &[u32],
+    ) -> Result<()> {
+        let Some(mut pending) = self.pending_solo_verify.take() else {
+            return Err(Error::from_reason(format!(
+                "nemochonk commit_solo_tree: no open solo verify for seq {seq_id}"
+            )));
+        };
+        if pending.seq_id != seq_id {
+            self.pending_solo_verify = Some(pending);
+            return Err(Error::from_reason(format!(
+                "nemochonk commit_solo_tree: seq mismatch for seq {seq_id}"
+            )));
+        }
+
+        let k_steps = pending.chain_tokens.len();
+        let keep = keep_nodes.len();
+        let expected_pre_commit_len = u32::try_from(k_steps)
+            .ok()
+            .and_then(|k| pending.anchor_pos.checked_add(k));
+        let first_pos = pending.anchor_pos as usize;
+        let new_frontier = first_pos + keep;
+        let d_i64 = self.weights.config.dim as i64;
+
+        // Phase 1: validate and prepare GDP, boundary snapshot, and scratch MTP state
+        // BEFORE mutating live `seq_recurrent`, `seq_mtp`, or `paged_adapter`.
+        let mut any_eval_failed = false;
+        let phase1_res = (|| -> Result<(
+            u32,
+            NemoChonkRecurrentState,
+            Option<(usize, NemoChonkRecurrentState, bool)>,
+            Option<Vec<u32>>,
+            MxArray,
+            NemoChonkMtpState,
+        )> {
+            if !is_contiguous_prefix
+                || keep == 0
+                || keep > k_steps
+                || !keep_nodes.iter().enumerate().all(|(i, &n)| i == n)
+            {
+                return Err(Error::from_reason(format!(
+                    "nemochonk commit_solo_tree: invalid keep_nodes={keep_nodes:?} (contiguous={is_contiguous_prefix}, K={k_steps})"
+                )));
+            }
+            let new_frontier_u32 = u32::try_from(new_frontier).map_err(|_| {
+                Error::from_reason(format!(
+                    "nemochonk commit_solo_tree: seq {seq_id} frontier overflow"
+                ))
+            })?;
+            let expected_pre_commit = expected_pre_commit_len.ok_or_else(|| {
+                Error::from_reason(format!(
+                    "nemochonk commit_solo_tree: frontier overflow for seq {seq_id}"
+                ))
+            })?;
+            {
+                let adapter = self.paged_adapter.as_ref().ok_or_else(|| {
+                    Error::from_reason("nemochonk commit_solo_tree: paged adapter unavailable")
+                })?;
+                let live_len = adapter.current_token_count_for(seq_id);
+                if live_len != Some(expected_pre_commit) {
+                    return Err(Error::from_reason(format!(
+                        "nemochonk commit_solo_tree: seq {seq_id} KV len {live_len:?} != expected {expected_pre_commit}"
+                    )));
+                }
+            }
+            let base_rec = self.seq_recurrent.get(&seq_id).ok_or_else(|| {
+                Error::from_reason(format!(
+                    "nemochonk commit_solo_tree: missing GDP state for seq {seq_id}"
+                ))
+            })?;
+            if pending.tape.layers.len() != base_rec.layers.len() {
+                return Err(Error::from_reason(format!(
+                    "nemochonk commit_solo_tree: tape layer count {} != state {}",
+                    pending.tape.layers.len(),
+                    base_rec.layers.len()
+                )));
+            }
+
+            let mut main_states = pending
+                .tape
+                .commit_lanes_batch(&[(0, keep, new_frontier)])?;
+            let next_rec = main_states.pop().ok_or_else(|| {
+                Error::from_reason("nemochonk commit_solo_tree: empty GDP replay result")
+            })?;
+
+            // At most ONE 32-token block boundary can be crossed because `keep <= 32 == BLOCK_ROWS`.
+            let highest_block = (new_frontier / BLOCK_ROWS) * BLOCK_ROWS;
+            let needs_boundary = highest_block > first_pos
+                && highest_block <= new_frontier
+                && self
+                    .seq_published_rows
+                    .get(&seq_id)
+                    .is_none_or(|&prev| highest_block > prev);
+            let next_boundary = if needs_boundary {
+                let keep_at_block = highest_block - first_pos;
+                if keep_at_block == keep {
+                    Some((highest_block, next_rec.clone(), false))
+                } else {
+                    let mut snaps = pending.tape.commit_lanes_batch(&[(
+                        0,
+                        keep_at_block,
+                        highest_block,
+                    )])?;
+                    let snap = snaps.pop().ok_or_else(|| {
+                        Error::from_reason(
+                            "nemochonk commit_solo_tree: empty GDP boundary snapshot",
+                        )
+                    })?;
+                    Some((highest_block, snap, true))
+                }
+            } else {
+                None
+            };
+
+            // Keep `seq_mtp` 100% synced over all `keep` committed tokens for next-cycle MTP-3 fallback.
+            let (prev_h, mut scratch_mtp_state) = {
+                let lane = self.seq_mtp.get(&seq_id).ok_or_else(|| {
+                    Error::from_reason(format!(
+                        "nemochonk commit_solo_tree: missing MTP lane for seq {seq_id}"
+                    ))
+                })?;
+                let prev_h = lane.seed_hidden.as_ref().ok_or_else(|| {
+                    Error::from_reason(format!(
+                        "nemochonk commit_solo_tree: seq {seq_id} MTP lane missing seed_hidden"
+                    ))
+                })?;
+                (prev_h.clone(), lane.mtp_state.clone())
+            };
+            let h_owned;
+            let h_ref = if keep == 1 {
+                &prev_h
+            } else {
+                let prefix_h = pending
+                    .verify_hiddens
+                    .slice(&[0, 0], &[(keep - 1) as i64, d_i64])?;
+                h_owned = MxArray::concatenate(&prev_h, &prefix_h, 0)?;
+                &h_owned
+            };
+            forward_mtp_kv_only(
+                &self.weights,
+                &pending.chain_tokens[..keep],
+                h_ref,
+                &mut scratch_mtp_state,
+            )?;
+            let new_seed_hidden = pending
+                .verify_hiddens
+                .slice(&[(keep - 1) as i64, 0], &[keep as i64, d_i64])?;
+
+            // Rolling decode checkpoint pre-check (mirrors `commit_scheduled_verify_wave` Phase 1C).
+            let due_rolling = next_boundary.as_ref().and_then(|(row, snap, _)| {
+                self.rolling_decode_checkpoint_tokens(seq_id, *row, snap)
+            });
+            if due_rolling.is_some() {
+                let mut eval_refs: Vec<MxArray> = Vec::new();
+                if let Some((_, ref snap, _)) = next_boundary {
+                    for l in &snap.layers {
+                        eval_refs.push(l.rec_state.clone());
+                        eval_refs.push(l.conv_state.clone());
+                    }
+                }
+                for l in &next_rec.layers {
+                    eval_refs.push(l.rec_state.clone());
+                    eval_refs.push(l.conv_state.clone());
+                }
+                eval_refs.push(new_seed_hidden.clone());
+                let mut mtp_refs: Vec<&MxArray> =
+                    Vec::with_capacity(scratch_mtp_state.dsa_caches.len() * 6);
+                for c in &scratch_mtp_state.dsa_caches {
+                    c.collect_arrays_for_eval(&mut mtp_refs);
+                }
+                eval_refs.extend(mtp_refs.into_iter().cloned());
+                if let Some(adapter) = self.paged_adapter.as_ref() {
+                    eval_refs.extend(adapter.pending_pool_write_arrays_for_eval());
+                }
+                if let Err(err) = self.eval_rolling_checkpoint_arrays(&eval_refs) {
+                    any_eval_failed = true;
+                    return Err(err);
+                }
+                if let Some(adapter) = self.paged_adapter.as_mut() {
+                    adapter.mark_pending_pool_writes_submitted();
+                }
+            } else {
+                // Phase 1.5 (transactional async flush BEFORE mutating live state):
+                // Flush ONLY parked mid-chain 32-tok boundary snapshots (`need_async_eval == true`)
+                // and any unevaluated pending pool writes non-blockingly. Keep `next_rec` and
+                // `scratch_mtp_state` lazy so overwriting `self.seq_recurrent` and dropping
+                // `pending` drops the prior `rec_state` refcount to 1 (`can_donate_inplace == true`)
+                // when evaluated on the next step.
+                let mut async_flush: Vec<MxArray> = Vec::new();
+                if let Some((_, ref snap, true)) = next_boundary {
+                    async_flush.reserve(snap.layers.len() * 2);
+                    for l in &snap.layers {
+                        async_flush.push(l.rec_state.clone());
+                        async_flush.push(l.conv_state.clone());
+                    }
+                }
+                if let Some(adapter) = self.paged_adapter.as_ref() {
+                    async_flush.extend(adapter.pending_pool_write_arrays_for_eval());
+                }
+                if !async_flush.is_empty() {
+                    let refs: Vec<&MxArray> = async_flush.iter().collect();
+                    if let Err(err) = MxArray::flush_single_stream_gpu_barrier_with_context(
+                        &refs,
+                        "nemochonk_solo_chain_boundary_async",
+                    ) {
+                        any_eval_failed = true;
+                        return Err(err);
+                    }
+                    if let Some(adapter) = self.paged_adapter.as_mut() {
+                        adapter.mark_pending_pool_writes_submitted();
+                    }
+                }
+            }
+
+            Ok((
+                new_frontier_u32,
+                next_rec,
+                next_boundary,
+                due_rolling,
+                new_seed_hidden,
+                scratch_mtp_state,
+            ))
+        })();
+
+        let (
+            new_frontier_u32,
+            next_rec,
+            next_boundary,
+            due_rolling,
+            new_seed_hidden,
+            scratch_mtp_state,
+        ) = match phase1_res {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                if any_eval_failed {
+                    crate::array::synchronize();
+                }
+                if let Some(adapter) = self.paged_adapter.as_mut() {
+                    if let Some(saved) = pending.saved_pool_snapshot.take() {
+                        adapter.restore_pending_pool_writes(saved);
+                    }
+                    if let Some(expected) = expected_pre_commit_len
+                        && adapter.current_token_count_for(seq_id) == Some(expected)
+                    {
+                        let _ = adapter.rollback_last_tokens_for(seq_id, k_steps as u32);
+                    }
+                }
+                if let Some(lane) = self.seq_mtp.get_mut(&seq_id) {
+                    lane.last_full_accept = false;
+                }
+                return Err(err);
+            }
+        };
+
+        // Phase 2: roll back rejected KV slots and atomically commit GDP, boundary
+        // snapshot, and updated MTP/SAM lane state.
+        let discard = k_steps - keep;
+        if discard > 0 {
+            let rollback_res = self
+                .paged_adapter
+                .as_mut()
+                .ok_or_else(|| {
+                    Error::from_reason("nemochonk commit_solo_tree: paged adapter unavailable")
+                })
+                .and_then(|adapter| {
+                    adapter
+                        .rollback_last_tokens_for(seq_id, discard as u32)
+                        .map_err(Error::from_reason)
+                });
+            if let Err(err) = rollback_res {
+                if let Some(adapter) = self.paged_adapter.as_mut() {
+                    if let Some(saved) = pending.saved_pool_snapshot.take() {
+                        adapter.restore_pending_pool_writes(saved);
+                    }
+                    if let Some(expected) = expected_pre_commit_len
+                        && adapter.current_token_count_for(seq_id) == Some(expected)
+                    {
+                        let _ = adapter.rollback_last_tokens_for(seq_id, k_steps as u32);
+                    }
+                }
+                if let Some(lane) = self.seq_mtp.get_mut(&seq_id) {
+                    lane.last_full_accept = false;
+                }
+                return Err(err);
+            }
+        }
+
+        // Overwrite `seq_recurrent` and drop `pending.tape` / `pending.verify_hiddens`
+        // so pre-verify `rec_state`/`conv_state` refcount drops to 1 (`can_donate_inplace == true`).
+        self.seq_recurrent.insert(seq_id, next_rec);
+        if let Some((row, snap, _)) = next_boundary {
+            if let Some(tokens) = due_rolling {
+                let salt = self.seq_cache_salts.get(&seq_id).copied().unwrap_or(0);
+                self.publish_prefix_state_at(
+                    seq_id,
+                    &tokens,
+                    salt,
+                    row,
+                    &snap,
+                    StateClass::Checkpoint,
+                    false,
+                    false,
+                    true,
+                );
+            }
+            if self
+                .seq_published_rows
+                .get(&seq_id)
+                .is_none_or(|&prev| row > prev)
+            {
+                self.seq_boundary_candidate.insert(seq_id, (row, snap));
+            }
+        }
+        if let Some(lane) = self.seq_mtp.get_mut(&seq_id) {
+            lane.frontier = new_frontier_u32;
+            lane.seed_hidden = Some(new_seed_hidden);
+            lane.mtp_state = scratch_mtp_state;
+            if !emitted_tokens.is_empty() && lane.lookup_index.total_len() == first_pos + 1 {
+                lane.lookup_index.append(emitted_tokens);
+                lane.lookup_synced_len = lane.lookup_index.total_len();
+            }
+            lane.last_full_accept = keep == k_steps;
+        }
+        drop(pending);
+
+        Ok(())
+    }
+
+    /// Abort and retract any uncommitted solo SAM chain verify cycle for `seq_id`.
+    fn abort_scheduled_solo_verify_tree_impl(&mut self, seq_id: SeqId) {
+        if let Some(lane) = self.seq_mtp.get_mut(&seq_id) {
+            lane.last_full_accept = false;
+        }
+        let matches = self
+            .pending_solo_verify
+            .as_ref()
+            .is_some_and(|p| p.seq_id == seq_id);
+        if !matches {
+            return;
+        }
+        let Some(pending) = self.pending_solo_verify.take() else {
+            return;
+        };
+        let k_u32 = pending.chain_tokens.len() as u32;
+        let expected_len = pending.anchor_pos.checked_add(k_u32);
+        crate::array::synchronize();
+        if let Some(adapter) = self.paged_adapter.as_mut() {
+            if let Some(saved) = pending.saved_pool_snapshot {
+                adapter.restore_pending_pool_writes(saved);
+            }
+            if let Some(expected) = expected_len
+                && adapter.current_token_count_for(seq_id) == Some(expected)
+            {
+                let _ = adapter.rollback_last_tokens_for(seq_id, k_u32);
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -7524,6 +8550,7 @@ impl ChatBackend for NemoChonkInner {
             self.block_table_cache = NemoChonkBlockTableCache::default();
             self.prefill_block_table_cache = NemoChonkBlockTableCache::default();
             self.pending_verify_pool_snapshot = None;
+            self.pending_solo_verify = None;
             self.pending_mtp_seed = None;
             self.prefill_runs.clear();
             self.seq_recurrent.clear();
@@ -8444,6 +9471,7 @@ impl HybridSchedulerBackend for NemoChonkInner {
             + self.seq_recurrent.len()
             + self.seq_mtp.len()
             + self.pending_verify.len()
+            + usize::from(self.pending_solo_verify.is_some())
             + self.prefill_runs.len()
             + self.open_turns.len()
             + self.active_scheduled_seqs.len()
@@ -8563,7 +9591,8 @@ impl HybridSchedulerBackend for NemoChonkInner {
     }
 
     /// Conservative admission estimate for a speculative lane's flat 1-layer
-    /// MTP DSA KV+index cache (~1.28 KiB/tok).
+    /// MTP DSA KV+index cache (~1.28 KiB/tok) plus (when CUDA solo SAM Chain-32
+    /// is active) its capped host SAM lookup index and decoded text mirror.
     ///
     /// `HybridSchedulerState` invokes this at turn preparation *before* prefix
     /// priming (without `seq_id` or `cached_prefix`): while warm continuations
@@ -8572,8 +9601,22 @@ impl HybridSchedulerBackend for NemoChonkInner {
     /// `total_tokens` rows. Keeping `per_tok * total_tokens` avoids
     /// under-booking cold long-context prompts at admission.
     fn scheduled_draft_state_bytes(&self, total_tokens: u32) -> u64 {
-        self.mtp_bytes_per_token()
-            .saturating_mul(u64::from(total_tokens))
+        let base = self
+            .mtp_bytes_per_token()
+            .saturating_mul(u64::from(total_tokens));
+        if total_tokens > 0 && self.weights.mtp.is_some() && nemochonk_chain32_enabled() {
+            // Conservative host RAM estimate for per-lane solo SAM lookup index
+            // (~160 B/tok across tokens/states/edges/slots, capped at
+            // `LookupIndex::MAX_WINDOW_TOKENS` = 128K -> ~20 MiB) plus the
+            // capped 256 KiB JSON-escaped decoded text mirror.
+            let sam_tokens = u64::from(total_tokens).min(LookupIndex::MAX_WINDOW_TOKENS as u64);
+            let sam_host_bytes = sam_tokens
+                .saturating_mul(160)
+                .saturating_add(JSON_MIRROR_MAX_BYTES as u64);
+            base.saturating_add(sam_host_bytes)
+        } else {
+            base
+        }
     }
 
     fn scheduled_prefix_probe(&self, tokens: &[u32], cache_salt: u64) -> u32 {
@@ -8754,7 +9797,10 @@ impl HybridSchedulerBackend for NemoChonkInner {
     }
 
     fn begin_scheduled_speculation(&mut self, seq_id: SeqId, position: u32) -> Result<bool> {
-        if self.weights.mtp.is_none() || !self.pending_verify.is_empty() {
+        if self.weights.mtp.is_none()
+            || !self.pending_verify.is_empty()
+            || self.pending_solo_verify.is_some()
+        {
             return Ok(false);
         }
         // NemoChonk MTP is 100% NoPE (`rope_head_dim == 0`), so even after a warm
@@ -8768,11 +9814,11 @@ impl HybridSchedulerBackend for NemoChonkInner {
         let use_fp8_index = self.mtp_uses_fp8_index();
         self.seq_mtp.insert(
             seq_id,
-            NemoChonkMtpLane {
-                frontier: position,
-                seed_hidden: None,
-                mtp_state: NemoChonkMtpState::new_with_index_mode(n_layers, use_fp8_index),
-            },
+            NemoChonkMtpLane::new(
+                position,
+                None,
+                NemoChonkMtpState::new_with_index_mode(n_layers, use_fp8_index),
+            ),
         );
         Ok(true)
     }
@@ -8827,7 +9873,7 @@ impl HybridSchedulerBackend for NemoChonkInner {
                 row.seq_id, row.first_position
             )));
         }
-        if row.tokens.is_empty() || row.tokens.len() > MAX_MTP_DEPTH + 1 {
+        if row.tokens.is_empty() || row.tokens.len() > MAX_VERIFY_WIDTH {
             return Err(Error::from_reason(format!(
                 "nemochonk verify row width {} out of bounds for seq {}",
                 row.tokens.len(),
@@ -8902,7 +9948,58 @@ impl HybridSchedulerBackend for NemoChonkInner {
         }
     }
 
+    fn solo_tree_max_nodes(&self) -> usize {
+        if nemochonk_chain32_enabled() {
+            MAX_VERIFY_WIDTH
+        } else {
+            16
+        }
+    }
+
+    fn try_verify_scheduled_solo_tree(
+        &mut self,
+        req: ScheduledSoloTreeVerifyRequest<'_>,
+    ) -> Result<Option<ScheduledSoloTreeVerifyResult>> {
+        self.try_verify_scheduled_solo_tree_impl(req)
+    }
+
+    fn commit_scheduled_solo_verify_tree(
+        &mut self,
+        seq_id: SeqId,
+        keep_nodes: &[usize],
+        is_contiguous_prefix: bool,
+        emitted_tokens: &[u32],
+    ) -> Result<()> {
+        self.commit_scheduled_solo_verify_tree_impl(
+            seq_id,
+            keep_nodes,
+            is_contiguous_prefix,
+            emitted_tokens,
+        )
+    }
+
+    fn commit_scheduled_solo_verify_tree_with_continue(
+        &mut self,
+        seq_id: SeqId,
+        keep_nodes: &[usize],
+        is_contiguous_prefix: bool,
+        emitted_tokens: &[u32],
+        _will_continue: bool,
+    ) -> Result<()> {
+        self.commit_scheduled_solo_verify_tree_impl(
+            seq_id,
+            keep_nodes,
+            is_contiguous_prefix,
+            emitted_tokens,
+        )
+    }
+
+    fn abort_scheduled_solo_verify_tree(&mut self, seq_id: SeqId) {
+        self.abort_scheduled_solo_verify_tree_impl(seq_id);
+    }
+
     fn release_scheduled_speculation(&mut self, seq_id: SeqId) {
+        self.abort_scheduled_solo_verify_tree_impl(seq_id);
         self.seq_mtp.remove(&seq_id);
         if let Some(pending) = self.pending_verify.remove(&seq_id)
             && let Some(adapter) = self.paged_adapter.as_mut()
@@ -9814,4 +10911,968 @@ fn count_mistral_reasoning_tokens(tokens: &[u32]) -> usize {
         }
     }
     count
+}
+
+// ===========================================================================
+// Solo Chain-8/16/32 SAM Verify & JSON-Escaped `[TOOL_CALLS]...[ARGS]` Helpers
+// ===========================================================================
+
+const JSON_LOOKUP_TAIL_TOKENS: usize = 48;
+const JSON_LOOKUP_MIN_ESCAPED_BYTES: usize = 20;
+const JSON_LOOKUP_MAX_ESCAPED_BYTES: usize = 128;
+const JSON_MIRROR_MAX_BYTES: usize = 256 * 1024;
+const JSON_MIRROR_MAX_TOKENS: usize = 65_536;
+const JSON_LOOKUP_PREFIX_CHARS: usize = 16;
+const JSON_LOOKUP_SUFFIX_CHARS: usize = 240;
+
+/// Whether NemoChonk solo CUDA Chain-8/16/32 SAM verify is enabled
+/// (`cuda_ops_available() && MLX_NEMOCHONK_CHAIN32 != "0"`).
+fn nemochonk_chain32_enabled() -> bool {
+    crate::accelerator::cuda_ops_available()
+        && std::env::var("MLX_NEMOCHONK_CHAIN32")
+            .map(|v| {
+                let t = v.trim();
+                !(t == "0"
+                    || t.eq_ignore_ascii_case("false")
+                    || t.eq_ignore_ascii_case("off")
+                    || t.eq_ignore_ascii_case("no"))
+            })
+            .unwrap_or(true)
+}
+
+/// Lookup match source & strength for [`plan_nemochonk_sam_chain`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SamChainSource {
+    /// Raw token-level suffix automaton match (strength = matched token count).
+    RawTokens(usize),
+    /// JSON-escaped `[TOOL_CALLS]...[ARGS]` reverse lookup (strength = matched JSON-escaped bytes).
+    JsonEscapedBytes(usize),
+}
+
+/// Choose a bucketed solo SAM verify chain (`K in {8, 16, 32}`) for NemoChonk.
+///
+/// Bucketing strictly to `{8, 16, 32}` keeps the CUDA Graph cache to at most 3
+/// solo-chain shape keys while never exceeding `MAX_VERIFY_WIDTH = 32` (`<= BLOCK_ROWS`).
+///
+/// - `K = 32`: `last_full_accept && match_len >= 16` (or `>= 32` JSON bytes) and `>= 31` valid continuations.
+/// - `K = 16`: `match_len >= 6` (or `>= 24` JSON bytes) and `>= 15` valid continuations.
+/// - `K = 8`:  `match_len >= 6` (or `>= 20` JSON bytes) and `>= 7` valid continuations.
+///
+/// Truncates proposals before the first token in `stop_tokens` or any out-of-vocab
+/// token (`>= vocab_size` or non-`i32`); returns `None` when fewer than 7 valid
+/// continuations remain (cleanly falling back to MTP-3 without touching RNG).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_nemochonk_sam_chain(
+    source: SamChainSource,
+    last_full_accept: bool,
+    proposals: &[u32],
+    anchor: u32,
+    req_max_nodes: usize,
+    max_depth: usize,
+    avail_window: usize,
+    vocab_size: usize,
+    stop_tokens: &[u32],
+) -> Option<Vec<u32>> {
+    if (anchor as usize) >= vocab_size || i32::try_from(anchor).is_err() {
+        return None;
+    }
+    let max_k = req_max_nodes
+        .min(MAX_VERIFY_WIDTH)
+        .min(avail_window)
+        .min(max_depth.saturating_add(1));
+    if max_k < 8 {
+        return None;
+    }
+
+    let mut valid_len = proposals.len().min(max_k - 1);
+    if !stop_tokens.is_empty()
+        && let Some(eos_idx) = proposals[..valid_len]
+            .iter()
+            .position(|t| stop_tokens.contains(t))
+    {
+        valid_len = eos_idx;
+    }
+    if let Some(bad_idx) = proposals[..valid_len]
+        .iter()
+        .position(|&t| (t as usize) >= vocab_size || i32::try_from(t).is_err())
+    {
+        valid_len = bad_idx;
+    }
+
+    let bucket_k = match source {
+        SamChainSource::RawTokens(match_len) => {
+            if last_full_accept && match_len >= 16 && max_k >= 32 && valid_len >= 31 {
+                32
+            } else if match_len >= 6 && max_k >= 16 && valid_len >= 15 {
+                16
+            } else if match_len >= 6 && valid_len >= 7 {
+                8
+            } else {
+                return None;
+            }
+        }
+        SamChainSource::JsonEscapedBytes(json_bytes) => {
+            if last_full_accept && json_bytes >= 32 && max_k >= 32 && valid_len >= 31 {
+                32
+            } else if json_bytes >= 24 && max_k >= 16 && valid_len >= 15 {
+                16
+            } else if json_bytes >= 20 && valid_len >= 7 {
+                8
+            } else {
+                return None;
+            }
+        }
+    };
+
+    let mut chain_tokens = Vec::with_capacity(bucket_k);
+    chain_tokens.push(anchor);
+    chain_tokens.extend_from_slice(&proposals[..bucket_k - 1]);
+    Some(chain_tokens)
+}
+
+/// O(1) fast-path / incremental synchronization of `lookup_index` against
+/// `token_history`.
+///
+/// Returns `true` if a full `sync_history` fallback ran (first init, truncation,
+/// large jump > 64 tokens, or prefix/middle/tail divergence), and `false` when
+/// handled in O(1) (already synced or incremental append of `<= 64` new tokens
+/// across MTP-3 fallback cycles).
+fn sync_lookup_index_incremental(
+    lookup_index: &mut LookupIndex,
+    lookup_synced_len: &mut usize,
+    token_history: &[u32],
+) -> bool {
+    const MAX_INCREMENTAL_GAP: usize = 64;
+    let hist_len = token_history.len();
+    let synced = *lookup_synced_len;
+    if synced > 0
+        && synced <= hist_len
+        && hist_len - synced <= MAX_INCREMENTAL_GAP
+        && lookup_index.total_len() == synced
+    {
+        let lt = lookup_index.tokens();
+        if !lt.is_empty()
+            && let Some(win_start) = synced.checked_sub(lt.len())
+        {
+            let check = lt.len().min(32);
+            let anchors_match = lt[0] == token_history[win_start]
+                && lt[lt.len() / 2] == token_history[win_start + lt.len() / 2]
+                && lt[lt.len() - check..] == token_history[synced - check..synced];
+            if anchors_match {
+                if hist_len > synced {
+                    lookup_index.append(&token_history[synced..]);
+                    *lookup_synced_len = lookup_index.total_len();
+                }
+                return false;
+            }
+        }
+    }
+    lookup_index.sync_history(token_history);
+    *lookup_synced_len = lookup_index.total_len();
+    true
+}
+
+#[inline]
+fn is_tool_args_turn_boundary(tok: u32, eos_id: u32) -> bool {
+    tok == eos_id
+        || tok == TEKKEN_BEGIN_INST_ID
+        || tok == TEKKEN_END_INST_ID
+        || tok == TEKKEN_BEGIN_TOOL_RESULTS_ID
+        || tok == TEKKEN_END_TOOL_RESULTS_ID
+}
+
+/// Reference backward scan used in unit tests to verify [`ToolArgsTracker`]
+/// equivalence across all control boundaries.
+#[cfg(test)]
+fn find_open_tool_args_start(
+    token_history: &[u32],
+    tool_calls_id: u32,
+    args_id: u32,
+    eos_id: u32,
+) -> Option<usize> {
+    const MAX_TOOL_NAME_TOKENS: usize = 64;
+    let mut args_idx = None;
+    for (idx, &tok) in token_history.iter().enumerate().rev() {
+        if tok == args_id {
+            args_idx = Some(idx);
+            break;
+        }
+        if tok == tool_calls_id || is_tool_args_turn_boundary(tok, eos_id) {
+            return None;
+        }
+    }
+    let args_idx = args_idx?;
+    let search_lo = args_idx.saturating_sub(MAX_TOOL_NAME_TOKENS);
+    for &tok in token_history[search_lo..args_idx].iter().rev() {
+        if tok == tool_calls_id {
+            return Some(args_idx + 1);
+        }
+        if tok == args_id || is_tool_args_turn_boundary(tok, eos_id) {
+            return None;
+        }
+    }
+    None
+}
+
+/// Advance JSON string-quote parity across `text`, returning the byte offset
+/// strictly after the last opening `"` observed in `text` (if any).
+fn update_json_string_state(text: &str, in_string: &mut bool, escaped: &mut bool) -> Option<usize> {
+    let mut last_open_end = None;
+    for (idx, &b) in text.as_bytes().iter().enumerate() {
+        if *escaped {
+            *escaped = false;
+        } else if *in_string && b == b'\\' {
+            *escaped = true;
+        } else if b == b'"' {
+            *in_string = !*in_string;
+            if *in_string {
+                last_open_end = Some(idx + 1);
+            }
+        }
+    }
+    last_open_end
+}
+
+/// Return the byte index of the last unescaped `"` in `text` (scanning backward
+/// and counting consecutive preceding `\`), or `None` if none exists.
+fn last_unescaped_quote(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    for idx in (0..bytes.len()).rev() {
+        if bytes[idx] == b'"' {
+            let mut backslashes = 0usize;
+            let mut j = idx;
+            while j > 0 && bytes[j - 1] == b'\\' {
+                backslashes += 1;
+                j -= 1;
+            }
+            if backslashes.is_multiple_of(2) {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+/// Trim `text` from the front on a UTF-8 char boundary so `text.len() <= max_bytes`.
+fn trim_front_to_max_bytes(text: &mut String, max_bytes: usize) {
+    if text.len() <= max_bytes {
+        return;
+    }
+    let mut cut = text.len() - max_bytes;
+    while cut < text.len() && !text.is_char_boundary(cut) {
+        cut += 1;
+    }
+    text.drain(..cut);
+}
+
+/// Slice the trailing `20..=128` JSON-escaped bytes of `escaped_str` (without
+/// splitting a UTF-8 char or `\x` escape sequence) and JSON-unescape
+/// (`\n`, `\t`, `\r`, `\"`, `\\`, `\/`, `\b`, `\f`) into a raw search needle.
+///
+/// Returns `Some((escaped_window, raw_needle))`, or `None` if shorter than 20
+/// escaped bytes or containing unsupported/incomplete escapes (e.g. `\uXXXX`).
+fn json_unescape_tail(escaped_str: &str) -> Option<(&str, String)> {
+    if escaped_str.len() < JSON_LOOKUP_MIN_ESCAPED_BYTES {
+        return None;
+    }
+    let mut start = escaped_str
+        .len()
+        .saturating_sub(JSON_LOOKUP_MAX_ESCAPED_BYTES);
+    while start < escaped_str.len() && !escaped_str.is_char_boundary(start) {
+        start += 1;
+    }
+    if start > 0 {
+        let bytes = escaped_str.as_bytes();
+        let mut backslashes = 0usize;
+        let mut j = start;
+        while j > 0 && bytes[j - 1] == b'\\' {
+            backslashes += 1;
+            j -= 1;
+        }
+        if !backslashes.is_multiple_of(2) {
+            // `start` landed on the second byte of a `\x` escape sequence; advance past it.
+            let step = escaped_str[start..].chars().next()?.len_utf8();
+            start = start.saturating_add(step);
+        }
+    }
+    let window = &escaped_str[start..];
+    if window.len() < JSON_LOOKUP_MIN_ESCAPED_BYTES {
+        return None;
+    }
+    let mut raw = String::with_capacity(window.len());
+    let mut chars = window.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            let esc = chars.next()?;
+            match esc {
+                'n' => raw.push('\n'),
+                't' => raw.push('\t'),
+                'r' => raw.push('\r'),
+                '"' => raw.push('"'),
+                '\\' => raw.push('\\'),
+                '/' => raw.push('/'),
+                'b' => raw.push('\u{0008}'),
+                'f' => raw.push('\u{000C}'),
+                _ => return None,
+            }
+        } else {
+            raw.push(c);
+        }
+    }
+    if raw.is_empty() {
+        return None;
+    }
+    Some((window, raw))
+}
+
+/// JSON-escape raw text using standard JSON string escapes (`\n`, `\t`, `\r`, `\"`, `\\`).
+fn json_escape_str(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + raw.len() / 8);
+    for c in raw.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Reverse-search `mirror_text` for `needle` (most recent match wins), then
+/// JSON-escape ~16 raw chars before `match_end` and ~240 raw chars after
+/// `match_end`, confirming escaping style consistency with `escaped_window`.
+fn find_json_escaped_lookup_window(
+    mirror_text: &str,
+    needle: &str,
+    escaped_window: &str,
+) -> Option<(String, String)> {
+    if needle.is_empty() {
+        return None;
+    }
+    let match_start = mirror_text.rfind(needle)?;
+    let match_end = match_start + needle.len();
+    if mirror_text.len().saturating_sub(match_end) < 8 {
+        return None;
+    }
+    let prefix_start = mirror_text[..match_end]
+        .char_indices()
+        .rev()
+        .nth(JSON_LOOKUP_PREFIX_CHARS.saturating_sub(1))
+        .map_or(0, |(idx, _)| idx);
+    let suffix_rel_end = mirror_text[match_end..]
+        .char_indices()
+        .nth(JSON_LOOKUP_SUFFIX_CHARS)
+        .map_or(mirror_text.len() - match_end, |(idx, _)| idx);
+    let suffix_end = match_end + suffix_rel_end;
+    let esc_prefix = json_escape_str(&mirror_text[prefix_start..match_end]);
+    let esc_suffix = json_escape_str(&mirror_text[match_end..suffix_end]);
+    if esc_prefix.is_empty() || esc_suffix.is_empty() {
+        return None;
+    }
+    if !escaped_window.ends_with(&esc_prefix) && !esc_prefix.ends_with(escaped_window) {
+        return None;
+    }
+    Some((esc_prefix, esc_suffix))
+}
+
+/// Tokenize `(esc_prefix, esc_suffix)` via `encode`, verify the encoded prefix
+/// aligns cleanly ending at `anchor` against `token_history`, and extract the
+/// continuation tokens strictly following `anchor`.
+fn align_json_escaped_continuations<F>(
+    esc_prefix: &str,
+    esc_suffix: &str,
+    token_history: &[u32],
+    anchor: u32,
+    mut encode: F,
+) -> Option<Vec<u32>>
+where
+    F: FnMut(&str) -> Result<Vec<u32>>,
+{
+    if esc_prefix.is_empty() || esc_suffix.is_empty() || token_history.last() != Some(&anchor) {
+        return None;
+    }
+    let prefix_toks = encode(esc_prefix).ok()?;
+    if prefix_toks.is_empty() || *prefix_toks.last()? != anchor {
+        return None;
+    }
+    // Skip `prefix_toks[0]` when `prefix_toks.len() >= 2` because the ~16-char
+    // prefix slice boundary may split a preceding token in `token_history`.
+    let suffix_to_check = if prefix_toks.len() >= 2 {
+        &prefix_toks[1..]
+    } else {
+        &prefix_toks[..]
+    };
+    let check = suffix_to_check.len().min(token_history.len()).min(4);
+    if check == 0
+        || suffix_to_check[suffix_to_check.len() - check..]
+            != token_history[token_history.len() - check..]
+    {
+        return None;
+    }
+    let mut combined = String::with_capacity(esc_prefix.len() + esc_suffix.len());
+    combined.push_str(esc_prefix);
+    combined.push_str(esc_suffix);
+    let combined_toks = encode(&combined).ok()?;
+    if combined_toks.len() > prefix_toks.len()
+        && combined_toks[..prefix_toks.len()] == prefix_toks[..]
+    {
+        return Some(combined_toks[prefix_toks.len()..].to_vec());
+    }
+    // If BPE merged across `esc_prefix | esc_suffix`, the model already emitted
+    // `anchor` as a standalone token, so tokenize `esc_suffix` directly when we
+    // have >= 2 aligned prefix tokens.
+    if check >= 2 {
+        let suffix_toks = encode(esc_suffix).ok()?;
+        if !suffix_toks.is_empty() {
+            return Some(suffix_toks);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod solo_chain_tests {
+    use super::*;
+
+    #[test]
+    fn plan_sam_chain_buckets_and_promotes_on_last_full_accept() {
+        let props: Vec<u32> = (100..140).collect();
+        let anchor = 42u32;
+        let vocab = 131_072usize;
+
+        // RawTokens < 6 declines cleanly.
+        assert!(
+            plan_nemochonk_sam_chain(
+                SamChainSource::RawTokens(5),
+                true,
+                &props,
+                anchor,
+                32,
+                31,
+                1024,
+                vocab,
+                &[2],
+            )
+            .is_none()
+        );
+
+        // RawTokens >= 16 WITHOUT last_full_accept buckets to K = 16 (not 32).
+        let c16 = plan_nemochonk_sam_chain(
+            SamChainSource::RawTokens(20),
+            false,
+            &props,
+            anchor,
+            32,
+            31,
+            1024,
+            vocab,
+            &[2],
+        )
+        .expect("should bucket to 16");
+        assert_eq!(c16.len(), 16);
+        assert_eq!(c16[0], anchor);
+        assert_eq!(&c16[1..], &props[..15]);
+
+        // RawTokens >= 16 WITH last_full_accept promotes to K = 32.
+        let c32 = plan_nemochonk_sam_chain(
+            SamChainSource::RawTokens(16),
+            true,
+            &props,
+            anchor,
+            32,
+            31,
+            1024,
+            vocab,
+            &[2],
+        )
+        .expect("should promote to 32");
+        assert_eq!(c32.len(), 32);
+        assert_eq!(c32[0], anchor);
+        assert_eq!(&c32[1..], &props[..31]);
+
+        // RawTokens in 6..16 stays at K = 16 even with last_full_accept.
+        let c16_mid = plan_nemochonk_sam_chain(
+            SamChainSource::RawTokens(12),
+            true,
+            &props,
+            anchor,
+            32,
+            31,
+            1024,
+            vocab,
+            &[2],
+        )
+        .expect("match_len < 16 should stay at 16");
+        assert_eq!(c16_mid.len(), 16);
+
+        // 7..14 valid continuations bucket strictly to K = 8.
+        let c8 = plan_nemochonk_sam_chain(
+            SamChainSource::RawTokens(6),
+            true,
+            &props[..10],
+            anchor,
+            32,
+            31,
+            1024,
+            vocab,
+            &[2],
+        )
+        .expect("should bucket to 8");
+        assert_eq!(c8.len(), 8);
+        assert_eq!(&c8[1..], &props[..7]);
+
+        // < 7 valid continuations decline cleanly back to MTP-3.
+        assert!(
+            plan_nemochonk_sam_chain(
+                SamChainSource::RawTokens(20),
+                true,
+                &props[..6],
+                anchor,
+                32,
+                31,
+                1024,
+                vocab,
+                &[2],
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn plan_sam_chain_stop_token_vocab_and_window_clamps() {
+        let mut props: Vec<u32> = (100..140).collect();
+        let anchor = 42u32;
+        let vocab = 1000usize;
+
+        // Stop token at index 10 truncates to 10 continuations -> K = 8.
+        props[10] = TEKKEN_EOS_ID;
+        let c8 = plan_nemochonk_sam_chain(
+            SamChainSource::RawTokens(20),
+            true,
+            &props,
+            anchor,
+            32,
+            31,
+            1024,
+            vocab,
+            &[TEKKEN_EOS_ID],
+        )
+        .expect("stop at idx 10 -> K=8");
+        assert_eq!(c8.len(), 8);
+        assert!(!c8.contains(&TEKKEN_EOS_ID));
+
+        // Stop token at index 6 leaves < 7 continuations -> None.
+        props[6] = TEKKEN_EOS_ID;
+        assert!(
+            plan_nemochonk_sam_chain(
+                SamChainSource::RawTokens(20),
+                true,
+                &props,
+                anchor,
+                32,
+                31,
+                1024,
+                vocab,
+                &[TEKKEN_EOS_ID],
+            )
+            .is_none()
+        );
+
+        // Out-of-vocab token at index 15 caps to 15 continuations -> K = 16.
+        let mut oov_props: Vec<u32> = (100..140).collect();
+        oov_props[15] = vocab as u32;
+        let c16 = plan_nemochonk_sam_chain(
+            SamChainSource::RawTokens(20),
+            true,
+            &oov_props,
+            anchor,
+            32,
+            31,
+            1024,
+            vocab,
+            &[TEKKEN_EOS_ID],
+        )
+        .expect("oov at idx 15 -> K=16");
+        assert_eq!(c16.len(), 16);
+
+        // req_max_nodes = 16 clamps promotion from 32 -> 16.
+        let clean: Vec<u32> = (100..140).collect();
+        let clamped = plan_nemochonk_sam_chain(
+            SamChainSource::JsonEscapedBytes(48),
+            true,
+            &clean,
+            anchor,
+            16,
+            31,
+            1024,
+            vocab,
+            &[TEKKEN_EOS_ID],
+        )
+        .expect("req_max_nodes=16 clamps to 16");
+        assert_eq!(clamped.len(), 16);
+
+        // JsonEscapedBytes thresholds: 19 -> None, 20 -> 8, 24 -> 16, 32+full_accept -> 32.
+        assert!(
+            plan_nemochonk_sam_chain(
+                SamChainSource::JsonEscapedBytes(19),
+                true,
+                &clean,
+                anchor,
+                32,
+                31,
+                1024,
+                vocab,
+                &[],
+            )
+            .is_none()
+        );
+        assert_eq!(
+            plan_nemochonk_sam_chain(
+                SamChainSource::JsonEscapedBytes(20),
+                true,
+                &clean,
+                anchor,
+                32,
+                31,
+                1024,
+                vocab,
+                &[],
+            )
+            .expect("20 bytes -> K=8")
+            .len(),
+            8
+        );
+        assert_eq!(
+            plan_nemochonk_sam_chain(
+                SamChainSource::JsonEscapedBytes(24),
+                false,
+                &clean,
+                anchor,
+                32,
+                31,
+                1024,
+                vocab,
+                &[],
+            )
+            .expect("24 bytes -> K=16")
+            .len(),
+            16
+        );
+        assert_eq!(
+            plan_nemochonk_sam_chain(
+                SamChainSource::JsonEscapedBytes(32),
+                true,
+                &clean,
+                anchor,
+                32,
+                31,
+                1024,
+                vocab,
+                &[],
+            )
+            .expect("32 bytes + full_accept -> K=32")
+            .len(),
+            32
+        );
+    }
+
+    #[test]
+    fn json_escaped_tool_args_detection_unescape_search_and_alignment() {
+        // 1. Detect open `[TOOL_CALLS] ... [ARGS]` region properly.
+        let history_open = vec![10, TEKKEN_TOOL_CALLS_ID, 200, 201, TEKKEN_ARGS_ID, 300, 301];
+        assert_eq!(
+            find_open_tool_args_start(
+                &history_open,
+                TEKKEN_TOOL_CALLS_ID,
+                TEKKEN_ARGS_ID,
+                TEKKEN_EOS_ID,
+            ),
+            Some(5)
+        );
+        // Before `[ARGS]` (inside tool name) -> None.
+        let history_name = vec![10, TEKKEN_TOOL_CALLS_ID, 200, 201];
+        assert_eq!(
+            find_open_tool_args_start(
+                &history_name,
+                TEKKEN_TOOL_CALLS_ID,
+                TEKKEN_ARGS_ID,
+                TEKKEN_EOS_ID,
+            ),
+            None
+        );
+        // After EOS -> None.
+        let history_closed = vec![
+            10,
+            TEKKEN_TOOL_CALLS_ID,
+            200,
+            TEKKEN_ARGS_ID,
+            300,
+            TEKKEN_EOS_ID,
+            400,
+        ];
+        assert_eq!(
+            find_open_tool_args_start(
+                &history_closed,
+                TEKKEN_TOOL_CALLS_ID,
+                TEKKEN_ARGS_ID,
+                TEKKEN_EOS_ID,
+            ),
+            None
+        );
+
+        // 2. Odd vs even unescaped `"` count + JSON unescape (`\n`, `\t`, `\r`, `\"`, `\\`).
+        let args_tail =
+            r#"{"path": "a.rs", "content": "fn greet() {\n\tprintln!(\"hi\\\\there\");\r\n"#;
+        let mut in_str = false;
+        let mut esc = false;
+        let open_pos = update_json_string_state(args_tail, &mut in_str, &mut esc)
+            .expect("should find opening quote");
+        assert!(
+            in_str && !esc,
+            "odd unescaped quote means inside JSON string"
+        );
+        let str_slice = &args_tail[open_pos..];
+        let (win, needle) = json_unescape_tail(str_slice).expect("should unescape needle");
+        assert_eq!(win, str_slice);
+        assert_eq!(needle, "fn greet() {\n\tprintln!(\"hi\\\\there\");\r\n");
+
+        // Closed JSON string (even unescaped quotes) -> in_str == false.
+        let closed_tail = r#"{"path": "a.rs", "content": "done"}"#;
+        let mut in_str2 = false;
+        let mut esc2 = false;
+        let _ = update_json_string_state(closed_tail, &mut in_str2, &mut esc2);
+        assert!(!in_str2);
+
+        // Trailing lone backslash -> escaped == true -> decline cleanly.
+        let trailing_bs = r#"{"content": "hello world with long text \"#;
+        let mut in_str3 = false;
+        let mut esc3 = false;
+        let _ = update_json_string_state(trailing_bs, &mut in_str3, &mut esc3);
+        assert!(in_str3 && esc3);
+
+        // Slice-boundary escape safety (> 128 bytes where cut lands inside `\n`).
+        let long_escaped = format!("{}\\n{}", "a".repeat(20), "b".repeat(127));
+        let (long_win, long_raw) =
+            json_unescape_tail(&long_escaped).expect("should skip split escape cleanly");
+        assert_eq!(long_win, "b".repeat(127));
+        assert_eq!(long_raw, "b".repeat(127));
+
+        // 3. Reverse-search mirror (most recent match wins!) + escape + tokenize + align.
+        let mirror = concat!(
+            "OLD COPY:\n",
+            "fn greet() {\n\tprintln!(\"hi\\\\there\");\r\n",
+            "    let old_val = 1;\n",
+            "}\n",
+            "NEW COPY:\n",
+            "fn greet() {\n\tprintln!(\"hi\\\\there\");\r\n",
+            "    let new_val = 42;\n    return new_val;\n}\n",
+        );
+        let (esc_prefix, esc_suffix) = find_json_escaped_lookup_window(mirror, &needle, win)
+            .expect("should match most recent copy in mirror");
+        assert!(
+            esc_suffix.starts_with("    let new_val = 42;\\n"),
+            "most recent match must win, got: {esc_suffix}"
+        );
+
+        // Deterministic byte-level tokenizer to verify clean alignment & continuation extraction.
+        let byte_encode = |s: &str| -> Result<Vec<u32>> {
+            Ok(s.as_bytes().iter().map(|&b| 100 + u32::from(b)).collect())
+        };
+        let mut hist = vec![TEKKEN_TOOL_CALLS_ID, 50, TEKKEN_ARGS_ID];
+        hist.extend(byte_encode(args_tail).expect("encode"));
+        let anchor = *hist.last().expect("anchor");
+
+        let cont =
+            align_json_escaped_continuations(&esc_prefix, &esc_suffix, &hist, anchor, byte_encode)
+                .expect("clean alignment should yield continuations");
+        let expected_suffix_toks = byte_encode(&esc_suffix).expect("encode suffix");
+        assert_eq!(cont, expected_suffix_toks);
+
+        // Feed continuations straight into `plan_nemochonk_sam_chain` -> K = 32 with full accept.
+        let chain = plan_nemochonk_sam_chain(
+            SamChainSource::JsonEscapedBytes(win.len()),
+            true,
+            &cont,
+            anchor,
+            32,
+            31,
+            1024,
+            1024,
+            &[TEKKEN_EOS_ID],
+        )
+        .expect("should produce K=32 chain from JSON-escaped continuations");
+        assert_eq!(chain.len(), 32);
+        assert_eq!(chain[0], anchor);
+        assert_eq!(&chain[1..], &expected_suffix_toks[..31]);
+
+        // Mismatched anchor declines cleanly to None (zero-sync MTP-3 fallback).
+        let wrong_anchor = anchor + 1;
+        let mut bad_hist = hist.clone();
+        *bad_hist.last_mut().expect("last") = wrong_anchor;
+        assert!(
+            align_json_escaped_continuations(
+                &esc_prefix,
+                &esc_suffix,
+                &bad_hist,
+                wrong_anchor,
+                byte_encode,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn incremental_tool_args_tracker_matches_full_scan_every_step() {
+        let mut stream: Vec<u32> = vec![
+            TEKKEN_BEGIN_INST_ID,
+            100,
+            101,
+            TEKKEN_END_INST_ID,
+            // Stray `[ARGS]` with no `[TOOL_CALLS]` -> None.
+            TEKKEN_ARGS_ID,
+            102,
+            // Valid `[TOOL_CALLS] name [ARGS] payload` -> Some.
+            TEKKEN_TOOL_CALLS_ID,
+            200,
+            201,
+            TEKKEN_ARGS_ID,
+            300,
+            301,
+            // Second `[ARGS]` without a fresh `[TOOL_CALLS]` -> None.
+            TEKKEN_ARGS_ID,
+            302,
+            // Consecutive `[TOOL_CALLS]` then `[ARGS]` -> Some.
+            TEKKEN_TOOL_CALLS_ID,
+            TEKKEN_TOOL_CALLS_ID,
+            202,
+            TEKKEN_ARGS_ID,
+            303,
+            // Closed by `</s>`.
+            TEKKEN_EOS_ID,
+            304,
+            // Closed by `[TOOL_RESULTS]` / `[/TOOL_RESULTS]`.
+            TEKKEN_TOOL_CALLS_ID,
+            203,
+            TEKKEN_ARGS_ID,
+            305,
+            TEKKEN_BEGIN_TOOL_RESULTS_ID,
+            306,
+            TEKKEN_END_TOOL_RESULTS_ID,
+        ];
+        // Exact 64-token distance (`idx - tc_idx == 64`): valid (`Some`).
+        stream.push(TEKKEN_TOOL_CALLS_ID);
+        stream.extend(std::iter::repeat_n(400u32, 63));
+        stream.push(TEKKEN_ARGS_ID);
+        stream.push(401);
+        stream.push(TEKKEN_EOS_ID);
+        // 65-token distance (`idx - tc_idx == 65`): invalid (`None`).
+        stream.push(TEKKEN_TOOL_CALLS_ID);
+        stream.extend(std::iter::repeat_n(402u32, 64));
+        stream.push(TEKKEN_ARGS_ID);
+        stream.push(403);
+
+        let mut tracker = ToolArgsTracker::default();
+        for end in 0..=stream.len() {
+            let prefix = &stream[..end];
+            let expected = find_open_tool_args_start(
+                prefix,
+                TEKKEN_TOOL_CALLS_ID,
+                TEKKEN_ARGS_ID,
+                TEKKEN_EOS_ID,
+            );
+            let actual =
+                tracker.update(prefix, TEKKEN_TOOL_CALLS_ID, TEKKEN_ARGS_ID, TEKKEN_EOS_ID);
+            assert_eq!(actual, expected, "mismatch at prefix len {end}");
+        }
+
+        // Truncation resets and matches full scan cleanly.
+        let truncated = &stream[..12];
+        assert_eq!(
+            tracker.update(
+                truncated,
+                TEKKEN_TOOL_CALLS_ID,
+                TEKKEN_ARGS_ID,
+                TEKKEN_EOS_ID,
+            ),
+            find_open_tool_args_start(
+                truncated,
+                TEKKEN_TOOL_CALLS_ID,
+                TEKKEN_ARGS_ID,
+                TEKKEN_EOS_ID,
+            )
+        );
+    }
+
+    #[test]
+    fn incremental_sam_sync_appends_across_mtp3_fallback_and_rebuilds_on_divergence() {
+        let mut idx = LookupIndex::new();
+        let mut synced_len = 0usize;
+
+        // Cold init uses full sync_history.
+        let mut hist: Vec<u32> = (1000..1128).collect();
+        assert!(sync_lookup_index_incremental(
+            &mut idx,
+            &mut synced_len,
+            &hist
+        ));
+        assert_eq!(synced_len, hist.len());
+        assert_eq!(idx.total_len(), hist.len());
+
+        // Same-length steady state takes O(1) fast path (no full sync).
+        assert!(!sync_lookup_index_incremental(
+            &mut idx,
+            &mut synced_len,
+            &hist
+        ));
+
+        // MTP-3 fallback commits 3 tokens per cycle -> O(1) incremental append.
+        hist.extend_from_slice(&[1000, 1001, 1002]);
+        assert!(!sync_lookup_index_incremental(
+            &mut idx,
+            &mut synced_len,
+            &hist
+        ));
+        assert_eq!(synced_len, hist.len());
+        assert_eq!(idx.total_len(), hist.len());
+
+        hist.extend_from_slice(&[1003, 1004, 1005]);
+        assert!(!sync_lookup_index_incremental(
+            &mut idx,
+            &mut synced_len,
+            &hist
+        ));
+        let (ml, props) = idx.propose_chain(16);
+        assert_eq!(ml, 6);
+        assert_eq!(&props[..4], &[1006, 1007, 1008, 1009]);
+
+        // Divergence at front/middle/tail triggers full sync_history rebuild.
+        let mut diverged_front = hist.clone();
+        diverged_front[0] = 9999;
+        assert!(sync_lookup_index_incremental(
+            &mut idx,
+            &mut synced_len,
+            &diverged_front
+        ));
+        assert_eq!(synced_len, diverged_front.len());
+        assert_eq!(idx.tokens()[0], 9999);
+
+        // Truncation triggers full sync_history rebuild.
+        let truncated = &diverged_front[..40];
+        assert!(sync_lookup_index_incremental(
+            &mut idx,
+            &mut synced_len,
+            truncated
+        ));
+        assert_eq!(synced_len, 40);
+        assert_eq!(idx.total_len(), 40);
+    }
 }
