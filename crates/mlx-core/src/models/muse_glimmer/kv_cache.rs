@@ -457,13 +457,14 @@ pub fn build_governor_paged_pools(
 /// attention kind and KV format, leaving `max_blocks` untouched.
 ///
 /// When `!zero_copy_cuda_vmm` (Metal, CPU, or legacy non-VMM CUDA) or the pool
-/// is fixed-capacity (`initial_blocks >= max_blocks`, e.g. 1-lane SWA where
+/// is fixed-capacity (`runway_blocks >= max_blocks`, e.g. 1-lane SWA where
 /// `swa_runway_blocks == swa_max_blocks`), returns `(initial_blocks, runway_blocks)`
 /// unchanged. Clamping a fixed-capacity pool below `max_blocks` would convert a
 /// contiguous Legacy pool into a VMM pool whose 2 MiB-per-layer-plane rounding
-/// overhead exceeds the fixed Legacy budget, whereas growable pools
-/// (`initial_blocks < max_blocks`) already use VMM so clamping strictly reduces
-/// initial/idle VMM without raising peak VMM.
+/// overhead exceeds the fixed Legacy budget, whereas growable/shrinkable pools
+/// (`runway_blocks < max_blocks`, including Group 1 SWA when `swa_initial_blocks
+/// == swa_max_blocks` on high-RAM plans) clamp cleanly so CUDA VMM stays at the
+/// exact 2 MiB-aligned floor without raising peak VMM.
 pub fn clamp_cuda_vmm_pool_blocks(
     attention_kind: AttentionKind,
     kv_format: KvFormat,
@@ -472,7 +473,7 @@ pub fn clamp_cuda_vmm_pool_blocks(
     max_blocks: u32,
     zero_copy_cuda_vmm: bool,
 ) -> (u32, u32) {
-    if !zero_copy_cuda_vmm || initial_blocks >= max_blocks {
+    if !zero_copy_cuda_vmm || runway_blocks >= max_blocks {
         return (initial_blocks, runway_blocks);
     }
     let target = match attention_kind {
@@ -550,7 +551,7 @@ fn build_governor_paged_pools_inner(
         .max(plan.global_runway_blocks)
         .min(plan.global_max_blocks);
     let raw_global_runway = plan.global_runway_blocks.min(plan.global_max_blocks);
-    let (target_initial_blocks, global_runway_blocks) = clamp_cuda_vmm_pool_blocks(
+    let (target_global_initial, global_runway_blocks) = clamp_cuda_vmm_pool_blocks(
         AttentionKind::Full,
         plan.kv_format,
         raw_global_initial,
@@ -558,9 +559,28 @@ fn build_governor_paged_pools_inner(
         plan.global_max_blocks,
         zero_copy_cuda_vmm,
     );
-    let min_initial_blocks = global_runway_blocks.min(plan.global_max_blocks);
+    let min_global_initial = global_runway_blocks.min(plan.global_max_blocks);
 
-    let build_for_global_initial = |global_initial_blocks: u32| -> std::result::Result<
+    let raw_swa_initial = plan
+        .swa_initial_blocks
+        .max(plan.swa_runway_blocks)
+        .min(plan.swa_max_blocks);
+    let raw_swa_runway = plan.swa_runway_blocks.min(plan.swa_max_blocks);
+    let (target_swa_initial, swa_runway_blocks) = clamp_cuda_vmm_pool_blocks(
+        AttentionKind::SlidingWindow {
+            sliding_window: u32::try_from(config.text_config.sliding_window).unwrap_or(u32::MAX),
+        },
+        KvFormat::Bf16,
+        raw_swa_initial,
+        raw_swa_runway,
+        plan.swa_max_blocks,
+        zero_copy_cuda_vmm,
+    );
+    let min_swa_initial = swa_runway_blocks.min(plan.swa_max_blocks);
+
+    let build_for_initial = |global_initial_blocks: u32,
+                             swa_initial_blocks: u32|
+     -> std::result::Result<
         (ModelGuard<'static>, HybridKVCacheCoordinator),
         String,
     > {
@@ -581,24 +601,16 @@ fn build_governor_paged_pools_inner(
                         plan.global_extent_blocks,
                         full_metal_dtype,
                     ),
-                    AttentionKind::SlidingWindow { .. } => {
-                        let (swa_initial, swa_runway) = clamp_cuda_vmm_pool_blocks(
-                            group.attention_kind,
-                            KvFormat::Bf16,
-                            plan.swa_runway_blocks,
-                            plan.swa_runway_blocks,
-                            plan.swa_max_blocks,
-                            zero_copy_cuda_vmm,
-                        );
-                        (
-                            swa_initial,
-                            swa_runway,
-                            plan.swa_max_blocks,
-                            plan.swa_bytes_per_block,
-                            plan.swa_extent_blocks,
-                            sliding_metal_dtype,
-                        )
-                    }
+                    AttentionKind::SlidingWindow { .. } => (
+                        swa_initial_blocks
+                            .max(swa_runway_blocks)
+                            .min(plan.swa_max_blocks),
+                        swa_runway_blocks.min(plan.swa_max_blocks),
+                        plan.swa_max_blocks,
+                        plan.swa_bytes_per_block,
+                        plan.swa_extent_blocks,
+                        sliding_metal_dtype,
+                    ),
                 };
             let group_memory_mb = bpb
                 .saturating_mul(u64::from(max_blocks))
@@ -692,7 +704,7 @@ fn build_governor_paged_pools_inner(
                         adapter.set_extent_growth_geometric(extent, max_step);
                         adapter.set_extent_runway_blocks(runway_blocks.min(initial_blocks));
                     }
-                    AttentionKind::SlidingWindow { .. } if initial_blocks < max_blocks => {
+                    AttentionKind::SlidingWindow { .. } if runway_blocks < max_blocks => {
                         adapter.set_extent_growth(extent_blocks.max(1));
                         adapter.set_extent_runway_blocks(runway_blocks.min(initial_blocks));
                     }
@@ -707,19 +719,26 @@ fn build_governor_paged_pools_inner(
         })
     };
 
-    let (guard, mut coordinator) = match build_for_global_initial(target_initial_blocks) {
-        Ok(loaded) => loaded,
-        Err(first_err) if target_initial_blocks > min_initial_blocks => {
-            tracing::warn!(
-                target_initial_blocks,
-                min_initial_blocks,
-                error = %first_err,
-                "Muse-Glimmer Group 0 upfront initial allocation fell back to compact runway"
-            );
-            build_for_global_initial(min_initial_blocks).map_err(Error::from_reason)?
-        }
-        Err(err) => return Err(Error::from_reason(err)),
-    };
+    let (guard, mut coordinator) =
+        match build_for_initial(target_global_initial, target_swa_initial) {
+            Ok(loaded) => loaded,
+            Err(first_err)
+                if target_global_initial > min_global_initial
+                    || target_swa_initial > min_swa_initial =>
+            {
+                tracing::warn!(
+                    target_global_initial,
+                    min_global_initial,
+                    target_swa_initial,
+                    min_swa_initial,
+                    error = %first_err,
+                    "Muse-Glimmer upfront KV pool allocation fell back to compact runways"
+                );
+                build_for_initial(min_global_initial, min_swa_initial)
+                    .map_err(Error::from_reason)?
+            }
+            Err(err) => return Err(Error::from_reason(err)),
+        };
 
     coordinator
         .hold_resident_all()

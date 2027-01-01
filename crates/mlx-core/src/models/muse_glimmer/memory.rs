@@ -63,8 +63,10 @@ pub struct MuseGlimmerPoolPlan {
     pub global_max_blocks: u32,
     pub global_extent_blocks: u32,
     pub global_bytes_per_block: u64,
-    /// Group 1 (39 SWA layers, BF16) initial runway blocks, max ceiling, extent quantum, and block size.
+    /// Group 1 (39 SWA layers, BF16) shrink runway floor, upfront initial pool blocks,
+    /// max ceiling, extent quantum, and block size.
     pub swa_runway_blocks: u32,
+    pub swa_initial_blocks: u32,
     pub swa_max_blocks: u32,
     pub swa_extent_blocks: u32,
     pub swa_bytes_per_block: u64,
@@ -487,14 +489,26 @@ pub fn evaluate_muse_plan(
     let global_runway_blocks = pool.runway_blocks.max(1);
     let global_max_blocks = pool.max_blocks.max(global_runway_blocks).max(1);
     let global_extent_blocks = extent_growth_blocks(global_bpb).min(global_max_blocks);
+    let effective_ws =
+        max_memory_bytes.map_or(live.working_set_bytes, |m| m.min(live.working_set_bytes));
     // Scale Group 0's upfront initial pool size gently when the dynamic budget is generous
     // (preserving small-RAM hosts, tight budgets, and `global_runway_blocks` as the compact
     // pressure shrink floor) so multi-lane deep-context sessions avoid repeated GPU-drain grows.
     const GENEROUS_DYNAMIC_BUDGET_BYTES: u64 = 8 << 30;
+    const HIGH_RAM_WORKING_SET_BYTES: u64 = 96 << 30;
+    const HIGH_RAM_DYNAMIC_BUDGET_BYTES: u64 = 32 << 30;
     const MAX_GENTLE_INITIAL_BYTES: u64 = 1 << 30;
+    const MAX_HIGH_RAM_INITIAL_BYTES: u64 = 4 << 30;
+    let gentle_initial_cap = if effective_ws >= HIGH_RAM_WORKING_SET_BYTES
+        && memory_plan.dynamic_budget_bytes >= HIGH_RAM_DYNAMIC_BUDGET_BYTES
+    {
+        MAX_HIGH_RAM_INITIAL_BYTES
+    } else {
+        MAX_GENTLE_INITIAL_BYTES
+    };
     let dynamic_target_blocks =
         if global_bpb > 0 && memory_plan.dynamic_budget_bytes >= GENEROUS_DYNAMIC_BUDGET_BYTES {
-            let target_bytes = MAX_GENTLE_INITIAL_BYTES.min(memory_plan.dynamic_budget_bytes / 16);
+            let target_bytes = gentle_initial_cap.min(memory_plan.dynamic_budget_bytes / 16);
             target_bytes
                 .div_ceil(global_bpb)
                 .min(u64::from(global_max_blocks / 4))
@@ -507,6 +521,20 @@ pub fn evaluate_muse_plan(
         .max(dynamic_target_blocks)
         .max(global_runway_blocks)
         .min(global_max_blocks);
+    // Pre-size Group 1 SWA upfront to full multi-lane capacity on 64 GB+ hosts with
+    // generous dynamic budgets (keeping `swa_runway_blocks` as the pressure shrink floor
+    // and compact OOM fallback while CUDA VMM clamping remains active via `runway < max`).
+    const SWA_FULL_INITIAL_WORKING_SET_BYTES: u64 = 44 << 30;
+    const SWA_FULL_INITIAL_DYNAMIC_BUDGET_BYTES: u64 = 16 << 30;
+    let swa_initial_blocks = if swa_max_blocks > swa_runway_blocks
+        && effective_ws >= SWA_FULL_INITIAL_WORKING_SET_BYTES
+        && memory_plan.dynamic_budget_bytes >= SWA_FULL_INITIAL_DYNAMIC_BUDGET_BYTES
+        && u64::from(swa_max_blocks).saturating_mul(swa_bpb) <= memory_plan.dynamic_budget_bytes / 8
+    {
+        swa_max_blocks
+    } else {
+        swa_runway_blocks
+    };
     let swa_extent_blocks = if swa_max_blocks > 0 {
         extent_growth_blocks(swa_bpb).min(swa_max_blocks)
     } else {
@@ -525,6 +553,7 @@ pub fn evaluate_muse_plan(
         global_extent_blocks,
         global_bytes_per_block: global_bpb,
         swa_runway_blocks,
+        swa_initial_blocks,
         swa_max_blocks,
         swa_extent_blocks,
         swa_bytes_per_block: swa_bpb,

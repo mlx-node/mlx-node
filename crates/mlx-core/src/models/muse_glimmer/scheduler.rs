@@ -298,6 +298,70 @@ pub struct MusePrefillRun {
 }
 
 impl MusePrefillRun {
+    /// Minimum upcoming sub-slice row count that triggers a defensive pause when
+    /// the previous sub-slice left an unsettled async tail on the GPU FIFO and no
+    /// valid projected window estimate is available.
+    pub const ASYNC_ROLLOVER_PAUSE_MIN_ROWS: usize = 1024;
+
+    /// Returns `true` when an active contended prefill pass has just completed a
+    /// layer window immediately before the final window
+    /// (`next_layer + window_layers >= n_layers`, e.g. `next_layer == 48` on a
+    /// 52-layer model with 4-layer windows) and the sub-slice will finish with a
+    /// synchronous boundary capture (`will_capture_prefill_boundary` or
+    /// `folded_junction.is_some()`).
+    ///
+    /// Pausing BEFORE the final window prevents an open `prev_barrier` (or an
+    /// already-executed `44..48` window in the same pass) from stacking onto
+    /// `48..52 + draft.fc + ~87.3 MiB` synchronous boundary capture. Strict
+    /// forward progress is guaranteed because `layers_this_pass > 0` and
+    /// `next_layer < n_layers`: a fresh pass resuming at `next_layer == 48`
+    /// executes `48..52` directly through `finish_muse_prefill_subslice`.
+    pub fn should_pause_before_final_capture_window(
+        next_layer: usize,
+        window_layers: usize,
+        n_layers: usize,
+        layers_this_pass: usize,
+        will_capture_sync: bool,
+    ) -> bool {
+        will_capture_sync
+            && layers_this_pass > 0
+            && next_layer < n_layers
+            && window_layers > 0
+            && next_layer.saturating_add(window_layers) >= n_layers
+    }
+
+    /// Decides whether a contended prefill pass should pause at an inter-subslice
+    /// boundary instead of rolling straight into the next sub-slice in the same
+    /// pass.
+    ///
+    /// - On CUDA (`cuda_contended`), keeps the `elapsed_ms >= 0.75 * budget_ms`
+    ///   wall-clock pause check.
+    /// - On non-CUDA contended hosts (Metal), aligns with
+    ///   [`contended_window_known_heavy`] (`0.75 * budget_ms`, `1.35 * budget_ms`,
+    ///   and `0.80 * DECODE_GAP_MS`) and also pauses whenever an async tail from
+    ///   the finished sub-slice is still unsettled (`has_unsettled_async`) with no
+    ///   valid projected window timing (`estimated_window_ms` is `None` or
+    ///   non-finite/non-positive) ahead of a `>= 1024`-row sub-slice so an
+    ///   in-flight `48..52` tail can never silently roll straight into a fresh
+    ///   `1024`/`2048`-row sub-slice.
+    pub fn should_pause_between_subslices(
+        cuda_contended: bool,
+        elapsed_ms: f64,
+        estimated_window_ms: Option<f64>,
+        budget_ms: f64,
+        has_unsettled_async: bool,
+        upcoming_rows: usize,
+    ) -> bool {
+        if cuda_contended {
+            return elapsed_ms >= budget_ms * 0.75;
+        }
+        let valid_estimate = estimated_window_ms.filter(|w| w.is_finite() && *w > 0.0);
+        contended_window_known_heavy(elapsed_ms, valid_estimate, budget_ms)
+            || (has_unsettled_async
+                && valid_estimate.is_none()
+                && upcoming_rows >= Self::ASYNC_ROLLOVER_PAUSE_MIN_ROWS)
+    }
+
     /// Record a measured contended layer-window duration alongside the
     /// `(rows, layers)` geometry under which it was measured.
     pub(crate) fn record_window_ms(&mut self, ms: f64, rows: usize, layers: usize) {
@@ -379,20 +443,33 @@ struct HeldMuseTier {
     cold: Option<ColdTierContext>,
 }
 
-/// Layer window size for contended Metal prefill passes (`n_layers >= 16`).
+/// Contended Metal prefill sub-slice token cap by context depth (`sub_start`).
 ///
-/// Keeps 4-layer windows (one full `[S, S, S, F]` cycle) through `sub_end < 98_304` (96K)
-/// so a 2-window double-buffered pass executes 8 layers (~6-7 sync drains per 52-layer 2K
-/// chunk instead of 13-26 drains), only dropping to 2-layer windows at `sub_end >= 98_304`
-/// where 4 layers would approach ~240-300 ms.
-pub fn contended_metal_window_layers(n_layers: usize, _sub_rows: usize, sub_end: usize) -> usize {
-    if n_layers >= 16 {
-        if sub_end >= 98_304 { 2 } else { 4 }
-    } else if n_layers >= 8 {
-        4
+/// Keeps short contexts (`< 16K`) at `2048` rows (matching `pagedPrefillChunk`),
+/// trims `[16K, 128K)` to `1024` rows, and trims `>= 128K` to `512` rows so uniform
+/// 4-layer `[S, S, S, F]` windows stay under decode-pacing budgets across mid and
+/// deep context without splitting the 4-layer cycle.
+pub fn contended_metal_subslice_tokens(sub_start: usize) -> usize {
+    if sub_start < 16_384 {
+        2048
+    } else if sub_start < 131_072 {
+        1024
     } else {
-        1
+        512
     }
+}
+
+/// Layer window size for contended Metal prefill passes.
+///
+/// Always keeps uniform 4-layer windows (one complete `[S, S, S, F]` cycle)
+/// for multi-cycle models (`n_layers >= 8`, e.g. 52-layer Muse-Glimmer) across
+/// all context depths — eliminating the uneven `[S, S]` vs `[S, F]` 2-layer
+/// split while deep-context pacing is handled by shrinking sub-slice rows via
+/// [`contended_metal_subslice_tokens`]. Small synthetic test models
+/// (`n_layers < 8`, e.g. 4-layer fixtures) keep `1` so mid-layer pause checks
+/// (`next_layer < n_layers && next_layer % window_layers == 0`) remain reachable.
+pub fn contended_metal_window_layers(n_layers: usize, _sub_rows: usize, _sub_end: usize) -> usize {
+    if n_layers >= 8 { 4 } else { 1 }
 }
 
 /// Minimum prior sub-slice row count required before scaling a previous
@@ -400,7 +477,7 @@ pub fn contended_metal_window_layers(n_layers: usize, _sub_rows: usize, sub_end:
 /// Tiny sub-slices (`< 256` rows) are dominated by fixed kernel-launch and
 /// weight-bandwidth overhead and must not extrapolate upward to poison full
 /// chunks.
-const MIN_CARRY_UPSCALE_ROWS: usize = 256;
+pub(super) const MIN_CARRY_UPSCALE_ROWS: usize = 256;
 
 /// Project a previously measured contended prefill layer-window duration
 /// `(prev_ms, prev_rows, prev_layers)` onto the current sub-slice geometry
@@ -438,12 +515,11 @@ pub fn scaled_contended_window_ms(
 
 /// Predictive single-window pause check on Window 0 (`prev_barrier.is_none()`).
 ///
-/// Returns `true` only when elapsed wall time already reached `0.75 * budget`
-/// OR double-buffering a second window (`elapsed_ms + 2.0 * last_window_ms`)
-/// is predicted to exceed `min(budget * 3.5, DECODE_GAP_MS * 0.80)` (`400 ms`
-/// at `budget = 120 ms`, safely below `DECODE_GAP_MS = 500 ms`), preserving
-/// 2-window double-buffered 4-layer (`8`-layer pass, ~6-7 drains per 2K chunk)
-/// and deep 2-layer overlap while still guarding against extreme-context decode stalls.
+/// Matches `qwen4_exp`'s `gpu_window_should_pause(..., has_in_flight_window = false)`:
+/// returns `true` when elapsed wall time already reached `0.75 * budget_ms`, when one
+/// more window would reach `0.75 * budget_ms`, when double-buffering two windows would
+/// reach `1.35 * budget_ms`, or (for budgets `<= DECODE_GAP_MS`) when two windows would
+/// reach `0.80 * DECODE_GAP_MS` (`400 ms`).
 pub fn contended_window_known_heavy(
     elapsed_ms: f64,
     last_window_ms: Option<f64>,
@@ -452,9 +528,15 @@ pub fn contended_window_known_heavy(
     if elapsed_ms >= budget_ms * 0.75 {
         return true;
     }
-    let double_buf_cap_ms = (budget_ms * 3.5).min(crate::engine::scheduler::DECODE_GAP_MS * 0.80);
-    last_window_ms
-        .is_some_and(|w| w.is_finite() && w > 0.0 && elapsed_ms + 2.0 * w >= double_buf_cap_ms)
+    let decode_gap_cap = crate::engine::scheduler::DECODE_GAP_MS * 0.80;
+    last_window_ms.is_some_and(|w| {
+        w.is_finite()
+            && w > 0.0
+            && (elapsed_ms + w >= budget_ms * 0.75
+                || elapsed_ms + 2.0 * w >= budget_ms * 1.35
+                || (budget_ms <= crate::engine::scheduler::DECODE_GAP_MS
+                    && elapsed_ms + 2.0 * w >= decode_gap_cap))
+    })
 }
 
 /// Rolling prefill checkpoints strictly inside `(cached_prefix, prompt_tokens)` plus the
@@ -5058,6 +5140,16 @@ impl MuseGlimmerInner {
             .as_ref()
             .map_or(16, |rt| rt.coordinator.full_adapter().block_size().max(1));
 
+        let effective_budget = budget_ms.filter(|b| b.is_finite() && *b >= 0.0);
+        let (seed_window_ms, seed_window_rows, seed_window_layers) = if effective_budget.is_some() {
+            match self.last_contended_prefill_window {
+                Some((ms, rows, layers)) => (Some(ms), rows, layers),
+                None => (None, 0, 0),
+            }
+        } else {
+            (None, 0, 0)
+        };
+
         let mut run = match self.prefill_runs.remove(&seq_id) {
             Some(existing)
                 if existing.seq_id == seq_id
@@ -5094,9 +5186,9 @@ impl MuseGlimmerInner {
                     draft_updated_in_sub: false,
                     pending_pool_writes_snapshot: None,
                     unsettled_async_from: None,
-                    last_window_ms: None,
-                    last_window_rows: 0,
-                    last_window_layers: 0,
+                    last_window_ms: seed_window_ms,
+                    last_window_rows: seed_window_rows,
+                    last_window_layers: seed_window_layers,
                     prefill_chunk_cache: None,
                 }
             }
@@ -5131,9 +5223,9 @@ impl MuseGlimmerInner {
                     draft_updated_in_sub: false,
                     pending_pool_writes_snapshot: None,
                     unsettled_async_from: None,
-                    last_window_ms: None,
-                    last_window_rows: 0,
-                    last_window_layers: 0,
+                    last_window_ms: seed_window_ms,
+                    last_window_rows: seed_window_rows,
+                    last_window_layers: seed_window_layers,
                     prefill_chunk_cache: None,
                 }
             }
@@ -5142,16 +5234,13 @@ impl MuseGlimmerInner {
         // Contended prefill sub-slice caps (tokens). Keeps uncontended cold
         // prefill (`effective_budget.is_none()`) at full chunk size while:
         // - bounding contended CUDA pauses near `~60-90 ms` (512 rows), and
-        // - keeping deep-context (`>= 64K`) contended Metal sub-slices at
-        //   `2048` rows (matching `pagedPrefillChunk = 2048` and aligned to
-        //   `bs = 16` / `4096` StateDisk boundaries); layer-pass pausing bounds
-        //   decode latency without halving weight-bandwidth efficiency per token.
+        // - stepping contended Metal sub-slices via `contended_metal_subslice_tokens`
+        //   (`2048` < 16K, `1024` < 128K, `512` >= 128K) so uniform 4-layer
+        //   `[S,S,S,F]` windows stay under decode-pacing budgets across mid and
+        //   deep context.
         const CUDA_CONTENDED_PREFILL_SUBSLICE_TOKENS: usize = 512;
-        const METAL_DEEP_CONTENDED_PREFILL_SUBSLICE_TOKENS: usize = 2048;
-        const METAL_DEEP_CONTENDED_CONTEXT_THRESHOLD: usize = 65_536;
 
         let pass_started = Instant::now();
-        let effective_budget = budget_ms.filter(|b| b.is_finite() && *b >= 0.0);
         let cuda_contended = effective_budget.is_some() && crate::accelerator::cuda_ops_available();
         let metal_contended =
             effective_budget.is_some() && !cuda_contended && crate::accelerator::host_has_metal();
@@ -5197,10 +5286,8 @@ impl MuseGlimmerInner {
                     };
                     let contended_subslice_cap = if cuda_contended {
                         Some(CUDA_CONTENDED_PREFILL_SUBSLICE_TOKENS)
-                    } else if metal_contended
-                        && run.sub_start >= METAL_DEEP_CONTENDED_CONTEXT_THRESHOLD
-                    {
-                        Some(METAL_DEEP_CONTENDED_PREFILL_SUBSLICE_TOKENS)
+                    } else if metal_contended {
+                        Some(contended_metal_subslice_tokens(run.sub_start))
                     } else {
                         None
                     };
@@ -5445,6 +5532,28 @@ impl MuseGlimmerInner {
                     if let Some(budget) = effective_budget
                         && at_window
                     {
+                        let pause_before_final_capture =
+                            run.next_layer.saturating_add(window_layers) >= n_layers && {
+                                let sub_end_u32 = u32::try_from(sub_end).unwrap_or(u32::MAX);
+                                let will_capture_sync = run.folded_junction.is_some()
+                                    || (run.reuse_cache
+                                        && uses_state_disk
+                                        && !run.is_final_sub
+                                        && sub_end < source.len()
+                                        && self.will_capture_prefill_boundary(
+                                            seq_id,
+                                            source.len(),
+                                            sub_end_u32,
+                                            bs,
+                                        ));
+                                MusePrefillRun::should_pause_before_final_capture_window(
+                                    run.next_layer,
+                                    window_layers,
+                                    n_layers,
+                                    layers_this_pass,
+                                    will_capture_sync,
+                                )
+                            };
                         let live_pending = run.pending.as_ref().ok_or_else(|| {
                             Error::from_reason("Muse-Glimmer prefill pass missing live pending")
                         })?;
@@ -5495,7 +5604,8 @@ impl MuseGlimmerInner {
                                 run.last_window_rows = sub_rows;
                                 run.last_window_layers = window_layers;
                                 let elapsed_ms = pass_started.elapsed().as_secs_f64() * 1000.0;
-                                if elapsed_ms >= budget * 0.75
+                                if pause_before_final_capture
+                                    || elapsed_ms >= budget * 0.75
                                     || elapsed_ms + prev_ms >= budget * 0.75
                                     || elapsed_ms + 2.0 * prev_ms >= budget * 1.5
                                 {
@@ -5530,12 +5640,15 @@ impl MuseGlimmerInner {
                                     estimated_window_ms,
                                     budget,
                                 );
-                                if known_heavy {
-                                    // Single-window pause only when elapsed wall time already
-                                    // reached the pause budget or a measured prior window shows
+                                if known_heavy || pause_before_final_capture {
+                                    // Single-window pause when elapsed wall time already
+                                    // reached the pause budget, a measured prior window shows
                                     // double-buffering a second window would blow past the
-                                    // decode-gap cap; otherwise submit Window 0 asynchronously
-                                    // so Window 1 overlaps with Window 0 on the Metal FIFO.
+                                    // decode-gap cap, or the upcoming final window will run
+                                    // synchronous boundary capture (`48..52 + draft.fc +
+                                    // ~87.3 MiB capture`) and must get its own fresh pass;
+                                    // otherwise submit Window 0 asynchronously so Window 1
+                                    // overlaps with Window 0 on the Metal FIFO.
                                     MxArray::eval_arrays_with_context(
                                         &combined,
                                         "muse_prefill_pass_pause",
@@ -5561,7 +5674,9 @@ impl MuseGlimmerInner {
                             }
                         } else if crate::accelerator::cuda_ops_available() {
                             if prev_barrier.is_none()
-                                && pass_started.elapsed().as_secs_f64() * 1000.0 >= budget * 0.75
+                                && (pause_before_final_capture
+                                    || pass_started.elapsed().as_secs_f64() * 1000.0
+                                        >= budget * 0.75)
                             {
                                 MxArray::eval_arrays_with_context(
                                     &to_eval,
@@ -5586,7 +5701,9 @@ impl MuseGlimmerInner {
                                     "muse_prefill_pass_prev_barrier",
                                 )?;
                             }
-                            if pass_started.elapsed().as_secs_f64() * 1000.0 >= budget * 0.75 {
+                            if pause_before_final_capture
+                                || pass_started.elapsed().as_secs_f64() * 1000.0 >= budget * 0.75
+                            {
                                 MxArray::eval_arrays_with_context(
                                     &to_eval,
                                     "muse_prefill_pass_pause",
@@ -5611,7 +5728,9 @@ impl MuseGlimmerInner {
                                     .map_err(Error::from_reason)?;
                             }
                             run.unsettled_async_from = None;
-                            if pass_started.elapsed().as_secs_f64() * 1000.0 >= budget {
+                            if pause_before_final_capture
+                                || pass_started.elapsed().as_secs_f64() * 1000.0 >= budget
+                            {
                                 return Ok(ScheduledPrefillPass::Paused);
                             }
                         }
@@ -5701,10 +5820,8 @@ impl MuseGlimmerInner {
                     };
                     let upcoming_cap = if cuda_contended {
                         Some(CUDA_CONTENDED_PREFILL_SUBSLICE_TOKENS)
-                    } else if metal_contended
-                        && run.sub_start >= METAL_DEEP_CONTENDED_CONTEXT_THRESHOLD
-                    {
-                        Some(METAL_DEEP_CONTENDED_PREFILL_SUBSLICE_TOKENS)
+                    } else if metal_contended {
+                        Some(contended_metal_subslice_tokens(run.sub_start))
                     } else {
                         None
                     };
@@ -5755,14 +5872,14 @@ impl MuseGlimmerInner {
                         upcoming_rows,
                         upcoming_window_layers,
                     );
-                    let should_pause_subslice = elapsed_ms >= budget * 0.75
-                        || (!cuda_contended
-                            && estimated_window_ms.is_some_and(|w| {
-                                w.is_finite()
-                                    && w > 0.0
-                                    && (elapsed_ms + w >= budget * 0.75
-                                        || elapsed_ms + 2.0 * w >= budget * 1.5)
-                            }));
+                    let should_pause_subslice = MusePrefillRun::should_pause_between_subslices(
+                        cuda_contended,
+                        elapsed_ms,
+                        estimated_window_ms,
+                        budget,
+                        run.unsettled_async_from.is_some(),
+                        upcoming_rows,
+                    );
                     if should_pause_subslice {
                         if !cuda_contended && crate::accelerator::supports_async_overlap() {
                             let had_pending = !self.collect_pending_pool_write_arrays().is_empty();
@@ -5819,8 +5936,28 @@ impl MuseGlimmerInner {
         })();
 
         match pass_res {
-            Ok(ScheduledPrefillPass::Done(logits)) => Ok(ScheduledPrefillPass::Done(logits)),
+            Ok(ScheduledPrefillPass::Done(logits)) => {
+                if effective_budget.is_some()
+                    && let Some(ms) = run.last_window_ms
+                {
+                    self.record_contended_prefill_window(
+                        ms,
+                        run.last_window_rows,
+                        run.last_window_layers,
+                    );
+                }
+                Ok(ScheduledPrefillPass::Done(logits))
+            }
             Ok(ScheduledPrefillPass::Paused) => {
+                if effective_budget.is_some()
+                    && let Some(ms) = run.last_window_ms
+                {
+                    self.record_contended_prefill_window(
+                        ms,
+                        run.last_window_rows,
+                        run.last_window_layers,
+                    );
+                }
                 run.pending_pool_writes_snapshot = None;
                 self.prefill_runs.insert(seq_id, run);
                 Ok(ScheduledPrefillPass::Paused)
@@ -5975,6 +6112,12 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
         self.paged
             .as_mut()
             .map(|paged| paged.coordinator.full_adapter_mut())
+    }
+
+    fn pool_grow_totals(&self) -> Option<crate::profiling::PoolGrowStats> {
+        self.paged
+            .as_ref()
+            .map(|rt| rt.coordinator.pool_grow_totals())
     }
 
     fn scheduler_capacity(&self) -> usize {
@@ -6448,6 +6591,14 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
 
     fn run_paged_decode_step_batched(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
         MuseGlimmerInner::run_paged_decode_step_batched(self, rows)
+    }
+
+    fn supports_greedy_scheduled_decode(&self) -> bool {
+        self.paged.is_some()
+    }
+
+    fn run_scheduled_decode_greedy(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
+        MuseGlimmerInner::run_paged_decode_step_batched_greedy(self, rows)
     }
 
     fn supports_scheduled_speculation(&self) -> bool {
@@ -7522,6 +7673,26 @@ impl MuseGlimmerInner {
         run.last_window_rows = rows;
         run.last_window_layers = layers;
         true
+    }
+
+    pub fn set_last_contended_prefill_window_for_test(
+        &mut self,
+        window: Option<(f64, usize, usize)>,
+    ) {
+        self.last_contended_prefill_window = window;
+    }
+
+    pub fn last_contended_prefill_window_for_test(&self) -> Option<(f64, usize, usize)> {
+        self.last_contended_prefill_window
+    }
+
+    pub fn record_contended_prefill_window_for_test(
+        &mut self,
+        ms: f64,
+        rows: usize,
+        layers: usize,
+    ) {
+        self.record_contended_prefill_window(ms, rows, layers);
     }
 
     pub fn prefill_run_progress_for_test(

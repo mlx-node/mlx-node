@@ -3395,6 +3395,18 @@ struct TopKMass {
   uint admitted;
 };
 
+// Bit flags packed into the high bits of `k_out_flags` (low byte holds
+// `k_out` in `1..=64`), keeping the exact 11 compiled metallib entry points
+// with zero new pipeline variants:
+//   - `kTopK64FlagSkipMass`: skip full-vocab online-softmax mass reduction in
+//     Stage 1 and Stage 2, writing deterministic zeros `{0.0f, 0.0f, 0u}` to
+//     `out_masses[row]`.
+//   - `kTopK64FlagAscending`: emit `(out_ids, out_vals)` in ascending
+//     `(val ASC, id DESC)` order (putting max / smallest-id tie at `k_out - 1`),
+//     matching `desc.take(rev_idx, -1)` bit-for-bit without extra `take` ops.
+constant constexpr uint kTopK64FlagSkipMass = 1u << 31u;
+constant constexpr uint kTopK64FlagAscending = 1u << 30u;
+
 // Fast-math-safe IEEE-754 float32 -> uint32 top-K key:
 //   - Empty sentinel / OOB / NaN (and -INFINITY when ExcludeNegInf == true): 0u
 //   - -INFINITY (when ExcludeNegInf == false, matching dflash2_topk16): 0x00800000u
@@ -3538,6 +3550,7 @@ METAL_FUNC void topk64_tile_update(
     float softcap,
     uint suppressed_token,
     uint k_out,
+    bool skip_mass,
     uint tile_idx,
     ushort lane,
     threadgroup uint* top_keys,
@@ -3555,19 +3568,21 @@ METAL_FUNC void topk64_tile_update(
     }
   }
 
-  const uint tile_adm = simd_sum((nk != 0u) ? 1u : 0u);
-  if (tile_adm > 0u) {
-    const uint max_k = simd_max(nk);
-    const float tile_max = topk_key_to_float(max_k);
-    const float w = (nk == 0u) ? 0.0f
-        : ((nk == max_k) ? 1.0f : metal::fast::exp(val - tile_max));
-    const float tile_sum = simd_sum(w);
-    if (lane == 0u) {
-      const TopKMass tm{tile_max, tile_sum, tile_adm};
-      mass_slot = (tile_idx == 0u) ? tm : topk_mass_merge(mass_slot, tm);
+  if (!skip_mass) {
+    const uint tile_adm = simd_sum((nk != 0u) ? 1u : 0u);
+    if (tile_adm > 0u) {
+      const uint max_k = simd_max(nk);
+      const float tile_max = topk_key_to_float(max_k);
+      const float w = (nk == 0u) ? 0.0f
+          : ((nk == max_k) ? 1.0f : metal::fast::exp(val - tile_max));
+      const float tile_sum = simd_sum(w);
+      if (lane == 0u) {
+        const TopKMass tm{tile_max, tile_sum, tile_adm};
+        mass_slot = (tile_idx == 0u) ? tm : topk_mass_merge(mass_slot, tm);
+      }
+    } else if (tile_idx == 0u && lane == 0u) {
+      mass_slot = TopKMass{-FLT_MAX, 0.0f, 0u};
     }
-  } else if (tile_idx == 0u && lane == 0u) {
-    mass_slot = TopKMass{-FLT_MAX, 0.0f, 0u};
   }
 
   if (tile_idx == 0u) {
@@ -3720,7 +3735,7 @@ METAL_FUNC void q4k_matrix_nax_topk64_p1_impl(
     uint K,
     uint valid_vocab,
     uint M,
-    uint k_out,
+    uint k_out_flags,
     float softcap,
     uint suppressed_token,
     uint3 group,
@@ -3737,6 +3752,8 @@ METAL_FUNC void q4k_matrix_nax_topk64_p1_impl(
       TilesPerTG <= 8,
       "TopK64 Stage 1 uint8_t local IDs require TilesPerTG <= 8");
 
+  const uint k_out = k_out_flags & 0xFFu;
+  const bool skip_mass = (k_out_flags & kTopK64FlagSkipMass) != 0u;
   const uint num_tiles = (valid_vocab + uint(kMatCols) - 1u) / uint(kMatCols);
   const uint num_groups =
       (num_tiles + uint(TilesPerTG) - 1u) / uint(TilesPerTG);
@@ -4044,6 +4061,7 @@ METAL_FUNC void q4k_matrix_nax_topk64_p1_impl(
             softcap,
             suppressed_token,
             k_out,
+            skip_mass,
             t,
             lane,
             shared.top_keys[r_local],
@@ -4066,7 +4084,7 @@ METAL_FUNC void q4k_matrix_nax_topk64_p1_impl(
           ? 0xFFFFFFFFu
           : (group_col0 + uint(shared.top_ids[r_local][idx]));
     }
-    if (lane == 0u) {
+    if (!skip_mass && lane == 0u) {
       partial_masses[ulong(gr) * ulong(num_groups) + ulong(group.x)] =
           shared.mass[r_local];
     }
@@ -4091,7 +4109,7 @@ METAL_FUNC void q4k_col_topk64_p1_impl(
     uint K,
     uint valid_vocab,
     uint M,
-    uint k_out,
+    uint k_out_flags,
     float softcap,
     uint suppressed_token,
     uint3 group,
@@ -4107,6 +4125,8 @@ METAL_FUNC void q4k_col_topk64_p1_impl(
       "Col TopK parallel merge requires TilesPerTG <= 8");
   (void)M;
 
+  const uint k_out = k_out_flags & 0xFFu;
+  const bool skip_mass = (k_out_flags & kTopK64FlagSkipMass) != 0u;
   const uint num_tiles = (valid_vocab + uint(kMatCols) - 1u) / uint(kMatCols);
   const uint num_groups =
       (num_tiles + uint(TilesPerTG) - 1u) / uint(TilesPerTG);
@@ -4297,18 +4317,20 @@ METAL_FUNC void q4k_col_topk64_p1_impl(
       }
     }
 
-    const uint tile_adm = sg_live ? simd_sum((nk != 0u) ? 1u : 0u) : 0u;
-    if (tile_adm > 0u) {
-      const uint max_k = simd_max(nk);
-      const float tile_max = topk_key_to_float(max_k);
-      const float w_e = (nk == 0u) ? 0.0f
-          : ((nk == max_k) ? 1.0f : metal::fast::exp(val - tile_max));
-      const float tile_sum = simd_sum(w_e);
-      if (lane == 0u) {
-        shared.merge.sg_mass[sg] = TopKMass{tile_max, tile_sum, tile_adm};
+    if (!skip_mass) {
+      const uint tile_adm = sg_live ? simd_sum((nk != 0u) ? 1u : 0u) : 0u;
+      if (tile_adm > 0u) {
+        const uint max_k = simd_max(nk);
+        const float tile_max = topk_key_to_float(max_k);
+        const float w_e = (nk == 0u) ? 0.0f
+            : ((nk == max_k) ? 1.0f : metal::fast::exp(val - tile_max));
+        const float tile_sum = simd_sum(w_e);
+        if (lane == 0u) {
+          shared.merge.sg_mass[sg] = TopKMass{tile_max, tile_sum, tile_adm};
+        }
+      } else if (lane == 0u) {
+        shared.merge.sg_mass[sg] = TopKMass{-FLT_MAX, 0.0f, 0u};
       }
-    } else if (lane == 0u) {
-      shared.merge.sg_mass[sg] = TopKMass{-FLT_MAX, 0.0f, 0u};
     }
 
     if (sg_live) {
@@ -4319,7 +4341,7 @@ METAL_FUNC void q4k_col_topk64_p1_impl(
     shared.merge.ids[sg][lane] = ni;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (sg == 0u && lane == 0u) {
+    if (!skip_mass && sg == 0u && lane == 0u) {
       TopKMass total_m = shared.merge.sg_mass[0];
       for (uint s = 1u; s < tile_count; ++s) {
         total_m = topk_mass_merge(total_m, shared.merge.sg_mass[s]);
@@ -4394,11 +4416,13 @@ struct TopK64P2Shared {
   TopKMass sg_mass[kMatSplits];
 };
 
-// Stage 2 top-K (`1 <= k_out <= 64`) + full-vocab `TopKMass` merge over Stage
-// 1's `[M, num_groups, k_out]` partials and `[M, num_groups]` masses.
-// Emits `(out_ids [M, k_out] i32, out_vals [M, k_out] f32)` **DESCENDING**
-// `(val DESC, id ASC)` and `out_masses [M]` `TopKMass` (`Dflash2RowsMass`)
-// consumed directly by `dflash2_rows_tree_select_sparse`.
+// Stage 2 top-K (`1 <= k_out <= 64`) + optional full-vocab `TopKMass` merge
+// over Stage 1's `[M, num_groups, k_out]` partials and `[M, num_groups]`
+// masses. Emits `(out_ids [M, k_out] i32, out_vals [M, k_out] f32)` in
+// **DESCENDING** `(val DESC, id ASC)` order by default, or **ASCENDING**
+// `(val ASC, id DESC)` (putting max / smallest-id tie at `k_out - 1`) when
+// `kTopK64FlagAscending` is set, and `out_masses [M]` `TopKMass` (or
+// deterministic `{0.0f, 0.0f, 0u}` when `kTopK64FlagSkipMass` is set).
 // Grid: (M, 1, 1), Threadgroup: (32, 8, 1) = 256.
 METAL_FUNC void q4k_matrix_nax_topk64_p2_impl(
     const device float* partial_vals,
@@ -4409,7 +4433,7 @@ METAL_FUNC void q4k_matrix_nax_topk64_p2_impl(
     device TopKMass* out_masses,
     uint num_groups,
     uint M,
-    uint k_out,
+    uint k_out_flags,
     uint row,
     ushort sg,
     ushort lane,
@@ -4417,30 +4441,35 @@ METAL_FUNC void q4k_matrix_nax_topk64_p2_impl(
   if (row >= M) {
     return;
   }
+  const uint k_out = k_out_flags & 0xFFu;
+  const bool skip_mass = (k_out_flags & kTopK64FlagSkipMass) != 0u;
+  const bool ascending = (k_out_flags & kTopK64FlagAscending) != 0u;
   const uint tid = uint(sg) * 32u + uint(lane);
 
   // 1. Deterministic full-vocab `TopKMass` reduction over all `num_groups`.
-  const ulong mass_base = ulong(row) * ulong(num_groups);
-  TopKMass lm{-FLT_MAX, 0.0f, 0u};
-  for (uint g = tid; g < num_groups; g += uint(kMatThreads)) {
-    lm = topk_mass_merge(lm, partial_masses[mass_base + ulong(g)]);
-  }
-  const uint sg_adm = simd_sum(lm.admitted);
-  if (sg_adm > 0u) {
-    const uint lk_m =
-        (lm.admitted > 0u) ? topk_float_key<true>(lm.maximum) : 0u;
-    const uint sg_mk = simd_max(lk_m);
-    const float sg_max = topk_key_to_float(sg_mk);
-    const float scaled = (lm.admitted == 0u) ? 0.0f
-        : ((lk_m == sg_mk)
-               ? lm.sum
-               : (lm.sum * metal::precise::exp(lm.maximum - sg_max)));
-    const float sg_sum = simd_sum(scaled);
-    if (lane == 0u) {
-      shared.sg_mass[sg] = TopKMass{sg_max, sg_sum, sg_adm};
+  if (!skip_mass) {
+    const ulong mass_base = ulong(row) * ulong(num_groups);
+    TopKMass lm{-FLT_MAX, 0.0f, 0u};
+    for (uint g = tid; g < num_groups; g += uint(kMatThreads)) {
+      lm = topk_mass_merge(lm, partial_masses[mass_base + ulong(g)]);
     }
-  } else if (lane == 0u) {
-    shared.sg_mass[sg] = TopKMass{-FLT_MAX, 0.0f, 0u};
+    const uint sg_adm = simd_sum(lm.admitted);
+    if (sg_adm > 0u) {
+      const uint lk_m =
+          (lm.admitted > 0u) ? topk_float_key<true>(lm.maximum) : 0u;
+      const uint sg_mk = simd_max(lk_m);
+      const float sg_max = topk_key_to_float(sg_mk);
+      const float scaled = (lm.admitted == 0u) ? 0.0f
+          : ((lk_m == sg_mk)
+                 ? lm.sum
+                 : (lm.sum * metal::precise::exp(lm.maximum - sg_max)));
+      const float sg_sum = simd_sum(scaled);
+      if (lane == 0u) {
+        shared.sg_mass[sg] = TopKMass{sg_max, sg_sum, sg_adm};
+      }
+    } else if (lane == 0u) {
+      shared.sg_mass[sg] = TopKMass{-FLT_MAX, 0.0f, 0u};
+    }
   }
 
   // 2. Register-resident bitonic merge of per-group sorted top-K partials.
@@ -4506,14 +4535,20 @@ METAL_FUNC void q4k_matrix_nax_topk64_p2_impl(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Finalize `out_masses[row]` on SG 0 lane 0 in fixed SG order `0..7`.
+  // Finalize `out_masses[row]` on SG 0 lane 0 in fixed SG order `0..7` (or
+  // write deterministic zeros when `skip_mass` is set so `outputs[2]` is
+  // always initialized).
   if (sg == 0u && lane == 0u) {
-    TopKMass total = shared.sg_mass[0];
+    if (skip_mass) {
+      out_masses[row] = TopKMass{0.0f, 0.0f, 0u};
+    } else {
+      TopKMass total = shared.sg_mass[0];
 #pragma unroll
-    for (ushort s = 1; s < kMatSplits; ++s) {
-      total = topk_mass_merge(total, shared.sg_mass[s]);
+      for (ushort s = 1; s < kMatSplits; ++s) {
+        total = topk_mass_merge(total, shared.sg_mass[s]);
+      }
+      out_masses[row] = total;
     }
-    out_masses[row] = total;
   }
 
 #pragma unroll
@@ -4540,14 +4575,17 @@ METAL_FUNC void q4k_matrix_nax_topk64_p2_impl(
   if (sg == 0u) {
     const ulong out_base = ulong(row) * ulong(k_out);
     if (uint(lane) < k_out) {
-      out_ids[out_base + ulong(lane)] =
+      const uint dst0 = ascending ? (k_out - 1u - uint(lane)) : uint(lane);
+      out_ids[out_base + ulong(dst0)] =
           (hi == 0xFFFFFFFFu) ? -1 : int32_t(hi);
-      out_vals[out_base + ulong(lane)] = topk_key_to_float(hk);
+      out_vals[out_base + ulong(dst0)] = topk_key_to_float(hk);
     }
-    if (32u + uint(lane) < k_out) {
-      out_ids[out_base + ulong(32u + uint(lane))] =
+    const uint idx2 = 32u + uint(lane);
+    if (idx2 < k_out) {
+      const uint dst1 = ascending ? (k_out - 1u - idx2) : idx2;
+      out_ids[out_base + ulong(dst1)] =
           (li == 0xFFFFFFFFu) ? -1 : int32_t(li);
-      out_vals[out_base + ulong(32u + uint(lane))] = topk_key_to_float(lk);
+      out_vals[out_base + ulong(dst1)] = topk_key_to_float(lk);
     }
   }
 }

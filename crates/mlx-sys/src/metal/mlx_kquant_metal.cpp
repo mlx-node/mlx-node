@@ -732,6 +732,7 @@ std::vector<KernelName> metal_kernel_names() {
   add(q4k_generic_u_t64(false), true);
   add(q4k_matrix_nax_u_argmax_p2_t64(), true);
   add(q4k_matrix_nax_topk64_p2_t64(), true);
+  add("q4k_qmm_matrix_nax_t64_topk64_flags_abi_v1", true);
   // Head-only M8 instantiation stores the same tensor-op accumulator as F32.
   add("q6k_head_f32_m8_nax_t64", true);
   add("q4k_gather_t64_m1");
@@ -931,6 +932,7 @@ struct PrefillMetallibCaps {
   bool has_q4k_matrix_argmax_col_general = false;
   bool has_q4k_matrix_topk64 = false;
   bool has_q4k_matrix_topk64_general = false;
+  bool has_q4k_matrix_topk64_flags = false;
   bool has_kquant_matrix_nax_ext = false;
   bool has_kquant_dual_matrix_nax = false;
   bool has_matrix_nax_swiglu_stacked = false;
@@ -1133,6 +1135,8 @@ PrefillMetallibCaps kquant_prefill_caps(metal::Device &d) {
           q4k_topk64_gen_mask |= 8u;
         } else if (sv == "q4k_qmm_matrix_nax_t64_m32_topk64_p1") {
           q4k_topk64_gen_mask |= 16u;
+        } else if (sv == "q4k_qmm_matrix_nax_t64_topk64_flags_abi_v1") {
+          caps.has_q4k_matrix_topk64_flags = true;
         } else if (sv == "q5k_qmm_matrix_nax_t64_col_m1_bf16") {
           ext_matrix_mask |= (1u << 0);
         } else if (sv == "q5k_qmm_matrix_nax_t64_col_m2_bf16") {
@@ -1252,6 +1256,7 @@ PrefillMetallibCaps kquant_prefill_caps(metal::Device &d) {
             q4k_argmax_mask == 0x7u && q4k_argmax_gen_mask == 0x3u &&
             q4k_argmax_col_mask == 0x3u && q4k_argmax_col_gen_mask == 0x3u &&
             q4k_topk64_mask == 0x3Fu && q4k_topk64_gen_mask == 0x1Fu &&
+            caps.has_q4k_matrix_topk64_flags &&
             ext_matrix_mask == 0x7FFFu && dual_matrix_mask == 0xFFFFFu &&
             swiglu_stacked_mask == 0x7FFFFu) {
           break;
@@ -2440,12 +2445,16 @@ bool q4k_matrix_argmax_col_device_ready(metal::Device &d, bool uniform) {
                   : caps.has_q4k_matrix_argmax_col_general);
 }
 
-bool q4k_matrix_topk64_device_ready(metal::Device &d, bool uniform) {
+bool q4k_matrix_topk64_device_ready(metal::Device &d, bool uniform,
+                                    uint32_t flags = 0u) {
   if (const char *v = std::getenv("MLX_KQUANT_MATRIX_NAX");
       v && std::string_view(v) == "0") {
     return false;
   }
   const auto caps = kquant_prefill_caps(d);
+  if (flags != 0u && !caps.has_q4k_matrix_topk64_flags) {
+    return false;
+  }
   return metal::is_nax_available() &&
          metal_helpers::supports_apple10_cached(d) &&
          (uniform ? caps.has_q4k_matrix_topk64
@@ -2505,22 +2514,21 @@ bool use_a4g64_matrix_nax(const Operands &o, int M, int N, int K) {
       v && std::string_view(v) == "1") {
     return true;
   }
-  // At M = 8..32, require at least one 32-column tile per GPU core so narrow
+  // At M = 2..32, require at least one 32-column tile per GPU core so narrow
   // projections (`N = 1024` on 40-core GPUs) keep `qmv_wide_t64`/`qmm_splitk_t64`
-  // while Muse-Glimmer `conv_proj` (`N = 1664`, 52 tiles) and all wider
-  // projections run 8-SG zero-staging MatmulLaneQuads with Splash's
-  // `q4k_matrix_splits` law. M = 2..7 stays on `qmv_wide_t64` by default so
-  // DFlash2's append-width equivalence classes (`[2, 3, 7]` / `[2, 3, 7, 9]`)
-  // stay intact.
-  return M >= 8 && (N / 32) >= gpu_core_count(o.d);
+  // while Muse-Glimmer `conv_proj` (`N = 1664`, 52 tiles), DFlash2 `fc`
+  // (`N = 5120`/`6656`), `qkv_proj`, `gate_up`, `down_proj`, and `context_kv`
+  // run 8-SG zero-staging MatmulLaneQuads (`col_m2` at M = 2, `m8`/`m16`/`m32`
+  // at M = 3..32) with Splash's `q4k_matrix_splits` law.
+  return M >= 2 && (N / 32) >= gpu_core_count(o.d);
 }
 
 // Dispatch zero-staging 8-SG MatmulLaneQuads (M = 3..32) or column (M = 1..2)
-// kernel for `a4g64@t64`. At M < 8, holds splits = 1 so merged vs separate
-// projections (e.g. DFlash2 `q|k|v` N=6144 vs `k_proj` N=1024 at T=1..7)
-// preserve bit-exact K-reduction order; at M = 8..32 applies Splash's exact
-// `q4k_matrix_splits(N, K, cores)` latency-splits law (splitting small-N
-// projections such as `conv_proj` N=1664).
+// kernel for `a4g64@t64`. At M = 1, holds splits = 1 so merged vs separate
+// narrow projections preserve bit-exact K-reduction order; at M = 2..32
+// applies Splash's exact `q4k_matrix_splits(N, K, cores)` latency-splits law
+// (splitting `conv_proj` N=1664 and long-K tail waves such as Muse-Glimmer
+// DFlash2 `fc` N=6656, K=33280).
 void a4g64_matrix_nax(const Operands &o, int M, int N, int K) {
   auto &enc = metal::get_command_encoder(o.s);
   array w = ensure_aligned16_matrix(o.w, o.s);
@@ -2530,12 +2538,21 @@ void a4g64_matrix_nax(const Operands &o, int M, int N, int K) {
 
   if (M == 1 || M == 2) {
     array x = ensure_aligned16_matrix(o.x, o.s);
-    const int splits = 1;
+    const int splits =
+        (M == 2) ? q4k_matrix_splits(N, K, gpu_core_count(o.d)) : 1;
     if (bridge_testing::counting) {
-      bridge_testing::record("qmm_m8_nax_splits1");
+      bridge_testing::record("qmm_m8_nax_splits" + std::to_string(splits));
     }
     auto kernel = get_kernel(o.d, "a4g64_matrix_nax_t64_col",
                              kernels::a4g64_col_t64(M), M, N, K);
+    array partials = o.out;
+    array counters = o.out;
+    if (splits > 1) {
+      partials = array({splits * M * N}, float32, nullptr, {});
+      partials.set_data(allocator::malloc(partials.nbytes()));
+      enc.add_temporary(partials);
+      counters = m8_nax_counters(o.s, tiles);
+    }
     const uint32_t uK = static_cast<uint32_t>(K);
     const uint32_t uN = static_cast<uint32_t>(N);
     const uint32_t uSplits = static_cast<uint32_t>(splits);
@@ -2543,8 +2560,8 @@ void a4g64_matrix_nax(const Operands &o, int M, int N, int K) {
     set_weights(enc, w, scales, biases);
     enc.set_input_array(x, 3);
     enc.set_output_array(o.out, 4);
-    enc.set_output_array(o.out, 5);
-    enc.set_output_array(o.out, 6);
+    enc.set_output_array(partials, 5);
+    enc.set_output_array(counters, 6);
     enc.set_bytes(uK, 7);
     enc.set_bytes(uN, 8);
     enc.set_bytes(uSplits, 9);
@@ -2554,9 +2571,8 @@ void a4g64_matrix_nax(const Operands &o, int M, int N, int K) {
 
   const int height = kernels::m8_nax_rows(M);
   const int row_groups = (M + height - 1) / height;
-  const int splits = (M >= 8 && row_groups == 1)
-      ? q4k_matrix_splits(N, K, gpu_core_count(o.d))
-      : 1;
+  const int splits =
+      (row_groups == 1) ? q4k_matrix_splits(N, K, gpu_core_count(o.d)) : 1;
   if (bridge_testing::counting) {
     bridge_testing::record("a4g64_matrix_nax_t64");
     bridge_testing::record("qmm_m8_nax_splits" + std::to_string(splits));
@@ -4309,7 +4325,7 @@ bool swiglu_stacked_direct_eligible(Mode mode, bool uniform, int M, int N_full,
     if (mode == Mode::A4G64 && M != 1) {
       const char *all_m = std::getenv("MLX_KQUANT_A4G64_MATRIX_ALL_M");
       const bool allow_all_m = all_m && std::string_view(all_m) == "1";
-      if (!allow_all_m && !(M >= 8 && (N_full / 32) >= gpu_core_count(d))) {
+      if (!allow_all_m && !(M >= 2 && (N_full / 32) >= gpu_core_count(d))) {
         return false;
       }
     }
@@ -4454,7 +4470,7 @@ void KQuantMatmulSwigluStacked::eval_gpu(const std::vector<array> &inputs,
 
   if (M == 1 || M == 2) {
     x = ensure_aligned16_matrix(x, s);
-    const int splits = (mode_ == Mode::A4G64)
+    const int splits = (mode_ == Mode::A4G64 && M == 1)
         ? 1
         : q4k_matrix_splits(N_full, K, gpu_core_count(d));
     const std::string_view family = (mode_ == Mode::Q4K)
@@ -4505,7 +4521,7 @@ void KQuantMatmulSwigluStacked::eval_gpu(const std::vector<array> &inputs,
       (height == 8 || height == 32 || (mode_ == Mode::IQ3S && height == 16));
   const int dispatch_tiles = use_512 ? (N_half / 32) : (N_half / 16);
   const int splits =
-      (height != 32 && row_groups == 1 && (mode_ != Mode::A4G64 || M >= 8))
+      (height != 32 && row_groups == 1)
           ? q4k_matrix_splits(N_full, K, gpu_core_count(d))
           : 1;
   const std::string_view family = (mode_ == Mode::Q4K)
@@ -4884,11 +4900,11 @@ bool validate_q4k_head_operands(
 std::optional<std::tuple<array, array, array>> quantized_matmul_q4k_topk64(
     const array &x, const array &w, const array &scales, const array &biases,
     int valid_vocab, int top_k, float softcap, uint32_t suppressed_token,
-    StreamOrDevice s) {
+    uint32_t flags, StreamOrDevice s) {
   if (detail::in_grad_tracing() || !std::isfinite(softcap) || softcap < 0.0f) {
     return std::nullopt;
   }
-  if (top_k < 1 || top_k > 64) {
+  if (top_k < 1 || top_k > 64 || (flags & ~kTopK64ValidFlagsMask) != 0u) {
     return std::nullopt;
   }
   auto st = to_stream(s);
@@ -4902,7 +4918,7 @@ std::optional<std::tuple<array, array, array>> quantized_matmul_q4k_topk64(
     return std::nullopt;
   }
   auto &d = metal::device(st.device);
-  if (!q4k_matrix_topk64_device_ready(d, uniform)) {
+  if (!q4k_matrix_topk64_device_ready(d, uniform, flags)) {
     return std::nullopt;
   }
   if (q4k_matrix_splits(N, K, gpu_core_count(d)) != 1) {
@@ -4926,7 +4942,7 @@ std::optional<std::tuple<array, array, array>> quantized_matmul_q4k_topk64(
       {Shape{M, top_k}, Shape{M, top_k}, Shape{M, 3}},
       {int32, float32, uint32},
       std::make_shared<KQuantMatmulQ4KTopK64>(st, eff_vocab, top_k,
-                                              norm_softcap, norm_supp),
+                                              norm_softcap, norm_supp, flags),
       {x, w, scales, biases});
   return std::make_tuple(std::move(outs[0]), std::move(outs[1]),
                          std::move(outs[2]));
@@ -4944,9 +4960,10 @@ void KQuantMatmulQ4KTopK64::eval_gpu(const std::vector<array> &inputs,
         "[kquant_matmul_q4k_topk64] Invalid operands on GPU dispatch.");
   }
   const int eff_vocab = (valid_vocab_ > 0) ? valid_vocab_ : N;
-  if (eff_vocab < 1 || eff_vocab > N || top_k_ < 1 || top_k_ > 64) {
+  if (eff_vocab < 1 || eff_vocab > N || top_k_ < 1 || top_k_ > 64 ||
+      (flags_ & ~kTopK64ValidFlagsMask) != 0u) {
     throw std::invalid_argument(
-        "[kquant_matmul_q4k_topk64] Invalid valid_vocab or top_k on GPU dispatch.");
+        "[kquant_matmul_q4k_topk64] Invalid valid_vocab, top_k, or flags on GPU dispatch.");
   }
   const int64_t M64 =
       static_cast<int64_t>(inputs[0].size() / static_cast<size_t>(K));
@@ -4958,7 +4975,7 @@ void KQuantMatmulQ4KTopK64::eval_gpu(const std::vector<array> &inputs,
 
   auto &s = stream();
   auto &d = metal::device(s.device);
-  if (!q4k_matrix_topk64_device_ready(d, uniform)) {
+  if (!q4k_matrix_topk64_device_ready(d, uniform, flags_)) {
     throw std::runtime_error(
         "[kquant_matmul_q4k_topk64] Q4_K topk64 kernels unavailable.");
   }
@@ -4979,6 +4996,8 @@ void KQuantMatmulQ4KTopK64::eval_gpu(const std::vector<array> &inputs,
   constexpr int tiles_per_tg = 8;
   const int num_tiles = (eff_vocab + 31) / 32;
   const int num_groups = (num_tiles + tiles_per_tg - 1) / tiles_per_tg;
+  const bool skip_mass = (flags_ & kTopK64FlagSkipMass) != 0u;
+  const bool ascending = (flags_ & kTopK64FlagAscending) != 0u;
 
   array partial_vals({M, num_groups, top_k_}, float32, nullptr, {});
   partial_vals.set_data(allocator::malloc(partial_vals.nbytes()));
@@ -4988,14 +5007,18 @@ void KQuantMatmulQ4KTopK64::eval_gpu(const std::vector<array> &inputs,
   partial_ids.set_data(allocator::malloc(partial_ids.nbytes()));
   enc.add_temporary(partial_ids);
 
-  array partial_masses({M * num_groups, 3}, float32, nullptr, {});
+  array partial_masses = skip_mass
+      ? array({1, 3}, float32, nullptr, {})
+      : array({M * num_groups, 3}, float32, nullptr, {});
   partial_masses.set_data(allocator::malloc(partial_masses.nbytes()));
   enc.add_temporary(partial_masses);
 
   const uint32_t uK = static_cast<uint32_t>(K);
   const uint32_t uVocab = static_cast<uint32_t>(eff_vocab);
   const uint32_t uM = static_cast<uint32_t>(M);
-  const uint32_t uKOut = static_cast<uint32_t>(top_k_);
+  const uint32_t uKOut = static_cast<uint32_t>(top_k_) |
+      (skip_mass ? (1u << 31u) : 0u) |
+      (ascending ? (1u << 30u) : 0u);
   const uint32_t uNumGroups = static_cast<uint32_t>(num_groups);
 
   MTL::ComputePipelineState *p1 = nullptr;
@@ -5644,7 +5667,7 @@ void KQuantMatmulQ4KArgmax::eval_gpu(const std::vector<array> &, array &) {
 
 std::optional<std::tuple<array, array, array>> quantized_matmul_q4k_topk64(
     const array &, const array &, const array &, const array &, int, int, float,
-    uint32_t, StreamOrDevice) {
+    uint32_t, uint32_t, StreamOrDevice) {
   return std::nullopt;
 }
 

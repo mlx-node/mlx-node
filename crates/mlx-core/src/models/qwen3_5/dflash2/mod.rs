@@ -353,6 +353,48 @@ impl<'a> EmbeddedLmHead<'a> {
             Self::Quantized(ql) => ql.forward(hidden),
         }
     }
+
+    /// Fused zero-DRAM `q4k@t64` draft `lm_head` + top-K (`1 <= top_k <= 64`)
+    /// for BF16 `[B, L, H]` (`M = B * L` in `1..=32`), returning ascending
+    /// `(ids [B, L, K] Int32, vals [B, L, K] Float32)` with `(max, smallest-id)`
+    /// at index `K - 1` (matching `dflash2_topk16` and `greedy_path` tie-breaking).
+    ///
+    /// Always invokes `try_q4k_head_topk64_ascending_no_mass` with
+    /// `softcap = 0.0` because DFlash2 applies `post_softcap` after
+    /// predecessor-conditioned edge scoring and does not consume full-vocab
+    /// softmax masses.
+    pub(super) fn try_q4k_head_topk(
+        self,
+        hidden: &MxArray,
+        valid_vocab: usize,
+        top_k: usize,
+    ) -> Result<Option<(MxArray, MxArray)>> {
+        if hidden.ndim()? != 3 || hidden.dtype()? != DType::BFloat16 || !(1..=64).contains(&top_k) {
+            return Ok(None);
+        }
+        let b = hidden.shape_at(0)?;
+        let l = hidden.shape_at(1)?;
+        let Some(m) = b.checked_mul(l) else {
+            return Ok(None);
+        };
+        if !(1..=32).contains(&m) {
+            return Ok(None);
+        }
+        let Some(ql) = self.as_quantized() else {
+            return Ok(None);
+        };
+        let eff_vocab = valid_vocab.min(ql.get_weight().shape_at(0)? as usize);
+        if eff_vocab < top_k {
+            return Ok(None);
+        }
+        let Some((ids_asc, vals_asc, _masses)) =
+            ql.try_q4k_head_topk64_ascending_no_mass(hidden, eff_vocab, top_k, 0.0, None)?
+        else {
+            return Ok(None);
+        };
+        let dims = [b, l, top_k as i64];
+        Ok(Some((ids_asc.reshape(&dims)?, vals_asc.reshape(&dims)?)))
+    }
 }
 
 /// The target's token table and vocabulary head as the draft reads them
@@ -2632,6 +2674,50 @@ impl DFlash2Model {
         }
     }
 
+    /// Attempt fused zero-DRAM `q4k@t64` draft `lm_head` + ascending top-K on
+    /// `draft_hidden` (`[B, L, H]` proposal rows only, skipping anchor row 0).
+    /// Returns `Ok(None)` whenever a spanned/custom `draft_head` is active or
+    /// the target `lm_head` is off-contract.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(super) fn try_fused_q4k_draft_topk(
+        &self,
+        target_lm_head: Option<EmbeddedLmHead<'_>>,
+        draft_head: Option<&spanned_head::ResolvedDraftHead>,
+        draft_hidden: &MxArray,
+    ) -> Result<Option<(MxArray, MxArray)>> {
+        self.try_fused_q4k_draft_topk_inner(target_lm_head, draft_head, draft_hidden)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn try_fused_q4k_draft_topk(
+        &self,
+        target_lm_head: Option<EmbeddedLmHead<'_>>,
+        draft_head: Option<&spanned_head::ResolvedDraftHead>,
+        draft_hidden: &MxArray,
+    ) -> Result<Option<(MxArray, MxArray)>> {
+        self.try_fused_q4k_draft_topk_inner(target_lm_head, draft_head, draft_hidden)
+    }
+
+    fn try_fused_q4k_draft_topk_inner(
+        &self,
+        target_lm_head: Option<EmbeddedLmHead<'_>>,
+        draft_head: Option<&spanned_head::ResolvedDraftHead>,
+        draft_hidden: &MxArray,
+    ) -> Result<Option<(MxArray, MxArray)>> {
+        if draft_head.is_some() {
+            return Ok(None);
+        }
+        let Some(head) = target_lm_head else {
+            return Ok(None);
+        };
+        head.try_q4k_head_topk(
+            draft_hidden,
+            self.selector.effective_valid_vocab_size(),
+            self.selector.top_k,
+        )
+    }
+
     /// Run DFlash2 draft + selector and return the unevaluated device-resident
     /// candidate IDs (`[1, L, K]` Int32) and predecessor-conditioned transition
     /// scores (`[L, K, K]` Float32) without host sync.
@@ -2731,32 +2817,47 @@ impl DFlash2Model {
             let rows = max_len as i64 + 1;
             let draft_hidden = hidden.slice_axis(1, 1, rows)?;
             let anchor_ids = MxArray::from_int32(&[anchor as i32], &[1])?;
-            let (draft_logits, spanned_layout) = if let Some(head) = draft_head.as_ref() {
-                (
-                    head.forward_proposal_logits(&hidden, &draft_hidden, 1, rows)?,
-                    head.spanned_layout(),
-                )
-            } else if self.compiled.project_proposals_only
-                || crate::accelerator::cuda_ops_available()
-            {
-                let draft_logits = match target_lm_head {
-                    Some(head) => head.forward_logits(&draft_hidden)?,
-                    None => target_embedding.as_linear(&draft_hidden)?,
-                };
-                (draft_logits, None)
-            } else {
-                let logits = match target_lm_head {
-                    Some(head) => head.forward_logits(&hidden)?,
-                    None => target_embedding.as_linear(&hidden)?,
-                };
-                (logits.slice_axis(1, 1, rows)?, None)
-            };
-            self.selector.select_lattice_arrays(
+            if let Some((topk_ids, topk_vals)) = self.try_fused_q4k_draft_topk(
+                target_lm_head.map(EmbeddedLmHead::Proj),
+                draft_head.as_ref(),
                 &draft_hidden,
-                &draft_logits,
-                &anchor_ids,
-                spanned_layout,
-            )?
+            )? {
+                self.selector.select_lattice_arrays_from_topk(
+                    &draft_hidden,
+                    topk_ids,
+                    topk_vals,
+                    &anchor_ids,
+                    None,
+                    Some(DType::Float32),
+                )?
+            } else {
+                let (draft_logits, spanned_layout) = if let Some(head) = draft_head.as_ref() {
+                    (
+                        head.forward_proposal_logits(&hidden, &draft_hidden, 1, rows)?,
+                        head.spanned_layout(),
+                    )
+                } else if self.compiled.project_proposals_only
+                    || crate::accelerator::cuda_ops_available()
+                {
+                    let draft_logits = match target_lm_head {
+                        Some(head) => head.forward_logits(&draft_hidden)?,
+                        None => target_embedding.as_linear(&draft_hidden)?,
+                    };
+                    (draft_logits, None)
+                } else {
+                    let logits = match target_lm_head {
+                        Some(head) => head.forward_logits(&hidden)?,
+                        None => target_embedding.as_linear(&hidden)?,
+                    };
+                    (logits.slice_axis(1, 1, rows)?, None)
+                };
+                self.selector.select_lattice_arrays(
+                    &draft_hidden,
+                    &draft_logits,
+                    &anchor_ids,
+                    spanned_layout,
+                )?
+            }
         };
         if allow_warmup_eval && compile && !self.compiled.prepared.load(Ordering::Relaxed) {
             MxArray::eval_arrays(&[&candidates, &scores])?;
@@ -2920,29 +3021,50 @@ impl DFlash2Model {
             let rows = max_len as i64 + 1;
             let draft_hidden = hidden.slice_axis(1, 1, rows)?;
             let anchor_ids = MxArray::from_int32(&[anchor as i32], &[1])?;
-            let (draft_logits, spanned_layout) = if let Some(head) = draft_head.as_ref() {
-                (
-                    head.forward_proposal_logits(&hidden, &draft_hidden, 1, rows)?,
-                    head.spanned_layout(),
-                )
-            } else if target.project_proposals_only() || crate::accelerator::cuda_ops_available() {
-                // Project only the `block_size` proposal rows (skipping unused anchor
-                // row 0) when the target requests proposal-only logits (e.g. Metal
-                // Inkling-2-Mini) or on CUDA (matching `propose_tree_lattice_compiled_embedded`
-                // and hitting M=7 directly without computing or slicing row 0).
-                (target.logits(&draft_hidden)?, None)
-            } else {
-                // Match `propose_tree_lattice_compiled_embedded`: run the full-vocab
-                // head on the whole block (anchor + proposals, M=8) so Metal keeps its
-                // K-quant M = 8 NAX route and eager/compiled stay bit-identical.
-                (target.logits(&hidden)?.slice_axis(1, 1, rows)?, None)
+            let fused_topk = {
+                let head_source = EmbeddedLmHead::from_target(target).or_else(|| {
+                    target
+                        .traced()
+                        .and_then(|(_, head)| head.map(EmbeddedLmHead::Proj))
+                });
+                self.try_fused_q4k_draft_topk(head_source, draft_head.as_ref(), &draft_hidden)?
             };
-            self.selector.select_lattice_arrays(
-                &draft_hidden,
-                &draft_logits,
-                &anchor_ids,
-                spanned_layout,
-            )?
+            if let Some((topk_ids, topk_vals)) = fused_topk {
+                self.selector.select_lattice_arrays_from_topk(
+                    &draft_hidden,
+                    topk_ids,
+                    topk_vals,
+                    &anchor_ids,
+                    None,
+                    Some(DType::Float32),
+                )?
+            } else {
+                let (draft_logits, spanned_layout) = if let Some(head) = draft_head.as_ref() {
+                    (
+                        head.forward_proposal_logits(&hidden, &draft_hidden, 1, rows)?,
+                        head.spanned_layout(),
+                    )
+                } else if target.project_proposals_only()
+                    || crate::accelerator::cuda_ops_available()
+                {
+                    // Project only the `block_size` proposal rows (skipping unused anchor
+                    // row 0) when the target requests proposal-only logits (e.g. Metal
+                    // Inkling-2-Mini) or on CUDA (matching `propose_tree_lattice_compiled_embedded`
+                    // and hitting M=7 directly without computing or slicing row 0).
+                    (target.logits(&draft_hidden)?, None)
+                } else {
+                    // Match `propose_tree_lattice_compiled_embedded`: run the full-vocab
+                    // head on the whole block (anchor + proposals, M=8) so Metal keeps its
+                    // K-quant M = 8 NAX route and eager/compiled stay bit-identical.
+                    (target.logits(&hidden)?.slice_axis(1, 1, rows)?, None)
+                };
+                self.selector.select_lattice_arrays(
+                    &draft_hidden,
+                    &draft_logits,
+                    &anchor_ids,
+                    spanned_layout,
+                )?
+            }
         };
         if allow_warmup_eval && compile && !self.compiled.prepared.load(Ordering::Relaxed) {
             MxArray::eval_arrays(&[&candidates, &scores])?;
@@ -3350,34 +3472,64 @@ impl DFlash2Model {
         };
         let rows = head_len as i64 + 1;
         let draft_hidden = hidden.slice_axis(1, 1, rows)?;
-        let (hidden, logits, spanned_layout) = if let Some(head) = draft_head.as_ref() {
-            let draft_logits = head.forward_proposal_logits(&hidden, &draft_hidden, 1, rows)?;
-            (draft_hidden, draft_logits, head.spanned_layout())
-        } else if target.project_proposals_only() || crate::accelerator::cuda_ops_available() {
-            // Project only the proposal rows (skipping unused anchor row 0) when
-            // the target requests proposal-only logits or on CUDA (keeping eager
-            // and compiled bit-identical without projecting row 0).
-            let draft_logits = target.logits(&draft_hidden)?;
-            (draft_hidden, draft_logits, None)
-        } else {
-            // The head runs on the whole block (anchor + proposals, 8 rows), the
-            // height its K-quant M = 8 route serves, and the anchor row's logits
-            // are dropped: at 7 rows the head took the per-row kernel and cost
-            // more than at 8.
-            let logits = target.logits(&hidden)?;
-            let draft_logits = logits.slice_axis(1, 1, rows)?;
-            (draft_hidden, draft_logits, None)
+        let fused_topk = {
+            let head_source = target
+                .traced()
+                .and_then(|(_, head)| head.map(EmbeddedLmHead::Proj))
+                .or_else(|| EmbeddedLmHead::from_target(target));
+            self.try_fused_q4k_draft_topk(head_source, draft_head.as_ref(), &draft_hidden)?
         };
-        let out = self.selector.select_spanned(
-            &hidden,
-            &logits,
-            anchor,
-            temperature,
-            device_path,
-            spanned_layout,
-            confidence,
-            rng,
-        )?;
+        let (out, phase_probe) = if let Some((topk_ids, topk_vals)) = fused_topk {
+            let anchor_ids = MxArray::from_int32(&[anchor as i32], &[1])?;
+            let (candidates, scores) = self.selector.select_lattice_arrays_from_topk(
+                &draft_hidden,
+                topk_ids,
+                topk_vals,
+                &anchor_ids,
+                None,
+                Some(DType::Float32),
+            )?;
+            let out = self.selector.select_from_lattice(
+                &candidates,
+                &scores,
+                head_len,
+                temperature,
+                device_path,
+                confidence,
+                rng,
+            )?;
+            (out, scores)
+        } else {
+            let (hidden, logits, spanned_layout) = if let Some(head) = draft_head.as_ref() {
+                let draft_logits = head.forward_proposal_logits(&hidden, &draft_hidden, 1, rows)?;
+                (draft_hidden, draft_logits, head.spanned_layout())
+            } else if target.project_proposals_only() || crate::accelerator::cuda_ops_available() {
+                // Project only the proposal rows (skipping unused anchor row 0) when
+                // the target requests proposal-only logits or on CUDA (keeping eager
+                // and compiled bit-identical without projecting row 0).
+                let draft_logits = target.logits(&draft_hidden)?;
+                (draft_hidden, draft_logits, None)
+            } else {
+                // The head runs on the whole block (anchor + proposals, 8 rows), the
+                // height its K-quant M = 8 route serves, and the anchor row's logits
+                // are dropped: at 7 rows the head took the per-row kernel and cost
+                // more than at 8.
+                let logits = target.logits(&hidden)?;
+                let draft_logits = logits.slice_axis(1, 1, rows)?;
+                (draft_hidden, draft_logits, None)
+            };
+            let out = self.selector.select_spanned(
+                &hidden,
+                &logits,
+                anchor,
+                temperature,
+                device_path,
+                spanned_layout,
+                confidence,
+                rng,
+            )?;
+            (out, logits)
+        };
         if compile && !self.compiled.prepared.load(Ordering::Relaxed) {
             // This one-time boundary also makes direct Rust callers safe when
             // they propose again before consuming the previous path.
@@ -3402,7 +3554,7 @@ impl DFlash2Model {
             if let SelectorPath::Device(ids) = &out.0 {
                 MxArray::eval_arrays(&[ids])?;
             } else {
-                MxArray::eval_arrays(&[&logits])?;
+                MxArray::eval_arrays(&[&phase_probe])?;
             }
             eprintln!("[dflash2-phase] draft+selector: {:?}", t.elapsed());
         }
@@ -3565,72 +3717,99 @@ impl DFlash2Model {
             lane.context.save_pre_propose_handles();
         }
 
-        let shared =
-            (|| -> Result<(MxArray, MxArray, Option<spanned_head::SpannedVocabLayout>)> {
-                let head_len = target
-                    .proposal_head_limit()
-                    .map_or(block_len, |limit| limit.clamp(1, block_len));
-                let draft_head_source = target
+        enum BatchedDraftHeadOut {
+            FusedTopK {
+                candidates: MxArray,
+                unary: MxArray,
+            },
+            Logits {
+                logits: MxArray,
+                spanned_layout: Option<spanned_head::SpannedVocabLayout>,
+            },
+        }
+
+        let shared = (|| -> Result<(MxArray, BatchedDraftHeadOut)> {
+            let head_len = target
+                .proposal_head_limit()
+                .map_or(block_len, |limit| limit.clamp(1, block_len));
+            let draft_head_source = target
+                .traced()
+                .and_then(|(_, head)| head.map(EmbeddedLmHead::Proj))
+                .or_else(|| EmbeddedLmHead::from_target(target));
+            // Keep mixed narrow/wide batches fused on the full valid head
+            // (strict superset of narrow spanned vocab) while preserving
+            // each lane's own `observe_token` / `context_wide_vocab` state.
+            let any_wide_vocab = (crate::accelerator::cuda_ops_available()
+                || self.has_spanned_metal_head())
+                && lanes
+                    .iter()
+                    .any(|l| self.context_wide_vocab(l.context, l.anchor));
+            let draft_head = self.resolve_draft_head(draft_head_source, any_wide_vocab)?;
+
+            let anchors: Vec<u32> = lanes.iter().map(|lane| lane.anchor).collect();
+            let embedded = self.embed_query_blocks(target, &anchors, block_len)?;
+
+            let mut contexts = lanes
+                .iter_mut()
+                .map(|lane| &mut *lane.context)
+                .collect::<Vec<_>>();
+            let compile_batched = block_len == self.config.block_size
+                && unsafe { sys::mlx_default_device() } == 1
+                && self.execution_policy.compile_draft()
+                && (self.compiled.prepared.load(Ordering::Relaxed)
+                    || self.body_weights_materialized());
+            let compiled_hidden = if compile_batched {
+                match self.forward_embedded_compiled_batched(&embedded, &mut contexts) {
+                    Ok(h) => h,
+                    Err(error) => {
+                        self.compiled.disabled.store(true, Ordering::Relaxed);
+                        return Err(error);
+                    }
+                }
+            } else {
+                None
+            };
+            let hidden = match compiled_hidden {
+                Some(h) => h,
+                None => self.forward_embedded_batched(&embedded, &mut contexts)?,
+            };
+
+            let rows = head_len as i64 + 1;
+            let draft_hidden = hidden.slice_axis(1, 1, rows)?;
+            let fused_topk = {
+                let head_source = target
                     .traced()
                     .and_then(|(_, head)| head.map(EmbeddedLmHead::Proj))
                     .or_else(|| EmbeddedLmHead::from_target(target));
-                // Keep mixed narrow/wide batches fused on the full valid head
-                // (strict superset of narrow spanned vocab) while preserving
-                // each lane's own `observe_token` / `context_wide_vocab` state.
-                let any_wide_vocab = (crate::accelerator::cuda_ops_available()
-                    || self.has_spanned_metal_head())
-                    && lanes
-                        .iter()
-                        .any(|l| self.context_wide_vocab(l.context, l.anchor));
-                let draft_head = self.resolve_draft_head(draft_head_source, any_wide_vocab)?;
+                self.try_fused_q4k_draft_topk(head_source, draft_head.as_ref(), &draft_hidden)?
+            };
+            if let Some((candidates, unary)) = fused_topk {
+                return Ok((
+                    draft_hidden,
+                    BatchedDraftHeadOut::FusedTopK { candidates, unary },
+                ));
+            }
+            let (draft_logits, spanned_layout) = if let Some(head) = draft_head.as_ref() {
+                (
+                    head.forward_proposal_logits(&hidden, &draft_hidden, 1, rows)?,
+                    head.spanned_layout(),
+                )
+            } else if target.project_proposals_only() || crate::accelerator::cuda_ops_available() {
+                (target.logits(&draft_hidden)?, None)
+            } else {
+                let logits = target.logits(&hidden)?;
+                (logits.slice_axis(1, 1, rows)?, None)
+            };
+            Ok((
+                draft_hidden,
+                BatchedDraftHeadOut::Logits {
+                    logits: draft_logits,
+                    spanned_layout,
+                },
+            ))
+        })();
 
-                let anchors: Vec<u32> = lanes.iter().map(|lane| lane.anchor).collect();
-                let embedded = self.embed_query_blocks(target, &anchors, block_len)?;
-
-                let mut contexts = lanes
-                    .iter_mut()
-                    .map(|lane| &mut *lane.context)
-                    .collect::<Vec<_>>();
-                let compile_batched = block_len == self.config.block_size
-                    && unsafe { sys::mlx_default_device() } == 1
-                    && self.execution_policy.compile_draft()
-                    && (self.compiled.prepared.load(Ordering::Relaxed)
-                        || self.body_weights_materialized());
-                let compiled_hidden = if compile_batched {
-                    match self.forward_embedded_compiled_batched(&embedded, &mut contexts) {
-                        Ok(h) => h,
-                        Err(error) => {
-                            self.compiled.disabled.store(true, Ordering::Relaxed);
-                            return Err(error);
-                        }
-                    }
-                } else {
-                    None
-                };
-                let hidden = match compiled_hidden {
-                    Some(h) => h,
-                    None => self.forward_embedded_batched(&embedded, &mut contexts)?,
-                };
-
-                let rows = head_len as i64 + 1;
-                let draft_hidden = hidden.slice_axis(1, 1, rows)?;
-                let (draft_logits, spanned_layout) = if let Some(head) = draft_head.as_ref() {
-                    (
-                        head.forward_proposal_logits(&hidden, &draft_hidden, 1, rows)?,
-                        head.spanned_layout(),
-                    )
-                } else if target.project_proposals_only()
-                    || crate::accelerator::cuda_ops_available()
-                {
-                    (target.logits(&draft_hidden)?, None)
-                } else {
-                    let logits = target.logits(&hidden)?;
-                    (logits.slice_axis(1, 1, rows)?, None)
-                };
-                Ok((draft_hidden, draft_logits, spanned_layout))
-            })();
-
-        let (draft_hidden, draft_logits, spanned_layout) = match shared {
+        let (draft_hidden, head_out) = match shared {
             Ok(tuple) => tuple,
             Err(_) => {
                 for lane in lanes.iter_mut() {
@@ -3640,16 +3819,33 @@ impl DFlash2Model {
             }
         };
 
-        let out = match self.selector.select_batched_spanned(
-            &draft_hidden,
-            &draft_logits,
-            lanes,
-            spanned_layout,
-            rngs,
-        ) {
+        let out = match head_out {
+            BatchedDraftHeadOut::FusedTopK { candidates, unary } => {
+                self.selector.select_batched_from_topk(
+                    &draft_hidden,
+                    candidates,
+                    unary,
+                    lanes,
+                    None,
+                    Some(DType::Float32),
+                    rngs,
+                )
+            }
+            BatchedDraftHeadOut::Logits {
+                logits,
+                spanned_layout,
+            } => self.selector.select_batched_spanned(
+                &draft_hidden,
+                &logits,
+                lanes,
+                spanned_layout,
+                rngs,
+            ),
+        };
+        let out = match out {
             Ok(out) => out,
             Err(_) => {
-                drop((draft_hidden, draft_logits));
+                drop(draft_hidden);
                 for lane in lanes.iter_mut() {
                     lane.context.restore_pre_propose_handles();
                 }
@@ -3658,7 +3854,7 @@ impl DFlash2Model {
         };
         if lanes.len() > 1 && out.iter().all(Result::is_err) {
             drop(out);
-            drop((draft_hidden, draft_logits));
+            drop(draft_hidden);
             for lane in lanes.iter_mut() {
                 lane.context.restore_pre_propose_handles();
             }
@@ -3877,6 +4073,24 @@ impl DFlash2Model {
 
             let rows = block_len as i64 + 1;
             let draft_hidden = hidden.slice_axis(1, 1, rows)?;
+            let fused_topk = {
+                let head_source = EmbeddedLmHead::from_target(target).or_else(|| {
+                    target
+                        .traced()
+                        .and_then(|(_, head)| head.map(EmbeddedLmHead::Proj))
+                });
+                self.try_fused_q4k_draft_topk(head_source, draft_head.as_ref(), &draft_hidden)?
+            };
+            if let Some((topk_ids, topk_vals)) = fused_topk {
+                return self.selector.select_lattice_arrays_batched_from_topk(
+                    &draft_hidden,
+                    topk_ids,
+                    topk_vals,
+                    anchors,
+                    None,
+                    Some(DType::Float32),
+                );
+            }
             let (draft_logits, spanned_layout) = if let Some(head) = draft_head.as_ref() {
                 (
                     head.forward_proposal_logits(&hidden, &draft_hidden, 1, rows)?,

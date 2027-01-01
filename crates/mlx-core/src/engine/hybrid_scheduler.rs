@@ -532,6 +532,13 @@ pub trait HybridSchedulerBackend: PagedBackend + Sized {
 
     fn paged_adapter(&self) -> Option<&PagedKVCacheAdapter>;
     fn paged_adapter_mut(&mut self) -> Option<&mut PagedKVCacheAdapter>;
+    /// Cumulative paged-KV pool-grow timings across every KV pool owned by this
+    /// backend (defaults to [`Self::paged_adapter`]; hybrid multi-group backends
+    /// override to sum Group 0 + Group 1).
+    fn pool_grow_totals(&self) -> Option<crate::profiling::PoolGrowStats> {
+        self.paged_adapter()
+            .map(PagedKVCacheAdapter::pool_grow_totals)
+    }
     /// The family's memory is the governor's ledger: its rows claim what
     /// their steps allocate and its blocked rows are judged as Splash's
     /// (`JudgePolicy::Ledger`).
@@ -11528,10 +11535,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         if (prepared.admitted.params.report_performance || prepared.admitted.params.perf_metrics)
             && prepared.pool_grow_baseline.is_none()
         {
-            prepared.pool_grow_baseline = self
-                .inner
-                .paged_adapter()
-                .map(PagedKVCacheAdapter::pool_grow_totals);
+            prepared.pool_grow_baseline = self.inner.pool_grow_totals();
         }
         let mut cell = None;
         if ledger {
@@ -13257,11 +13261,9 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             turn.payload.params.report_performance || turn.payload.params.perf_metrics;
         let (ttft_parts_ms, decode_gap_causes) = turn.payload.clock.perf_snapshot();
         let pool_grow = if report_perf {
-            self.inner.paged_adapter().and_then(|adapter| {
-                turn.payload
-                    .clock
-                    .pool_grow_delta(adapter.pool_grow_totals())
-            })
+            self.inner
+                .pool_grow_totals()
+                .and_then(|totals| turn.payload.clock.pool_grow_delta(totals))
         } else {
             None
         };

@@ -65,17 +65,18 @@ pub(crate) use scheduler::MuseSchedulerState;
 #[doc(hidden)]
 pub use scheduler::{
     Dflash2PrefillSlicePlan, ForcePrefillPrevBarrierEvalGuard, MuseOwnerState, MusePrefillRun,
-    SeqCaptureBoundaries, compute_dflash2_prefill_slice_plan, contended_metal_window_layers,
-    contended_window_known_heavy, force_prefill_prev_barrier_eval_for_test,
-    planned_muse_prefill_breaks, planned_muse_prefill_breaks_with_structural,
-    prefill_sub_boundaries_with_extra, scaled_contended_window_ms,
+    SeqCaptureBoundaries, compute_dflash2_prefill_slice_plan, contended_metal_subslice_tokens,
+    contended_metal_window_layers, contended_window_known_heavy,
+    force_prefill_prev_barrier_eval_for_test, planned_muse_prefill_breaks,
+    planned_muse_prefill_breaks_with_structural, prefill_sub_boundaries_with_extra,
+    scaled_contended_window_ms,
 };
 #[cfg(not(feature = "test-hooks"))]
 #[allow(unused_imports)]
 pub(crate) use scheduler::{
     Dflash2PrefillSlicePlan, MuseOwnerState, MusePrefillRun, SeqCaptureBoundaries,
-    compute_dflash2_prefill_slice_plan, contended_metal_window_layers,
-    contended_window_known_heavy, planned_muse_prefill_breaks,
+    compute_dflash2_prefill_slice_plan, contended_metal_subslice_tokens,
+    contended_metal_window_layers, contended_window_known_heavy, planned_muse_prefill_breaks,
     planned_muse_prefill_breaks_with_structural, prefill_sub_boundaries_with_extra,
     scaled_contended_window_ms,
 };
@@ -551,6 +552,10 @@ mod inner_vis {
         pub(crate) commit_flushed_dflash_seqs: HashSet<SeqId>,
         /// Active layer-pass prefill runs keyed by `SeqId` (`prefill_runs_in_passes = true`).
         pub(crate) prefill_runs: HashMap<SeqId, MusePrefillRun>,
+        /// Last measured contended prefill layer-window `(ms, rows, layers)` carried
+        /// across prefill units and turns so fresh [`MusePrefillRun`]s start with an
+        /// accurate Window-0 pause estimate.
+        pub(crate) last_contended_prefill_window: Option<(f64, usize, usize)>,
     }
 
     /// Muse paged decode state; wrapped by [`PagedStepper`] for `DecodeStep`.
@@ -815,6 +820,17 @@ impl MuseGlimmerInner {
             sliding_cold_checkpoints: HashMap::new(),
             commit_flushed_dflash_seqs: HashSet::new(),
             prefill_runs: HashMap::new(),
+            last_contended_prefill_window: None,
+        }
+    }
+
+    /// Persist a measured contended prefill layer-window `(ms, rows, layers)` across
+    /// prefill units and turns so fresh [`MusePrefillRun`]s start with an accurate
+    /// Window-0 pause estimate. Ignores tiny sub-slices (`< MIN_CARRY_UPSCALE_ROWS`)
+    /// so fixed launch overhead on short tails never poisons full-chunk estimates.
+    pub(crate) fn record_contended_prefill_window(&mut self, ms: f64, rows: usize, layers: usize) {
+        if ms.is_finite() && ms > 0.0 && rows >= scheduler::MIN_CARRY_UPSCALE_ROWS && layers > 0 {
+            self.last_contended_prefill_window = Some((ms, rows, layers));
         }
     }
 
@@ -3059,16 +3075,37 @@ impl MuseGlimmerInner {
         &mut self,
         rows: &[(SeqId, u32)],
     ) -> Result<MxArray> {
-        self.run_paged_decode_step_batched_inner(rows)
+        self.run_paged_decode_step_batched_impl(rows, false)
     }
 
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn run_paged_decode_step_batched(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
-        self.run_paged_decode_step_batched_inner(rows)
+        self.run_paged_decode_step_batched_impl(rows, false)
     }
 
-    fn run_paged_decode_step_batched_inner(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn run_paged_decode_step_batched_greedy(
+        &mut self,
+        rows: &[(SeqId, u32)],
+    ) -> Result<MxArray> {
+        self.run_paged_decode_step_batched_impl(rows, true)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn run_paged_decode_step_batched_greedy(
+        &mut self,
+        rows: &[(SeqId, u32)],
+    ) -> Result<MxArray> {
+        self.run_paged_decode_step_batched_impl(rows, true)
+    }
+
+    fn run_paged_decode_step_batched_impl(
+        &mut self,
+        rows: &[(SeqId, u32)],
+        greedy_argmax: bool,
+    ) -> Result<MxArray> {
         if rows.is_empty() {
             return Err(Error::from_reason(
                 "Muse-Glimmer batched decode requires at least one row",
@@ -3213,7 +3250,15 @@ impl MuseGlimmerInner {
             normed
         };
 
-        let logits = if self.row_exact_decode_projections && rows.len() > 1 {
+        let out = if greedy_argmax {
+            if self.row_exact_decode_projections && rows.len() > 1 {
+                super::row_exact::forward_rows_independently(&normed_final, |row| {
+                    self.project_logits_greedy_argmax(row)
+                })
+            } else {
+                self.project_logits_greedy_argmax(&normed_final)
+            }
+        } else if self.row_exact_decode_projections && rows.len() > 1 {
             super::row_exact::forward_rows_independently(&normed_final, |row| {
                 self.project_logits_from_normed(row)
             })
@@ -3221,9 +3266,9 @@ impl MuseGlimmerInner {
             self.project_logits_from_normed(&normed_final)
         }?;
         if plan.early_layers > 0 {
-            MxArray::async_eval_arrays(&[&logits]);
+            MxArray::async_eval_arrays(&[&out]);
         }
-        Ok(logits)
+        Ok(out)
     }
 }
 
@@ -5048,6 +5093,7 @@ mod spec_paged_settle_tests_inner {
             sliding_cold_checkpoints: HashMap::new(),
             commit_flushed_dflash_seqs: HashSet::new(),
             prefill_runs: HashMap::new(),
+            last_contended_prefill_window: None,
         })
     }
 }
@@ -5206,6 +5252,7 @@ mod draft_window_off_boundary_tests {
             sliding_cold_checkpoints: HashMap::new(),
             commit_flushed_dflash_seqs: HashSet::new(),
             prefill_runs: HashMap::new(),
+            last_contended_prefill_window: None,
         };
 
         let work = std::env::temp_dir().join(format!(
@@ -5661,6 +5708,7 @@ mod draft_window_off_boundary_tests {
             sliding_cold_checkpoints: HashMap::new(),
             commit_flushed_dflash_seqs: HashSet::new(),
             prefill_runs: HashMap::new(),
+            last_contended_prefill_window: None,
         };
 
         for &m in &[1usize, 4, 8, 28, 32] {

@@ -25,6 +25,7 @@ use crate::models::muse_glimmer::dflash2::{
 };
 use crate::models::muse_glimmer::kv_cache::PagedWindowSlot;
 use crate::models::qwen3_5::dflash2::{DFlash2AppendRollback, DFlash2ContextCache};
+use crate::models::qwen3_5::draft_context::DraftContextWindow;
 use crate::models::qwen3_5::verify_tree::{
     DraftLattice, GreedyTreePlan, MAX_TREE_NODES, TreeCostModel, VerifyTree, build_verify_tree,
     build_verify_tree_cost_aware,
@@ -46,6 +47,7 @@ use crate::models::qwen3_5::verify_tree::{
 };
 use crate::nn::rms_norm_unscaled;
 use crate::sampling::{SamplingConfig, is_greedy_temperature};
+use crate::transformer::KvFormat;
 use crate::transformer::paged_kv_cache_adapter::{
     BlockRefusal, PagedRaggedRow, PendingPoolWritesSnapshot, SeqId,
     synchronize_active_gpu_stream_checked,
@@ -59,16 +61,20 @@ pub const MUSE_WAVE_LANES: usize = 4;
 /// Maximum total rows stacked into one multi-lane VerifyTree forward pass.
 const MUSE_MULTI_LANE_TREE_MAX_TOTAL_ROWS: usize = 32;
 
-/// Dense 30B Metal solo verify-tree cost curve parameters (`Cost(T) = base + slope * T`):
-/// with static `M=16` NAX tiles, target verify for `M = 3..=16` shares the same
-/// `16×32×16` weight-read tile (`~26.3 ms` + draft/selector overhead ≈ `31 ms`),
-/// while marginal attention + `qkv_prep` adds only `~0.06 ms/node`. This lets
-/// `tree-auto` naturally fill the full 16-node static tile whenever viable
-/// candidates exist (`E[node] > ~0.8%`), while letting zero-mass tails stop early.
+/// Dense 30B Metal solo verify-tree cost curve parameters (`Cost(T) = base + slope(ctx) * T`):
+/// - Fixed per-wave overhead `base_ms = 31.0` covers 52L weight read (`16×32×16`
+///   NAX tile), 39 SWA layers, and DFlash2 draft/selector.
+/// - Per-node `slope_ms` starts at `0.06 ms/node` for `ctx <= 16K` (naturally
+///   filling 12–16 nodes when viable candidates exist) and grows past 16K
+///   (`+0.010 ms/node/1K` BF16, `+0.005 ms/node/1K` INT8) to reflect the 13
+///   NAX compute-bound full-attention layers (`G=16`), shrinking low-confidence
+///   trees cleanly to 4–9 nodes at long context (`44K–208K`).
 const MUSE_TREE_COST_BASE_MS: f64 = 31.0;
 const MUSE_TREE_COST_SLOPE_MS: f64 = 0.06;
-const MUSE_TREE_COST_CTX_MS_PER_1K: f64 = 0.08;
-const MUSE_TREE_COST_MIN_NODES: usize = 12;
+const MUSE_TREE_COST_SLOPE_BF16_PER_1K: f64 = 0.010;
+const MUSE_TREE_COST_SLOPE_INT8_PER_1K: f64 = 0.005;
+const MUSE_TREE_COST_CTX_KNEE_K: f64 = 16.0;
+const MUSE_TREE_COST_MIN_NODES: usize = 4;
 
 #[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
@@ -288,14 +294,245 @@ fn muse_tree_fixed_rows() -> Option<usize> {
         .map(|n| n.clamp(1, MAX_TREE_NODES))
 }
 
-fn muse_tree_cost_model(anchor_pos: u32, max_nodes: usize) -> TreeCostModel {
+#[cfg(not(feature = "test-hooks"))]
+fn muse_tree_cost_model(anchor_pos: u32, max_nodes: usize, is_int8_kv: bool) -> TreeCostModel {
+    muse_tree_cost_model_inner(anchor_pos, max_nodes, is_int8_kv)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn muse_tree_cost_model(anchor_pos: u32, max_nodes: usize, is_int8_kv: bool) -> TreeCostModel {
+    muse_tree_cost_model_inner(anchor_pos, max_nodes, is_int8_kv)
+}
+
+fn muse_tree_cost_model_inner(
+    anchor_pos: u32,
+    max_nodes: usize,
+    is_int8_kv: bool,
+) -> TreeCostModel {
     let ctx_k = f64::from(anchor_pos) / 1000.0;
+    let slope_ctx_per_1k = if is_int8_kv {
+        MUSE_TREE_COST_SLOPE_INT8_PER_1K
+    } else {
+        MUSE_TREE_COST_SLOPE_BF16_PER_1K
+    };
+    let slope_ms =
+        MUSE_TREE_COST_SLOPE_MS + slope_ctx_per_1k * (ctx_k - MUSE_TREE_COST_CTX_KNEE_K).max(0.0);
     TreeCostModel {
-        base_ms: MUSE_TREE_COST_BASE_MS + MUSE_TREE_COST_CTX_MS_PER_1K * ctx_k,
-        slope_ms: MUSE_TREE_COST_SLOPE_MS,
+        base_ms: MUSE_TREE_COST_BASE_MS,
+        slope_ms,
         min_nodes: MUSE_TREE_COST_MIN_NODES.clamp(1, max_nodes.max(1)),
         bucketed: false,
     }
+}
+
+/// Context-aware node budget cap for fixed-shape GPU-selected greedy trees
+/// (`select_tree_gpu_v2`) when `fixed_rows` is not pinned: keeps full `cap`
+/// (`16`) at short context, tightens to `12` at mid context and `8` at very
+/// long context (with 2× longer thresholds for INT8 KV).
+#[cfg(not(feature = "test-hooks"))]
+fn muse_gpu_tree_max_nodes_for_ctx(anchor_pos: u32, cap: usize, is_int8_kv: bool) -> usize {
+    muse_gpu_tree_max_nodes_for_ctx_inner(anchor_pos, cap, is_int8_kv)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn muse_gpu_tree_max_nodes_for_ctx(anchor_pos: u32, cap: usize, is_int8_kv: bool) -> usize {
+    muse_gpu_tree_max_nodes_for_ctx_inner(anchor_pos, cap, is_int8_kv)
+}
+
+fn muse_gpu_tree_max_nodes_for_ctx_inner(anchor_pos: u32, cap: usize, is_int8_kv: bool) -> usize {
+    let ctx_cap = if is_int8_kv {
+        if anchor_pos < 65_536 {
+            cap
+        } else if anchor_pos < 163_840 {
+            cap.min(12)
+        } else {
+            cap.min(8)
+        }
+    } else if anchor_pos < 32_768 {
+        cap
+    } else if anchor_pos < 98_304 {
+        cap.min(12)
+    } else {
+        cap.min(8)
+    };
+    ctx_cap.max(1).min(cap)
+}
+
+/// Joint multi-lane ragged row allocation within `MUSE_MULTI_LANE_TREE_MAX_TOTAL_ROWS`
+/// (preserving 1 row per AR peer in `total_t`).
+///
+/// - When `fixed_rows.is_some()`: fills unconditionally up to per-lane `effective_caps`
+///   and total wave budget.
+/// - When `fixed_rows.is_none()`: maximizes wave throughput `E_total / Cost_wave`
+///   using `muse_tree_cost_model(anchor_positions[l], effective_caps[l], is_int8_kv)`:
+///   seeds mandatory `min_nodes` per speculative lane, then greedily admits the
+///   candidate with highest `score / slope_l` iff it strictly improves `E_total / Cost_wave`.
+#[cfg(not(feature = "test-hooks"))]
+fn allocate_multi_lane_tree_rows(
+    chances_per_lane: &[&[f32]],
+    lane_speculative: &[bool],
+    effective_caps: &[usize],
+    anchor_positions: &[u32],
+    fixed_rows: Option<usize>,
+    is_int8_kv: bool,
+) -> Vec<usize> {
+    allocate_multi_lane_tree_rows_inner(
+        chances_per_lane,
+        lane_speculative,
+        effective_caps,
+        anchor_positions,
+        fixed_rows,
+        is_int8_kv,
+    )
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn allocate_multi_lane_tree_rows(
+    chances_per_lane: &[&[f32]],
+    lane_speculative: &[bool],
+    effective_caps: &[usize],
+    anchor_positions: &[u32],
+    fixed_rows: Option<usize>,
+    is_int8_kv: bool,
+) -> Vec<usize> {
+    allocate_multi_lane_tree_rows_inner(
+        chances_per_lane,
+        lane_speculative,
+        effective_caps,
+        anchor_positions,
+        fixed_rows,
+        is_int8_kv,
+    )
+}
+
+fn allocate_multi_lane_tree_rows_inner(
+    chances_per_lane: &[&[f32]],
+    lane_speculative: &[bool],
+    effective_caps: &[usize],
+    anchor_positions: &[u32],
+    fixed_rows: Option<usize>,
+    is_int8_kv: bool,
+) -> Vec<usize> {
+    let num_lanes = effective_caps.len();
+    let mut planned_nodes = vec![1usize; num_lanes];
+    let mut total_t = num_lanes;
+    if fixed_rows.is_some() {
+        while total_t < MUSE_MULTI_LANE_TREE_MAX_TOTAL_ROWS {
+            let next = (0..num_lanes)
+                .filter_map(|l| {
+                    if !lane_speculative[l] {
+                        return None;
+                    }
+                    let h = planned_nodes[l];
+                    if h >= effective_caps[l] {
+                        return None;
+                    }
+                    let &p = chances_per_lane[l].get(h - 1)?;
+                    let score = if p.is_finite() { p } else { 0.0 };
+                    (score >= 0.0).then_some((l, score, h))
+                })
+                .max_by(|(la, pa, ha), (lb, pb, hb)| {
+                    pa.total_cmp(pb)
+                        .then_with(|| hb.cmp(ha))
+                        .then_with(|| lb.cmp(la))
+                });
+            let Some((best_l, _, _)) = next else {
+                break;
+            };
+            planned_nodes[best_l] += 1;
+            total_t += 1;
+        }
+        return planned_nodes;
+    }
+
+    const MIN_MARGINAL_PROB: f64 = 1e-4;
+    let lane_models: Vec<TreeCostModel> = (0..num_lanes)
+        .map(|l| muse_tree_cost_model(anchor_positions[l], effective_caps[l], is_int8_kv))
+        .collect();
+    // Every lane in the wave (speculative and AR peers alike) starts at
+    // `planned_nodes[l] == 1` and emits 1 guaranteed anchor/AR token, matching
+    // `cost_wave`'s sum over all `0..num_lanes`.
+    let mut e_total = num_lanes as f64;
+
+    // 1. Seed mandatory `min_nodes` per speculative lane (capped by per-lane cap,
+    //    available positive-mass candidates, and total wave budget preserving AR rows).
+    while total_t < MUSE_MULTI_LANE_TREE_MAX_TOTAL_ROWS {
+        let next_mandatory = (0..num_lanes)
+            .filter_map(|l| {
+                if !lane_speculative[l] {
+                    return None;
+                }
+                let h = planned_nodes[l];
+                let min_target = lane_models[l].min_nodes.min(effective_caps[l]);
+                if h >= min_target {
+                    return None;
+                }
+                let &p = chances_per_lane[l].get(h - 1)?;
+                let score = if p.is_finite() { f64::from(p) } else { 0.0 };
+                (score > MIN_MARGINAL_PROB).then_some((l, score, h))
+            })
+            .max_by(|(la, pa, ha), (lb, pb, hb)| {
+                pa.total_cmp(pb)
+                    .then_with(|| hb.cmp(ha))
+                    .then_with(|| lb.cmp(la))
+            });
+        let Some((best_l, score, _)) = next_mandatory else {
+            break;
+        };
+        planned_nodes[best_l] += 1;
+        total_t += 1;
+        e_total += score;
+    }
+
+    let mut cost_wave = MUSE_TREE_COST_BASE_MS
+        + (0..num_lanes)
+            .map(|l| lane_models[l].slope_ms * (planned_nodes[l] as f64))
+            .sum::<f64>();
+
+    // 2. Greedy marginal `tok/ms` expansion: pick the candidate lane maximizing
+    //    `score / slope_l`, admitting iff `(e_total + score) / (cost_wave + slope_l) > e_total / cost_wave`.
+    while total_t < MUSE_MULTI_LANE_TREE_MAX_TOTAL_ROWS {
+        let next = (0..num_lanes)
+            .filter_map(|l| {
+                if !lane_speculative[l] {
+                    return None;
+                }
+                let h = planned_nodes[l];
+                if h >= effective_caps[l] {
+                    return None;
+                }
+                let &p = chances_per_lane[l].get(h - 1)?;
+                let score = if p.is_finite() { f64::from(p) } else { 0.0 };
+                if score <= MIN_MARGINAL_PROB {
+                    return None;
+                }
+                let slope = lane_models[l].slope_ms.max(1e-9);
+                let density = score / slope;
+                Some((l, score, slope, density, h))
+            })
+            .max_by(|(la, _, _, da, ha), (lb, _, _, db, hb)| {
+                da.total_cmp(db)
+                    .then_with(|| hb.cmp(ha))
+                    .then_with(|| lb.cmp(la))
+            });
+        let Some((best_l, score, slope, _, _)) = next else {
+            break;
+        };
+        let cur_rate = e_total / cost_wave.max(1e-9);
+        let new_rate = (e_total + score) / (cost_wave + slope).max(1e-9);
+        if new_rate <= cur_rate {
+            break;
+        }
+        planned_nodes[best_l] += 1;
+        total_t += 1;
+        e_total += score;
+        cost_wave += slope;
+    }
+
+    planned_nodes
 }
 
 /// True iff `tree` is a strict linear chain `[0 -> 1 -> ... -> T-1]`.
@@ -411,6 +648,7 @@ pub(crate) struct MuseOpenMultiLaneTreeLane {
     pub(crate) anchor_pos: u32,
     pub(crate) tree_len: usize,
     pub(crate) speculative: bool,
+    pub(crate) is_greedy: bool,
     pub(crate) tree_tokens: Vec<u32>,
     /// Start row inside `shared_wave_taps` (`[total_rows, H]` per tap layer).
     pub(crate) row_start: usize,
@@ -657,7 +895,7 @@ fn flush_commit_draft_arrays(
 
 fn collect_proposal_overlap_arrays<'a>(
     proposal: &'a DsparkProposal,
-    draft_window: Option<&'a crate::models::qwen3_5::draft_context::DraftContextWindow>,
+    draft_window: Option<&'a DraftContextWindow>,
     out: &mut Vec<&'a MxArray>,
 ) {
     if let Some(ref ids) = proposal.device_draft_ids
@@ -725,6 +963,11 @@ fn build_wave_device_ids(
 }
 
 impl MuseGlimmerInner {
+    #[inline]
+    pub(crate) fn is_int8_kv(&self) -> bool {
+        matches!(self.kv_format, KvFormat::Int8)
+    }
+
     pub(crate) fn clear_prefetched_multi_lane_tree_for(&mut self, seq_id: SeqId) {
         if let Some(ref mut pre) = self.prefetched_multi_lane_tree {
             if pre.entries.remove(&seq_id).is_some() {
@@ -914,33 +1157,39 @@ impl MuseGlimmerInner {
                         return Ok(true);
                     }
                 }
-                let restore_res: Result<Option<MuseDflash2Context>> = (|| {
-                    let live_win = self.paged.as_ref().and_then(|rt| {
-                        rt.draft_windows
-                            .get(&seq)
-                            .filter(|w| self.draft_window_covers_position(w, position))
+                let live_covers = self
+                    .paged
+                    .as_ref()
+                    .and_then(|rt| rt.draft_windows.get(&seq))
+                    .is_some_and(|w| self.draft_window_covers_position(w, position));
+                let snap_res: Result<Option<DraftContextWindow>> = if live_covers {
+                    // Freeze a read-only snapshot BEFORE async restore so later
+                    // `store_rows` writes into the live window cannot race with
+                    // the in-flight async DFlash2 projection reads on Metal.
+                    self.paged
+                        .as_mut()
+                        .and_then(|rt| rt.draft_windows.get_mut(&seq))
+                        .map(DraftContextWindow::detach_snapshot)
+                        .transpose()
+                } else if let Some(packed) = restored.as_ref().and_then(|r| r.window.as_ref()) {
+                    packed.to_window().map(Some)
+                } else {
+                    Ok(None)
+                };
+                let restore_res: Result<Option<MuseDflash2Context>> =
+                    snap_res.and_then(|win_opt| {
+                        let Some(win) = win_opt else {
+                            return Ok(None);
+                        };
+                        MuseDflash2Context::restore_from_window_async(
+                            &draft.config,
+                            draft,
+                            &win,
+                            &lineage,
+                            false,
+                        )
+                        .map(Some)
                     });
-                    let maybe_owned_win;
-                    let win_ref = if let Some(live) = live_win {
-                        Some(live)
-                    } else if let Some(packed) = restored.as_ref().and_then(|r| r.window.as_ref()) {
-                        maybe_owned_win = Some(packed.to_window()?);
-                        maybe_owned_win.as_ref()
-                    } else {
-                        None
-                    };
-                    let Some(win) = win_ref else {
-                        return Ok(None);
-                    };
-                    MuseDflash2Context::restore_from_window(
-                        &draft.config,
-                        draft,
-                        win,
-                        &lineage,
-                        false,
-                    )
-                    .map(Some)
-                })();
                 match restore_res {
                     Ok(Some(ctx)) => {
                         self.scheduled_dflash_states.insert(
@@ -2396,7 +2645,8 @@ impl MuseGlimmerInner {
             .min(req.max_depth.saturating_add(1))
             .clamp(1, MAX_TREE_NODES);
         let fixed_rows = muse_tree_fixed_rows();
-        let cost_model = muse_tree_cost_model(anchor_pos, cap);
+        let is_int8_kv = self.is_int8_kv();
+        let cost_model = muse_tree_cost_model(anchor_pos, cap, is_int8_kv);
         let (effective_cap, cost_opt) = match fixed_rows {
             Some(fixed) => (cap.min(fixed).max(1), None),
             None => (cap, Some(&cost_model)),
@@ -2429,10 +2679,14 @@ impl MuseGlimmerInner {
             && candidates.shape_at(0).ok() == Some(1)
             && candidates.shape_at(2).ok() == Some(16);
         if gpu_tree_eligible {
+            let gpu_cap = match fixed_rows {
+                Some(_) => effective_cap,
+                None => muse_gpu_tree_max_nodes_for_ctx(anchor_pos, effective_cap, is_int8_kv),
+            };
             let prior_kv =
                 self.snapshot_multi_lane_kv_reservations(&[req.seq_id], &[anchor_pos])?;
             let reserve_res = (|| -> Result<Option<usize>> {
-                let mut budget = effective_cap;
+                let mut budget = gpu_cap;
                 if self.try_reserve_solo_tree_lookahead(req.seq_id, budget)? {
                     return Ok(Some(budget));
                 }
@@ -3391,6 +3645,38 @@ impl MuseGlimmerInner {
                     "Muse-Glimmer scheduled solo tree commit without open verify tree for seq {seq_id}"
                 ))
             })?;
+        let (uses_state_disk, bs, active_seqs) =
+            self.paged.as_ref().map_or((false, 16u32, 0usize), |rt| {
+                (
+                    rt.uses_state_disk(),
+                    rt.coordinator.full_adapter().block_size().max(1),
+                    rt.active_scheduled_seqs.len(),
+                )
+            });
+        let headroom_blocks = (MAX_TREE_NODES as u32)
+            .div_ceil(bs.max(1))
+            .saturating_add(2);
+        let needed_headroom = headroom_blocks.saturating_mul(active_seqs.max(1) as u32);
+        let needs_legacy_cold = !uses_state_disk && !self.cold_anchor_rungs().is_empty();
+
+        // Pre-Step-1 zero-sync SWA headroom restoration: prior SWA writes are already
+        // settled by the verify readback sync (zero pending SWA pool write arrays).
+        // Prune strictly expired blocks older than `open.anchor_pos` BEFORE Step 1
+        // queues new lazy SWA compaction writes so SWA headroom is restored with ZERO
+        // GPU drain while staying 100% rollback-safe and rolling-checkpoint-safe
+        // (`open.anchor_pos < boundary`).
+        if scheduled_async_overlap_available()
+            && !needs_legacy_cold
+            && !self.swa_has_free_headroom(needed_headroom)
+            && self.collect_sliding_pending_pool_write_arrays().is_empty()
+            && self.has_prunable_sliding_blocks(seq_id, open.anchor_pos)
+            && let Some(rt) = self.paged.as_mut()
+        {
+            let _ = rt
+                .coordinator
+                .prune_sliding_all_committed(seq_id, open.anchor_pos);
+        }
+
         // Snapshot every KV group's pending pool writes BEFORE Step 1 runs
         // `compact_kv_path_all` so any Step 1, Step 3, or Step 4 failure drops
         // abandoned lazy compaction writes across all KV groups while preserving
@@ -3630,19 +3916,6 @@ impl MuseGlimmerInner {
             return Ok(());
         }
 
-        let (uses_state_disk, bs, active_seqs) =
-            self.paged.as_ref().map_or((false, 16u32, 0usize), |rt| {
-                (
-                    rt.uses_state_disk(),
-                    rt.coordinator.full_adapter().block_size().max(1),
-                    rt.active_scheduled_seqs.len(),
-                )
-            });
-        let headroom_blocks = (MAX_TREE_NODES as u32)
-            .div_ceil(bs.max(1))
-            .saturating_add(2);
-        let needed_headroom = headroom_blocks.saturating_mul(active_seqs.max(1) as u32);
-        let needs_legacy_cold = !uses_state_disk && !self.cold_anchor_rungs().is_empty();
         let needs_swa_prune = needs_legacy_cold
             || (self.has_prunable_sliding_blocks(seq_id, committed)
                 && !self.swa_has_free_headroom(needed_headroom));
@@ -4901,6 +5174,7 @@ impl MuseGlimmerInner {
             });
 
         if gpu_tree_eligible {
+            let is_int8_kv = self.is_int8_kv();
             let ar_rows = num_lanes - spec_indices.len();
             let spec_budget_total = MUSE_MULTI_LANE_TREE_MAX_TOTAL_ROWS.saturating_sub(ar_rows);
             let spec_count = spec_indices.len();
@@ -4910,7 +5184,15 @@ impl MuseGlimmerInner {
             for &idx in &spec_indices {
                 let extra = usize::from(rem > 0);
                 rem = rem.saturating_sub(1);
-                gpu_budgets[idx] = (base_share + extra).min(effective_caps[idx]).max(1);
+                let lane_cap = match fixed_rows {
+                    Some(_) => effective_caps[idx],
+                    None => muse_gpu_tree_max_nodes_for_ctx(
+                        anchor_positions[idx],
+                        effective_caps[idx],
+                        is_int8_kv,
+                    ),
+                };
+                gpu_budgets[idx] = (base_share + extra).min(lane_cap).max(1);
             }
 
             let prior_kv = self.snapshot_multi_lane_kv_reservations(&seq_ids, &anchor_positions)?;
@@ -5358,6 +5640,7 @@ impl MuseGlimmerInner {
                                         anchor_pos,
                                         tree_len: node_budget,
                                         speculative: true,
+                                        is_greedy: true,
                                         tree_tokens: raw_tokens,
                                         row_start: lane_row_start,
                                         shared_wave_taps: Arc::clone(&shared_taps),
@@ -5380,6 +5663,7 @@ impl MuseGlimmerInner {
                                 anchor_pos,
                                 tree_len: 1,
                                 speculative: lane_speculative[idx],
+                                is_greedy: true,
                                 tree_tokens: vec![lanes[idx].anchor],
                                 row_start: lane_row_start,
                                 shared_wave_taps: Arc::clone(&shared_taps),
@@ -5573,51 +5857,21 @@ impl MuseGlimmerInner {
             }
         }
 
-        // Joint survival-probability ragged allocation within `total_rows <= 32`
-        // (ZERO RNG draws!): fills up to `32` rows across all lanes by marginal
-        // survival probability while letting zero-mass tails stop early unless
-        // pinned by `fixed_rows`. At long context (`anchor_pos >= 32_768`), crossing
-        // a `PartRows = 4` tile boundary (`h > 0 && h % 4 == 0`) requires a higher
-        // marginal survival probability (`>= 0.04`) so a low-probability tail row
-        // never triggers an entire extra Full-attention KV cache scan tile.
-        const LONG_CTX_TILE_BOUNDARY_POS: u32 = 32_768;
-        const LONG_CTX_TILE_BOUNDARY_MIN_PROB: f32 = 0.04;
-        let min_marginal_prob: f32 = if fixed_rows.is_some() { 0.0 } else { 0.005 };
-        let mut planned_nodes = vec![1usize; num_lanes];
-        let mut total_t = num_lanes;
-        while total_t < MUSE_MULTI_LANE_TREE_MAX_TOTAL_ROWS {
-            let next = (0..num_lanes)
-                .filter_map(|l| {
-                    let h = planned_nodes[l];
-                    if h >= effective_caps[l] {
-                        return None;
-                    }
-                    let &p = lane_plans[l].chances().get(h - 1)?;
-                    let score = if p.is_finite() { p } else { 0.0 };
-                    let long_ctx_tile_boundary = fixed_rows.is_none()
-                        && anchor_positions[l] >= LONG_CTX_TILE_BOUNDARY_POS
-                        && h > 0
-                        && h.is_multiple_of(4);
-                    let eligible = if fixed_rows.is_some() {
-                        score >= 0.0
-                    } else if long_ctx_tile_boundary {
-                        score >= LONG_CTX_TILE_BOUNDARY_MIN_PROB
-                    } else {
-                        score > min_marginal_prob
-                    };
-                    eligible.then_some((l, score, h))
-                })
-                .max_by(|(la, pa, ha), (lb, pb, hb)| {
-                    pa.total_cmp(pb)
-                        .then_with(|| hb.cmp(ha))
-                        .then_with(|| lb.cmp(la))
-                });
-            let Some((best_l, _, _)) = next else {
-                break;
-            };
-            planned_nodes[best_l] += 1;
-            total_t += 1;
-        }
+        // Wave-level throughput-calibrated ragged allocation within `total_rows <= 32`
+        // (ZERO RNG draws!): maximizes `E_total / Cost_wave` across all speculative lanes
+        // using context-aware `muse_tree_cost_model`, while preserving `fixed_rows`
+        // unconditional filling and 1-row AR peer accounting.
+        let is_int8_kv = self.is_int8_kv();
+        let chances_refs: Vec<&[f32]> = lane_plans.iter().map(|p| p.chances()).collect();
+        let mut planned_nodes = allocate_multi_lane_tree_rows(
+            &chances_refs,
+            &lane_speculative,
+            &effective_caps,
+            &anchor_positions,
+            fixed_rows,
+            is_int8_kv,
+        );
+        let total_t: usize = planned_nodes.iter().sum();
         if total_t <= num_lanes {
             return Ok(None);
         }
@@ -6232,6 +6486,7 @@ impl MuseGlimmerInner {
                             anchor_pos,
                             tree_len: tree_nodes,
                             speculative: lane_speculative[idx],
+                            is_greedy: per_lane_greedy[idx],
                             tree_tokens: tree.tokens,
                             row_start: lane_row_start,
                             shared_wave_taps: Arc::clone(&shared_taps),
@@ -6379,6 +6634,7 @@ impl MuseGlimmerInner {
             committed: u32,
             prior_blocks: Vec<usize>,
             speculative: bool,
+            is_greedy: bool,
             keep_nodes: &'a [usize],
             contiguous: bool,
             kept_tokens: Vec<u32>,
@@ -6512,6 +6768,7 @@ impl MuseGlimmerInner {
                         committed,
                         prior_blocks: open.prior_blocks,
                         speculative: open.speculative,
+                        is_greedy: open.is_greedy,
                         keep_nodes: commit.keep_nodes,
                         contiguous,
                         kept_tokens,
@@ -7167,7 +7424,8 @@ impl MuseGlimmerInner {
         }
 
         // 5. Async GPU submission:
-        //    - When `MultiLaneDecodeAhead` (or lone-survivor solo `DecodeAhead`) ran,
+        //    - When at least one continuing lane is sampled (`!all_continuing_greedy`)
+        //      and `MultiLaneDecodeAhead` (or lone-survivor solo `DecodeAhead`) ran,
         //      split into two back-to-back async CommandBuffers on the same GPU stream:
         //        * CB A (`muse_multi_tree_commit_draft_ahead`):
         //          `[draft_ctxs..., cands..., scores...]` (DecodeAhead outputs LAST
@@ -7177,10 +7435,16 @@ impl MuseGlimmerInner {
         //        * CB B (`muse_multi_tree_commit_kv_window`):
         //          `[pending_pool_writes..., draft_windows...]` executes on GPU in
         //          parallel with next cycle's CPU tree building!
-        //    - Otherwise (`ahead_seqs.is_empty()`), submit everything in one single
-        //      `async_eval_arrays_with_context`.
+        //    - Otherwise (all continuing lanes greedy — Path 4A GPU-tree fuses
+        //      `select_tree` with zero host readback — or `ahead_seqs.is_empty()`),
+        //      submit EVERYTHING in ONE single merged CommandBuffer (`async_eval`)
+        //      with `ahead_seqs` `(candidates, scores)` placed unconditionally LAST.
         let pending_pool_writes = self.collect_pending_pool_write_arrays();
-        if !ahead_seqs.is_empty() {
+        let all_continuing_greedy = committed_lanes
+            .iter()
+            .filter(|lane| lane.will_continue)
+            .all(|lane| lane.is_greedy);
+        if !all_continuing_greedy && !ahead_seqs.is_empty() {
             let cb_a_res = {
                 let cap = committed_lanes.len() * 14 + ahead_seqs.len() * 2;
                 let mut cb_a_refs: Vec<&MxArray> = Vec::with_capacity(cap);
@@ -7409,9 +7673,39 @@ impl MuseGlimmerInner {
             }
         } else {
             let async_submit_res = {
-                let cap = pending_pool_writes.len() + committed_lanes.len() * 16;
+                let cap =
+                    pending_pool_writes.len() + committed_lanes.len() * 16 + ahead_seqs.len() * 2;
                 let mut submit_refs: Vec<&MxArray> = Vec::with_capacity(cap);
                 let mut seen: HashSet<usize> = HashSet::with_capacity(cap);
+                // Reserve DecodeAhead output pointers so they are placed unconditionally
+                // LAST for MLX LIFO co-scheduling inside the single merged CommandBuffer.
+                let mut tail_outputs: Vec<&MxArray> = Vec::with_capacity(ahead_seqs.len() * 2);
+                for &seq_id in &ahead_seqs {
+                    if let Some(ref pre) = self.prefetched_multi_lane_tree
+                        && let Some(entry) = pre.entries.get(&seq_id)
+                    {
+                        if !entry.candidates.is_available() {
+                            seen.insert(entry.candidates.as_raw_ptr() as usize);
+                            tail_outputs.push(&entry.candidates);
+                        }
+                        if !entry.scores.is_available() {
+                            seen.insert(entry.scores.as_raw_ptr() as usize);
+                            tail_outputs.push(&entry.scores);
+                        }
+                    }
+                    if let Some(state) = self.scheduled_dflash_states.get(&seq_id)
+                        && let Some(ref pre) = state.prefetched_tree_lattice
+                    {
+                        if !pre.candidates.is_available() {
+                            seen.insert(pre.candidates.as_raw_ptr() as usize);
+                            tail_outputs.push(&pre.candidates);
+                        }
+                        if !pre.scores.is_available() {
+                            seen.insert(pre.scores.as_raw_ptr() as usize);
+                            tail_outputs.push(&pre.scores);
+                        }
+                    }
+                }
                 for arr in &pending_pool_writes {
                     if !arr.is_available() && seen.insert(arr.as_raw_ptr() as usize) {
                         submit_refs.push(arr);
@@ -7439,6 +7733,12 @@ impl MuseGlimmerInner {
                         }
                     }
                 }
+                let mut tail_seen: HashSet<usize> = HashSet::with_capacity(tail_outputs.len());
+                for arr in tail_outputs {
+                    if tail_seen.insert(arr.as_raw_ptr() as usize) {
+                        submit_refs.push(arr);
+                    }
+                }
                 if submit_refs.is_empty() {
                     Ok(())
                 } else {
@@ -7451,70 +7751,91 @@ impl MuseGlimmerInner {
             for lane in &committed_lanes {
                 timeline::lane_mark(lane.seq_id, Mark::BoundarySubmit);
             }
-            if let Err(err) = async_submit_res {
-                tracing::warn!(
-                    error = %err,
-                    lanes = committed_lanes.len(),
-                    "Muse-Glimmer multi-lane tree merged async commit failed; \
-                     submitting target KV writes and isolating per lane"
-                );
-                if let Err(kv_err) = self
-                    .submit_pending_pool_writes_async("muse_scheduled_multi_lane_tree_kv_fallback")
-                {
-                    drop(pending_pool_writes);
-                    let rollback_lanes = make_rollback_lanes(&committed_lanes);
-                    self.rollback_failed_multi_lane_commit(
-                        &rollback_lanes,
-                        pre_commit_pool_snapshot.take(),
-                    );
-                    return Err(kv_err);
-                }
-                for lane in &committed_lanes {
-                    let dw_err = self
-                        .paged
-                        .as_ref()
-                        .and_then(|rt| rt.draft_windows.get(&lane.seq_id))
-                        .and_then(|dw| {
-                            let mut arrs = Vec::new();
-                            dw.collect_arrays(&mut arrs);
-                            arrs.retain(|a| !a.is_available());
-                            if arrs.is_empty() {
-                                None
-                            } else {
-                                MxArray::eval_arrays_with_context(
-                                    &arrs,
-                                    "muse_multi_lane_tree_dw_fallback",
-                                )
-                                .err()
-                            }
-                        });
-                    if dw_err.is_some()
-                        && let Some(rt) = self.paged.as_mut()
-                    {
-                        rt.invalidate_draft_window(lane.seq_id);
+            match async_submit_res {
+                Ok(()) => {
+                    // Once `async_eval` has submitted the post-prefetch ring handles, clear
+                    // `pre_propose_handles` so subsequent graph operations ALWAYS observe
+                    // the in-flight `store_window_tail` dataflow edge.
+                    for &seq_id in &ahead_seqs {
+                        if let Some(state) = self.scheduled_dflash_states.get_mut(&seq_id)
+                            && let ScheduledDraftContext::Dflash2(ctx) = &mut state.context
+                        {
+                            ctx.cache.clear_pre_propose_handles();
+                        }
                     }
-                    let ctx_err =
-                        self.scheduled_dflash_states
-                            .get(&lane.seq_id)
-                            .and_then(|state| {
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        lanes = committed_lanes.len(),
+                        "Muse-Glimmer multi-lane tree merged async commit failed; \
+                         dropping prefetched drafts, submitting target KV writes, and isolating per lane"
+                    );
+                    for seq_id in ahead_seqs {
+                        self.clear_prefetched_multi_lane_tree_for(seq_id);
+                        if let Some(state) = self.scheduled_dflash_states.get_mut(&seq_id) {
+                            state.clear_prefetched_tree_lattice();
+                        }
+                        self.restore_scheduled_dflash_handles(seq_id);
+                    }
+                    if let Err(kv_err) = self.submit_pending_pool_writes_async(
+                        "muse_scheduled_multi_lane_tree_kv_fallback",
+                    ) {
+                        drop(pending_pool_writes);
+                        let rollback_lanes = make_rollback_lanes(&committed_lanes);
+                        self.rollback_failed_multi_lane_commit(
+                            &rollback_lanes,
+                            pre_commit_pool_snapshot.take(),
+                        );
+                        return Err(kv_err);
+                    }
+                    for lane in &committed_lanes {
+                        let dw_err = self
+                            .paged
+                            .as_ref()
+                            .and_then(|rt| rt.draft_windows.get(&lane.seq_id))
+                            .and_then(|dw| {
                                 let mut arrs = Vec::new();
-                                state.context.collect_arrays(&mut arrs);
+                                dw.collect_arrays(&mut arrs);
                                 arrs.retain(|a| !a.is_available());
                                 if arrs.is_empty() {
                                     None
                                 } else {
                                     MxArray::eval_arrays_with_context(
                                         &arrs,
-                                        "muse_multi_lane_tree_ctx_fallback",
+                                        "muse_multi_lane_tree_dw_fallback",
                                     )
                                     .err()
                                 }
                             });
-                    if ctx_err.is_some() {
-                        self.scheduled_dflash_states.remove(&lane.seq_id);
-                        self.dflash2_turn_contexts.remove(&lane.seq_id);
-                        if let Some(rt) = self.paged.as_mut() {
+                        if dw_err.is_some()
+                            && let Some(rt) = self.paged.as_mut()
+                        {
                             rt.invalidate_draft_window(lane.seq_id);
+                        }
+                        let ctx_err =
+                            self.scheduled_dflash_states
+                                .get(&lane.seq_id)
+                                .and_then(|state| {
+                                    let mut arrs = Vec::new();
+                                    state.context.collect_arrays(&mut arrs);
+                                    arrs.retain(|a| !a.is_available());
+                                    if arrs.is_empty() {
+                                        None
+                                    } else {
+                                        MxArray::eval_arrays_with_context(
+                                            &arrs,
+                                            "muse_multi_lane_tree_ctx_fallback",
+                                        )
+                                        .err()
+                                    }
+                                });
+                        if ctx_err.is_some() {
+                            self.scheduled_dflash_states.remove(&lane.seq_id);
+                            self.dflash2_turn_contexts.remove(&lane.seq_id);
+                            if let Some(rt) = self.paged.as_mut() {
+                                rt.invalidate_draft_window(lane.seq_id);
+                            }
                         }
                     }
                 }
@@ -8606,6 +8927,7 @@ pub mod tests {
             sliding_cold_checkpoints: HashMap::new(),
             commit_flushed_dflash_seqs: HashSet::new(),
             prefill_runs: HashMap::new(),
+            last_contended_prefill_window: None,
             config,
         })
     }

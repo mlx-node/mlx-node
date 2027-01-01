@@ -7408,7 +7408,14 @@ impl QuantizedLinear {
         softcap: f32,
         suppressed_token: Option<u32>,
     ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
-        self.try_q4k_head_topk64_inner(x, valid_vocab, top_k, softcap, suppressed_token)
+        self.try_q4k_head_topk64_with_flags_inner(
+            x,
+            valid_vocab,
+            top_k,
+            softcap,
+            suppressed_token,
+            0,
+        )
     }
 
     #[cfg(feature = "test-hooks")]
@@ -7421,16 +7428,70 @@ impl QuantizedLinear {
         softcap: f32,
         suppressed_token: Option<u32>,
     ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
-        self.try_q4k_head_topk64_inner(x, valid_vocab, top_k, softcap, suppressed_token)
+        self.try_q4k_head_topk64_with_flags_inner(
+            x,
+            valid_vocab,
+            top_k,
+            softcap,
+            suppressed_token,
+            0,
+        )
     }
 
-    fn try_q4k_head_topk64_inner(
+    /// Fused 2-stage `q4k@t64` (general or uniform `q4ku`, `1 <= M <= 32`)
+    /// zero-DRAM softcap + optional suppressed-token mask + top-K
+    /// (`1 <= top_k <= 64`) emitting `(top_ids [M, top_k] i32,
+    /// top_vals [M, top_k] f32, masses [M, 3] u32)` directly in ascending
+    /// `(val ASC, id DESC)` order (max / smallest-id tie at `top_k - 1`) while
+    /// skipping full-vocab online-softmax mass computation (writing
+    /// deterministic zeros to `masses`).
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn try_q4k_head_topk64_ascending_no_mass(
         &self,
         x: &MxArray,
         valid_vocab: usize,
         top_k: usize,
         softcap: f32,
         suppressed_token: Option<u32>,
+    ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+        self.try_q4k_head_topk64_with_flags_inner(
+            x,
+            valid_vocab,
+            top_k,
+            softcap,
+            suppressed_token,
+            mlx_sys::MLX_KQUANT_TOPK64_FLAG_SKIP_MASS | mlx_sys::MLX_KQUANT_TOPK64_FLAG_ASCENDING,
+        )
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn try_q4k_head_topk64_ascending_no_mass(
+        &self,
+        x: &MxArray,
+        valid_vocab: usize,
+        top_k: usize,
+        softcap: f32,
+        suppressed_token: Option<u32>,
+    ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+        self.try_q4k_head_topk64_with_flags_inner(
+            x,
+            valid_vocab,
+            top_k,
+            softcap,
+            suppressed_token,
+            mlx_sys::MLX_KQUANT_TOPK64_FLAG_SKIP_MASS | mlx_sys::MLX_KQUANT_TOPK64_FLAG_ASCENDING,
+        )
+    }
+
+    fn try_q4k_head_topk64_with_flags_inner(
+        &self,
+        x: &MxArray,
+        valid_vocab: usize,
+        top_k: usize,
+        softcap: f32,
+        suppressed_token: Option<u32>,
+        flags: u32,
     ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
         if !softcap.is_finite()
             || softcap < 0.0
@@ -7466,6 +7527,7 @@ impl QuantizedLinear {
                 top_k as i32,
                 softcap,
                 suppressed_token.unwrap_or(u32::MAX),
+                flags,
                 &mut out_ids,
                 &mut out_vals,
                 &mut out_masses,
