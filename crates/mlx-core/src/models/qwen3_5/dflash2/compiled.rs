@@ -1019,15 +1019,12 @@ impl DFlash2Model {
         rows: i64,
         inputs: &mut Vec<MxArray>,
     ) -> Result<Option<(bool, bool, usize)>> {
-        let (start, end, ring_slots) = (
-            context.layers[0].start,
-            context.layers[0].end,
-            context.layers[0].slots(),
-        );
+        let query_base = context.logical_len;
+        let (windows, mask_memo) = context.active_windows_and_mask_memo_mut();
+        let (start, end, ring_slots) = (windows[0].start, windows[0].end, windows[0].slots());
         // An empty window has no full buffer owner; keep the eager path.
         if start == end
-            || context
-                .layers
+            || windows
                 .iter()
                 .any(|w| (w.start, w.end, w.slots()) != (start, end, ring_slots))
         {
@@ -1035,7 +1032,7 @@ impl DFlash2Model {
         }
         let window_size = self.config.sliding_window as i64;
         let mut min_cap = i64::MAX;
-        for window in &context.layers {
+        for window in windows.iter() {
             let (Some(keys), Some(values)) = (&window.keys, &window.values) else {
                 return Ok(None);
             };
@@ -1052,7 +1049,7 @@ impl DFlash2Model {
             min_cap = min_cap.min(k_cap);
         }
 
-        let bucket_ctx = if !context.layers[0].wrapped() {
+        let bucket_ctx = if !windows[0].wrapped() {
             cuda_bucketed_ctx_len(start, end, ring_slots, rows, min_cap)
         } else {
             None
@@ -1060,7 +1057,7 @@ impl DFlash2Model {
 
         let mask = if let Some(bctx) = bucket_ctx {
             Some(build_bucketed_linear_mask(
-                i64::from(context.logical_len),
+                i64::from(query_base),
                 rows,
                 start,
                 end,
@@ -1069,9 +1066,9 @@ impl DFlash2Model {
                 self.config.is_causal,
             )?)
         } else {
-            context.layers[0].block_mask(
-                &mut context.mask_memo,
-                context.logical_len,
+            windows[0].block_mask(
+                mask_memo,
+                query_base,
                 rows,
                 window_size,
                 self.config.is_causal,
@@ -1092,7 +1089,7 @@ impl DFlash2Model {
         }
         let windows_at = inputs.len();
         let mut over_nax_limit = false;
-        for window in &context.layers {
+        for window in windows.iter() {
             let (Some(keys), Some(values)) = (&window.keys, &window.values) else {
                 return Ok(None);
             };
@@ -1272,7 +1269,7 @@ impl DFlash2Model {
         )?
         .ok_or_else(|| Error::from_reason("compiled draft invocation failed"))?;
         for (window, pair) in context
-            .layers
+            .active_windows()
             .iter()
             .zip(outputs[cache_output_at..].as_chunks::<2>().0)
         {
@@ -1292,7 +1289,7 @@ impl DFlash2Model {
             }
         }
         for (window, pair) in context
-            .layers
+            .active_windows_mut()
             .iter_mut()
             .zip(outputs[cache_output_at..].as_chunks::<2>().0)
         {
@@ -1461,7 +1458,7 @@ impl DFlash2Model {
         )?
         .ok_or_else(|| Error::from_reason("compiled embedded draft invocation failed"))?;
         for (window, pair) in context
-            .layers
+            .active_windows()
             .iter()
             .zip(outputs[cache_output_at..].as_chunks::<2>().0)
         {
@@ -1481,7 +1478,7 @@ impl DFlash2Model {
             }
         }
         for (window, pair) in context
-            .layers
+            .active_windows_mut()
             .iter_mut()
             .zip(outputs[cache_output_at..].as_chunks::<2>().0)
         {
@@ -1629,7 +1626,7 @@ impl DFlash2Model {
         )?
         .ok_or_else(|| Error::from_reason("compiled draft lattice invocation failed"))?;
         for (window, pair) in context
-            .layers
+            .active_windows()
             .iter()
             .zip(outputs[cache_output_at..].as_chunks::<2>().0)
         {
@@ -1649,7 +1646,7 @@ impl DFlash2Model {
             }
         }
         for (window, pair) in context
-            .layers
+            .active_windows_mut()
             .iter_mut()
             .zip(outputs[cache_output_at..].as_chunks::<2>().0)
         {
@@ -1831,7 +1828,7 @@ impl DFlash2Model {
         )?
         .ok_or_else(|| Error::from_reason("compiled embedded draft lattice invocation failed"))?;
         for (window, pair) in context
-            .layers
+            .active_windows()
             .iter()
             .zip(outputs[cache_output_at..].as_chunks::<2>().0)
         {
@@ -1851,7 +1848,7 @@ impl DFlash2Model {
             }
         }
         for (window, pair) in context
-            .layers
+            .active_windows_mut()
             .iter_mut()
             .zip(outputs[cache_output_at..].as_chunks::<2>().0)
         {
@@ -1937,7 +1934,7 @@ impl DFlash2Model {
         )?
         .ok_or_else(|| Error::from_reason("compiled draft body invocation failed"))?;
         for (window, pair) in context
-            .layers
+            .active_windows()
             .iter()
             .zip(outputs[cache_output_at..].as_chunks::<2>().0)
         {
@@ -1957,7 +1954,7 @@ impl DFlash2Model {
             }
         }
         for (window, pair) in context
-            .layers
+            .active_windows_mut()
             .iter_mut()
             .zip(outputs[cache_output_at..].as_chunks::<2>().0)
         {
@@ -2012,24 +2009,21 @@ impl DFlash2Model {
         let mut nax_bitmask: u8 = 0;
 
         for (lane_idx, ctx) in contexts.iter_mut().enumerate() {
-            if ctx.layers.len() != num_layers {
+            let query_base = ctx.logical_len;
+            let (windows, mask_memo) = ctx.active_windows_and_mask_memo_mut();
+            if windows.len() != num_layers {
                 return Ok(None);
             }
-            let (start, end, ring_slots) = (
-                ctx.layers[0].start,
-                ctx.layers[0].end,
-                ctx.layers[0].slots(),
-            );
+            let (start, end, ring_slots) = (windows[0].start, windows[0].end, windows[0].slots());
             if start == end
-                || ctx
-                    .layers
+                || windows
                     .iter()
                     .any(|w| (w.start, w.end, w.slots()) != (start, end, ring_slots))
             {
                 return Ok(None);
             }
             let mut min_cap = i64::MAX;
-            for window in &ctx.layers {
+            for window in windows.iter() {
                 let (Some(keys), Some(values)) = (&window.keys, &window.values) else {
                     return Ok(None);
                 };
@@ -2045,14 +2039,14 @@ impl DFlash2Model {
                 }
                 min_cap = min_cap.min(k_cap);
             }
-            let bucket_ctx = if !ctx.layers[0].wrapped() {
+            let bucket_ctx = if !windows[0].wrapped() {
                 cuda_bucketed_ctx_len(start, end, ring_slots, rows, min_cap)
             } else {
                 None
             };
             let mask = if let Some(bctx) = bucket_ctx {
                 Some(build_bucketed_linear_mask(
-                    i64::from(ctx.logical_len),
+                    i64::from(query_base),
                     rows,
                     start,
                     end,
@@ -2061,9 +2055,9 @@ impl DFlash2Model {
                     self.config.is_causal,
                 )?)
             } else {
-                ctx.layers[0].block_mask(
-                    &mut ctx.mask_memo,
-                    ctx.logical_len,
+                windows[0].block_mask(
+                    mask_memo,
+                    query_base,
                     rows,
                     window_size,
                     self.config.is_causal,
@@ -2077,7 +2071,7 @@ impl DFlash2Model {
             }
             let mut ranges = Vec::with_capacity(num_layers);
             let mut within_nax_limit = true;
-            for window in &ctx.layers {
+            for window in windows.iter() {
                 let range = if let Some(bctx) = bucket_ctx {
                     (0, bctx + rows)
                 } else {
@@ -2092,7 +2086,7 @@ impl DFlash2Model {
             if within_nax_limit {
                 nax_bitmask |= 1u8 << lane_idx;
             }
-            query_bases.push(ctx.logical_len);
+            query_bases.push(query_base);
             lane_masks.push(mask);
             lane_ranges.push(ranges);
         }
@@ -2114,9 +2108,10 @@ impl DFlash2Model {
             }
         }
         let windows_at = inputs.len();
+        #[allow(clippy::needless_range_loop)]
         for layer_idx in 0..num_layers {
             for lane_idx in 0..n {
-                let window = &contexts[lane_idx].layers[layer_idx];
+                let window = &contexts[lane_idx].active_windows()[layer_idx];
                 let (Some(keys), Some(values)) = (&window.keys, &window.values) else {
                     return Ok(None);
                 };
@@ -2181,9 +2176,8 @@ impl DFlash2Model {
         for layer_idx in 0..num_layers {
             for (lane_idx, ctx) in contexts.iter().enumerate() {
                 let base = cache_output_at + (layer_idx * n + lane_idx) * 2;
-                let (Some(keys), Some(values)) =
-                    (&ctx.layers[layer_idx].keys, &ctx.layers[layer_idx].values)
-                else {
+                let win = &ctx.active_windows()[layer_idx];
+                let (Some(keys), Some(values)) = (&win.keys, &win.values) else {
                     return Err(Error::from_reason(
                         "compiled batched draft body returned incompatible cache buffers",
                     ));
@@ -2202,8 +2196,9 @@ impl DFlash2Model {
         for layer_idx in 0..num_layers {
             for (lane_idx, ctx) in contexts.iter_mut().enumerate() {
                 let base = cache_output_at + (layer_idx * n + lane_idx) * 2;
-                ctx.layers[layer_idx].keys = Some(outputs[base].clone());
-                ctx.layers[layer_idx].values = Some(outputs[base + 1].clone());
+                let win = &mut ctx.active_windows_mut()[layer_idx];
+                win.keys = Some(outputs[base].clone());
+                win.values = Some(outputs[base + 1].clone());
             }
         }
         Ok(Some(outputs[0].clone()))

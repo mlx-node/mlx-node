@@ -55,12 +55,17 @@ use mlx_sys as sys;
 use napi::bindgen_prelude::*;
 use rand::Rng;
 
+use cache::ProjectedContext;
 #[cfg(not(feature = "test-hooks"))]
 use cache::kquant_rows_merge;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use cache::kquant_rows_merge;
-pub use cache::{DFlash2AppendRollback, DFlash2ContextCache, DRAFT_RING_GUARD_SLOTS};
+pub use cache::{
+    ARCHIVE_MAX_BLOCKS, ARCHIVE_MIN_BLOCKS, ARCHIVE_RECENT_TAIL, ARCHIVE_REFRESH_INTERVAL,
+    DFlash2AppendRollback, DFlash2ContextCache, DRAFT_ARCHIVE_CAP, DRAFT_RING_GUARD_SLOTS,
+    DraftKvArchive, filter_archive_blocks,
+};
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use cache::{DraftKvWindow, RING_ALLOCATIONS, store_window_tail};
@@ -112,6 +117,62 @@ pub use crate::engine::dspark_turn::{non_causal_sliding_mask, parallel_query_ids
 use crate::models::quantized_linear::{LinearProj, QuantizedLinear};
 use crate::nn::{Embedding, RMSNorm};
 use crate::sampling::{SparseDistribution, is_greedy_temperature};
+
+#[derive(Clone, Copy)]
+enum BatchedStoreTarget {
+    Window,
+    Archive,
+    Virtual,
+}
+
+struct BatchedStorePlan {
+    lane_idx: usize,
+    layer_idx: usize,
+    target: BatchedStoreTarget,
+    slot: i32,
+    first: i64,
+    second: i64,
+    rows: i64,
+}
+
+pub(super) struct LaneProjectedKv {
+    pub(super) kv: Vec<(MxArray, MxArray)>,
+    pub(super) pre_rope_kv: Option<Vec<(MxArray, MxArray)>>,
+}
+
+fn kv_store_pair_matches_contract(
+    bk: &MxArray,
+    bv: &MxArray,
+    k: &MxArray,
+    v: &MxArray,
+    rows: i64,
+    slot: i64,
+    first: i64,
+    second: i64,
+) -> Result<bool> {
+    let bk_shape = bk.shape()?;
+    let bv_shape = bv.shape()?;
+    let k_shape = k.shape()?;
+    let v_shape = v.shape()?;
+    Ok(bk_shape.len() == 4
+        && bv_shape.len() == 4
+        && k_shape.len() == 4
+        && v_shape.len() == 4
+        && bk.dtype()? == k.dtype()?
+        && bv.dtype()? == v.dtype()?
+        && bk_shape[0] == k_shape[0]
+        && bk_shape[1] == k_shape[1]
+        && bk_shape[3] == k_shape[3]
+        && bv_shape[0] == v_shape[0]
+        && bv_shape[1] == v_shape[1]
+        && bv_shape[3] == v_shape[3]
+        && k_shape[2] == rows
+        && v_shape[2] == rows
+        && slot + first <= bk_shape[2]
+        && slot + first <= bv_shape[2]
+        && second <= bk_shape[2]
+        && second <= bv_shape[2])
+}
 
 /// Proposals one DFlash2 cycle drafts (Splash `SPLASH_DRAFT_PROPOSAL_TOKENS`).
 pub const DFLASH2_DRAFT_PROPOSALS: usize = 7;
@@ -1288,6 +1349,73 @@ impl DFlash2Model {
             .collect())
     }
 
+    /// Single-pass context K/V projection returning `(k_pre_rope, k_post_rope, v)`
+    /// per layer as `[B, HK, T, D]` with zero extra matmuls (used when
+    /// [`DraftKvArchive`] is active).
+    pub(super) fn project_context_rows_with_pre_rope(
+        &self,
+        fused_context: &MxArray,
+        base: i32,
+        retained_rows: Option<i64>,
+    ) -> Result<Vec<(MxArray, MxArray, MxArray)>> {
+        let Some(context_kv) = self.context_kv.as_ref().filter(|_| {
+            fused_context
+                .shape_at(1)
+                .is_ok_and(|rows| rows <= self.merged_rows())
+        }) else {
+            return self
+                .layers
+                .iter()
+                .map(|layer| {
+                    layer.attention.project_context_rows_with_pre_rope(
+                        fused_context,
+                        base,
+                        retained_rows,
+                    )
+                })
+                .collect();
+        };
+        let Some(first) = self.layers.first() else {
+            return Ok(Vec::new());
+        };
+        let kv_width = first.attention.num_kv_heads * first.attention.head_dim;
+        let bounds = (1..2 * self.layers.len() as i64)
+            .map(|i| i * kv_width)
+            .collect::<Vec<_>>();
+        let parts = context_kv
+            .forward(fused_context)?
+            .split_sections(&bounds, -1)?;
+        let mut pre_rope_keys = Vec::with_capacity(self.layers.len());
+        let mut values = Vec::with_capacity(self.layers.len());
+        for (layer, pair) in self.layers.iter().zip(parts.as_chunks::<2>().0) {
+            let attention = &layer.attention;
+            let key_prefix = retained_rows
+                .map(|rows| pair[0].slice_axis(1, 0, rows))
+                .transpose()?;
+            let key_rows = key_prefix.as_ref().unwrap_or(&pair[0]);
+            let pre_rope = attention.finish_keys_pre_rope(key_rows)?;
+            pre_rope_keys.push(pre_rope);
+            let value_prefix = retained_rows
+                .map(|rows| pair[1].slice_axis(1, 0, rows))
+                .transpose()?;
+            values.push(attention.finish_values(value_prefix.as_ref().unwrap_or(&pair[1]))?);
+        }
+        let roped = first.attention.rope.forward(
+            &MxArray::concatenate_many(pre_rope_keys.iter().collect(), Some(1))?,
+            Some(base),
+        )?;
+        let head_bounds = (1..self.layers.len() as i64)
+            .map(|i| i * first.attention.num_kv_heads)
+            .collect::<Vec<_>>();
+        let roped_layers = roped.split_sections(&head_bounds, 1)?;
+        Ok(pre_rope_keys
+            .into_iter()
+            .zip(roped_layers)
+            .zip(values)
+            .map(|((k_pre, k_post), v)| (k_pre, k_post, v))
+            .collect())
+    }
+
     /// Append `[1, keep, H]` fused context rows into `cache` at `base`,
     /// projecting every layer's K/V and storing all layers' ring slots in
     /// ONE batched `mlx_kv_store_rows` GPU dispatch when eligible (collapsing
@@ -1353,7 +1481,7 @@ impl DFlash2Model {
                 num_layers
             )));
         }
-        let next = cache
+        let _next = cache
             .logical_len
             .checked_add(i32::try_from(token_ids.len()).map_err(|_| {
                 Error::from_reason(format!(
@@ -1363,120 +1491,280 @@ impl DFlash2Model {
             })?)
             .ok_or_else(|| Error::from_reason("DFlash2 context length overflow"))?;
 
-        let base_i64 = i64::from(base);
-        let window_rows = (self.config.sliding_window as i64).max(2) - 1;
-        let can_batch_pre = num_layers >= 2
-            && num_layers * 2 <= 256
-            && rows > 0
-            && rows < window_rows
-            && base_i64 >= 0
-            && unsafe { sys::mlx_kv_store_batched_available() }
-            && cache.layers.iter().all(|w| {
-                let slots = w.slots();
-                w.keys.is_some()
-                    && w.values.is_some()
-                    && w.end == base_i64
-                    && slots > window_rows
-                    && i32::try_from(base_i64 % slots).is_ok()
-            });
-        if !can_batch_pre {
+        if rows == 0 {
             return cache.append(self, fused_context, base, token_ids);
         }
 
-        let kv = self.project_context(fused_context, base)?;
-        if kv.len() != num_layers {
-            return Err(Error::from_reason(format!(
-                "DFlash2 context append projected {} layers for {} windows",
-                kv.len(),
-                num_layers
-            )));
-        }
-
-        // Verify exact buffer geometry, dtypes, and ring bounds before calling
-        // `mlx_kv_store_rows` so contract mismatches fall back cleanly without
-        // stderr noise or partial mutation.
-        let mut layer_plans = Vec::with_capacity(num_layers);
-        let mut shapes_ok = true;
-        for (w, (k, v)) in cache.layers.iter().zip(kv.iter()) {
-            let (Some(bk), Some(bv)) = (&w.keys, &w.values) else {
-                shapes_ok = false;
-                break;
-            };
-            let bk_shape = bk.shape()?;
-            let bv_shape = bv.shape()?;
-            let k_shape = k.shape()?;
-            let v_shape = v.shape()?;
-            if bk_shape.len() != 4
-                || bv_shape.len() != 4
-                || k_shape.len() != 4
-                || v_shape.len() != 4
-                || bk.dtype()? != k.dtype()?
-                || bv.dtype()? != v.dtype()?
-                || bk_shape[0] != k_shape[0]
-                || bk_shape[1] != k_shape[1]
-                || bk_shape[3] != k_shape[3]
-                || bv_shape[0] != v_shape[0]
-                || bv_shape[1] != v_shape[1]
-                || bv_shape[3] != v_shape[3]
-                || k_shape[2] != rows
-                || v_shape[2] != rows
-            {
-                shapes_ok = false;
-                break;
+        let proj = if cache.archive.is_some() {
+            let triples = self.project_context_rows_with_pre_rope(fused_context, base, None)?;
+            let mut kv = Vec::with_capacity(triples.len());
+            let mut pre_rope = Vec::with_capacity(triples.len());
+            for (k_pre, k_post, v) in triples {
+                kv.push((k_post, v.clone()));
+                pre_rope.push((k_pre, v));
             }
-            let slots = w.slots();
-            let slot = base_i64 % slots;
-            let first = rows.min(slots - slot);
-            let second = rows - first;
-            if slot + first > bk_shape[2]
-                || slot + first > bv_shape[2]
-                || second > bk_shape[2]
-                || second > bv_shape[2]
-            {
-                shapes_ok = false;
-                break;
+            LaneProjectedKv {
+                kv,
+                pre_rope_kv: Some(pre_rope),
             }
-            layer_plans.push((slot as i32, first, second));
-        }
-        if !shapes_ok {
-            return cache.append(self, fused_context, base, token_ids);
-        }
+        } else {
+            LaneProjectedKv {
+                kv: self.project_context(fused_context, base)?,
+                pre_rope_kv: None,
+            }
+        };
+        self.store_projected_kv_single(cache, proj, base, rows, token_ids)
+    }
 
-        // Segment 1: store `[slot, slot + first)` across ALL layers in ONE
-        // `mlx_kv_store_rows` GPU table dispatch (`2 * num_layers` tensors).
-        let n_tensors = num_layers * 2;
-        let mut seg1_keepalive: Vec<MxArray> = Vec::new();
-        let mut dst_ptrs: Vec<*mut sys::mlx_array> = Vec::with_capacity(n_tensors);
-        let mut src_ptrs: Vec<*mut sys::mlx_array> = Vec::with_capacity(n_tensors);
-        let mut offsets: Vec<i32> = Vec::with_capacity(n_tensors);
-        let mut out_ptrs: Vec<*mut sys::mlx_array> = vec![std::ptr::null_mut(); n_tensors];
-
-        for ((w, (k, v)), &(slot, first, _)) in
-            cache.layers.iter().zip(kv.iter()).zip(layer_plans.iter())
+    /// Try to store all lanes' `(Window, Archive, aligned Virtual)` K/V rings
+    /// in ONE `mlx_kv_store_rows` dispatch (plus ONE second dispatch only if
+    /// any ring wraps around its physical slot count).
+    ///
+    /// Validates ALL buffers, dtypes, shapes, ring bounds, and tensor count
+    /// (`<= 256`) BEFORE mutating any cache state or dispatching GPU work.
+    /// Returns `Ok(true)` when all lanes were stored and metadata advanced,
+    /// or `Ok(false)` (with zero mutations) when the caller should fall back
+    /// to per-lane / unbatched `append_projected`.
+    pub(super) fn try_batched_store_lanes(
+        &self,
+        lanes: &mut [(&mut DFlash2ContextCache, &[u32])],
+        segments: &[(i32, usize)],
+        per_lane_proj: &[LaneProjectedKv],
+    ) -> Result<bool> {
+        let num_lanes = lanes.len();
+        let num_layers = self.layers.len();
+        if num_lanes == 0
+            || num_layers == 0
+            || segments.len() != num_lanes
+            || per_lane_proj.len() != num_lanes
+            || !unsafe { sys::mlx_kv_store_batched_available() }
         {
-            let (Some(bk), Some(bv)) = (&w.keys, &w.values) else {
-                return cache.append(self, fused_context, base, token_ids);
+            return Ok(false);
+        }
+
+        let mut plans: Vec<BatchedStorePlan> =
+            Vec::with_capacity(num_lanes.saturating_mul(num_layers).saturating_mul(3));
+        let mut lane_invalidate_virtual: Vec<bool> = Vec::with_capacity(num_lanes);
+
+        for (lane_idx, ((cache, token_ids), &(base, keep))) in
+            lanes.iter().zip(segments.iter()).enumerate()
+        {
+            let rows = keep as i64;
+            let base_i64 = i64::from(base);
+            if rows <= 0
+                || base_i64 < 0
+                || keep != token_ids.len()
+                || cache.layers.len() != num_layers
+                || i32::try_from(keep)
+                    .ok()
+                    .and_then(|k| base.checked_add(k))
+                    .is_none()
+            {
+                return Ok(false);
+            }
+            let proj = &per_lane_proj[lane_idx];
+            if proj.kv.len() != num_layers {
+                return Ok(false);
+            }
+
+            // 1. Main sliding window ring (`cache.layers`)
+            for (layer_idx, (w, (k, v))) in cache.layers.iter().zip(proj.kv.iter()).enumerate() {
+                let window_rows = w.window();
+                let slots = w.slots();
+                let (Some(bk), Some(bv)) = (&w.keys, &w.values) else {
+                    return Ok(false);
+                };
+                if w.end != base_i64 || rows >= window_rows || slots <= window_rows {
+                    return Ok(false);
+                }
+                let slot_i64 = base_i64 % slots;
+                let Ok(slot) = i32::try_from(slot_i64) else {
+                    return Ok(false);
+                };
+                let first = rows.min(slots - slot_i64);
+                let second = rows - first;
+                if !kv_store_pair_matches_contract(bk, bv, k, v, rows, slot_i64, first, second)? {
+                    return Ok(false);
+                }
+                plans.push(BatchedStorePlan {
+                    lane_idx,
+                    layer_idx,
+                    target: BatchedStoreTarget::Window,
+                    slot,
+                    first,
+                    second,
+                    rows,
+                });
+            }
+
+            // 2. Optional 16K pre-RoPE archive ring (`cache.archive`)
+            if let Some(archive) = cache.archive.as_ref() {
+                let Some(pre_rope_kv) = proj.pre_rope_kv.as_ref() else {
+                    return Ok(false);
+                };
+                let cap = archive.cap() as i64;
+                let slots = archive.slots();
+                if archive.layers.len() != num_layers
+                    || pre_rope_kv.len() != num_layers
+                    || !archive.has_buffers()
+                    || archive.end != base_i64
+                    || cap <= 0
+                    || slots < cap
+                    || rows >= cap
+                {
+                    return Ok(false);
+                }
+                let slot_i64 = base_i64 % slots;
+                let Ok(slot) = i32::try_from(slot_i64) else {
+                    return Ok(false);
+                };
+                let first = rows.min(slots - slot_i64);
+                let second = rows - first;
+                for (layer_idx, (arch_layer, (k_pre, v))) in
+                    archive.layers.iter().zip(pre_rope_kv.iter()).enumerate()
+                {
+                    let (Some(bk), Some(bv)) = (&arch_layer.keys_pre_rope, &arch_layer.values)
+                    else {
+                        return Ok(false);
+                    };
+                    if !kv_store_pair_matches_contract(
+                        bk, bv, k_pre, v, rows, slot_i64, first, second,
+                    )? {
+                        return Ok(false);
+                    }
+                    plans.push(BatchedStorePlan {
+                        lane_idx,
+                        layer_idx,
+                        target: BatchedStoreTarget::Archive,
+                        slot,
+                        first,
+                        second,
+                        rows,
+                    });
+                }
+            }
+
+            // 3. Optional retrieved virtual window ring (`cache.virtual_windows`)
+            let mut invalidate_virtual = false;
+            if let Some(v_wins) = cache.virtual_windows.as_ref() {
+                let aligned = v_wins.len() == num_layers
+                    && !v_wins.is_empty()
+                    && rows < v_wins[0].window()
+                    && v_wins.iter().all(|w| w.end == base_i64);
+                if aligned {
+                    for (layer_idx, (vw, (k, v))) in v_wins.iter().zip(proj.kv.iter()).enumerate() {
+                        let v_window_rows = vw.window();
+                        let v_slots = vw.slots();
+                        let (Some(bk), Some(bv)) = (&vw.keys, &vw.values) else {
+                            return Ok(false);
+                        };
+                        if rows >= v_window_rows || v_slots <= v_window_rows {
+                            return Ok(false);
+                        }
+                        let slot_i64 = base_i64 % v_slots;
+                        let Ok(slot) = i32::try_from(slot_i64) else {
+                            return Ok(false);
+                        };
+                        let first = rows.min(v_slots - slot_i64);
+                        let second = rows - first;
+                        if !kv_store_pair_matches_contract(
+                            bk, bv, k, v, rows, slot_i64, first, second,
+                        )? {
+                            return Ok(false);
+                        }
+                        plans.push(BatchedStorePlan {
+                            lane_idx,
+                            layer_idx,
+                            target: BatchedStoreTarget::Virtual,
+                            slot,
+                            first,
+                            second,
+                            rows,
+                        });
+                    }
+                } else {
+                    invalidate_virtual = true;
+                }
+            }
+            lane_invalidate_virtual.push(invalidate_virtual);
+        }
+
+        let total_tensors = plans.len().saturating_mul(2);
+        if !(4..=256).contains(&total_tensors) {
+            return Ok(false);
+        }
+
+        // Segment 1: store `[slot, slot + first)` across ALL lanes × layers ×
+        // active rings in ONE `mlx_kv_store_rows` dispatch.
+        let mut seg1_keepalive: Vec<MxArray> = Vec::new();
+        let mut dst_ptrs: Vec<*mut sys::mlx_array> = Vec::with_capacity(total_tensors);
+        let mut src_ptrs: Vec<*mut sys::mlx_array> = Vec::with_capacity(total_tensors);
+        let mut offsets: Vec<i32> = Vec::with_capacity(total_tensors);
+        let mut out_ptrs: Vec<*mut sys::mlx_array> = vec![std::ptr::null_mut(); total_tensors];
+
+        for plan in &plans {
+            let cache = &lanes[plan.lane_idx].0;
+            let (bk, bv) = match plan.target {
+                BatchedStoreTarget::Window => {
+                    let w = &cache.layers[plan.layer_idx];
+                    let (Some(bk), Some(bv)) = (&w.keys, &w.values) else {
+                        return Ok(false);
+                    };
+                    (bk, bv)
+                }
+                BatchedStoreTarget::Archive => {
+                    let Some(arch) = cache.archive.as_ref() else {
+                        return Ok(false);
+                    };
+                    let l = &arch.layers[plan.layer_idx];
+                    let (Some(bk), Some(bv)) = (&l.keys_pre_rope, &l.values) else {
+                        return Ok(false);
+                    };
+                    (bk, bv)
+                }
+                BatchedStoreTarget::Virtual => {
+                    let Some(v_wins) = cache.virtual_windows.as_ref() else {
+                        return Ok(false);
+                    };
+                    let vw = &v_wins[plan.layer_idx];
+                    let (Some(bk), Some(bv)) = (&vw.keys, &vw.values) else {
+                        return Ok(false);
+                    };
+                    (bk, bv)
+                }
+            };
+            let proj = &per_lane_proj[plan.lane_idx];
+            let (k, v) = match plan.target {
+                BatchedStoreTarget::Window | BatchedStoreTarget::Virtual => {
+                    &proj.kv[plan.layer_idx]
+                }
+                BatchedStoreTarget::Archive => {
+                    let Some(pre_rope) = proj.pre_rope_kv.as_ref() else {
+                        return Ok(false);
+                    };
+                    &pre_rope[plan.layer_idx]
+                }
             };
             dst_ptrs.push(bk.as_raw_ptr());
             dst_ptrs.push(bv.as_raw_ptr());
-            if first == rows {
+            if plan.first == plan.rows {
                 src_ptrs.push(k.as_raw_ptr());
                 src_ptrs.push(v.as_raw_ptr());
             } else {
-                let k1 = k.slice_axis(2, 0, first)?;
-                let v1 = v.slice_axis(2, 0, first)?;
+                let k1 = k.slice_axis(2, 0, plan.first)?;
+                let v1 = v.slice_axis(2, 0, plan.first)?;
                 src_ptrs.push(k1.as_raw_ptr());
                 src_ptrs.push(v1.as_raw_ptr());
                 seg1_keepalive.push(k1);
                 seg1_keepalive.push(v1);
             }
-            offsets.push(slot);
-            offsets.push(slot);
+            offsets.push(plan.slot);
+            offsets.push(plan.slot);
         }
 
         let ok1 = unsafe {
             sys::mlx_kv_store_rows(
-                n_tensors as i32,
+                total_tensors as i32,
                 dst_ptrs.as_ptr(),
                 src_ptrs.as_ptr(),
                 offsets.as_ptr(),
@@ -1490,37 +1778,86 @@ impl DFlash2Model {
                     let _ = MxArray::from_handle(ptr, "dflash2_batched_store_cleanup");
                 }
             }
-            return cache.append(self, fused_context, base, token_ids);
+            return Ok(false);
         }
 
-        let mut updated: Vec<(MxArray, MxArray)> = Vec::with_capacity(num_layers);
-        for pair in out_ptrs.as_chunks::<2>().0 {
-            updated.push((
-                MxArray::from_handle(pair[0], "dflash2_batched_store:keys")?,
-                MxArray::from_handle(pair[1], "dflash2_batched_store:values")?,
-            ));
-        }
+        let adopt_raw_kv_pairs = |mut raw_ptrs: Vec<*mut sys::mlx_array>,
+                                  k_ctx: &str,
+                                  v_ctx: &str|
+         -> Result<Vec<(MxArray, MxArray)>> {
+            let cleanup = |ptrs: &mut [*mut sys::mlx_array]| {
+                for ptr in ptrs.iter_mut() {
+                    if !ptr.is_null() {
+                        unsafe { sys::mlx_array_delete(*ptr) };
+                        *ptr = std::ptr::null_mut();
+                    }
+                }
+            };
+            let mut pairs = Vec::with_capacity(raw_ptrs.len() / 2);
+            let mut idx = 0;
+            while idx + 1 < raw_ptrs.len() {
+                let k_ptr = std::mem::replace(&mut raw_ptrs[idx], std::ptr::null_mut());
+                let k = match MxArray::from_handle(k_ptr, k_ctx) {
+                    Ok(arr) => arr,
+                    Err(err) => {
+                        cleanup(&mut raw_ptrs);
+                        return Err(err);
+                    }
+                };
+                let v_ptr = std::mem::replace(&mut raw_ptrs[idx + 1], std::ptr::null_mut());
+                let v = match MxArray::from_handle(v_ptr, v_ctx) {
+                    Ok(arr) => arr,
+                    Err(err) => {
+                        cleanup(&mut raw_ptrs);
+                        return Err(err);
+                    }
+                };
+                pairs.push((k, v));
+                idx += 2;
+            }
+            cleanup(&mut raw_ptrs);
+            Ok(pairs)
+        };
 
-        // Segment 2 (wraparound only): store `[0, second)` across wrapping
-        // layers in ONE second `mlx_kv_store_rows` dispatch.
-        let wrap_layers: Vec<(usize, i64)> = layer_plans
+        let mut updated = adopt_raw_kv_pairs(
+            out_ptrs,
+            "dflash2_batched_store:keys",
+            "dflash2_batched_store:values",
+        )?;
+
+        // Segment 2 (wraparound only): store `[0, second)` across all wrapping
+        // entries (window, archive, and/or virtual) in ONE second dispatch.
+        let wrap_entries: Vec<usize> = plans
             .iter()
             .enumerate()
-            .filter_map(|(idx, &(_, first, second))| (second > 0).then_some((idx, first)))
+            .filter_map(|(plan_idx, plan)| (plan.second > 0).then_some(plan_idx))
             .collect();
-        if !wrap_layers.is_empty() {
-            let n_wrap = wrap_layers.len() * 2;
+        if !wrap_entries.is_empty() {
+            let n_wrap = wrap_entries.len() * 2;
             let mut seg2_keepalive: Vec<MxArray> = Vec::with_capacity(n_wrap);
             let mut dst2: Vec<*mut sys::mlx_array> = Vec::with_capacity(n_wrap);
             let mut src2: Vec<*mut sys::mlx_array> = Vec::with_capacity(n_wrap);
             let offsets2: Vec<i32> = vec![0; n_wrap];
             let mut out2: Vec<*mut sys::mlx_array> = vec![std::ptr::null_mut(); n_wrap];
 
-            for &(layer_idx, first) in &wrap_layers {
-                dst2.push(updated[layer_idx].0.as_raw_ptr());
-                dst2.push(updated[layer_idx].1.as_raw_ptr());
-                let k2 = kv[layer_idx].0.slice_axis(2, first, rows)?;
-                let v2 = kv[layer_idx].1.slice_axis(2, first, rows)?;
+            for &plan_idx in &wrap_entries {
+                let plan = &plans[plan_idx];
+                dst2.push(updated[plan_idx].0.as_raw_ptr());
+                dst2.push(updated[plan_idx].1.as_raw_ptr());
+                let proj = &per_lane_proj[plan.lane_idx];
+                let (k, v) = match plan.target {
+                    BatchedStoreTarget::Window | BatchedStoreTarget::Virtual => {
+                        &proj.kv[plan.layer_idx]
+                    }
+                    BatchedStoreTarget::Archive => {
+                        let Some(pre_rope) = proj.pre_rope_kv.as_ref() else {
+                            return Ok(false);
+                        };
+                        &pre_rope[plan.layer_idx]
+                    }
+                };
+                let k2 = k.slice_axis(2, plan.first, plan.rows)?;
+                let v2 = v.slice_axis(2, plan.first, plan.rows)?;
                 src2.push(k2.as_raw_ptr());
                 src2.push(v2.as_raw_ptr());
                 seg2_keepalive.push(k2);
@@ -1542,285 +1879,109 @@ impl DFlash2Model {
                         let _ = MxArray::from_handle(ptr, "dflash2_batched_store_wrap_cleanup");
                     }
                 }
-                return cache.append(self, fused_context, base, token_ids);
+                return Ok(false);
             }
-            for (&(layer_idx, _), pair) in wrap_layers.iter().zip(out2.as_chunks::<2>().0) {
-                updated[layer_idx] = (
-                    MxArray::from_handle(pair[0], "dflash2_batched_store_wrap:keys")?,
-                    MxArray::from_handle(pair[1], "dflash2_batched_store_wrap:values")?,
-                );
+            let wrapped = adopt_raw_kv_pairs(
+                out2,
+                "dflash2_batched_store_wrap:keys",
+                "dflash2_batched_store_wrap:values",
+            )?;
+            for (&plan_idx, pair) in wrap_entries.iter().zip(wrapped) {
+                updated[plan_idx] = pair;
             }
         }
 
         // Adopt every updated ring handle and advance metadata atomically.
-        for (window, (new_k, new_v)) in cache.layers.iter_mut().zip(updated) {
-            window.keys = Some(new_k);
-            window.values = Some(new_v);
-            window.end = base_i64 + rows;
-            window.start = window.start.max(window.end - window_rows);
+        for (plan, (new_k, new_v)) in plans.iter().zip(updated) {
+            let (base, keep) = segments[plan.lane_idx];
+            let end = i64::from(base) + keep as i64;
+            match plan.target {
+                BatchedStoreTarget::Window => {
+                    let window = &mut lanes[plan.lane_idx].0.layers[plan.layer_idx];
+                    let window_rows = window.window();
+                    window.keys = Some(new_k);
+                    window.values = Some(new_v);
+                    window.end = end;
+                    window.start = window.start.max(window.end - window_rows);
+                }
+                BatchedStoreTarget::Archive => {
+                    if let Some(archive) = lanes[plan.lane_idx].0.archive.as_mut() {
+                        let layer = &mut archive.layers[plan.layer_idx];
+                        layer.keys_pre_rope = Some(new_k);
+                        layer.values = Some(new_v);
+                    }
+                }
+                BatchedStoreTarget::Virtual => {
+                    if let Some(v_wins) = lanes[plan.lane_idx].0.virtual_windows.as_mut() {
+                        let vw = &mut v_wins[plan.layer_idx];
+                        let v_window_rows = vw.window();
+                        vw.keys = Some(new_k);
+                        vw.values = Some(new_v);
+                        vw.end = end;
+                        vw.start = vw.start.max(vw.end - v_window_rows);
+                    }
+                }
+            }
         }
-        cache.logical_len = next;
-        #[cfg(feature = "test-hooks")]
+        for (lane_idx, ((cache, token_ids), &(base, keep))) in
+            lanes.iter_mut().zip(segments.iter()).enumerate()
         {
-            cache.kv_end = next;
+            let end = i64::from(base) + keep as i64;
+            if let Some(archive) = cache.archive.as_mut() {
+                let cap = archive.cap() as i64;
+                archive.end = end;
+                archive.start = archive.start.max(archive.end - cap);
+            }
+            let next = base + keep as i32;
+            cache.finish_batched_append_metadata(
+                next,
+                token_ids,
+                lane_invalidate_virtual[lane_idx],
+            );
         }
-        cache.token_history.extend_from_slice(token_ids);
-        cache.observe_tokens(token_ids);
-        cache.pre_propose_handles = None;
-        Ok(())
+        Ok(true)
     }
 
-    /// Store pre-projected `(k, v)` layers for one lane into `cache` at `base`,
-    /// collapsing all `num_layers` writes into ONE batched `mlx_kv_store_rows`
+    /// Store pre-projected `(k, v)` (plus optional pre-RoPE archive pairs) for
+    /// one lane into `cache` at `base`, collapsing all active rings (`layers`,
+    /// `archive`, aligned `virtual_windows`) into ONE batched `mlx_kv_store_rows`
     /// GPU dispatch when eligible (2 on wraparound), else falling back cleanly
-    /// to per-layer `window.append`.
+    /// to `cache.append_projected`.
     fn store_projected_kv_single(
         &self,
         cache: &mut DFlash2ContextCache,
-        kv: Vec<(MxArray, MxArray)>,
+        proj: LaneProjectedKv,
         base: i32,
         rows: i64,
         token_ids: &[u32],
     ) -> Result<()> {
         let num_layers = cache.layers.len();
-        if kv.len() != num_layers {
+        if proj.kv.len() != num_layers {
             return Err(Error::from_reason(format!(
                 "DFlash2 context append projected {} layers for {} windows",
-                kv.len(),
+                proj.kv.len(),
                 num_layers
             )));
         }
-        let next = cache
-            .logical_len
-            .checked_add(i32::try_from(token_ids.len()).map_err(|_| {
-                Error::from_reason(format!(
-                    "DFlash2 context append row count {} exceeds i32",
-                    token_ids.len()
-                ))
-            })?)
-            .ok_or_else(|| Error::from_reason("DFlash2 context length overflow"))?;
-        let base_i64 = i64::from(base);
-        let window_rows = (self.config.sliding_window as i64).max(2) - 1;
-        let can_batch_pre = num_layers >= 2
-            && num_layers * 2 <= 256
-            && rows > 0
-            && rows < window_rows
-            && base_i64 >= 0
-            && unsafe { sys::mlx_kv_store_batched_available() }
-            && cache.layers.iter().all(|w| {
-                let slots = w.slots();
-                w.keys.is_some()
-                    && w.values.is_some()
-                    && w.end == base_i64
-                    && slots > window_rows
-                    && i32::try_from(base_i64 % slots).is_ok()
-            });
-        if can_batch_pre {
-            let mut layer_plans = Vec::with_capacity(num_layers);
-            let mut shapes_ok = true;
-            for (w, (k, v)) in cache.layers.iter().zip(kv.iter()) {
-                let (Some(bk), Some(bv)) = (&w.keys, &w.values) else {
-                    shapes_ok = false;
-                    break;
-                };
-                let bk_shape = bk.shape()?;
-                let bv_shape = bv.shape()?;
-                let k_shape = k.shape()?;
-                let v_shape = v.shape()?;
-                if bk_shape.len() != 4
-                    || bv_shape.len() != 4
-                    || k_shape.len() != 4
-                    || v_shape.len() != 4
-                    || bk.dtype()? != k.dtype()?
-                    || bv.dtype()? != v.dtype()?
-                    || bk_shape[0] != k_shape[0]
-                    || bk_shape[1] != k_shape[1]
-                    || bk_shape[3] != k_shape[3]
-                    || bv_shape[0] != v_shape[0]
-                    || bv_shape[1] != v_shape[1]
-                    || bv_shape[3] != v_shape[3]
-                    || k_shape[2] != rows
-                    || v_shape[2] != rows
-                {
-                    shapes_ok = false;
-                    break;
-                }
-                let slots = w.slots();
-                let slot = base_i64 % slots;
-                let first = rows.min(slots - slot);
-                let second = rows - first;
-                if slot + first > bk_shape[2]
-                    || slot + first > bv_shape[2]
-                    || second > bk_shape[2]
-                    || second > bv_shape[2]
-                {
-                    shapes_ok = false;
-                    break;
-                }
-                layer_plans.push((slot as i32, first, second));
-            }
-            if shapes_ok {
-                let n_tensors = num_layers * 2;
-                let mut seg1_keepalive: Vec<MxArray> = Vec::new();
-                let mut dst_ptrs: Vec<*mut sys::mlx_array> = Vec::with_capacity(n_tensors);
-                let mut src_ptrs: Vec<*mut sys::mlx_array> = Vec::with_capacity(n_tensors);
-                let mut offsets: Vec<i32> = Vec::with_capacity(n_tensors);
-                let mut out_ptrs: Vec<*mut sys::mlx_array> = vec![std::ptr::null_mut(); n_tensors];
-
-                let mut prepared_ok = true;
-                for ((w, (k, v)), &(slot, first, _)) in
-                    cache.layers.iter().zip(kv.iter()).zip(layer_plans.iter())
-                {
-                    let (Some(bk), Some(bv)) = (&w.keys, &w.values) else {
-                        prepared_ok = false;
-                        break;
-                    };
-                    dst_ptrs.push(bk.as_raw_ptr());
-                    dst_ptrs.push(bv.as_raw_ptr());
-                    if first == rows {
-                        src_ptrs.push(k.as_raw_ptr());
-                        src_ptrs.push(v.as_raw_ptr());
-                    } else {
-                        let k1 = k.slice_axis(2, 0, first)?;
-                        let v1 = v.slice_axis(2, 0, first)?;
-                        src_ptrs.push(k1.as_raw_ptr());
-                        src_ptrs.push(v1.as_raw_ptr());
-                        seg1_keepalive.push(k1);
-                        seg1_keepalive.push(v1);
-                    }
-                    offsets.push(slot);
-                    offsets.push(slot);
-                }
-
-                if prepared_ok {
-                    let ok1 = unsafe {
-                        sys::mlx_kv_store_rows(
-                            n_tensors as i32,
-                            dst_ptrs.as_ptr(),
-                            src_ptrs.as_ptr(),
-                            offsets.as_ptr(),
-                            out_ptrs.as_mut_ptr(),
-                        )
-                    };
-                    drop(seg1_keepalive);
-                    if ok1 && out_ptrs.iter().all(|p| !p.is_null()) {
-                        let mut updated: Vec<(MxArray, MxArray)> = Vec::with_capacity(num_layers);
-                        for pair in out_ptrs.as_chunks::<2>().0 {
-                            updated.push((
-                                MxArray::from_handle(pair[0], "dflash2_batched_store:keys")?,
-                                MxArray::from_handle(pair[1], "dflash2_batched_store:values")?,
-                            ));
-                        }
-                        let wrap_layers: Vec<(usize, i64)> = layer_plans
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(idx, &(_, first, second))| {
-                                (second > 0).then_some((idx, first))
-                            })
-                            .collect();
-                        let mut wrap_ok = true;
-                        if !wrap_layers.is_empty() {
-                            let n_wrap = wrap_layers.len() * 2;
-                            let mut seg2_keepalive: Vec<MxArray> = Vec::with_capacity(n_wrap);
-                            let mut dst2: Vec<*mut sys::mlx_array> = Vec::with_capacity(n_wrap);
-                            let mut src2: Vec<*mut sys::mlx_array> = Vec::with_capacity(n_wrap);
-                            let offsets2: Vec<i32> = vec![0; n_wrap];
-                            let mut out2: Vec<*mut sys::mlx_array> =
-                                vec![std::ptr::null_mut(); n_wrap];
-                            for &(layer_idx, first) in &wrap_layers {
-                                dst2.push(updated[layer_idx].0.as_raw_ptr());
-                                dst2.push(updated[layer_idx].1.as_raw_ptr());
-                                let k2 = kv[layer_idx].0.slice_axis(2, first, rows)?;
-                                let v2 = kv[layer_idx].1.slice_axis(2, first, rows)?;
-                                src2.push(k2.as_raw_ptr());
-                                src2.push(v2.as_raw_ptr());
-                                seg2_keepalive.push(k2);
-                                seg2_keepalive.push(v2);
-                            }
-                            let ok2 = unsafe {
-                                sys::mlx_kv_store_rows(
-                                    n_wrap as i32,
-                                    dst2.as_ptr(),
-                                    src2.as_ptr(),
-                                    offsets2.as_ptr(),
-                                    out2.as_mut_ptr(),
-                                )
-                            };
-                            drop(seg2_keepalive);
-                            if ok2 && out2.iter().all(|p| !p.is_null()) {
-                                for (&(layer_idx, _), pair) in
-                                    wrap_layers.iter().zip(out2.as_chunks::<2>().0)
-                                {
-                                    updated[layer_idx] = (
-                                        MxArray::from_handle(
-                                            pair[0],
-                                            "dflash2_batched_store_wrap:keys",
-                                        )?,
-                                        MxArray::from_handle(
-                                            pair[1],
-                                            "dflash2_batched_store_wrap:values",
-                                        )?,
-                                    );
-                                }
-                            } else {
-                                for ptr in out2 {
-                                    if !ptr.is_null() {
-                                        let _ = MxArray::from_handle(
-                                            ptr,
-                                            "dflash2_batched_store_wrap_cleanup",
-                                        );
-                                    }
-                                }
-                                wrap_ok = false;
-                            }
-                        }
-                        if wrap_ok {
-                            for (window, (new_k, new_v)) in cache.layers.iter_mut().zip(updated) {
-                                window.keys = Some(new_k);
-                                window.values = Some(new_v);
-                                window.end = base_i64 + rows;
-                                window.start = window.start.max(window.end - window_rows);
-                            }
-                            cache.logical_len = next;
-                            #[cfg(feature = "test-hooks")]
-                            {
-                                cache.kv_end = next;
-                            }
-                            cache.token_history.extend_from_slice(token_ids);
-                            cache.observe_tokens(token_ids);
-                            cache.pre_propose_handles = None;
-                            return Ok(());
-                        }
-                    } else {
-                        for ptr in out_ptrs {
-                            if !ptr.is_null() {
-                                let _ = MxArray::from_handle(ptr, "dflash2_batched_store_cleanup");
-                            }
-                        }
-                    }
-                }
-            }
+        let segments = [(base, token_ids.len())];
+        if self.try_batched_store_lanes(
+            &mut [(cache, token_ids)],
+            &segments,
+            std::slice::from_ref(&proj),
+        )? {
+            return Ok(());
         }
-
-        // Per-layer fallback (first append allocation, CPU host, or non-contiguous geometry).
-        for ((keys, values), window) in kv.iter().zip(cache.layers.iter_mut()) {
-            window.append(base_i64, keys, values)?;
-        }
-        cache.logical_len = next;
-        #[cfg(feature = "test-hooks")]
-        {
-            cache.kv_end = next;
-        }
-        cache.token_history.extend_from_slice(token_ids);
-        cache.observe_tokens(token_ids);
-        cache.pre_propose_handles = None;
-        Ok(())
+        cache.append_projected(
+            ProjectedContext::new(base, rows, proj.kv, proj.pre_rope_kv),
+            token_ids,
+        )
     }
 
     /// Solo fast-path: fuse raw target layer taps (`[1, keep, H]` per tap) +
     /// project all layers' context K/V via ONE shapeless Metal compiled graph
-    /// when eligible (falling back to eager `fuse_context` + `project_context`),
-    /// then store all layers' ring slots in ONE batched `mlx_kv_store_rows`
+    /// when eligible (falling back to eager `fuse_context` + `project_context`
+    /// or `project_context_rows_with_pre_rope` when the archive is active),
+    /// then store all active rings' slots in ONE batched `mlx_kv_store_rows`
     /// dispatch.
     #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn append_taps_batched_store(
@@ -1886,22 +2047,47 @@ impl DFlash2Model {
                 )));
             }
         }
-        let compiled_res = match self.fuse_and_project_context_compiled_metal(taps, base) {
-            Ok(res) => res,
-            Err(_) => {
-                self.compiled.disabled.store(true, Ordering::Relaxed);
-                None
+        let (proj, fused) = if cache.archive.is_some() {
+            let fused = self.fuse_context(taps)?;
+            let triples = self.project_context_rows_with_pre_rope(&fused, base, None)?;
+            let mut kv = Vec::with_capacity(triples.len());
+            let mut pre_rope = Vec::with_capacity(triples.len());
+            for (k_pre, k_post, v) in triples {
+                kv.push((k_post, v.clone()));
+                pre_rope.push((k_pre, v));
             }
+            (
+                LaneProjectedKv {
+                    kv,
+                    pre_rope_kv: Some(pre_rope),
+                },
+                fused,
+            )
+        } else {
+            let compiled_res = match self.fuse_and_project_context_compiled_metal(taps, base) {
+                Ok(res) => res,
+                Err(_) => {
+                    self.compiled.disabled.store(true, Ordering::Relaxed);
+                    None
+                }
+            };
+            let (kv, fused) = match compiled_res {
+                Some(pair) => pair,
+                None => {
+                    let fused = self.fuse_context(taps)?;
+                    let kv = self.project_context(&fused, base)?;
+                    (kv, fused)
+                }
+            };
+            (
+                LaneProjectedKv {
+                    kv,
+                    pre_rope_kv: None,
+                },
+                fused,
+            )
         };
-        let (kv, fused) = match compiled_res {
-            Some(pair) => pair,
-            None => {
-                let fused = self.fuse_context(taps)?;
-                let kv = self.project_context(&fused, base)?;
-                (kv, fused)
-            }
-        };
-        self.store_projected_kv_single(cache, kv, base, rows, token_ids)?;
+        self.store_projected_kv_single(cache, proj, base, rows, token_ids)?;
         let hidden = fused.shape_at(2)?;
         let fused_bf16 = if fused.dtype()? == DType::BFloat16 {
             fused
@@ -1914,9 +2100,11 @@ impl DFlash2Model {
     /// Multi-lane fast-path: fuse all lanes' raw target taps + project all
     /// layers' unroped context K/V via ONE shapeless Metal compiled graph when
     /// eligible (falling back to eager `fuse_context_batched` +
-    /// `project_context_batched`), apply per-lane RoPE in one slice per lane,
-    /// and store ALL lanes × ALL layers in ONE batched `mlx_kv_store_rows`
-    /// dispatch when eligible (collapsing `N * L` dispatches into 1).
+    /// `project_context_batched` or `project_context_batched_with_pre_rope`
+    /// when any lane has an active archive), apply per-lane RoPE in one slice
+    /// per lane, and store ALL lanes × ALL layers × active rings (`layers`,
+    /// `archive`, aligned `virtual_windows`) in ONE batched `mlx_kv_store_rows`
+    /// dispatch when eligible.
     #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn append_taps_batched_store_multi(
         &self,
@@ -2027,34 +2215,72 @@ impl DFlash2Model {
             }
         }
 
-        let compiled_roped =
-            match self.fuse_and_project_context_compiled_batched_metal(lane_taps, &segments) {
-                Ok(res) => res,
-                Err(_) => {
-                    self.compiled.disabled.store(true, Ordering::Relaxed);
-                    None
-                }
-            };
-        let (per_lane_kv, fused_all): (Vec<Vec<(MxArray, MxArray)>>, MxArray) =
-            if let Some((outputs, fused_all)) = compiled_roped {
-                let mut per_lane: Vec<Vec<(MxArray, MxArray)>> = (0..num_lanes)
-                    .map(|_| Vec::with_capacity(num_layers))
-                    .collect();
-                for pair in outputs.as_chunks::<2>().0 {
-                    let lane_ks = pair[0].split_sections(&lane_bounds, 2)?;
-                    let lane_vs = pair[1].split_sections(&lane_bounds, 2)?;
-                    for (lane_kv, (k, v)) in
-                        per_lane.iter_mut().zip(lane_ks.into_iter().zip(lane_vs))
-                    {
-                        lane_kv.push((k, v));
+        let any_archive = lanes.iter().any(|(cache, _)| cache.archive.is_some());
+        let (per_lane_proj, fused_all): (Vec<LaneProjectedKv>, MxArray) = if any_archive {
+            let fused_all = self.fuse_context_batched(lane_taps)?;
+            let per_lane_triples =
+                self.project_context_batched_with_pre_rope(&fused_all, &segments)?;
+            let per_lane_proj = lanes
+                .iter()
+                .zip(per_lane_triples)
+                .map(|((cache, _), triples)| {
+                    let mut kv = Vec::with_capacity(triples.len());
+                    let mut pre_rope = if cache.archive.is_some() {
+                        Some(Vec::with_capacity(triples.len()))
+                    } else {
+                        None
+                    };
+                    for (k_pre, k_post, v) in triples {
+                        if let Some(ref mut pr) = pre_rope {
+                            pr.push((k_pre, v.clone()));
+                        }
+                        kv.push((k_post, v));
                     }
-                }
-                (per_lane, fused_all)
-            } else {
-                let fused = self.fuse_context_batched(lane_taps)?;
-                let kv = self.project_context_batched(&fused, &segments)?;
-                (kv, fused)
-            };
+                    LaneProjectedKv {
+                        kv,
+                        pre_rope_kv: pre_rope,
+                    }
+                })
+                .collect();
+            (per_lane_proj, fused_all)
+        } else {
+            let compiled_roped =
+                match self.fuse_and_project_context_compiled_batched_metal(lane_taps, &segments) {
+                    Ok(res) => res,
+                    Err(_) => {
+                        self.compiled.disabled.store(true, Ordering::Relaxed);
+                        None
+                    }
+                };
+            let (per_lane_kv, fused_all): (Vec<Vec<(MxArray, MxArray)>>, MxArray) =
+                if let Some((outputs, fused_all)) = compiled_roped {
+                    let mut per_lane: Vec<Vec<(MxArray, MxArray)>> = (0..num_lanes)
+                        .map(|_| Vec::with_capacity(num_layers))
+                        .collect();
+                    for pair in outputs.as_chunks::<2>().0 {
+                        let lane_ks = pair[0].split_sections(&lane_bounds, 2)?;
+                        let lane_vs = pair[1].split_sections(&lane_bounds, 2)?;
+                        for (lane_kv, (k, v)) in
+                            per_lane.iter_mut().zip(lane_ks.into_iter().zip(lane_vs))
+                        {
+                            lane_kv.push((k, v));
+                        }
+                    }
+                    (per_lane, fused_all)
+                } else {
+                    let fused = self.fuse_context_batched(lane_taps)?;
+                    let kv = self.project_context_batched(&fused, &segments)?;
+                    (kv, fused)
+                };
+            let per_lane_proj = per_lane_kv
+                .into_iter()
+                .map(|kv| LaneProjectedKv {
+                    kv,
+                    pre_rope_kv: None,
+                })
+                .collect();
+            (per_lane_proj, fused_all)
+        };
 
         let hidden = fused_all.shape_at(2)?;
         let fused_all_bf16 = if fused_all.dtype()? == DType::BFloat16 {
@@ -2066,252 +2292,17 @@ impl DFlash2Model {
             .reshape(&[sum_keep, hidden])?
             .split_sections(&lane_bounds, 0)?;
 
-        // Store ALL lanes × ALL layers in ONE `mlx_kv_store_rows` GPU dispatch
-        // when every lane's ring buffers are allocated and shapes match.
-        let total_tensors = num_lanes.saturating_mul(num_layers).saturating_mul(2);
-        let window_rows = (self.config.sliding_window as i64).max(2) - 1;
-        let can_batch_multi = (2..=256).contains(&total_tensors)
-            && num_layers > 0
-            && unsafe { sys::mlx_kv_store_batched_available() }
-            && lanes
-                .iter()
-                .zip(segments.iter())
-                .all(|((cache, _), &(base, keep))| {
-                    let rows = keep as i64;
-                    let base_i64 = i64::from(base);
-                    rows > 0
-                        && rows < window_rows
-                        && base_i64 >= 0
-                        && cache.layers.iter().all(|w| {
-                            let slots = w.slots();
-                            w.keys.is_some()
-                                && w.values.is_some()
-                                && w.end == base_i64
-                                && slots > window_rows
-                                && i32::try_from(base_i64 % slots).is_ok()
-                        })
-                });
-        if can_batch_multi {
-            let mut plans: Vec<(usize, usize, i32, i64, i64, i64)> =
-                Vec::with_capacity(num_lanes * num_layers);
-            let mut shapes_ok = true;
-            'check: for (lane_idx, ((cache, _), &(base, keep))) in
-                lanes.iter().zip(segments.iter()).enumerate()
+        // Store ALL lanes × ALL layers × active rings (`layers`, `archive`,
+        // aligned `virtual_windows`) in ONE `mlx_kv_store_rows` GPU dispatch
+        // when every ring buffer is allocated and shapes match.
+        if !self.try_batched_store_lanes(lanes, &segments, &per_lane_proj)? {
+            // Per-lane fallback (initial ring/archive allocation, mixed
+            // readiness, CPU host, or total_tensors > 256).
+            for (((cache, token_ids), &(base, keep)), proj) in
+                lanes.iter_mut().zip(segments.iter()).zip(per_lane_proj)
             {
-                let rows = keep as i64;
-                let base_i64 = i64::from(base);
-                let kv = &per_lane_kv[lane_idx];
-                if kv.len() != num_layers {
-                    shapes_ok = false;
-                    break 'check;
-                }
-                for (layer_idx, (w, (k, v))) in cache.layers.iter().zip(kv.iter()).enumerate() {
-                    let (Some(bk), Some(bv)) = (&w.keys, &w.values) else {
-                        shapes_ok = false;
-                        break 'check;
-                    };
-                    let bk_shape = bk.shape()?;
-                    let bv_shape = bv.shape()?;
-                    let k_shape = k.shape()?;
-                    let v_shape = v.shape()?;
-                    if bk_shape.len() != 4
-                        || bv_shape.len() != 4
-                        || k_shape.len() != 4
-                        || v_shape.len() != 4
-                        || bk.dtype()? != k.dtype()?
-                        || bv.dtype()? != v.dtype()?
-                        || bk_shape[0] != k_shape[0]
-                        || bk_shape[1] != k_shape[1]
-                        || bk_shape[3] != k_shape[3]
-                        || bv_shape[0] != v_shape[0]
-                        || bv_shape[1] != v_shape[1]
-                        || bv_shape[3] != v_shape[3]
-                        || k_shape[2] != rows
-                        || v_shape[2] != rows
-                    {
-                        shapes_ok = false;
-                        break 'check;
-                    }
-                    let slots = w.slots();
-                    let slot = base_i64 % slots;
-                    let first = rows.min(slots - slot);
-                    let second = rows - first;
-                    if slot + first > bk_shape[2]
-                        || slot + first > bv_shape[2]
-                        || second > bk_shape[2]
-                        || second > bv_shape[2]
-                    {
-                        shapes_ok = false;
-                        break 'check;
-                    }
-                    plans.push((lane_idx, layer_idx, slot as i32, first, second, rows));
-                }
+                self.store_projected_kv_single(cache, proj, base, keep as i64, token_ids)?;
             }
-            if shapes_ok {
-                let mut seg1_keepalive: Vec<MxArray> = Vec::new();
-                let mut dst_ptrs: Vec<*mut sys::mlx_array> = Vec::with_capacity(total_tensors);
-                let mut src_ptrs: Vec<*mut sys::mlx_array> = Vec::with_capacity(total_tensors);
-                let mut offsets: Vec<i32> = Vec::with_capacity(total_tensors);
-                let mut out_ptrs: Vec<*mut sys::mlx_array> =
-                    vec![std::ptr::null_mut(); total_tensors];
-                let mut prepared_ok = true;
-                for &(lane_idx, layer_idx, slot, first, _, rows) in &plans {
-                    let w = &lanes[lane_idx].0.layers[layer_idx];
-                    let (Some(bk), Some(bv)) = (&w.keys, &w.values) else {
-                        prepared_ok = false;
-                        break;
-                    };
-                    let (k, v) = &per_lane_kv[lane_idx][layer_idx];
-                    dst_ptrs.push(bk.as_raw_ptr());
-                    dst_ptrs.push(bv.as_raw_ptr());
-                    if first == rows {
-                        src_ptrs.push(k.as_raw_ptr());
-                        src_ptrs.push(v.as_raw_ptr());
-                    } else {
-                        let k1 = k.slice_axis(2, 0, first)?;
-                        let v1 = v.slice_axis(2, 0, first)?;
-                        src_ptrs.push(k1.as_raw_ptr());
-                        src_ptrs.push(v1.as_raw_ptr());
-                        seg1_keepalive.push(k1);
-                        seg1_keepalive.push(v1);
-                    }
-                    offsets.push(slot);
-                    offsets.push(slot);
-                }
-                if prepared_ok {
-                    let ok1 = unsafe {
-                        sys::mlx_kv_store_rows(
-                            total_tensors as i32,
-                            dst_ptrs.as_ptr(),
-                            src_ptrs.as_ptr(),
-                            offsets.as_ptr(),
-                            out_ptrs.as_mut_ptr(),
-                        )
-                    };
-                    drop(seg1_keepalive);
-                    if ok1 && out_ptrs.iter().all(|p| !p.is_null()) {
-                        let mut updated: Vec<(MxArray, MxArray)> = Vec::with_capacity(plans.len());
-                        for pair in out_ptrs.as_chunks::<2>().0 {
-                            updated.push((
-                                MxArray::from_handle(pair[0], "dflash2_multi_batched_store:keys")?,
-                                MxArray::from_handle(
-                                    pair[1],
-                                    "dflash2_multi_batched_store:values",
-                                )?,
-                            ));
-                        }
-                        let wrap_entries: Vec<(usize, usize, usize, i64, i64)> = plans
-                            .iter()
-                            .enumerate()
-                            .filter_map(
-                                |(plan_idx, &(lane_idx, layer_idx, _, first, second, rows))| {
-                                    (second > 0)
-                                        .then_some((plan_idx, lane_idx, layer_idx, first, rows))
-                                },
-                            )
-                            .collect();
-                        let mut wrap_ok = true;
-                        if !wrap_entries.is_empty() {
-                            let n_wrap = wrap_entries.len() * 2;
-                            let mut seg2_keepalive: Vec<MxArray> = Vec::with_capacity(n_wrap);
-                            let mut dst2: Vec<*mut sys::mlx_array> = Vec::with_capacity(n_wrap);
-                            let mut src2: Vec<*mut sys::mlx_array> = Vec::with_capacity(n_wrap);
-                            let offsets2: Vec<i32> = vec![0; n_wrap];
-                            let mut out2: Vec<*mut sys::mlx_array> =
-                                vec![std::ptr::null_mut(); n_wrap];
-                            for &(plan_idx, lane_idx, layer_idx, first, rows) in &wrap_entries {
-                                dst2.push(updated[plan_idx].0.as_raw_ptr());
-                                dst2.push(updated[plan_idx].1.as_raw_ptr());
-                                let (k, v) = &per_lane_kv[lane_idx][layer_idx];
-                                let k2 = k.slice_axis(2, first, rows)?;
-                                let v2 = v.slice_axis(2, first, rows)?;
-                                src2.push(k2.as_raw_ptr());
-                                src2.push(v2.as_raw_ptr());
-                                seg2_keepalive.push(k2);
-                                seg2_keepalive.push(v2);
-                            }
-                            let ok2 = unsafe {
-                                sys::mlx_kv_store_rows(
-                                    n_wrap as i32,
-                                    dst2.as_ptr(),
-                                    src2.as_ptr(),
-                                    offsets2.as_ptr(),
-                                    out2.as_mut_ptr(),
-                                )
-                            };
-                            drop(seg2_keepalive);
-                            if ok2 && out2.iter().all(|p| !p.is_null()) {
-                                for (&(plan_idx, ..), pair) in
-                                    wrap_entries.iter().zip(out2.as_chunks::<2>().0)
-                                {
-                                    updated[plan_idx] = (
-                                        MxArray::from_handle(
-                                            pair[0],
-                                            "dflash2_multi_batched_store_wrap:keys",
-                                        )?,
-                                        MxArray::from_handle(
-                                            pair[1],
-                                            "dflash2_multi_batched_store_wrap:values",
-                                        )?,
-                                    );
-                                }
-                            } else {
-                                for ptr in out2 {
-                                    if !ptr.is_null() {
-                                        let _ = MxArray::from_handle(
-                                            ptr,
-                                            "dflash2_multi_batched_store_wrap_cleanup",
-                                        );
-                                    }
-                                }
-                                wrap_ok = false;
-                            }
-                        }
-                        if wrap_ok {
-                            for (&(lane_idx, layer_idx, ..), (new_k, new_v)) in
-                                plans.iter().zip(updated)
-                            {
-                                let (base, keep) = segments[lane_idx];
-                                let window = &mut lanes[lane_idx].0.layers[layer_idx];
-                                window.keys = Some(new_k);
-                                window.values = Some(new_v);
-                                window.end = i64::from(base) + keep as i64;
-                                window.start = window.start.max(window.end - window_rows);
-                            }
-                            for ((cache, token_ids), &(base, keep)) in
-                                lanes.iter_mut().zip(segments.iter())
-                            {
-                                let next = base + keep as i32;
-                                cache.logical_len = next;
-                                #[cfg(feature = "test-hooks")]
-                                {
-                                    cache.kv_end = next;
-                                }
-                                cache.token_history.extend_from_slice(token_ids);
-                                cache.observe_tokens(token_ids);
-                                cache.pre_propose_handles = None;
-                            }
-                            return Ok(per_lane_fused);
-                        }
-                    } else {
-                        for ptr in out_ptrs {
-                            if !ptr.is_null() {
-                                let _ = MxArray::from_handle(
-                                    ptr,
-                                    "dflash2_multi_batched_store_cleanup",
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Per-lane fallback (initial ring allocation, CPU host, or mixed geometry).
-        for (((cache, token_ids), &(base, keep)), kv) in
-            lanes.iter_mut().zip(segments.iter()).zip(per_lane_kv)
-        {
-            self.store_projected_kv_single(cache, kv, base, keep as i64, token_ids)?;
         }
         Ok(per_lane_fused)
     }
@@ -2428,6 +2419,98 @@ impl DFlash2Model {
         Ok(per_lane)
     }
 
+    /// Batched context K/V projection returning `(k_pre_rope, k_post_rope, v)`
+    /// per layer per lane with zero extra matmuls (reusing the post-`k_norm`
+    /// pre-RoPE tensors already computed before per-lane RoPE).
+    pub(super) fn project_context_batched_with_pre_rope(
+        &self,
+        fused_all: &MxArray,
+        segments: &[(i32, usize)],
+    ) -> Result<Vec<Vec<(MxArray, MxArray, MxArray)>>> {
+        let num_lanes = segments.len();
+        let num_layers = self.layers.len();
+        if num_lanes == 0 {
+            return Ok(Vec::new());
+        }
+        if num_layers == 0 {
+            return Ok(vec![Vec::new(); num_lanes]);
+        }
+        let total_keep = fused_all.shape_at(1)?;
+        let expected_total: i64 = segments.iter().map(|&(_, keep)| keep as i64).sum();
+        if fused_all.shape_at(0)? != 1 || total_keep != expected_total {
+            return Err(Error::from_reason(format!(
+                "DFlash2 project_context_batched_with_pre_rope shape {:?} does not match [1, {expected_total}, _]",
+                fused_all.shape()?.as_ref()
+            )));
+        }
+
+        let mut normed_keys = Vec::with_capacity(num_layers);
+        let mut values = Vec::with_capacity(num_layers);
+        let use_merged_kv = self.context_kv.is_some() && total_keep <= 32;
+        if use_merged_kv && let Some(context_kv) = self.context_kv.as_ref() {
+            let first = &self.layers[0];
+            let kv_width = first.attention.num_kv_heads * first.attention.head_dim;
+            let bounds = (1..2 * num_layers as i64)
+                .map(|i| i * kv_width)
+                .collect::<Vec<_>>();
+            let parts = context_kv.forward(fused_all)?.split_sections(&bounds, -1)?;
+            for (layer, pair) in self.layers.iter().zip(parts.as_chunks::<2>().0) {
+                let attention = &layer.attention;
+                normed_keys.push(attention.finish_keys_pre_rope(&pair[0])?);
+                values.push(attention.finish_values(&pair[1])?);
+            }
+        } else {
+            for layer in &self.layers {
+                let attention = &layer.attention;
+                let k_raw = attention.k_proj.forward(fused_all)?;
+                normed_keys.push(attention.finish_keys_pre_rope(&k_raw)?);
+                let v_raw = attention.v_proj.forward(fused_all)?;
+                values.push(attention.finish_values(&v_raw)?);
+            }
+        }
+
+        let mut per_lane = Vec::with_capacity(num_lanes);
+        let mut off = 0i64;
+        for &(base, keep) in segments {
+            let end = off + keep as i64;
+            let lane_triples = if use_merged_kv && num_layers > 1 {
+                let first = &self.layers[0].attention;
+                let mut lane_keys = Vec::with_capacity(num_layers);
+                let mut lane_vals = Vec::with_capacity(num_layers);
+                for layer_idx in 0..num_layers {
+                    lane_keys.push(normed_keys[layer_idx].slice_axis(2, off, end)?);
+                    lane_vals.push(values[layer_idx].slice_axis(2, off, end)?);
+                }
+                let roped = first.rope.forward(
+                    &MxArray::concatenate_many(lane_keys.iter().collect(), Some(1))?,
+                    Some(base),
+                )?;
+                let head_bounds = (1..num_layers as i64)
+                    .map(|i| i * first.num_kv_heads)
+                    .collect::<Vec<_>>();
+                let roped_layers = roped.split_sections(&head_bounds, 1)?;
+                lane_keys
+                    .into_iter()
+                    .zip(roped_layers)
+                    .zip(lane_vals)
+                    .map(|((k_pre, k_post), v)| (k_pre, k_post, v))
+                    .collect()
+            } else {
+                let mut lane_triples = Vec::with_capacity(num_layers);
+                for (layer_idx, layer) in self.layers.iter().enumerate() {
+                    let k_pre = normed_keys[layer_idx].slice_axis(2, off, end)?;
+                    let v_i = values[layer_idx].slice_axis(2, off, end)?;
+                    let k_post = layer.attention.rope.forward(&k_pre, Some(base))?;
+                    lane_triples.push((k_pre, k_post, v_i));
+                }
+                lane_triples
+            };
+            per_lane.push(lane_triples);
+            off = end;
+        }
+        Ok(per_lane)
+    }
+
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn forward_hidden(
@@ -2471,11 +2554,7 @@ impl DFlash2Model {
         context: &mut DFlash2ContextCache,
     ) -> Result<MxArray> {
         let mut pending: Option<DraftLayerOutput> = None;
-        let DFlash2ContextCache {
-            layers: windows,
-            mask_memo,
-            ..
-        } = context;
+        let (windows, mask_memo) = context.active_windows_and_mask_memo_mut();
         // Every layer's window holds the same rows, so one mask serves all.
         let mask = match windows.first() {
             Some(window) => window.block_mask(
@@ -2556,11 +2635,7 @@ impl DFlash2Model {
             }
             let query_base = ctx.logical_len;
             query_bases.push(query_base);
-            let DFlash2ContextCache {
-                layers: windows,
-                mask_memo,
-                ..
-            } = &mut **ctx;
+            let (windows, mask_memo) = ctx.active_windows_and_mask_memo_mut();
             let mask = match windows.first() {
                 Some(window) => window.block_mask(
                     mask_memo,
@@ -2578,7 +2653,7 @@ impl DFlash2Model {
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let mut layer_windows = contexts
                 .iter_mut()
-                .map(|ctx| &mut ctx.layers[layer_idx])
+                .map(|ctx| &mut ctx.active_windows_mut()[layer_idx])
                 .collect::<Vec<_>>();
             let input = match &pending {
                 Some(output) => output.as_input(),

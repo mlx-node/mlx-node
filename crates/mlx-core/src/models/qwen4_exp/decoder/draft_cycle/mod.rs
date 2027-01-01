@@ -14,7 +14,8 @@ use crate::engine::params::ChatParams;
 use crate::engine::verification_budget::choose_verification_lengths;
 use crate::models::qwen3_5::dflash2::{
     DFLASH2_DRAFT_PROPOSALS, DFlash2AppendRollback, DFlash2BatchProposalLane, DFlash2ContextCache,
-    DFlash2Model, DRAFT_RING_GUARD_SLOTS, SelectorPath, load_dflash2, read_dflash2_config,
+    DFlash2Model, DRAFT_ARCHIVE_CAP, DRAFT_RING_GUARD_SLOTS, DraftKvArchive, SelectorPath,
+    load_dflash2, read_dflash2_config,
 };
 use crate::models::qwen3_5::verify_tree::{
     BudgetLabel, LookupAcceptance, LookupAgreement, LookupIndex, TreeCostModel, VerifyBudget,
@@ -29,6 +30,81 @@ pub mod cost_model;
 mod tree_cuda;
 pub mod tree_metal;
 pub mod tree_metal_lanes;
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use tree_cuda::plan_solo_chain32;
+
+/// Staged adopted pre-RoPE [`DraftKvArchive`] rescued during
+/// `prime_prefix_state_inner` and awaiting attachment in `begin_draft_turn`,
+/// `draft_stepper`, or `stream_prefill_taps_to_draft_archive`.
+struct StagedAdoptedArchive {
+    archive: DraftKvArchive,
+    cached_len: usize,
+    cache_salt: u64,
+    staged_gen: u64,
+}
+
+/// Choose which staged adopted archives and idle lane archives to evict to stay
+/// within `max_idle_archives`: preserves freshly staged entries awaiting
+/// `begin_draft_turn` / `draft_stepper`, caps excess staged entries to the
+/// `max_idle_archives` newest (prioritizing open/active turns), and trims idle
+/// lane archives to the remaining budget oldest-first.
+fn select_idle_archive_evictions(
+    staged: &[(SeqId, u64, bool, bool)],
+    idle_lanes: &[(SeqId, u64)],
+    max_idle_archives: usize,
+) -> (Vec<SeqId>, Vec<SeqId>) {
+    let mut evict_staged = Vec::new();
+    let mut staged_idle_count = 0usize;
+    if staged.len() > max_idle_archives {
+        let mut ranked: Vec<(bool, u64, SeqId, bool)> = staged
+            .iter()
+            .map(|&(seq, staged_gen, is_open, is_active)| (is_open, staged_gen, seq, is_active))
+            .collect();
+        ranked.sort_unstable();
+        let drop_staged = ranked.len() - max_idle_archives;
+        for &(_, _, victim_seq, _) in &ranked[..drop_staged] {
+            evict_staged.push(victim_seq);
+        }
+        for &(_, _, _, is_active) in &ranked[drop_staged..] {
+            if !is_active {
+                staged_idle_count += 1;
+            }
+        }
+    } else {
+        for &(_, _, _, is_active) in staged {
+            if !is_active {
+                staged_idle_count += 1;
+            }
+        }
+    }
+
+    let lane_budget = max_idle_archives.saturating_sub(staged_idle_count);
+    let mut evict_lanes = Vec::new();
+    if idle_lanes.len() > lane_budget {
+        let mut ranked: Vec<(u64, SeqId)> = idle_lanes
+            .iter()
+            .map(|&(seq, last_used_gen)| (last_used_gen, seq))
+            .collect();
+        ranked.sort_unstable();
+        let drop_lanes = ranked.len() - lane_budget;
+        for &(_, victim_seq) in &ranked[..drop_lanes] {
+            evict_lanes.push(victim_seq);
+        }
+    }
+    (evict_staged, evict_lanes)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn select_idle_archive_evictions_for_test(
+    staged: &[(SeqId, u64, bool, bool)],
+    idle_lanes: &[(SeqId, u64)],
+    max_idle_archives: usize,
+) -> (Vec<SeqId>, Vec<SeqId>) {
+    select_idle_archive_evictions(staged, idle_lanes, max_idle_archives)
+}
 
 use cost_model::{SpeculativeHysteresis, WaveCostModel, WaveLaneSpec};
 
@@ -1020,18 +1096,23 @@ pub(super) fn follow_history_lazy(
             break;
         }
     }
-    let kv = end.saturating_sub(ring_rows(draft)).max(start).max(covered);
+    let keep_rows = context.archive_cap().max(ring_rows(draft));
+    let kv = end.saturating_sub(keep_rows).max(start).max(covered);
     context.record_only(&history[start..kv])?;
+    const MAX_FOLLOW_SUBCHUNK: usize = 2048;
     let mut next = kv;
     for pass in passes {
         let pass_end = (pass.first + pass.rows()?).min(end);
         if pass_end <= next {
             continue;
         }
-        let rows = tapped_rows(std::slice::from_ref(pass), next, pass_end)?;
-        let fused = draft.fuse_context(&rows)?;
-        context.append(draft, &fused, next as i32, &history[next..pass_end])?;
-        next = pass_end;
+        while next < pass_end {
+            let chunk_end = (next + MAX_FOLLOW_SUBCHUNK).min(pass_end);
+            let rows = tapped_rows(std::slice::from_ref(pass), next, chunk_end)?;
+            let fused = draft.fuse_context(&rows)?;
+            context.append(draft, &fused, next as i32, &history[next..chunk_end])?;
+            next = chunk_end;
+        }
     }
     if next != end {
         return Err(Error::from_reason(format!(
@@ -1399,6 +1480,8 @@ pub struct DraftStepper<'a> {
     tree_lookup_accepted: usize,
     tree_propose_us: u64,
     tree_verify_us: u64,
+    tree_archive_refreshes: u64,
+    tree_archive_retrieved_blocks_sum: u64,
     /// Tests put their proposals in place of the draft's: (the anchor's
     /// row, the draft's proposals) -> the proposals.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -1662,6 +1745,8 @@ impl<'a> DraftStepper<'a> {
             tree_lookup_accepted: 0,
             tree_propose_us: 0,
             tree_verify_us: 0,
+            tree_archive_refreshes: 0,
+            tree_archive_retrieved_blocks_sum: 0,
             #[cfg(any(test, feature = "test-hooks"))]
             forced: None,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -2494,6 +2579,180 @@ fn chain_survival_chances(spec: &WaveLaneSpec<'_>) -> Vec<f32> {
 /// reuse the 128K SAM incrementally while bounding idle CPU memory.
 const MAX_WARM_IDLE_SAMS: usize = 2;
 
+/// Maximum number of inactive (`!active_turn`) draft lanes permitted to retain
+/// allocated 16K pre-RoPE [`DraftKvArchive`] GPU ring buffers (~80 MiB each).
+const MAX_IDLE_ARCHIVES: usize = 4;
+
+/// Minimum hard GPU memory budget (40 GiB) to enable the 16K Draft KV Archive
+/// by default on CUDA fast hosts (`MLX_QWEN4_DRAFT_ARCHIVE` overrides).
+const DRAFT_ARCHIVE_MIN_BUDGET_BYTES: u64 = 40 * 1024 * 1024 * 1024;
+
+/// Speculative next-cycle 5-layer DFlash2 transition lattice (and on Metal,
+/// deferred target tree commit) kicked asynchronously in ONE merged wave at
+/// the end of solo/multi-lane tree commit so GPU execution overlaps CPU
+/// detokenization, streaming emit, and scheduler planning.
+pub struct TreeDecodeAhead {
+    pub(super) anchor: u32,
+    pub(super) committed: usize,
+    pub(super) draft_slots: usize,
+    pub(super) cands: MxArray,
+    pub(super) scores: MxArray,
+    /// `true` on Metal when `pending_tree_commit_flush` + dirty `pool_writes`
+    /// were submitted asynchronously alongside `[cands, scores]` in the single
+    /// merged CB and remain armed for checked GPU stream confirmation.
+    pub(super) fused_pending_commit: bool,
+    /// Cache-salt domain bound to `lookup_index` when this entry was committed.
+    pub(super) cache_salt: u64,
+    /// Exact `lookup_index.total_len()` immediately after commit appended
+    /// `emitted_tokens` (`None` when lookup was disabled or empty).
+    pub(super) lookup_synced_len: Option<usize>,
+    /// Number of newly appended tokens to verify in O(1) at the tail of
+    /// `req.token_history` before skipping full-history SAM `memcmp`.
+    pub(super) lookup_tail_len: usize,
+    /// `true` when commit inductively preserved `adapter.request_tokens() == history`.
+    pub(super) frontier_verified: bool,
+    /// `true` when eager append inductively preserved
+    /// `lane.context.token_history() == history[..committed]`.
+    pub(super) context_history_verified: bool,
+    /// Host build + async-submit time of `propose_tree_lattice` paid inside
+    /// commit, added to post-emit wait on consumption so `WaveCostModel`
+    /// observes the true effective propose overhead without distortion.
+    /// Refunded back to `live.record_{solo,multi}_tree_commit` on `Drop` if
+    /// this entry is ever discarded unused.
+    pub(super) build_elapsed: std::time::Duration,
+    pub(super) live: Arc<super::super::live::Live>,
+    pub(super) from_multi_lane: bool,
+    pub(super) consumed: bool,
+}
+
+impl TreeDecodeAhead {
+    pub(super) fn bytes_held(&self) -> u64 {
+        (self.cands.nbytes() as u64).saturating_add(self.scores.nbytes() as u64)
+    }
+}
+
+impl Drop for TreeDecodeAhead {
+    fn drop(&mut self) {
+        if !self.consumed && !self.build_elapsed.is_zero() {
+            if self.from_multi_lane {
+                self.live
+                    .record_multi_tree_commit(self.build_elapsed.as_secs_f64() * 1e3);
+            } else {
+                self.live
+                    .record_solo_tree_commit(self.build_elapsed.as_secs_f64() * 1e3);
+            }
+        }
+    }
+}
+
+/// Keeps `build_elapsed` conserved between consuming a solo [`TreeDecodeAhead`]
+/// and `live.record_solo_tree` without holding GPU tensor handles alive; if the
+/// cycle exits early before `record_solo_tree`, refunds `build_elapsed` back to
+/// the originating commit counter (`record_solo_tree_commit` or
+/// `record_multi_tree_commit`).
+pub(super) struct SoloDecodeAheadMetricsGuard {
+    pub(super) live: Arc<super::super::live::Live>,
+    pub(super) build_elapsed: std::time::Duration,
+    pub(super) from_multi_lane: bool,
+    pub(super) recorded: bool,
+}
+
+impl SoloDecodeAheadMetricsGuard {
+    pub(super) fn new(
+        live: Arc<super::super::live::Live>,
+        build_elapsed: std::time::Duration,
+        from_multi_lane: bool,
+    ) -> Self {
+        Self {
+            live,
+            build_elapsed,
+            from_multi_lane,
+            recorded: false,
+        }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.recorded = true;
+    }
+}
+
+impl Drop for SoloDecodeAheadMetricsGuard {
+    fn drop(&mut self) {
+        if !self.recorded && !self.build_elapsed.is_zero() {
+            if self.from_multi_lane {
+                self.live
+                    .record_multi_tree_commit(self.build_elapsed.as_secs_f64() * 1e3);
+            } else {
+                self.live
+                    .record_solo_tree_commit(self.build_elapsed.as_secs_f64() * 1e3);
+            }
+        }
+    }
+}
+
+/// Per-lane prefetched DFlash2 lattice entry inside [`MultiLaneTreeDecodeAhead`].
+pub(super) struct MultiLaneTreeDecodeAheadEntry {
+    pub(super) anchor: u32,
+    pub(super) committed: usize,
+    pub(super) cands: MxArray,
+    pub(super) scores: MxArray,
+    /// Cache-salt domain bound to `lookup_index` when this entry was committed.
+    pub(super) cache_salt: u64,
+    /// Exact `lookup_index.total_len()` immediately after commit appended
+    /// `emitted_tokens` (`None` when lookup was disabled or empty).
+    pub(super) lookup_synced_len: Option<usize>,
+    /// Number of newly appended tokens to verify in O(1) at the tail of
+    /// `req.token_history` before skipping full-history SAM `memcmp`.
+    pub(super) lookup_tail_len: usize,
+    /// `true` when commit inductively preserved `adapter.request_tokens() == history`.
+    pub(super) frontier_verified: bool,
+    /// `true` when eager append inductively preserved
+    /// `lane.context.token_history() == history[..committed]`.
+    pub(super) context_history_verified: bool,
+}
+
+/// Speculative next-cycle batched 5-layer DFlash2 transition lattices kicked
+/// asynchronously alongside target commit + eager draft context append in ONE
+/// merged wave at the end of multi-lane tree commit (Metal and CUDA).
+pub(in super::super) struct MultiLaneTreeDecodeAhead {
+    pub(super) draft_slots: usize,
+    /// Host build + async-submit time of `propose_tree_lattice_arrays_batched`
+    /// paid inside multi-lane commit, added to post-emit wait on consumption so
+    /// `WaveCostModel` observes the true effective propose overhead without
+    /// distortion. Refunded back to `live.record_multi_tree_commit` on `Drop`
+    /// if ever discarded unused.
+    pub(super) build_elapsed: std::time::Duration,
+    pub(super) live: Arc<super::super::live::Live>,
+    pub(super) consumed: bool,
+    pub(super) entries: std::collections::HashMap<SeqId, MultiLaneTreeDecodeAheadEntry>,
+}
+
+impl MultiLaneTreeDecodeAhead {
+    pub(super) fn remove_seq(&mut self, seq: SeqId) {
+        self.entries.remove(&seq);
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(super) fn bytes_held(&self) -> u64 {
+        self.entries.values().fold(0u64, |acc, entry| {
+            acc.saturating_add(entry.cands.nbytes() as u64)
+                .saturating_add(entry.scores.nbytes() as u64)
+        })
+    }
+}
+
+impl Drop for MultiLaneTreeDecodeAhead {
+    fn drop(&mut self) {
+        if !self.consumed && !self.build_elapsed.is_zero() {
+            self.live
+                .record_multi_tree_commit(self.build_elapsed.as_secs_f64() * 1e3);
+        }
+    }
+}
+
 /// Per-sequence DFlash2 speculative state (bounded by `max_lanes <= MAX_LANES = 8`).
 pub(in super::super) struct DraftLane {
     pub(in super::super) context: DFlash2ContextCache,
@@ -2516,6 +2775,9 @@ pub(in super::super) struct DraftLane {
     pub(in super::super) lookup_index: LookupIndex,
     /// Cache-isolation domain (`cache_salt`) bound to `lookup_index`.
     pub(in super::super) lookup_cache_salt: u64,
+    /// Cache-isolation domain (`cache_salt`) bound to `context.archive` for
+    /// cross-turn `ram_state` archive adoption.
+    pub(in super::super) archive_cache_salt: u64,
     /// Online calibration of SAM lookup vs DFlash2 draft acceptance.
     pub(in super::super) lookup_acceptance: LookupAcceptance,
     /// Previous multi-lane SAM lookup offer awaiting next-cycle calibration.
@@ -2524,11 +2786,14 @@ pub(in super::super) struct DraftLane {
     last_q_max: Option<LastQMaxOffer>,
     /// Online per-depth verify tree acceptance calibration.
     pub(in super::super) verify_budget: VerifyBudget,
+    /// True when the previous solo verify cycle accepted every offered draft
+    /// token (Condition 1 of the zero-training Chain-32 gate).
+    pub(in super::super) last_full_accept: bool,
     /// Open uncommitted Metal solo verify-tree cycle for this sequence.
     pub(in super::super) open_tree: Option<tree_metal::OpenMetalSoloTree>,
-    /// Speculative next-cycle 5-layer DFlash2 lattice + deferred target commit
-    /// prefetched asynchronously at the end of `commit_scheduled_solo_verify_tree_metal`.
-    pub(in super::super) metal_decode_ahead: Option<tree_metal::MetalDecodeAhead>,
+    /// Speculative next-cycle 5-layer DFlash2 lattice prefetched asynchronously
+    /// at the end of solo/multi-lane tree commit (Metal and CUDA).
+    pub(in super::super) tree_decode_ahead: Option<TreeDecodeAhead>,
 }
 
 impl DraftLane {
@@ -2542,21 +2807,27 @@ impl DraftLane {
             pre_propose_rollback: None,
             lookup_index: LookupIndex::new(),
             lookup_cache_salt: 0,
+            archive_cache_salt: 0,
             lookup_acceptance: LookupAcceptance::new(),
             last_lookup_offer: None,
             last_q_max: None,
             verify_budget: VerifyBudget::new(),
+            last_full_accept: false,
             open_tree: None,
-            metal_decode_ahead: None,
+            tree_decode_ahead: None,
         }
     }
 
-    fn new(model: &DFlash2Model) -> Self {
-        Self::new_for_config(&model.config)
+    fn new_with_archive(model: &DFlash2Model, archive_cap: Option<usize>) -> Self {
+        let mut lane = Self::new_for_config(&model.config);
+        if let Some(cap) = archive_cap {
+            lane.context.enable_archive(cap);
+        }
+        lane
     }
 
     fn restore_rollback(&mut self) -> Result<()> {
-        self.metal_decode_ahead = None;
+        self.tree_decode_ahead = None;
         if let Some((rollback, mut prev_taps)) = self.pre_propose_rollback.take() {
             if let Err(err) = self.context.restore_append_rollback(rollback) {
                 self.context.reset();
@@ -2588,9 +2859,9 @@ impl DraftLane {
             .map(|a| a.nbytes() as u64)
             .sum();
         let ahead_bytes = self
-            .metal_decode_ahead
+            .tree_decode_ahead
             .as_ref()
-            .map_or(0, tree_metal::MetalDecodeAhead::bytes_held);
+            .map_or(0, TreeDecodeAhead::bytes_held);
         ctx_bytes
             .saturating_add(tap_bytes)
             .saturating_add(ahead_bytes)
@@ -2786,9 +3057,8 @@ pub struct DraftSlot {
     pub(in super::super) pending_multi_lane_tree_metal:
         Option<tree_metal_lanes::PendingScheduledMultiLaneTreeMetal>,
     /// Speculative next-cycle batched DFlash2 transition lattices prefetched
-    /// asynchronously at the end of `commit_scheduled_multi_lane_verify_tree_metal`.
-    pub(in super::super) metal_multi_lane_decode_ahead:
-        Option<tree_metal_lanes::MetalMultiLaneDecodeAhead>,
+    /// asynchronously at the end of multi-lane tree commit (Metal and CUDA).
+    pub(in super::super) multi_lane_tree_decode_ahead: Option<MultiLaneTreeDecodeAhead>,
     /// Per-turn scheduled solo CUDA VerifyTree phase timings & acceptance stats.
     pub(in super::super) solo_tree_stats: tree_cuda::SoloTreeStats,
     /// Per-lane-count scheduled multi-lane CUDA VerifyTree phase timings & acceptance stats.
@@ -2800,6 +3070,15 @@ pub struct DraftSlot {
         Option<(SeqId, usize, super::super::prefix_state::Cell)>,
     pub(in super::super) tree_enabled: bool,
     pub(in super::super) lookup_enabled: bool,
+    pub(in super::super) chain32_enabled: bool,
+    pub(in super::super) draft_archive_enabled: bool,
+    pub(in super::super) draft_archive_multi_lane: bool,
+    pub(in super::super) draft_archive_cap: usize,
+    /// Staged adopted pre-RoPE archive rescued during `prime_prefix_state_inner`
+    /// (before `reset_draft_lane_context` wipes a reused `seq` or adopted from
+    /// an inactive peer) and attached onto `lane.context` AFTER
+    /// `restore_dflash2_context` in `begin_draft_turn` / `draft_stepper`.
+    staged_adopted_archives: std::collections::HashMap<SeqId, StagedAdoptedArchive>,
     pub(in super::super) tree_fixed_max_nodes: Option<usize>,
     pub(in super::super) tree_cost_model: TreeCostModel,
     /// Tests put this confidence in place of the draft's.
@@ -2951,6 +3230,150 @@ impl DraftSlot {
         trim_idle_lookup_indices_in_lanes(&mut self.lanes);
     }
 
+    /// Keep at most [`MAX_IDLE_ARCHIVES`] inactive lanes + staged adopted
+    /// archives with allocated 16K pre-RoPE [`DraftKvArchive`] GPU buffers,
+    /// preserving freshly staged entries awaiting `begin_draft_turn` /
+    /// `draft_stepper` while capping stale staged entries and releasing older
+    /// idle lane archives (leaving their tiny `lookup_index` intact).
+    fn trim_idle_archives(&mut self) {
+        let staged: Vec<(SeqId, u64, bool, bool)> = self
+            .staged_adopted_archives
+            .iter()
+            .map(|(&seq, entry)| {
+                let is_active = self.lanes.get(&seq).is_some_and(|lane| lane.active_turn);
+                let is_open = is_active || self.open_draft_turns.contains(&seq);
+                (seq, entry.staged_gen, is_open, is_active)
+            })
+            .collect();
+        let idle_lanes: Vec<(SeqId, u64)> = self
+            .lanes
+            .iter()
+            .filter(|(_, lane)| !lane.active_turn && lane.context.archive_buffer_bytes() > 0)
+            .map(|(&seq, lane)| (seq, lane.last_used_gen))
+            .collect();
+        let (evict_staged, evict_lanes) =
+            select_idle_archive_evictions(&staged, &idle_lanes, MAX_IDLE_ARCHIVES);
+        for victim_seq in evict_staged {
+            self.staged_adopted_archives.remove(&victim_seq);
+        }
+        for victim_seq in evict_lanes {
+            if let Some(lane) = self.lanes.get_mut(&victim_seq) {
+                lane.context.clear_archive_buffers();
+            }
+        }
+    }
+
+    fn archive_cap_opt(&self) -> Option<usize> {
+        self.draft_archive_enabled.then_some(self.draft_archive_cap)
+    }
+
+    /// Adopt the widest matching pre-RoPE [`DraftKvArchive`] from an inactive
+    /// peer lane in the same `cache_salt` domain covering `history`, truncating
+    /// it in O(1) to `history.len()` (0 GPU work) and attaching it onto `seq`.
+    pub(super) fn adopt_matching_idle_archive(
+        &mut self,
+        seq: SeqId,
+        history: &[u32],
+        cache_salt: u64,
+    ) {
+        if !self.draft_archive_enabled || history.is_empty() {
+            return;
+        }
+        let cached_len = history.len();
+        let cached_i64 = cached_len as i64;
+        let current_cov = self
+            .lanes
+            .get(&seq)
+            .and_then(|l| l.context.archive_range())
+            .filter(|&(s, e)| s < cached_i64 && cached_i64 <= e)
+            .map_or(0, |(s, _)| cached_i64 - s);
+        let donor = self
+            .lanes
+            .iter()
+            .filter(|&(&peer, lane)| {
+                peer != seq
+                    && !lane.active_turn
+                    && lane.archive_cache_salt == cache_salt
+                    && lane.context.token_history().len() >= cached_len
+                    && lane.context.token_history()[..cached_len] == history[..cached_len]
+                    && lane.context.archive_covers(cached_i64)
+            })
+            .filter_map(|(&peer, lane)| {
+                let (s, _) = lane.context.archive_range()?;
+                let cov = cached_i64 - s;
+                (cov > current_cov).then_some((cov, lane.last_used_gen, peer))
+            })
+            .max()
+            .map(|(_, _, peer)| peer);
+        if let Some(donor_seq) = donor
+            && let Some(mut adopted) = self
+                .lanes
+                .get_mut(&donor_seq)
+                .and_then(|d| d.context.take_archive())
+        {
+            adopted.truncate_to(cached_i64);
+            if let Some(target_lane) = self.lanes.get_mut(&seq) {
+                target_lane.context.attach_archive(adopted);
+                target_lane.archive_cache_salt = cache_salt;
+            }
+        }
+    }
+
+    /// Attach a previously staged adopted archive (rescued during
+    /// `prime_prefix_state_inner`) onto `seq`'s lane after
+    /// `restore_dflash2_context`, or fall back to adopting from an inactive
+    /// peer lane.
+    fn attach_or_adopt_archive(&mut self, seq: SeqId, history: &[u32], cache_salt: u64) {
+        if !self.draft_archive_enabled {
+            self.staged_adopted_archives.remove(&seq);
+            return;
+        }
+        if let Some(lane) = self.lanes.get_mut(&seq)
+            && lane.archive_cache_salt != cache_salt
+            && lane.context.archive_has_rows()
+        {
+            lane.context.clear_archive_buffers();
+        }
+        if let Some(StagedAdoptedArchive {
+            mut archive,
+            cached_len,
+            cache_salt: salt,
+            ..
+        }) = self.staged_adopted_archives.remove(&seq)
+            && salt == cache_salt
+            && cached_len > 0
+            && history.len() >= cached_len
+            && let Some(target_lane) = self.lanes.get_mut(&seq)
+        {
+            let ctx_len = target_lane.context.logical_len().max(0) as usize;
+            if ctx_len <= cached_len {
+                let cached_i64 = cached_len as i64;
+                let current_cov = target_lane
+                    .context
+                    .archive_range()
+                    .filter(|&(s, e)| s < cached_i64 && cached_i64 <= e)
+                    .map_or(0, |(s, _)| cached_i64 - s);
+                let staged_cov = if archive.covers(cached_i64) {
+                    cached_i64 - archive.start
+                } else {
+                    0
+                };
+                if staged_cov > current_cov {
+                    archive.truncate_to(cached_i64);
+                    target_lane.context.attach_archive(archive);
+                    target_lane.archive_cache_salt = cache_salt;
+                    return;
+                }
+            }
+        }
+        if let Some(lane) = self.lanes.get_mut(&seq) {
+            lane.archive_cache_salt = cache_salt;
+        }
+        if !history.is_empty() {
+            self.adopt_matching_idle_archive(seq, history, cache_salt);
+        }
+    }
+
     /// Bound `self.lanes` to `lane_cap` by evicting the oldest inactive lane
     /// before inserting `seq`.
     fn evict_inactive_lane_if_full(&mut self, seq: SeqId, lane_cap: usize) {
@@ -2976,10 +3399,10 @@ impl DraftSlot {
     }
 
     pub(super) fn clear_multi_lane_decode_ahead_for(&mut self, seq: SeqId) {
-        if let Some(ahead) = self.metal_multi_lane_decode_ahead.as_mut() {
+        if let Some(ahead) = self.multi_lane_tree_decode_ahead.as_mut() {
             ahead.remove_seq(seq);
             if ahead.is_empty() {
-                self.metal_multi_lane_decode_ahead = None;
+                self.multi_lane_tree_decode_ahead = None;
             }
         }
     }
@@ -3054,12 +3477,32 @@ impl super::super::Inner {
         model.validate_target(self.decoder.draft_target_shape())?;
         let cost_model = WaveCostModel::for_config(&self.decoder.config);
         let tree_cost_model = cost_model.tree_cost_model_for_lanes_ctx(1, 0);
+        let default_archive = super::super::cuda_qwen4_fast_enabled()
+            && self.memory_plan.hard_budget_bytes >= DRAFT_ARCHIVE_MIN_BUDGET_BYTES;
+        let raw_archive_env = std::env::var("MLX_QWEN4_DRAFT_ARCHIVE").ok();
+        let (draft_archive_enabled, draft_archive_multi_lane) =
+            if !super::super::cuda_qwen4_fast_enabled() {
+                (false, false)
+            } else {
+                match raw_archive_env.as_deref().map(str::trim) {
+                    Some(v) if v.eq_ignore_ascii_case("solo") => (true, false),
+                    Some(v) if v.eq_ignore_ascii_case("all") => (true, true),
+                    _ => {
+                        let enabled =
+                            tree_cuda::env_flag_default("MLX_QWEN4_DRAFT_ARCHIVE", default_archive);
+                        (enabled, enabled)
+                    }
+                }
+            };
+        let draft_archive_cap = DRAFT_ARCHIVE_CAP;
+        let mut solo_context =
+            DFlash2ContextCache::new_with_guard_slots(&model.config, DRAFT_RING_GUARD_SLOTS);
+        if draft_archive_enabled {
+            solo_context.enable_archive(draft_archive_cap);
+        }
         self.prefix_states.clear_active_draft_windows();
         self.draft = Some(DraftSlot {
-            solo_context: DFlash2ContextCache::new_with_guard_slots(
-                &model.config,
-                DRAFT_RING_GUARD_SLOTS,
-            ),
+            solo_context,
             solo_lookup_index: LookupIndex::new(),
             solo_lookup_cache_salt: 0,
             lanes: std::collections::HashMap::new(),
@@ -3076,12 +3519,17 @@ impl super::super::Inner {
             pending_solo_tree: None,
             pending_multi_lane_tree: None,
             pending_multi_lane_tree_metal: None,
-            metal_multi_lane_decode_ahead: None,
+            multi_lane_tree_decode_ahead: None,
             solo_tree_stats: tree_cuda::SoloTreeStats::default(),
             multi_tree_stats: tree_cuda::MultiTreeStats::default(),
             exclusive_decode_checkpoint: None,
             tree_enabled: tree_cuda::env_flag_default("MLX_QWEN4_TREE", true),
             lookup_enabled: tree_cuda::env_flag_default("MLX_QWEN4_LOOKUP", true),
+            chain32_enabled: tree_cuda::env_flag_default("MLX_QWEN4_CHAIN32", true),
+            draft_archive_enabled,
+            draft_archive_multi_lane,
+            draft_archive_cap,
+            staged_adopted_archives: std::collections::HashMap::new(),
             tree_fixed_max_nodes: tree_cuda::env_qwen4_tree_fixed_max_nodes(),
             tree_cost_model,
             model,
@@ -3125,12 +3573,18 @@ impl super::super::Inner {
         slot.solo_context.collect_arrays(&mut arrays);
         let solo_bytes: u64 = arrays.iter().map(|a| a.nbytes() as u64).sum();
         let lane_bytes: u64 = slot.lanes.values().map(DraftLane::bytes_held).sum();
+        let staged_archive_bytes: u64 = slot
+            .staged_adopted_archives
+            .values()
+            .map(|entry| entry.archive.buffer_bytes())
+            .sum();
         let multi_ahead_bytes = slot
-            .metal_multi_lane_decode_ahead
+            .multi_lane_tree_decode_ahead
             .as_ref()
-            .map_or(0, tree_metal_lanes::MetalMultiLaneDecodeAhead::bytes_held);
+            .map_or(0, MultiLaneTreeDecodeAhead::bytes_held);
         solo_bytes
             .saturating_add(lane_bytes)
+            .saturating_add(staged_archive_bytes)
             .saturating_add(multi_ahead_bytes)
             .saturating_add(self.decoder.hidden_tap_bytes())
     }
@@ -3268,6 +3722,241 @@ impl super::super::Inner {
             .saturating_sub(self.extra_draft_lane_held_bytes(seq))
     }
 
+    /// Whether prefill chunks for `seq` should stream target hidden taps
+    /// directly into the 16K pre-RoPE Draft KV Archive (keeping raw tap VRAM
+    /// bounded to a single prefill chunk instead of accumulating 16K taps).
+    pub(in super::super) fn draft_archive_streaming_enabled(&self, seq: SeqId) -> bool {
+        self.draft.as_ref().is_some_and(|slot| {
+            slot.draft_archive_enabled
+                && (slot.is_drafting(seq)
+                    || (self.exclusive_draft_armed && self.active_seq == Some(seq)))
+        })
+    }
+
+    /// Stream one prefill chunk's finished target hidden `passes` directly into
+    /// `seq`'s `DraftLane::context` (updating both the 16K pre-RoPE archive and
+    /// the 2K sliding ring) and flush asynchronously on CUDA so `passes` can be
+    /// dropped immediately after this chunk.
+    ///
+    /// Returns `true` when `passes` were consumed into `lane.context`.
+    pub(in super::super) fn stream_prefill_taps_to_draft_archive(
+        &mut self,
+        seq: SeqId,
+        passes: &[TappedRows],
+    ) -> bool {
+        if passes.is_empty() || !self.draft_archive_streaming_enabled(seq) {
+            return false;
+        }
+        let Some(pass_end) = passes
+            .last()
+            .and_then(|p| p.rows().ok().map(|r| p.first + r))
+        else {
+            return false;
+        };
+        let seq_salt = self.resolved_seq_cache_salt(seq, None);
+        let lane_cap = self.max_lanes;
+        let exclusive_armed = self.exclusive_draft_armed;
+        let active_seq = self.active_seq;
+        let decoder_history = self.decoder.history.as_slice();
+        let rows_map = &self.rows;
+        let history = match seq_history_ref(active_seq, decoder_history, rows_map, seq) {
+            Some(h) if pass_end <= h.len() => &h[..pass_end],
+            _ => return false,
+        };
+        let Some(slot) = self.draft.as_mut() else {
+            return false;
+        };
+        let archive_cap = slot.archive_cap_opt();
+        if !slot.lanes.contains_key(&seq) {
+            if !exclusive_armed {
+                return false;
+            }
+            slot.evict_inactive_lane_if_full(seq, lane_cap);
+            let mut lane = DraftLane::new_with_archive(&slot.model, archive_cap);
+            lane.archive_cache_salt = seq_salt;
+            slot.lanes.insert(seq, lane);
+        }
+        // Rehydrate any staged restored draft window BEFORE attaching an adopted
+        // archive or streaming suffix taps so `restore_dflash2_context` does not
+        // later wipe the streamed archive + context in `draft_stepper()`.
+        if let Some(restored_window) = self.prefix_states.take_restored_draft_window(seq)
+            && let Some(lane) = slot.lanes.get_mut(&seq)
+        {
+            let end = restored_window.end() as usize;
+            if end > 0 && end <= history.len() && (lane.context.logical_len().max(0) as usize) < end
+            {
+                let mut fresh = DFlash2ContextCache::new_with_guard_slots(
+                    &slot.model.config,
+                    DRAFT_RING_GUARD_SLOTS,
+                );
+                if let Some(cap) = archive_cap {
+                    fresh.enable_archive(cap);
+                }
+                let ring = std::mem::replace(&mut lane.context, fresh);
+                match restored_window.restore_dflash2_context(ring, &slot.model, &history[..end]) {
+                    Ok(restored) => {
+                        lane.context = restored;
+                        lane.pending_taps
+                            .retain(|tap| tap.rows().ok().is_some_and(|r| tap.first + r > end));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "mlx_core::qwen4_exp::prefix",
+                            seq,
+                            error = %err,
+                            "failed to rehydrate DFlash2ContextCache from restored draft window in stream_prefill_taps_to_draft_archive; falling back to empty context"
+                        );
+                    }
+                }
+            }
+        }
+        // Attach any staged cross-turn adopted archive before streaming suffix
+        // chunks on top of `cached_len`.
+        let cached_prefix_len = passes.first().map_or(0, |p| p.first).min(history.len());
+        if cached_prefix_len > 0 && slot.staged_adopted_archives.contains_key(&seq) {
+            slot.attach_or_adopt_archive(seq, &history[..cached_prefix_len], seq_salt);
+        }
+        let model = Arc::clone(&slot.model);
+        let Some(lane) = slot.lanes.get_mut(&seq) else {
+            return false;
+        };
+        if let Some(cap) = archive_cap {
+            lane.context.enable_archive(cap);
+        }
+        if lane.archive_cache_salt != seq_salt && lane.context.archive_has_rows() {
+            lane.context.clear_archive_buffers();
+        }
+        lane.archive_cache_salt = seq_salt;
+        let mut combined = std::mem::take(&mut lane.pending_taps);
+        let prev_len = combined.len();
+        combined.extend(passes.iter().cloned());
+        if let Err(err) = follow_history_lazy(&model, &mut lane.context, &combined, history) {
+            tracing::warn!(
+                target: "mlx_core::qwen4_exp::draft_archive",
+                seq,
+                error = %err,
+                "failed to stream prefill taps into DraftKvArchive; keeping pending taps"
+            );
+            combined.truncate(prev_len);
+            lane.pending_taps = combined;
+            return false;
+        }
+        if let Err(err) = flush_draft_context(&lane.context, "qwen4::draft::stream_archive") {
+            tracing::warn!(
+                target: "mlx_core::qwen4_exp::draft_archive",
+                seq,
+                error = %err,
+                "failed to flush streamed DraftKvArchive; resetting context"
+            );
+            lane.context.reset();
+            combined.truncate(prev_len);
+            lane.pending_taps = combined;
+            return false;
+        }
+        true
+    }
+
+    /// Rescue `seq`'s own live [`DraftKvArchive`] (and its `(token_history,
+    /// archive_cache_salt)`) BEFORE `reset_draft_lane_context(seq)` wipes it on
+    /// a `warm == false` `ram_state` resume reusing the same `seq`.
+    pub(in super::super) fn rescue_same_seq_archive_for_reset(
+        &mut self,
+        seq: SeqId,
+    ) -> Option<(DraftKvArchive, Vec<u32>, u64)> {
+        let slot = self.draft.as_mut()?;
+        if !slot.draft_archive_enabled {
+            return None;
+        }
+        let lane = slot.lanes.get_mut(&seq)?;
+        if lane.active_turn || !lane.context.archive_has_rows() {
+            return None;
+        }
+        let history = lane.context.token_history().to_vec();
+        let salt = lane.archive_cache_salt;
+        let archive = lane.context.take_archive()?;
+        Some((archive, history, salt))
+    }
+
+    /// Stage the widest matching pre-RoPE [`DraftKvArchive`] for `seq` at exact
+    /// resumed prefix `tokens[..cached]` (`salt`), preferring a rescued
+    /// same-`seq` archive when valid and otherwise adopting from an inactive
+    /// peer lane. The staged archive is attached AFTER `restore_dflash2_context`
+    /// in `begin_draft_turn` / `draft_stepper`.
+    pub(in super::super) fn finalize_adopted_draft_archive(
+        &mut self,
+        seq: SeqId,
+        cached_tokens: &[u32],
+        cache_salt: u64,
+        rescued_same_seq: Option<(DraftKvArchive, Vec<u32>, u64)>,
+    ) {
+        let Some(slot) = self.draft.as_mut() else {
+            return;
+        };
+        slot.staged_adopted_archives.remove(&seq);
+        if !slot.draft_archive_enabled || cached_tokens.is_empty() {
+            return;
+        }
+        let cached_len = cached_tokens.len();
+        let cached_i64 = cached_len as i64;
+        let mut best: Option<(i64, DraftKvArchive)> = None;
+        if let Some((archive, hist, salt)) = rescued_same_seq
+            && salt == cache_salt
+            && hist.len() >= cached_len
+            && hist[..cached_len] == cached_tokens[..cached_len]
+            && archive.covers(cached_i64)
+        {
+            best = Some((cached_i64 - archive.start, archive));
+        }
+        let best_cov = best.as_ref().map_or(0, |(cov, _)| *cov);
+        let peer_donor = slot
+            .lanes
+            .iter()
+            .filter(|&(&peer, lane)| {
+                peer != seq
+                    && !lane.active_turn
+                    && lane.archive_cache_salt == cache_salt
+                    && lane.context.token_history().len() >= cached_len
+                    && lane.context.token_history()[..cached_len] == cached_tokens[..cached_len]
+                    && lane.context.archive_covers(cached_i64)
+            })
+            .filter_map(|(&peer, lane)| {
+                let (s, _) = lane.context.archive_range()?;
+                let cov = cached_i64 - s;
+                (cov > best_cov).then_some((cov, lane.last_used_gen, peer))
+            })
+            .max()
+            .map(|(_, _, peer)| peer);
+        if let Some(donor_seq) = peer_donor
+            && let Some(adopted) = slot
+                .lanes
+                .get_mut(&donor_seq)
+                .and_then(|d| d.context.take_archive())
+        {
+            best = Some((cached_i64 - adopted.start, adopted));
+        }
+        if let Some((_, mut archive)) = best {
+            archive.truncate_to(cached_i64);
+            let staged_gen = slot.next_sam_gen();
+            slot.staged_adopted_archives.insert(
+                seq,
+                StagedAdoptedArchive {
+                    archive,
+                    cached_len,
+                    cache_salt,
+                    staged_gen,
+                },
+            );
+        }
+    }
+
+    /// Drop any staged adopted archive for `seq` (e.g. when a turn closes or
+    /// aborts without running `end_draft_turn`).
+    pub(in super::super) fn clear_staged_adopted_archive(&mut self, seq: SeqId) {
+        if let Some(slot) = self.draft.as_mut() {
+            slot.staged_adopted_archives.remove(&seq);
+        }
+    }
+
     /// Move unread target taps from `self.decoder` onto `seq`'s `DraftLane` so
     /// switching sequences during interleaved prefills never mixes taps.
     pub(in super::super) fn drain_active_taps_to_lane(&mut self, seq: SeqId) {
@@ -3278,7 +3967,10 @@ impl super::super::Inner {
         let Some(slot) = self.draft.as_mut() else {
             return;
         };
-        let keep = ring_rows(&slot.model);
+        let keep = slot
+            .archive_cap_opt()
+            .unwrap_or(0)
+            .max(ring_rows(&slot.model));
         if let Some(lane) = slot.lanes.get_mut(&seq) {
             lane.push_taps(passes, keep);
         }
@@ -3310,15 +4002,18 @@ impl super::super::Inner {
         self.abort_scheduled_multi_lane_verify_tree_metal(&[seq]);
         if let Some(slot) = self.draft.as_mut() {
             slot.clear_multi_lane_decode_ahead_for(seq);
+            slot.staged_adopted_archives.remove(&seq);
             if let Some(lane) = slot.lanes.get_mut(&seq) {
                 lane.context.reset();
                 lane.pending_taps.clear();
                 lane.pre_propose_rollback = None;
                 lane.lookup_index = LookupIndex::new();
                 lane.lookup_cache_salt = 0;
+                lane.archive_cache_salt = 0;
                 lane.last_lookup_offer = None;
                 lane.last_q_max = None;
-                lane.metal_decode_ahead = None;
+                lane.last_full_accept = false;
+                lane.tree_decode_ahead = None;
             }
         }
     }
@@ -3332,6 +4027,7 @@ impl super::super::Inner {
         let turn_off = if let Some(slot) = self.draft.as_mut() {
             slot.clear_multi_lane_decode_ahead_for(seq);
             slot.lanes.remove(&seq);
+            slot.staged_adopted_archives.remove(&seq);
             slot.open_draft_turns.remove(&seq);
             slot.pending_candidate_speculative
                 .lock()
@@ -3398,8 +4094,9 @@ impl super::super::Inner {
             self.abort_scheduled_solo_verify_tree_metal(seq);
         }
         if let Some(slot) = self.draft.as_mut() {
-            slot.metal_multi_lane_decode_ahead = None;
+            slot.multi_lane_tree_decode_ahead = None;
             slot.lanes.clear();
+            slot.staged_adopted_archives.clear();
             slot.open_draft_turns.clear();
             slot.pending_candidate_speculative
                 .lock()
@@ -3500,30 +4197,40 @@ impl super::super::Inner {
             slot.evict_inactive_lane_if_full(seq, lane_cap);
             slot.last_seq = Some(seq);
             let use_gen = slot.next_sam_gen();
+            let archive_cap = slot.archive_cap_opt();
             if !slot.lanes.contains_key(&seq) {
-                slot.lanes.insert(seq, DraftLane::new(&slot.model));
+                slot.lanes
+                    .insert(seq, DraftLane::new_with_archive(&slot.model, archive_cap));
             }
             slot.adopt_matching_idle_lookup(seq, &self.decoder.history, seq_salt);
             slot.clear_multi_lane_decode_ahead_for(seq);
             let lane = slot
                 .lanes
                 .entry(seq)
-                .or_insert_with(|| DraftLane::new(&slot.model));
+                .or_insert_with(|| DraftLane::new_with_archive(&slot.model, archive_cap));
             lane.last_used_gen = use_gen;
-            lane.metal_decode_ahead = None;
+            lane.tree_decode_ahead = None;
+            if let Some(cap) = archive_cap {
+                lane.context.enable_archive(cap);
+            }
             let active_passes = self.decoder.take_hidden_taps();
             if !active_passes.is_empty() {
-                let keep = ring_rows(&slot.model);
+                let keep = archive_cap.unwrap_or(0).max(ring_rows(&slot.model));
                 lane.push_taps(active_passes, keep);
             }
             if let Some(restored_window) = self.prefix_states.take_restored_draft_window(seq) {
                 let end = restored_window.end() as usize;
                 let history = self.decoder.history.as_slice();
-                if end > 0 && end <= history.len() {
-                    let fresh = DFlash2ContextCache::new_with_guard_slots(
+                let already_covered = (lane.context.logical_len().max(0) as usize) >= end
+                    && lane.context.token_history().get(..end) == history.get(..end);
+                if !already_covered && end > 0 && end <= history.len() {
+                    let mut fresh = DFlash2ContextCache::new_with_guard_slots(
                         &slot.model.config,
                         DRAFT_RING_GUARD_SLOTS,
                     );
+                    if let Some(cap) = archive_cap {
+                        fresh.enable_archive(cap);
+                    }
                     let ring = std::mem::replace(&mut lane.context, fresh);
                     match restored_window.restore_dflash2_context(
                         ring,
@@ -3546,6 +4253,11 @@ impl super::super::Inner {
                     }
                 }
             }
+            slot.attach_or_adopt_archive(seq, &self.decoder.history, seq_salt);
+            let lane = slot
+                .lanes
+                .entry(seq)
+                .or_insert_with(|| DraftLane::new_with_archive(&slot.model, archive_cap));
             let passes = std::mem::take(&mut lane.pending_taps);
             if !passes.is_empty()
                 || usize::try_from(lane.context.logical_len()).ok()
@@ -3561,9 +4273,7 @@ impl super::super::Inner {
             (&mut lane.context, &mut lane.lookup_index)
         } else {
             if slot.solo_seq != active_seq || slot.solo_lookup_cache_salt != seq_salt {
-                if slot.solo_seq != active_seq {
-                    slot.solo_context.reset();
-                }
+                slot.solo_context.reset();
                 slot.solo_lookup_index = LookupIndex::new();
                 slot.solo_lookup_cache_salt = seq_salt;
                 slot.solo_seq = active_seq;
@@ -3646,6 +4356,7 @@ impl super::super::Inner {
                 open,
                 lane_cap,
             );
+        let seq_salt = self.resolved_seq_cache_salt(seq, None);
         let Some(slot) = self.draft.as_mut() else {
             return Ok(false);
         };
@@ -3653,61 +4364,71 @@ impl super::super::Inner {
         slot.starts.push((seq, on));
         if !on {
             slot.open_draft_turns.remove(&seq);
+            slot.staged_adopted_archives.remove(&seq);
             return Ok(false);
         }
         slot.open_draft_turns.insert(seq);
         self.decoder.draft_taps_on(&slot.model)?;
         slot.evict_inactive_lane_if_full(seq, lane_cap);
         let use_gen = slot.next_sam_gen();
+        let archive_cap = slot.archive_cap_opt();
         slot.clear_multi_lane_decode_ahead_for(seq);
         let lane = slot
             .lanes
             .entry(seq)
-            .or_insert_with(|| DraftLane::new(&slot.model));
+            .or_insert_with(|| DraftLane::new_with_archive(&slot.model, archive_cap));
+        if lane.archive_cache_salt != seq_salt && lane.context.archive_has_rows() {
+            lane.context.clear_archive_buffers();
+        }
         lane.active_turn = true;
         lane.last_used_gen = use_gen;
+        lane.archive_cache_salt = seq_salt;
+        if let Some(cap) = archive_cap {
+            lane.context.enable_archive(cap);
+        }
         lane.record = DraftRecord::new();
         lane.lookup_acceptance = LookupAcceptance::new();
         lane.last_lookup_offer = None;
         lane.verify_budget = VerifyBudget::new();
+        lane.last_full_accept = false;
         lane.open_tree = None;
-        lane.metal_decode_ahead = None;
-        if let Some(restored_window) = self.prefix_states.take_restored_draft_window(seq) {
-            let cached_history = if self.active_seq == Some(seq) {
-                Some(self.decoder.history.as_slice())
-            } else {
-                self.rows.get(&seq).map(|row| row.history.as_slice())
-            };
-            if let Some(history) = cached_history {
-                let end = restored_window.end() as usize;
-                if end > 0 && end <= history.len() {
-                    let fresh = DFlash2ContextCache::new_with_guard_slots(
-                        &slot.model.config,
-                        DRAFT_RING_GUARD_SLOTS,
-                    );
-                    let ring = std::mem::replace(&mut lane.context, fresh);
-                    match restored_window.restore_dflash2_context(
-                        ring,
-                        &slot.model,
-                        &history[..end],
-                    ) {
-                        Ok(restored) => {
-                            lane.context = restored;
-                            lane.pending_taps
-                                .retain(|tap| tap.rows().ok().is_some_and(|r| tap.first + r > end));
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                target: "mlx_core::qwen4_exp::prefix",
-                                seq,
-                                error = %err,
-                                "failed to rehydrate DFlash2ContextCache from restored draft window in begin_draft_turn; falling back to empty context"
-                            );
-                        }
+        lane.tree_decode_ahead = None;
+        let cached_history: Option<&[u32]> = if self.active_seq == Some(seq) {
+            Some(self.decoder.history.as_slice())
+        } else {
+            self.rows.get(&seq).map(|row| row.history.as_slice())
+        };
+        if let Some(restored_window) = self.prefix_states.take_restored_draft_window(seq)
+            && let Some(history) = cached_history
+        {
+            let end = restored_window.end() as usize;
+            if end > 0 && end <= history.len() {
+                let mut fresh = DFlash2ContextCache::new_with_guard_slots(
+                    &slot.model.config,
+                    DRAFT_RING_GUARD_SLOTS,
+                );
+                if let Some(cap) = archive_cap {
+                    fresh.enable_archive(cap);
+                }
+                let ring = std::mem::replace(&mut lane.context, fresh);
+                match restored_window.restore_dflash2_context(ring, &slot.model, &history[..end]) {
+                    Ok(restored) => {
+                        lane.context = restored;
+                        lane.pending_taps
+                            .retain(|tap| tap.rows().ok().is_some_and(|r| tap.first + r > end));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "mlx_core::qwen4_exp::prefix",
+                            seq,
+                            error = %err,
+                            "failed to rehydrate DFlash2ContextCache from restored draft window in begin_draft_turn; falling back to empty context"
+                        );
                     }
                 }
             }
         }
+        slot.attach_or_adopt_archive(seq, cached_history.unwrap_or(&[]), seq_salt);
         slot.last_seq = Some(seq);
         Ok(true)
     }
@@ -3752,6 +4473,7 @@ impl super::super::Inner {
             slot.multi_tree_stats
                 .print_and_reset(slot.tree_fixed_max_nodes);
             slot.open_draft_turns.remove(&seq);
+            slot.staged_adopted_archives.remove(&seq);
             slot.pending_candidate_speculative
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -3765,7 +4487,8 @@ impl super::super::Inner {
                 lane.context.clear_pre_propose_handles();
                 lane.last_lookup_offer = None;
                 lane.last_q_max = None;
-                lane.metal_decode_ahead = None;
+                lane.last_full_accept = false;
+                lane.tree_decode_ahead = None;
                 if let Some(history) = history.as_deref() {
                     let passes = std::mem::take(&mut lane.pending_taps);
                     if (!passes.is_empty()
@@ -3777,12 +4500,24 @@ impl super::super::Inner {
                 }
             }
             slot.trim_idle_lookup_indices();
+            slot.trim_idle_archives();
             !slot.has_active_turn()
         } else {
             false
         };
         if turn_off && !self.exclusive_draft_armed {
             self.decoder.draft_taps_off();
+        }
+    }
+
+    /// Clear Chain-32's previous-cycle full-accept gate on `seq`'s draft lane
+    /// whenever a non-solo-tree decode or verification path advances or aborts `seq`.
+    pub(in super::super) fn reset_lane_last_full_accept(&mut self, seq: SeqId) {
+        if let Some(slot) = self.draft.as_mut() {
+            slot.staged_adopted_archives.remove(&seq);
+            if let Some(lane) = slot.lanes.get_mut(&seq) {
+                lane.last_full_accept = false;
+            }
         }
     }
 
@@ -3797,8 +4532,12 @@ impl super::super::Inner {
             return;
         }
         if let Some(slot) = self.draft.as_mut() {
-            let keep = ring_rows(&slot.model);
+            let keep = slot
+                .archive_cap_opt()
+                .unwrap_or(0)
+                .max(ring_rows(&slot.model));
             if let Some(lane) = slot.lanes.get_mut(&seq) {
+                lane.last_full_accept = false;
                 lane.push_taps(passes, keep);
             }
         }
@@ -3878,9 +4617,10 @@ impl super::super::Inner {
             let Some(lane) = slot.lanes.get_mut(&seq).filter(|l| l.active_turn) else {
                 continue;
             };
+            lane.last_full_accept = false;
             lane.pre_propose_rollback = None;
             lane.context.clear_pre_propose_handles();
-            lane.metal_decode_ahead = None;
+            lane.tree_decode_ahead = None;
             let rows = tapped_rows(std::slice::from_ref(&pass), position, position + keep)?;
             lane.push_taps(
                 vec![TappedRows {
@@ -3935,7 +4675,7 @@ impl super::super::Inner {
             slot.clear_multi_lane_decode_ahead_for(seq);
             if let Some(lane) = slot.lanes.get_mut(&seq) {
                 lane.pre_propose_rollback = None;
-                lane.metal_decode_ahead = None;
+                lane.tree_decode_ahead = None;
                 lane.record.observe(&self.decoder.history, anchor);
                 if let Some(q_offer) = lane.last_q_max.take() {
                     observe_q_max_offer(&mut slot.verify_budget, &q_offer, &self.decoder.history);
@@ -4186,10 +4926,10 @@ impl super::super::Inner {
         }
         if let Some(slot) = self.draft.as_mut() {
             slot.cost_model.clear_pending_verify();
-            slot.metal_multi_lane_decode_ahead = None;
+            slot.multi_lane_tree_decode_ahead = None;
             for req in requests.iter() {
                 if let Some(lane) = slot.lanes.get_mut(&req.seq_id) {
-                    lane.metal_decode_ahead = None;
+                    lane.tree_decode_ahead = None;
                 }
             }
         }
@@ -6732,8 +7472,9 @@ impl super::super::Inner {
         self.decoder.reset();
         self.clear_saved_history();
         if let Some(slot) = self.draft.as_mut() {
-            slot.metal_multi_lane_decode_ahead = None;
+            slot.multi_lane_tree_decode_ahead = None;
             slot.lanes.clear();
+            slot.staged_adopted_archives.clear();
             slot.open_draft_turns.clear();
             slot.pending_candidate_speculative
                 .lock()

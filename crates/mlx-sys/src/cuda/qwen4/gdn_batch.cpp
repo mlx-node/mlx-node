@@ -920,6 +920,12 @@ struct LaneConvPtrs {
 };
 static_assert(sizeof(LaneConvPtrs) == 64 && alignof(LaneConvPtrs) == 8);
 
+struct LanePrevQkvPtrs {
+  CUdeviceptr qkv[4];
+  int32_t len[4];
+};
+static_assert(sizeof(LanePrevQkvPtrs) == 48 && alignof(LanePrevQkvPtrs) == 8);
+
 struct LanePrevTreePtrs {
   CUdeviceptr k[4];
   CUdeviceptr v[4];
@@ -940,6 +946,7 @@ class Qwen4GdnTreeBatchLanesCuda final : public Primitive {
       bool tiled_heads,
       bool sigmoid_gate,
       uint32_t active_prev_mask,
+      uint32_t active_prev_conv_mask,
       uint32_t inplace_state_mask,
       int total_rows,
       int num_lanes,
@@ -950,6 +957,7 @@ class Qwen4GdnTreeBatchLanesCuda final : public Primitive {
         tiled_heads_(tiled_heads),
         sigmoid_gate_(sigmoid_gate),
         active_prev_mask_(active_prev_mask),
+        active_prev_conv_mask_(active_prev_conv_mask),
         inplace_state_mask_(inplace_state_mask),
         total_rows_(total_rows),
         num_lanes_(num_lanes),
@@ -978,13 +986,14 @@ class Qwen4GdnTreeBatchLanesCuda final : public Primitive {
     //  10: parent      [T_tot] i32
     //  11: prev_keep   [L] i32
     //  12: prev_indices [L, 16] i32
-    // Per-lane inputs [13 .. 13 + 6*L - 1]:
+    // Per-lane inputs [13 .. 13 + 7*L - 1]:
     //  [13 + 0*L + l]: state_ins[l]  [1, Hv, 128, 128] f32
-    //  [13 + 1*L + l]: conv_ins[l]   [1, 3, W] | [3, W] bf16
-    //  [13 + 2*L + l]: prev_ks[l]    [1, S_l, Hk, 128] | [S_l, Hk, 128] bf16
-    //  [13 + 3*L + l]: prev_vs[l]    [1, S_l, Hv, 128] | [S_l, Hv, 128] bf16
-    //  [13 + 4*L + l]: prev_gs[l]    [1, S_l, Hv] | [S_l, Hv] f32
-    //  [13 + 5*L + l]: prev_betas[l] [1, S_l, Hv] | [S_l, Hv] f32
+    //  [13 + 1*L + l]: conv_ins[l]   [3, W] bf16
+    //  [13 + 2*L + l]: prev_qkvs[l]  [1, Sq_l, W] | [Sq_l, W] bf16
+    //  [13 + 3*L + l]: prev_ks[l]    [1, S_l, Hk, 128] | [S_l, Hk, 128] bf16
+    //  [13 + 4*L + l]: prev_vs[l]    [1, S_l, Hv, 128] | [S_l, Hv, 128] bf16
+    //  [13 + 5*L + l]: prev_gs[l]    [1, S_l, Hv] | [S_l, Hv] f32
+    //  [13 + 6*L + l]: prev_betas[l] [1, S_l, Hv] | [S_l, Hv] f32
     array qkv = cu::ensure_row_contiguous_aligned<16>(inputs[0], stream(), encoder);
     array z = cu::ensure_row_contiguous_aligned<16>(inputs[1], stream(), encoder);
     array a = cu::ensure_row_contiguous_aligned<4>(inputs[2], stream(), encoder);
@@ -1006,16 +1015,20 @@ class Qwen4GdnTreeBatchLanesCuda final : public Primitive {
 
     const int state_in_base = 13;
     const int conv_in_base = 13 + num_lanes_;
-    const int prev_k_base = 13 + 2 * num_lanes_;
-    const int prev_v_base = 13 + 3 * num_lanes_;
-    const int prev_g_base = 13 + 4 * num_lanes_;
-    const int prev_b_base = 13 + 5 * num_lanes_;
+    const int prev_qkv_base = 13 + 2 * num_lanes_;
+    const int prev_k_base = 13 + 3 * num_lanes_;
+    const int prev_v_base = 13 + 4 * num_lanes_;
+    const int prev_g_base = 13 + 5 * num_lanes_;
+    const int prev_b_base = 13 + 6 * num_lanes_;
 
     const int conv_out_base = 5;
     const int state_out_base = 5 + num_lanes_;
 
-    // Allocate out, k_tape, v_tape, g_tape, beta_tape, and always-fresh conv_out[0..L]
-    for (int i = 0; i < state_out_base; ++i) {
+    // Allocate out, k_tape, v_tape, g_tape, beta_tape.
+    // conv_out[l] is allocated fresh ONLY when `(active_prev_conv_mask_ & (1u << l)) != 0u`
+    // (never aliased in-place because all r_l CTAs read conv_in[l] concurrently while
+    // local_t == 0 writes conv_out[l]); otherwise zero-copy read-only alias of conv_in[l].
+    for (int i = 0; i < conv_out_base; ++i) {
       outputs[i].set_data(cu::malloc_async(outputs[i].nbytes(), encoder));
     }
 
@@ -1026,9 +1039,29 @@ class Qwen4GdnTreeBatchLanesCuda final : public Primitive {
       array c_in = cu::ensure_row_contiguous_aligned<4>(
           inputs[conv_in_base + l], stream(), encoder);
       conv_ptrs.in[l] = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(c_in));
-      conv_ptrs.out[l] =
-          reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(outputs[conv_out_base + l]));
+      if ((active_prev_conv_mask_ & (1u << l)) != 0u) {
+        outputs[conv_out_base + l].set_data(
+            cu::malloc_async(outputs[conv_out_base + l].nbytes(), encoder));
+        conv_ptrs.out[l] = reinterpret_cast<CUdeviceptr>(
+            gpu_ptr<void>(outputs[conv_out_base + l]));
+      } else {
+        outputs[conv_out_base + l].copy_shared_buffer(c_in);
+        conv_ptrs.out[l] = 0;
+      }
       lane_conv_ins.push_back(std::move(c_in));
+    }
+
+    LanePrevQkvPtrs prev_qkv_ptrs{};
+    std::vector<array> lane_prev_qkvs;
+    lane_prev_qkvs.reserve(num_lanes_);
+    for (int l = 0; l < num_lanes_; ++l) {
+      array pqkv = cu::ensure_row_contiguous_aligned<4>(
+          inputs[prev_qkv_base + l], stream(), encoder);
+      prev_qkv_ptrs.qkv[l] =
+          reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(pqkv));
+      prev_qkv_ptrs.len[l] =
+          (pqkv.ndim() == 3) ? pqkv.shape(1) : pqkv.shape(0);
+      lane_prev_qkvs.push_back(std::move(pqkv));
     }
 
     LanePrevTreePtrs prev_ptrs{};
@@ -1156,8 +1189,11 @@ class Qwen4GdnTreeBatchLanesCuda final : public Primitive {
     encoder.set_input_array(dt);
     encoder.set_input_array(row_offsets);
     encoder.set_input_array(conv_taps);
+    encoder.set_input_array(prev_keep);
+    encoder.set_input_array(prev_indices);
     for (int l = 0; l < num_lanes_; ++l) {
       encoder.set_input_array(lane_conv_ins[l]);
+      encoder.set_input_array(lane_prev_qkvs[l]);
     }
     encoder.set_output_array(q_tmp);
     encoder.set_output_array(k_buf);
@@ -1165,7 +1201,9 @@ class Qwen4GdnTreeBatchLanesCuda final : public Primitive {
     encoder.set_output_array(g_buf);
     encoder.set_output_array(beta_buf);
     for (int l = 0; l < num_lanes_; ++l) {
-      encoder.set_output_array(outputs[conv_out_base + l]);
+      if ((active_prev_conv_mask_ & (1u << l)) != 0u) {
+        encoder.set_output_array(outputs[conv_out_base + l]);
+      }
     }
 
     cu::KernelArgs pargs;
@@ -1174,10 +1212,13 @@ class Qwen4GdnTreeBatchLanesCuda final : public Primitive {
     pargs.append(b);
     pargs.append(conv_w);
     pargs.append_ptr(&conv_ptrs);
+    pargs.append_ptr(&prev_qkv_ptrs);
     pargs.append(scale);
     pargs.append(dt);
     pargs.append(row_offsets);
     pargs.append(conv_taps);
+    pargs.append(prev_keep);
+    pargs.append(prev_indices);
     pargs.append(q_tmp);
     pargs.append(k_buf);
     pargs.append(v_buf);
@@ -1185,6 +1226,7 @@ class Qwen4GdnTreeBatchLanesCuda final : public Primitive {
     pargs.append(beta_buf);
     pargs.append<int32_t>(total_rows_);
     pargs.append<int32_t>(num_lanes_);
+    pargs.append<uint32_t>(active_prev_conv_mask_);
     pargs.append<int32_t>(num_k_heads_);
     pargs.append<int32_t>(num_v_heads_);
     const uint32_t grid_prep_x =
@@ -1277,6 +1319,7 @@ class Qwen4GdnTreeBatchLanesCuda final : public Primitive {
     return rhs && eps_ == rhs->eps_ && tiled_heads_ == rhs->tiled_heads_ &&
         sigmoid_gate_ == rhs->sigmoid_gate_ &&
         active_prev_mask_ == rhs->active_prev_mask_ &&
+        active_prev_conv_mask_ == rhs->active_prev_conv_mask_ &&
         inplace_state_mask_ == rhs->inplace_state_mask_ &&
         total_rows_ == rhs->total_rows_ && num_lanes_ == rhs->num_lanes_ &&
         num_k_heads_ == rhs->num_k_heads_ && num_v_heads_ == rhs->num_v_heads_;
@@ -1295,6 +1338,7 @@ class Qwen4GdnTreeBatchLanesCuda final : public Primitive {
   bool tiled_heads_;
   bool sigmoid_gate_;
   uint32_t active_prev_mask_;
+  uint32_t active_prev_conv_mask_;
   uint32_t inplace_state_mask_;
   int total_rows_;
   int num_lanes_;
@@ -1962,12 +2006,14 @@ extern "C" bool mlx_qwen4_gdn_tree_batch_lanes_cuda(
     mlx_array* prev_indices_h,
     const mlx_array* const* state_ins_h,
     const mlx_array* const* conv_ins_h,
+    const mlx_array* const* prev_qkvs_h,
     const mlx_array* const* prev_ks_h,
     const mlx_array* const* prev_vs_h,
     const mlx_array* const* prev_gs_h,
     const mlx_array* const* prev_betas_h,
     int32_t num_lanes,
     uint32_t active_prev_mask,
+    uint32_t active_prev_conv_mask,
     uint32_t inplace_state_mask,
     double eps,
     bool tiled_heads,
@@ -1985,7 +2031,8 @@ extern "C" bool mlx_qwen4_gdn_tree_batch_lanes_cuda(
     if (!qkv_h || !z_h || !a_h || !b_h || !conv_w_h || !scale_h || !dt_h ||
         !norm_w_h || !row_offsets_h || !conv_taps_h || !parent_h ||
         !prev_keep_h || !prev_indices_h || !state_ins_h || !conv_ins_h ||
-        !prev_ks_h || !prev_vs_h || !prev_gs_h || !prev_betas_h) {
+        !prev_qkvs_h || !prev_ks_h || !prev_vs_h || !prev_gs_h ||
+        !prev_betas_h) {
       return false;
     }
 
@@ -2053,18 +2100,19 @@ extern "C" bool mlx_qwen4_gdn_tree_batch_lanes_cuda(
       return false;
     }
 
-    std::vector<array> lane_states, lane_convs;
+    std::vector<array> lane_states, lane_convs, lane_prev_qkvs;
     std::vector<array> lane_pks, lane_pvs, lane_pgs, lane_pbs;
     lane_states.reserve(num_lanes);
     lane_convs.reserve(num_lanes);
+    lane_prev_qkvs.reserve(num_lanes);
     lane_pks.reserve(num_lanes);
     lane_pvs.reserve(num_lanes);
     lane_pgs.reserve(num_lanes);
     lane_pbs.reserve(num_lanes);
 
     for (int l = 0; l < num_lanes; ++l) {
-      if (!state_ins_h[l] || !conv_ins_h[l] || !prev_ks_h[l] || !prev_vs_h[l] ||
-          !prev_gs_h[l] || !prev_betas_h[l]) {
+      if (!state_ins_h[l] || !conv_ins_h[l] || !prev_qkvs_h[l] || !prev_ks_h[l] ||
+          !prev_vs_h[l] || !prev_gs_h[l] || !prev_betas_h[l]) {
         return false;
       }
       const auto& s_a = *reinterpret_cast<const array*>(state_ins_h[l]);
@@ -2078,7 +2126,21 @@ extern "C" bool mlx_qwen4_gdn_tree_batch_lanes_cuda(
           ((c_a.ndim() == 2 && c_a.shape() == Shape{3, W}) ||
            (c_a.ndim() == 3 && c_a.shape() == Shape{1, 3, W}));
       if (!conv_ok) return false;
-      lane_convs.push_back(std::move(c_a));
+      lane_convs.push_back(ensure_shape(std::move(c_a), {3, W}));
+
+      auto pqkv_a = *reinterpret_cast<const array*>(prev_qkvs_h[l]);
+      if (pqkv_a.dtype() != bfloat16) return false;
+      int sq_l = 0;
+      if (pqkv_a.ndim() == 2 && pqkv_a.shape(1) == W) {
+        sq_l = pqkv_a.shape(0);
+      } else if (
+          pqkv_a.ndim() == 3 && pqkv_a.shape(0) == 1 && pqkv_a.shape(2) == W) {
+        sq_l = pqkv_a.shape(1);
+      } else {
+        return false;
+      }
+      if (sq_l < 1) return false;
+      lane_prev_qkvs.push_back(std::move(pqkv_a));
 
       auto pk_a = *reinterpret_cast<const array*>(prev_ks_h[l]);
       auto pv_a = *reinterpret_cast<const array*>(prev_vs_h[l]);
@@ -2117,7 +2179,7 @@ extern "C" bool mlx_qwen4_gdn_tree_batch_lanes_cuda(
     }
 
     std::vector<array> inputs;
-    inputs.reserve(13 + 6 * num_lanes);
+    inputs.reserve(13 + 7 * num_lanes);
     inputs.push_back(std::move(qkv_a));
     inputs.push_back(std::move(z_a));
     inputs.push_back(std::move(a_a));
@@ -2133,6 +2195,7 @@ extern "C" bool mlx_qwen4_gdn_tree_batch_lanes_cuda(
     inputs.push_back(std::move(pidx_a));
     for (int l = 0; l < num_lanes; ++l) inputs.push_back(std::move(lane_states[l]));
     for (int l = 0; l < num_lanes; ++l) inputs.push_back(std::move(lane_convs[l]));
+    for (int l = 0; l < num_lanes; ++l) inputs.push_back(std::move(lane_prev_qkvs[l]));
     for (int l = 0; l < num_lanes; ++l) inputs.push_back(std::move(lane_pks[l]));
     for (int l = 0; l < num_lanes; ++l) inputs.push_back(std::move(lane_pvs[l]));
     for (int l = 0; l < num_lanes; ++l) inputs.push_back(std::move(lane_pgs[l]));
@@ -2141,7 +2204,8 @@ extern "C" bool mlx_qwen4_gdn_tree_batch_lanes_cuda(
     auto stream = default_stream(Device::gpu);
     auto prim = std::make_shared<Qwen4GdnTreeBatchLanesCuda>(
         stream, static_cast<float>(eps), tiled_heads, sigmoid_gate,
-        active_prev_mask, inplace_state_mask, t_tot, num_lanes, Hk, Hv);
+        active_prev_mask, active_prev_conv_mask, inplace_state_mask, t_tot,
+        num_lanes, Hk, Hv);
 
     std::vector<Shape> shapes{
         Shape{1, t_tot, z_dim},
@@ -2321,12 +2385,14 @@ extern "C" bool mlx_qwen4_gdn_tree_batch_lanes_cuda(
     mlx_array* prev_indices_h,
     const mlx_array* const* state_ins_h,
     const mlx_array* const* conv_ins_h,
+    const mlx_array* const* prev_qkvs_h,
     const mlx_array* const* prev_ks_h,
     const mlx_array* const* prev_vs_h,
     const mlx_array* const* prev_gs_h,
     const mlx_array* const* prev_betas_h,
     int32_t num_lanes,
     uint32_t active_prev_mask,
+    uint32_t active_prev_conv_mask,
     uint32_t inplace_state_mask,
     double eps,
     bool tiled_heads,
@@ -2339,9 +2405,10 @@ extern "C" bool mlx_qwen4_gdn_tree_batch_lanes_cuda(
   (void)qkv_h; (void)z_h; (void)a_h; (void)b_h; (void)conv_w_h;
   (void)scale_h; (void)dt_h; (void)norm_w_h; (void)row_offsets_h;
   (void)conv_taps_h; (void)parent_h; (void)prev_keep_h; (void)prev_indices_h;
-  (void)state_ins_h; (void)conv_ins_h; (void)prev_ks_h; (void)prev_vs_h;
-  (void)prev_gs_h; (void)prev_betas_h; (void)num_lanes; (void)active_prev_mask;
-  (void)inplace_state_mask; (void)eps; (void)tiled_heads; (void)sigmoid_gate;
+  (void)state_ins_h; (void)conv_ins_h; (void)prev_qkvs_h; (void)prev_ks_h;
+  (void)prev_vs_h; (void)prev_gs_h; (void)prev_betas_h; (void)num_lanes;
+  (void)active_prev_mask; (void)active_prev_conv_mask; (void)inplace_state_mask;
+  (void)eps; (void)tiled_heads; (void)sigmoid_gate;
   return false;
 }
 

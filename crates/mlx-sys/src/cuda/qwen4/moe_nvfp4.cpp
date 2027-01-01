@@ -586,7 +586,7 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
       encoder.add_temporary(dn);
       const uint32_t p_max = static_cast<uint32_t>(std::min(P, E_));
 
-      // Launch 1: 1-CTA parallel prefix-scan expert grouping planner
+      // Launch 1: 1-CTA LPT heavy-first bitonic sort + prefix-scan expert grouping planner
       {
         encoder.set_input_array(top_ids);
         encoder.set_output_array(ue);
@@ -606,7 +606,7 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
         args.append<int32_t>(top_k_);
         args.append<int32_t>(E_);
         encoder.add_kernel_node_raw(
-            fn, dim3(1, 1, 1), dim3(256, 1, 1), {}, 0, args.args());
+            fn, dim3(1, 1, 1), dim3(512, 1, 1), {}, 0, args.args());
       }
 
       // Launch 2: Persistent 1D BN=64 BK=64 BF16-TC Gate+Up SwiGLU

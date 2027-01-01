@@ -202,17 +202,17 @@ class Qwen4InjectNormCuda final : public Primitive {
 };
 
 // ============================================================================
-// 2. mHC Down + SiLU (+ Optional Inject Gate) — Q8_0 AND BF16
+// 2. mHC Down + SiLU (+ Optional Inject Gate) — Q8_0 (0), BF16 (1), MXFP8 (2)
 // ============================================================================
 class Qwen4HcDownActCuda final : public Primitive {
  public:
   Qwen4HcDownActCuda(
-      Stream stream, int w_dim, int rank, int inj_mode, bool is_bf16)
+      Stream stream, int w_dim, int rank, int inj_mode, int quant_mode)
       : Primitive(stream),
         w_dim_(w_dim),
         rank_(rank),
         inj_mode_(inj_mode),
-        is_bf16_(is_bf16) {}
+        quant_mode_(quant_mode) {}
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("Qwen4HcDownActCuda requires CUDA");
@@ -228,11 +228,12 @@ class Qwen4HcDownActCuda final : public Primitive {
 
     const int M = static_cast<int>(normed.size() / w_dim_);
     const int g_idx = (w_dim_ == 8192) ? 0 : 1;
-    if (M < 1 || M > 65535 || inj_mode_ < 0 || inj_mode_ > 4) {
+    if (M < 1 || M > 65535 || inj_mode_ < 0 || inj_mode_ > 4 ||
+        quant_mode_ < 0 || quant_mode_ > 2) {
       throw std::invalid_argument("Qwen4HcDownActCuda: unsupported replay shape");
     }
 
-    if (is_bf16_) {
+    if (quant_mode_ == 1) {
       encoder.set_input_array(normed);
       encoder.set_input_array(w_down);
       cu::KernelArgs args;
@@ -348,19 +349,24 @@ class Qwen4HcDownActCuda final : public Primitive {
       return;
     }
 
+    const bool is_mxfp8 = (quant_mode_ == 2);
     array s_down =
         cu::ensure_row_contiguous_aligned<16>(inputs[2], stream(), encoder);
-    array b_down =
-        cu::ensure_row_contiguous_aligned<16>(inputs[3], stream(), encoder);
+    std::optional<array> b_down;
+    size_t inj_idx = 3;
+    if (!is_mxfp8) {
+      b_down = cu::ensure_row_contiguous_aligned<16>(inputs[3], stream(), encoder);
+      inj_idx = 4;
+    }
 
     const bool use_q8_prefill =
-        ((w_dim_ == 8192 || w_dim_ == 10240) && M > 64);
+        (!is_mxfp8 && (w_dim_ == 8192 || w_dim_ == 10240) && M > 64);
 
     encoder.set_input_array(normed);
     encoder.set_input_array(w_down);
     encoder.set_input_array(s_down);
-    if (!use_q8_prefill) {
-      encoder.set_input_array(b_down);
+    if (!is_mxfp8 && !use_q8_prefill) {
+      encoder.set_input_array(*b_down);
     }
 
     cu::KernelArgs args;
@@ -368,25 +374,33 @@ class Qwen4HcDownActCuda final : public Primitive {
     args.append(w_down);
     args.append(s_down);
     if (!use_q8_prefill) {
-      args.append(b_down);
+      if (is_mxfp8) {
+        args.append<CUdeviceptr>(0);
+      } else {
+        args.append(*b_down);
+      }
     }
 
     if (inj_mode_ == 1) {
       array w_inj =
-          cu::ensure_row_contiguous_aligned<16>(inputs[4], stream(), encoder);
+          cu::ensure_row_contiguous_aligned<16>(inputs[inj_idx], stream(), encoder);
       array s_inj =
-          cu::ensure_row_contiguous_aligned<16>(inputs[5], stream(), encoder);
-      array b_inj =
-          cu::ensure_row_contiguous_aligned<16>(inputs[6], stream(), encoder);
+          cu::ensure_row_contiguous_aligned<16>(inputs[inj_idx + 1], stream(), encoder);
       encoder.set_input_array(w_inj);
       encoder.set_input_array(s_inj);
-      encoder.set_input_array(b_inj);
       args.append(w_inj);
       args.append(s_inj);
-      args.append(b_inj);
+      if (is_mxfp8) {
+        args.append<CUdeviceptr>(0);
+      } else {
+        array b_inj =
+            cu::ensure_row_contiguous_aligned<16>(inputs[inj_idx + 2], stream(), encoder);
+        encoder.set_input_array(b_inj);
+        args.append(b_inj);
+      }
     } else if (inj_mode_ >= 2) {
       array w_inj =
-          cu::ensure_row_contiguous_aligned<16>(inputs[4], stream(), encoder);
+          cu::ensure_row_contiguous_aligned<16>(inputs[inj_idx], stream(), encoder);
       encoder.set_input_array(w_inj);
       args.append(w_inj);
       args.append<CUdeviceptr>(0);
@@ -412,48 +426,85 @@ class Qwen4HcDownActCuda final : public Primitive {
     }
     args.append<int32_t>(M);
 
+    const int q_slot = is_mxfp8 ? 1 : 0;
     if (M == 1) {
-      static constexpr const char* kU4Entries[2][5] = {
+      static constexpr const char* kU4Entries[2][2][5] = {
           {
-              "qwen4_hc_down_act_u4_cuda<8192, 256, 1, 0>",
-              "qwen4_hc_down_act_u4_cuda<8192, 256, 1, 1>",
-              "qwen4_hc_down_act_u4_cuda<8192, 256, 1, 2>",
-              "qwen4_hc_down_act_u4_cuda<8192, 256, 1, 3>",
-              "qwen4_hc_down_act_u4_cuda<8192, 256, 1, 4>",
+              {
+                  "qwen4_hc_down_act_u4_cuda<8192, 256, 1, 0, false>",
+                  "qwen4_hc_down_act_u4_cuda<8192, 256, 1, 1, false>",
+                  "qwen4_hc_down_act_u4_cuda<8192, 256, 1, 2, false>",
+                  "qwen4_hc_down_act_u4_cuda<8192, 256, 1, 3, false>",
+                  "qwen4_hc_down_act_u4_cuda<8192, 256, 1, 4, false>",
+              },
+              {
+                  "qwen4_hc_down_act_u4_cuda<10240, 320, 1, 0, false>",
+                  "qwen4_hc_down_act_u4_cuda<10240, 320, 1, 1, false>",
+                  "qwen4_hc_down_act_u4_cuda<10240, 320, 1, 2, false>",
+                  "qwen4_hc_down_act_u4_cuda<10240, 320, 1, 3, false>",
+                  "qwen4_hc_down_act_u4_cuda<10240, 320, 1, 4, false>",
+              },
           },
           {
-              "qwen4_hc_down_act_u4_cuda<10240, 320, 1, 0>",
-              "qwen4_hc_down_act_u4_cuda<10240, 320, 1, 1>",
-              "qwen4_hc_down_act_u4_cuda<10240, 320, 1, 2>",
-              "qwen4_hc_down_act_u4_cuda<10240, 320, 1, 3>",
-              "qwen4_hc_down_act_u4_cuda<10240, 320, 1, 4>",
+              {
+                  "qwen4_hc_down_act_u4_cuda<8192, 256, 1, 0, true>",
+                  "qwen4_hc_down_act_u4_cuda<8192, 256, 1, 1, true>",
+                  "qwen4_hc_down_act_u4_cuda<8192, 256, 1, 2, true>",
+                  "qwen4_hc_down_act_u4_cuda<8192, 256, 1, 3, true>",
+                  "qwen4_hc_down_act_u4_cuda<8192, 256, 1, 4, true>",
+              },
+              {
+                  "qwen4_hc_down_act_u4_cuda<10240, 320, 1, 0, true>",
+                  "qwen4_hc_down_act_u4_cuda<10240, 320, 1, 1, true>",
+                  "qwen4_hc_down_act_u4_cuda<10240, 320, 1, 2, true>",
+                  "qwen4_hc_down_act_u4_cuda<10240, 320, 1, 3, true>",
+                  "qwen4_hc_down_act_u4_cuda<10240, 320, 1, 4, true>",
+              },
           },
       };
       auto fn = cu::jit_kernel(
-          encoder.device(), qwen4_mhc_source, kU4Entries[g_idx][inj_mode_]);
+          encoder.device(), qwen4_mhc_source, kU4Entries[q_slot][g_idx][inj_mode_]);
       const uint32_t grid_x =
           static_cast<uint32_t>(inj_mode_ != 0 ? (rank_ + 4) : rank_);
       encoder.add_kernel_node_raw(
           fn, dim3(grid_x, 1, 1), dim3(32, 4, 1), {}, 0, args.args());
     } else if (!use_q8_prefill) {
-      static constexpr const char* kMmaEntries[2][5] = {
+      static constexpr const char* kMmaEntries[2][2][5] = {
           {
-              "qwen4_hc_down_act_mma_n8_cuda<8192, 256, 0>",
-              "qwen4_hc_down_act_mma_n8_cuda<8192, 256, 1>",
-              "qwen4_hc_down_act_mma_n8_cuda<8192, 256, 2>",
-              "qwen4_hc_down_act_mma_n8_cuda<8192, 256, 3>",
-              "qwen4_hc_down_act_mma_n8_cuda<8192, 256, 4>",
+              {
+                  "qwen4_hc_down_act_mma_n8_cuda<8192, 256, 0, false>",
+                  "qwen4_hc_down_act_mma_n8_cuda<8192, 256, 1, false>",
+                  "qwen4_hc_down_act_mma_n8_cuda<8192, 256, 2, false>",
+                  "qwen4_hc_down_act_mma_n8_cuda<8192, 256, 3, false>",
+                  "qwen4_hc_down_act_mma_n8_cuda<8192, 256, 4, false>",
+              },
+              {
+                  "qwen4_hc_down_act_mma_n8_cuda<10240, 320, 0, false>",
+                  "qwen4_hc_down_act_mma_n8_cuda<10240, 320, 1, false>",
+                  "qwen4_hc_down_act_mma_n8_cuda<10240, 320, 2, false>",
+                  "qwen4_hc_down_act_mma_n8_cuda<10240, 320, 3, false>",
+                  "qwen4_hc_down_act_mma_n8_cuda<10240, 320, 4, false>",
+              },
           },
           {
-              "qwen4_hc_down_act_mma_n8_cuda<10240, 320, 0>",
-              "qwen4_hc_down_act_mma_n8_cuda<10240, 320, 1>",
-              "qwen4_hc_down_act_mma_n8_cuda<10240, 320, 2>",
-              "qwen4_hc_down_act_mma_n8_cuda<10240, 320, 3>",
-              "qwen4_hc_down_act_mma_n8_cuda<10240, 320, 4>",
+              {
+                  "qwen4_hc_down_act_mma_n8_cuda<8192, 256, 0, true>",
+                  "qwen4_hc_down_act_mma_n8_cuda<8192, 256, 1, true>",
+                  "qwen4_hc_down_act_mma_n8_cuda<8192, 256, 2, true>",
+                  "qwen4_hc_down_act_mma_n8_cuda<8192, 256, 3, true>",
+                  "qwen4_hc_down_act_mma_n8_cuda<8192, 256, 4, true>",
+              },
+              {
+                  "qwen4_hc_down_act_mma_n8_cuda<10240, 320, 0, true>",
+                  "qwen4_hc_down_act_mma_n8_cuda<10240, 320, 1, true>",
+                  "qwen4_hc_down_act_mma_n8_cuda<10240, 320, 2, true>",
+                  "qwen4_hc_down_act_mma_n8_cuda<10240, 320, 3, true>",
+                  "qwen4_hc_down_act_mma_n8_cuda<10240, 320, 4, true>",
+              },
           },
       };
       auto fn = cu::jit_kernel(
-          encoder.device(), qwen4_mhc_source, kMmaEntries[g_idx][inj_mode_]);
+          encoder.device(), qwen4_mhc_source, kMmaEntries[q_slot][g_idx][inj_mode_]);
       const uint32_t grid_x =
           static_cast<uint32_t>(inj_mode_ != 0 ? (rank_ / 8 + 1) : (rank_ / 8));
       const uint32_t grid_y = static_cast<uint32_t>((M + 15) / 16);
@@ -489,7 +540,7 @@ class Qwen4HcDownActCuda final : public Primitive {
   bool is_equivalent(const Primitive& other) const override {
     const auto* rhs = dynamic_cast<const Qwen4HcDownActCuda*>(&other);
     return rhs && rhs->w_dim_ == w_dim_ && rhs->rank_ == rank_ &&
-        rhs->inj_mode_ == inj_mode_ && rhs->is_bf16_ == is_bf16_;
+        rhs->inj_mode_ == inj_mode_ && rhs->quant_mode_ == quant_mode_;
   }
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
     Shape down_shape = inputs[0].shape();
@@ -506,16 +557,19 @@ class Qwen4HcDownActCuda final : public Primitive {
   int w_dim_;
   int rank_;
   int inj_mode_;
-  bool is_bf16_;
+  int quant_mode_;
 };
 
 // ============================================================================
-// 3. mHC Up-Projection + Sigmoid * Normed + 4-Stream Mean (Q8_0 AND BF16)
+// 3. mHC Up-Projection + Sigmoid * Normed + 4-Stream Mean — Q8_0 (0), BF16 (1), MXFP8 (2)
 // ============================================================================
 class Qwen4HcUpMixCuda final : public UnaryPrimitive {
  public:
-  Qwen4HcUpMixCuda(Stream stream, int h_dim, int rank, bool is_bf16)
-      : UnaryPrimitive(stream), h_dim_(h_dim), rank_(rank), is_bf16_(is_bf16) {}
+  Qwen4HcUpMixCuda(Stream stream, int h_dim, int rank, int quant_mode)
+      : UnaryPrimitive(stream),
+        h_dim_(h_dim),
+        rank_(rank),
+        quant_mode_(quant_mode) {}
 
   void eval_cpu(const std::vector<array>&, array&) override {
     throw std::runtime_error("Qwen4HcUpMixCuda requires CUDA");
@@ -532,7 +586,7 @@ class Qwen4HcUpMixCuda final : public UnaryPrimitive {
 
     const int M = static_cast<int>(down_act.size() / rank_);
     const int g_idx = (h_dim_ == 2048) ? 0 : 1;
-    if (M < 1 || (M + 15) / 16 > 65535) {
+    if (M < 1 || (M + 15) / 16 > 65535 || quant_mode_ < 0 || quant_mode_ > 2) {
       throw std::invalid_argument("Qwen4HcUpMixCuda: unsupported M");
     }
 
@@ -542,7 +596,7 @@ class Qwen4HcUpMixCuda final : public UnaryPrimitive {
     encoder.set_input_array(w_up);
     encoder.set_output_array(out);
 
-    if (is_bf16_) {
+    if (quant_mode_ == 1) {
       cu::KernelArgs args;
       args.append(down_act);
       args.append(w_up);
@@ -596,27 +650,41 @@ class Qwen4HcUpMixCuda final : public UnaryPrimitive {
       return;
     }
 
+    const bool is_mxfp8 = (quant_mode_ == 2);
     array s_up =
         cu::ensure_row_contiguous_aligned<16>(inputs[3], stream(), encoder);
-    array b_up =
-        cu::ensure_row_contiguous_aligned<16>(inputs[4], stream(), encoder);
     encoder.set_input_array(s_up);
-    encoder.set_input_array(b_up);
+    std::optional<array> b_up;
+    if (!is_mxfp8) {
+      b_up = cu::ensure_row_contiguous_aligned<16>(inputs[4], stream(), encoder);
+      encoder.set_input_array(*b_up);
+    }
 
+    const int q_slot = is_mxfp8 ? 1 : 0;
     if (M == 1) {
       cu::KernelArgs args;
       args.append(down_act);
       args.append(w_up);
       args.append(s_up);
-      args.append(b_up);
+      if (is_mxfp8) {
+        args.append<CUdeviceptr>(0);
+      } else {
+        args.append(*b_up);
+      }
       args.append(normed);
       args.append(out);
-      static constexpr const char* kM1Entries[2] = {
-          "qwen4_hc_up_mix_u4_m1_cuda<2048, 256>",
-          "qwen4_hc_up_mix_u4_m1_cuda<2560, 320>",
+      static constexpr const char* kM1Entries[2][2] = {
+          {
+              "qwen4_hc_up_mix_u4_m1_cuda<2048, 256, false>",
+              "qwen4_hc_up_mix_u4_m1_cuda<2560, 320, false>",
+          },
+          {
+              "qwen4_hc_up_mix_u4_m1_cuda<2048, 256, true>",
+              "qwen4_hc_up_mix_u4_m1_cuda<2560, 320, true>",
+          },
       };
       auto fn = cu::jit_kernel(
-          encoder.device(), qwen4_mhc_source, kM1Entries[g_idx]);
+          encoder.device(), qwen4_mhc_source, kM1Entries[q_slot][g_idx]);
       encoder.add_kernel_node_raw(
           fn, dim3(static_cast<uint32_t>(h_dim_ / 8), 1, 1),
           dim3(32, 4, 1), {}, 0, args.args());
@@ -628,24 +696,41 @@ class Qwen4HcUpMixCuda final : public UnaryPrimitive {
     args.append(down_act);
     args.append(w_up);
     args.append(s_up);
-    args.append(b_up);
+    if (is_mxfp8) {
+      args.append<CUdeviceptr>(0);
+    } else {
+      args.append(*b_up);
+    }
     args.append(normed);
     args.append(out);
     args.append<int32_t>(M);
 
     const bool two_tiles = (M > 8);
-    static constexpr const char* kMmaEntries[2][2] = {
+    static constexpr const char* kMmaEntries[2][2][2] = {
         {
-            "qwen4_hc_up_mix_mma_cuda<2048, 256, 1>",
-            "qwen4_hc_up_mix_mma_cuda<2048, 256, 2>",
+            {
+                "qwen4_hc_up_mix_mma_cuda<2048, 256, 1, false>",
+                "qwen4_hc_up_mix_mma_cuda<2048, 256, 2, false>",
+            },
+            {
+                "qwen4_hc_up_mix_mma_cuda<2560, 320, 1, false>",
+                "qwen4_hc_up_mix_mma_cuda<2560, 320, 2, false>",
+            },
         },
         {
-            "qwen4_hc_up_mix_mma_cuda<2560, 320, 1>",
-            "qwen4_hc_up_mix_mma_cuda<2560, 320, 2>",
+            {
+                "qwen4_hc_up_mix_mma_cuda<2048, 256, 1, true>",
+                "qwen4_hc_up_mix_mma_cuda<2048, 256, 2, true>",
+            },
+            {
+                "qwen4_hc_up_mix_mma_cuda<2560, 320, 1, true>",
+                "qwen4_hc_up_mix_mma_cuda<2560, 320, 2, true>",
+            },
         },
     };
     auto fn = cu::jit_kernel(
-        encoder.device(), qwen4_mhc_source, kMmaEntries[g_idx][two_tiles ? 1 : 0]);
+        encoder.device(), qwen4_mhc_source,
+        kMmaEntries[q_slot][g_idx][two_tiles ? 1 : 0]);
     const uint32_t grid_y = two_tiles ? static_cast<uint32_t>((M + 15) / 16) : 1u;
     encoder.add_kernel_node_raw(
         fn, dim3(static_cast<uint32_t>(h_dim_ / 16), grid_y, 1),
@@ -656,7 +741,7 @@ class Qwen4HcUpMixCuda final : public UnaryPrimitive {
   bool is_equivalent(const Primitive& other) const override {
     const auto* rhs = dynamic_cast<const Qwen4HcUpMixCuda*>(&other);
     return rhs && rhs->h_dim_ == h_dim_ && rhs->rank_ == rank_ &&
-        rhs->is_bf16_ == is_bf16_;
+        rhs->quant_mode_ == quant_mode_;
   }
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
     Shape s = inputs[0].shape();
@@ -667,7 +752,7 @@ class Qwen4HcUpMixCuda final : public UnaryPrimitive {
  private:
   int h_dim_;
   int rank_;
-  bool is_bf16_;
+  int quant_mode_;
 };
 
 // ============================================================================
@@ -1597,14 +1682,28 @@ extern "C" bool mlx_qwen4_hc_down_act_cuda(
 
     const bool is_bf16 =
         (s_down_h == nullptr && b_down_h == nullptr && w_down.dtype() == bfloat16);
+    const bool is_mxfp8 =
+        (s_down_h != nullptr && b_down_h == nullptr && w_down.dtype() == uint32 &&
+         reinterpret_cast<array*>(s_down_h)->dtype() == uint8);
+    const int quant_mode = is_bf16 ? 1 : (is_mxfp8 ? 2 : 0);
     std::vector<array> inputs;
-    if (is_bf16) {
+    if (quant_mode == 1) {
       if (w_down.ndim() != 2 || w_down.shape(0) != rank ||
           w_down.shape(1) != W || inj_mode == 1) {
         return false;
       }
       inputs.push_back(normed);
       inputs.push_back(w_down);
+    } else if (quant_mode == 2) {
+      const auto& s_down = *reinterpret_cast<array*>(s_down_h);
+      if (w_down.ndim() != 2 || w_down.shape(0) != rank ||
+          w_down.shape(1) != W / 4 || s_down.ndim() != 2 ||
+          s_down.shape(0) != rank || s_down.shape(1) != W / 32) {
+        return false;
+      }
+      inputs.push_back(normed);
+      inputs.push_back(w_down);
+      inputs.push_back(s_down);
     } else {
       if (!s_down_h || !b_down_h) {
         return false;
@@ -1630,23 +1729,39 @@ extern "C" bool mlx_qwen4_hc_down_act_cuda(
         return false;
       }
     } else if (inj_mode == 1) {
-      if (!w_inj_h || !s_inj_h || !b_inj_h) {
-        return false;
+      if (quant_mode == 2) {
+        if (!w_inj_h || !s_inj_h || b_inj_h) {
+          return false;
+        }
+        const auto& w_inj = *reinterpret_cast<array*>(w_inj_h);
+        const auto& s_inj = *reinterpret_cast<array*>(s_inj_h);
+        if (w_inj.dtype() != uint32 || w_inj.ndim() != 2 ||
+            w_inj.shape(0) != kHc || w_inj.shape(1) != W / 4 ||
+            s_inj.dtype() != uint8 || s_inj.ndim() != 2 ||
+            s_inj.shape(0) != kHc || s_inj.shape(1) != W / 32) {
+          return false;
+        }
+        inputs.push_back(w_inj);
+        inputs.push_back(s_inj);
+      } else {
+        if (!w_inj_h || !s_inj_h || !b_inj_h) {
+          return false;
+        }
+        const auto& w_inj = *reinterpret_cast<array*>(w_inj_h);
+        const auto& s_inj = *reinterpret_cast<array*>(s_inj_h);
+        const auto& b_inj = *reinterpret_cast<array*>(b_inj_h);
+        if (w_inj.dtype() != uint32 || w_inj.ndim() != 2 ||
+            w_inj.shape(0) != kHc || w_inj.shape(1) != W / 4 ||
+            s_inj.dtype() != float16 || s_inj.ndim() != 2 ||
+            s_inj.shape(0) != kHc || s_inj.shape(1) != W / 32 ||
+            b_inj.dtype() != float16 || b_inj.ndim() != 2 ||
+            b_inj.shape(0) != kHc || b_inj.shape(1) != W / 32) {
+          return false;
+        }
+        inputs.push_back(w_inj);
+        inputs.push_back(s_inj);
+        inputs.push_back(b_inj);
       }
-      const auto& w_inj = *reinterpret_cast<array*>(w_inj_h);
-      const auto& s_inj = *reinterpret_cast<array*>(s_inj_h);
-      const auto& b_inj = *reinterpret_cast<array*>(b_inj_h);
-      if (w_inj.dtype() != uint32 || w_inj.ndim() != 2 ||
-          w_inj.shape(0) != kHc || w_inj.shape(1) != W / 4 ||
-          s_inj.dtype() != float16 || s_inj.ndim() != 2 ||
-          s_inj.shape(0) != kHc || s_inj.shape(1) != W / 32 ||
-          b_inj.dtype() != float16 || b_inj.ndim() != 2 ||
-          b_inj.shape(0) != kHc || b_inj.shape(1) != W / 32) {
-        return false;
-      }
-      inputs.push_back(w_inj);
-      inputs.push_back(s_inj);
-      inputs.push_back(b_inj);
     } else {
       if (!w_inj_h || s_inj_h || b_inj_h) {
         return false;
@@ -1669,14 +1784,15 @@ extern "C" bool mlx_qwen4_hc_down_act_cuda(
       inj_shape.back() = kHc;
       auto results = array::make_arrays(
           {std::move(down_shape), std::move(inj_shape)}, {bfloat16, bfloat16},
-          std::make_shared<Qwen4HcDownActCuda>(stream, W, rank, inj_mode, is_bf16),
+          std::make_shared<Qwen4HcDownActCuda>(
+              stream, W, rank, inj_mode, quant_mode),
           std::move(inputs));
       *out_down = reinterpret_cast<mlx_array*>(new array(std::move(results[0])));
       *out_inj = reinterpret_cast<mlx_array*>(new array(std::move(results[1])));
     } else {
       auto results = array::make_arrays(
           {std::move(down_shape)}, {bfloat16},
-          std::make_shared<Qwen4HcDownActCuda>(stream, W, rank, 0, is_bf16),
+          std::make_shared<Qwen4HcDownActCuda>(stream, W, rank, 0, quant_mode),
           std::move(inputs));
       *out_down = reinterpret_cast<mlx_array*>(new array(std::move(results[0])));
     }
@@ -1717,12 +1833,23 @@ extern "C" mlx_array* mlx_qwen4_hc_up_mix_cuda(
     }
     const bool is_bf16 =
         (s_up_h == nullptr && b_up_h == nullptr && w_up.dtype() == bfloat16);
+    const bool is_mxfp8 =
+        (s_up_h != nullptr && b_up_h == nullptr && w_up.dtype() == uint32 &&
+         reinterpret_cast<array*>(s_up_h)->dtype() == uint8);
+    const int quant_mode = is_bf16 ? 1 : (is_mxfp8 ? 2 : 0);
     std::vector<array> inputs;
-    if (is_bf16) {
+    if (quant_mode == 1) {
       if (w_up.ndim() != 2 || w_up.shape(0) != W || w_up.shape(1) != rank) {
         return nullptr;
       }
       inputs = {down_act, normed, w_up};
+    } else if (quant_mode == 2) {
+      const auto& s_up = *reinterpret_cast<array*>(s_up_h);
+      if (w_up.ndim() != 2 || w_up.shape(0) != W || w_up.shape(1) != rank / 4 ||
+          s_up.ndim() != 2 || s_up.shape(0) != W || s_up.shape(1) != rank / 32) {
+        return nullptr;
+      }
+      inputs = {down_act, normed, w_up, s_up};
     } else {
       if (!s_up_h || !b_up_h) {
         return nullptr;
@@ -1744,7 +1871,7 @@ extern "C" mlx_array* mlx_qwen4_hc_up_mix_cuda(
     auto result = array(
         std::move(out_shape), bfloat16,
         std::make_shared<Qwen4HcUpMixCuda>(
-            default_stream(Device::gpu), H, rank, is_bf16),
+            default_stream(Device::gpu), H, rank, quant_mode),
         std::move(inputs));
     return reinterpret_cast<mlx_array*>(new array(std::move(result)));
   } catch (const std::exception& e) {

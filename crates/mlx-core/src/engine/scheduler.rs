@@ -969,7 +969,8 @@ pub struct SpeculativeRowResult {
     pub verified_tokens: u32,
     pub generated_tokens: Vec<u32>,
     /// True when this decode step ran a single-row verify tree (up to
-    /// `MAX_TREE_NODES = 16` nodes) rather than the planned 1D chain.
+    /// `MAX_TREE_NODES = 16` nodes) or solo Chain-32 verify (up to `32` rows)
+    /// rather than the planned 1D chain.
     pub tree_verified: bool,
 }
 
@@ -3442,7 +3443,7 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
                 }
             } else if let Some(spec) = &output.speculative {
                 let max_verified = if spec.tree_verified {
-                    planned.num_tokens.max(16)
+                    planned.num_tokens.max(32)
                 } else {
                     planned.num_tokens
                 };

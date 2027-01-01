@@ -2013,6 +2013,53 @@ fn cuda_verify_tree_solo_online_calibration_converges_and_resists_cold_jit_spike
 }
 
 #[test]
+fn cuda_verify_tree_solo_sustained_slow_backend_seeds_on_second_observation() {
+    let mut model = WaveCostModel::with_moe_cuda(256, 8);
+    let ctx = 1_024;
+    let cold = model.fit_tree_cost_model_for_lanes_ctx(1, ctx);
+
+    // Cold prior at L=1, T=8 is `26.0 + 1.7 * 8 = 39.6 ms`.
+    // A genuinely slower backend (~3.0x prior = 120.0 ms, > 2.5x clamp ratio
+    // and <= 8x reject ratio) skips the 1st observation as a potential cold
+    // spike (`cell_count == 0`) so a one-off JIT spike never seeds at alpha=1,
+    // then MUST seed `TreeCtxBucket` on the 2nd consistent clean observation
+    // instead of skipping forever!
+    model.observe_cuda_tree_propose(1, 10.0);
+    model.observe_cuda_tree_verify(1, 8, 120.0, ctx);
+    assert_eq!(
+        model.tree_bucket_obs_count(ctx, 8),
+        0,
+        "1st >2.5x cold observation should be skipped in TreeCtxBucket"
+    );
+
+    model.observe_cuda_tree_verify(1, 8, 120.0, ctx);
+    assert_eq!(
+        model.tree_bucket_obs_count(ctx, 8),
+        1,
+        "2nd consistent >2.5x slow observation must seed TreeCtxBucket instead of skipping forever"
+    );
+    let after_second = model.fit_tree_cost_model_for_lanes_ctx(1, ctx);
+    assert!(
+        after_second.base_ms > cold.base_ms * 1.5 && after_second.slope_ms > cold.slope_ms * 1.5,
+        "seeded TreeCtxBucket should reflect slower backend: cold={cold:?} after_second={after_second:?}"
+    );
+
+    // Additional widths on the same slow backend (`verify(T) = 80.0 + 5.0 * T`,
+    // `propose = 10.0` -> `base = 90.0, slope = 5.0`) converge OLS cleanly.
+    for _ in 0..4 {
+        model.observe_cuda_tree_propose(1, 10.0);
+        model.observe_cuda_tree_verify(1, 4, 100.0, ctx);
+        model.observe_cuda_tree_verify(1, 8, 120.0, ctx);
+        model.observe_cuda_tree_verify(1, 12, 140.0, ctx);
+    }
+    let converged = model.fit_tree_cost_model_for_lanes_ctx(1, ctx);
+    assert!(
+        (converged.base_ms - 90.0).abs() < 0.5 && (converged.slope_ms - 5.0).abs() < 0.1,
+        "sustained slow backend must converge to (base=90.0, slope=5.0), got {converged:?}"
+    );
+}
+
+#[test]
 fn cuda_verify_tree_multilane_online_calibration_converges_and_resists_jit_spikes() {
     let mut model = WaveCostModel::with_moe_cuda(256, 8);
     let ctx = 8_192;
@@ -2525,4 +2572,158 @@ fn speculative_hysteresis_entry_streak_deadband_backoff_and_reentry_reset() {
         16,
         "re-entry after clean exit must reset cooldown period back to 16"
     );
+}
+
+#[test]
+fn solo_tree_ols_spike_at_t8_cannot_collapse_base_or_explode_slope() {
+    let ctx = 4_096;
+
+    // Cold-start 3x spike on lane 1 (T=8 prior ~39.6ms; 120ms is ~3.03x -> skipped)
+    // must NOT seed `TreeCtxBucket::obs_count[8]` at alpha = 1.0.
+    let mut cold_model = WaveCostModel::with_moe_cuda(256, 8);
+    cold_model.observe_verify_ctx(1, 8, 120.0, ctx);
+    assert_eq!(
+        cold_model.tree_bucket_obs_count(ctx, 8),
+        0,
+        "cold-start spike must not seed unobserved TreeCtxBucket width T=8"
+    );
+
+    // Establish clean T=4 baseline at 29.5ms and propose_ms ~ 6.0ms.
+    let mut model = WaveCostModel::with_moe_cuda(256, 8);
+    for _ in 0..8 {
+        model.observe_propose(1, 6.0);
+        model.observe_verify_ctx(1, 4, 29.5, ctx);
+    }
+
+    // One-off 3.5x cold spike at unobserved T=8 (~135ms vs expected ~36ms) is
+    // Winsorized (`outlier_clamped = true`) and skipped in `TreeCtxBucket`.
+    model.observe_verify_ctx(1, 8, 135.0, ctx);
+    assert_eq!(
+        model.tree_bucket_obs_count(ctx, 8),
+        0,
+        "Winsorized spike at unobserved T=8 must not seed TreeCtxBucket"
+    );
+
+    // Even a noisy unclamped 2-sample burst at T=8 (53.7ms vs 29.5ms at T=4,
+    // replicating the live RTX Spark incident) must NOT collapse `base` or
+    // explode `slope` to 6.26 ms/row.
+    model.observe_verify_ctx(1, 8, 53.7, ctx);
+    model.observe_verify_ctx(1, 8, 53.7, ctx);
+    let cost_after_burst = model.fit_tree_cost_model_for_ctx(ctx);
+    assert!(
+        cost_after_burst.base_ms >= 6.0 + 0.35 * 29.5,
+        "verify_base floor must prevent base collapse: got base={:.2}ms",
+        cost_after_burst.base_ms
+    );
+    assert!(
+        cost_after_burst.slope_ms <= 5.0,
+        "slope upper cap must prevent 6.26 ms/row explosion: got slope={:.2}ms",
+        cost_after_burst.slope_ms
+    );
+
+    // Advancing clean T=4 steps decays the stale T=8 burst via `wave_staleness_factor`
+    // AND triggers a periodic wider re-probe once `consecutive_low_width` hits 32.
+    let mut probed_at_32 = false;
+    let mut probed_at_33 = false;
+    let mut probed_at_64 = false;
+    for step_idx in 1..=64 {
+        model.observe_verify_ctx(1, 4, 29.5, ctx);
+        let hint = model.tree_explore_hint_for_ctx(16, ctx);
+        if step_idx == 32 {
+            probed_at_32 = hint == TreeExploreHint::AtLeast(8);
+        } else if step_idx == 33 {
+            probed_at_33 = hint != TreeExploreHint::None;
+        } else if step_idx == 64 {
+            probed_at_64 = hint == TreeExploreHint::AtLeast(8);
+        }
+    }
+    assert!(
+        probed_at_32,
+        "32 consecutive low-width steps without fresh wide obs must emit AtLeast(8)"
+    );
+    assert!(
+        !probed_at_33,
+        "low-width escape re-probe must fire periodically (not spam on step 33)"
+    );
+    assert!(
+        probed_at_64,
+        "if still pinned at low width on step 64, re-probe must fire again"
+    );
+
+    // Verify staleness decayed the old T=8 observation weight significantly.
+    let stale_w = model.tree_bucket_staleness_factor(ctx, 8);
+    assert!(
+        stale_w < 0.5,
+        "old T=8 spike must decay under staleness weighting: got factor={stale_w:.3}"
+    );
+
+    // Landing a clean wide sample resets `consecutive_low_width` and clears the hint.
+    model.observe_verify_ctx(1, 8, 36.0, ctx);
+    assert_eq!(model.tree_bucket_consecutive_low_width(ctx), 0);
+    assert_eq!(
+        model.tree_explore_hint_for_ctx(16, ctx),
+        TreeExploreHint::None
+    );
+}
+
+#[test]
+fn tree_ctx_bucket_shift_reset_requires_two_clean_observations() {
+    let mut model = WaveCostModel::with_moe_cuda(256, 8);
+    let ctx = 4_096;
+
+    // Establish sibling width T=8 with 2 clean samples, and T=4 with only 1 clean sample.
+    model.observe_verify_ctx(1, 8, 36.0, ctx);
+    model.observe_verify_ctx(1, 8, 36.0, ctx);
+    model.observe_verify_ctx(1, 4, 30.0, ctx);
+    assert_eq!(model.tree_bucket_shift_ref_count(ctx, 4), 1);
+
+    // A >35% shifted clean sample at T=4 while `shift_ref_count[4] == 1` must NOT
+    // wipe sibling width T=8.
+    model.observe_verify_ctx(1, 4, 48.0, ctx);
+    assert_eq!(
+        model.tree_bucket_obs_count(ctx, 8),
+        2,
+        "single clean observation must not trigger sibling-wiping reset in TreeCtxBucket"
+    );
+    assert_eq!(model.tree_bucket_shift_ref_count(ctx, 4), 2);
+
+    // Once `shift_ref_count[4] >= 2`, a genuine >35% clean regime shift resets the bucket.
+    model.observe_verify_ctx(1, 4, 70.0, ctx);
+    assert_eq!(
+        model.tree_bucket_obs_count(ctx, 8),
+        0,
+        "genuine >35% shift after >= 2 clean observations must reset stale sibling T=8"
+    );
+    assert_eq!(model.tree_bucket_obs_count(ctx, 4), 1);
+}
+
+#[test]
+fn tree_ctx_bucket_shift_reset_preserves_triggering_sample_above_cold_spike_cap() {
+    let mut model = WaveCostModel::with_moe_cuda(256, 8);
+    let ctx = 4_096;
+
+    // Compact CUDA prior at (L=1, T=4) is 26.0 + 1.7 * 4 = 32.8 ms
+    // (VERIFY_OUTLIER_CLAMP_RATIO * prior_obs = 82.0 ms).
+    // Establish a clean slower regime at 55.0 ms (T=4) and 65.0 ms (T=8).
+    model.observe_verify_ctx(1, 8, 65.0, ctx);
+    model.observe_verify_ctx(1, 8, 65.0, ctx);
+    model.observe_verify_ctx(1, 4, 55.0, ctx);
+    model.observe_verify_ctx(1, 4, 55.0, ctx);
+    assert_eq!(model.tree_bucket_shift_ref_count(ctx, 4), 2);
+
+    // Clean >35% regime shift to 90.0 ms (<= 2.5 * 55.0 ms, so NOT outlier-clamped,
+    // yet > 2.5 * prior_obs = 82.0 ms): must reset stale sibling T=8 AND keep
+    // the triggering 90.0 ms sample instead of dropping it as a cold spike.
+    model.observe_verify_ctx(1, 4, 90.0, ctx);
+    assert_eq!(
+        model.tree_bucket_obs_count(ctx, 8),
+        0,
+        "clean >35% shift must reset stale sibling T=8"
+    );
+    assert_eq!(
+        model.tree_bucket_obs_count(ctx, 4),
+        1,
+        "clean regime-shift trigger sample above 2.5x cold prior must not be dropped"
+    );
+    assert_eq!(model.tree_bucket_shift_ref_count(ctx, 4), 1);
 }

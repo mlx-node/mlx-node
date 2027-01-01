@@ -4067,3 +4067,393 @@ __global__ __launch_bounds__(32) void qwen4_paged_kv_compact_rows_nvfp4_cuda(
   }
 }
 )cuda"
+R"cuda(
+// ----------------------------------------------------------------------------
+// Kernel 5E: qwen4_paged_kv_compact_rows_batch_cuda
+// Batched in-place compaction across num_lanes lanes (each keep_l <= 16 rows)
+// inside BF16 VT k_pool & v_pool [num_blocks, Hkv, block_size, D].
+// Lanes own disjoint physical slots; within each lane, all keep_l source rows
+// are staged into registers before any write, making arbitrary per-lane
+// overlapping permutations/cycles 100% safe.
+// Grid: dim3(2 * Hkv, num_lanes, 1), Block: dim3(threads, 1, 1)
+// ----------------------------------------------------------------------------
+struct LaneCompactOffsets {
+  int off[17];
+};
+
+__global__ __launch_bounds__(256) void qwen4_paged_kv_compact_rows_batch_cuda(
+    nv_bfloat16* __restrict__ k_pool,
+    nv_bfloat16* __restrict__ v_pool,
+    const int* __restrict__ src_slots,
+    const int* __restrict__ dst_slots,
+    LaneCompactOffsets lane_offsets,
+    int total_slots,
+    int Hkv,
+    int block_size,
+    int D,
+    long long pool_capacity) {
+  const int lane_id = static_cast<int>(blockIdx.y);
+  const int off = lane_offsets.off[lane_id];
+  const int end_off = lane_offsets.off[lane_id + 1];
+  if (off < 0 || end_off <= off || off >= total_slots) {
+    return;
+  }
+  const int clamped_end = (end_off > total_slots) ? total_slots : end_off;
+  const int raw_keep = clamped_end - off;
+  const int keep_l = (raw_keep > 16) ? 16 : raw_keep;
+  if (keep_l <= 0) {
+    return;
+  }
+
+  const int bh = static_cast<int>(blockIdx.x);
+  const bool is_v = (bh >= Hkv);
+  const int hkv = is_v ? (bh - Hkv) : bh;
+  nv_bfloat16* pool = is_v ? v_pool : k_pool;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int nthr = static_cast<int>(blockDim.x);
+
+  const bool pool_aligned16 =
+      ((reinterpret_cast<unsigned long long>(pool) & 15ull) == 0);
+  if (pool_aligned16 && (D & 7) == 0 && (D >> 3) <= nthr) {
+    const int d_u4 = D >> 3;
+    const bool in_range = (tid < d_u4);
+    uint4 staged[16];
+    int dst_pg[16];
+    int dst_off[16];
+    bool active[16];
+#pragma unroll
+    for (int r = 0; r < 16; ++r) {
+      if (in_range && r < keep_l) {
+        const int s = src_slots[off + r];
+        const int d = dst_slots[off + r];
+        if (s >= 0 && (long long)s < pool_capacity &&
+            d >= 0 && (long long)d < pool_capacity && s != d) {
+          const int spg = s / block_size;
+          const int soff = s - spg * block_size;
+          const nv_bfloat16* sp =
+              pool + (((long long)spg * Hkv + hkv) * block_size + soff) * D;
+          staged[r] = reinterpret_cast<const uint4*>(sp)[tid];
+          const int dpg = d / block_size;
+          dst_pg[r] = dpg;
+          dst_off[r] = d - dpg * block_size;
+          active[r] = true;
+        } else {
+          active[r] = false;
+        }
+      } else {
+        active[r] = false;
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int r = 0; r < 16; ++r) {
+      if (active[r]) {
+        nv_bfloat16* dp =
+            pool + (((long long)dst_pg[r] * Hkv + hkv) * block_size + dst_off[r]) * D;
+        reinterpret_cast<uint4*>(dp)[tid] = staged[r];
+      }
+    }
+    return;
+  }
+
+  // Generic fallback for non-multiple-of-8, unaligned, or large D
+  for (int base = 0; base < D; base += nthr) {
+    const int col = base + tid;
+    const bool in_range = (col < D);
+    nv_bfloat16 staged[16];
+    int dst_pg[16];
+    int dst_off[16];
+    bool active[16];
+    for (int r = 0; r < keep_l; ++r) {
+      if (in_range) {
+        const int s = src_slots[off + r];
+        const int d = dst_slots[off + r];
+        if (s >= 0 && (long long)s < pool_capacity &&
+            d >= 0 && (long long)d < pool_capacity && s != d) {
+          const int spg = s / block_size;
+          const int soff = s - spg * block_size;
+          staged[r] =
+              pool[(((long long)spg * Hkv + hkv) * block_size + soff) * D + col];
+          const int dpg = d / block_size;
+          dst_pg[r] = dpg;
+          dst_off[r] = d - dpg * block_size;
+          active[r] = true;
+        } else {
+          active[r] = false;
+        }
+      } else {
+        active[r] = false;
+      }
+    }
+    __syncthreads();
+    for (int r = 0; r < keep_l; ++r) {
+      if (active[r]) {
+        pool[(((long long)dst_pg[r] * Hkv + hkv) * block_size + dst_off[r]) * D + col] =
+            staged[r];
+      }
+    }
+    __syncthreads();
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 5F: qwen4_paged_kv_compact_rows_batch_nvfp4_cuda
+// Batched in-place atomic compaction across num_lanes lanes (each keep_l <= 16)
+// for ALL 4 NVFP4 planes:
+//   k_pool / v_pool:     [num_blocks, Hkv, block_size, D/2]  uint8 (8 * S_bytes)
+//   k_scales / v_scales: [num_blocks, Hkv, block_size, D/16] uint8 (S_bytes)
+// Grid: dim3(2 * Hkv, num_lanes, 1), Block: dim3(32, 1, 1)
+// ----------------------------------------------------------------------------
+__global__ __launch_bounds__(32) void qwen4_paged_kv_compact_rows_batch_nvfp4_cuda(
+    unsigned char* __restrict__ k_pool,
+    unsigned char* __restrict__ v_pool,
+    unsigned char* __restrict__ k_scales,
+    unsigned char* __restrict__ v_scales,
+    const int* __restrict__ src_slots,
+    const int* __restrict__ dst_slots,
+    LaneCompactOffsets lane_offsets,
+    int total_slots,
+    int Hkv,
+    int block_size,
+    int S_bytes,
+    long long pool_capacity) {
+  const int lane_id = static_cast<int>(blockIdx.y);
+  const int off = lane_offsets.off[lane_id];
+  const int end_off = lane_offsets.off[lane_id + 1];
+  if (off < 0 || end_off <= off || off >= total_slots) {
+    return;
+  }
+  const int clamped_end = (end_off > total_slots) ? total_slots : end_off;
+  const int raw_keep = clamped_end - off;
+  const int keep_l = (raw_keep > 16) ? 16 : raw_keep;
+  if (keep_l <= 0) {
+    return;
+  }
+
+  const int bh = static_cast<int>(blockIdx.x);
+  const bool is_v = (bh >= Hkv);
+  const int hkv = is_v ? (bh - Hkv) : bh;
+  unsigned char* pool = is_v ? v_pool : k_pool;
+  unsigned char* scales = is_v ? v_scales : k_scales;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const long long D_bytes = static_cast<long long>(S_bytes) << 3;
+
+  for (int g_base = 0; g_base < S_bytes; g_base += 32) {
+    const int g = g_base + lane;
+    const bool in_range = (g < S_bytes);
+    uint2 data_staged[16];
+    unsigned char scale_staged[16];
+    int dst_pg[16];
+    int dst_off[16];
+    bool active[16];
+#pragma unroll
+    for (int r = 0; r < 16; ++r) {
+      if (in_range && r < keep_l) {
+        const int s = src_slots[off + r];
+        const int d = dst_slots[off + r];
+        if (s >= 0 && (long long)s < pool_capacity &&
+            d >= 0 && (long long)d < pool_capacity && s != d) {
+          const int spg = s / block_size;
+          const int soff = s - spg * block_size;
+          const long long s_row = ((long long)spg * Hkv + hkv) * block_size + soff;
+          data_staged[r] = reinterpret_cast<const uint2*>(pool + s_row * D_bytes)[g];
+          scale_staged[r] = scales[s_row * S_bytes + g];
+          const int dpg = d / block_size;
+          dst_pg[r] = dpg;
+          dst_off[r] = d - dpg * block_size;
+          active[r] = true;
+        } else {
+          active[r] = false;
+        }
+      } else {
+        active[r] = false;
+      }
+    }
+    __syncwarp();
+#pragma unroll
+    for (int r = 0; r < 16; ++r) {
+      if (active[r]) {
+        const long long d_row =
+            ((long long)dst_pg[r] * Hkv + hkv) * block_size + dst_off[r];
+        reinterpret_cast<uint2*>(pool + d_row * D_bytes)[g] = data_staged[r];
+        scales[d_row * S_bytes + g] = scale_staged[r];
+      }
+    }
+    __syncwarp();
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 5G: qwen4_qsa_fill_dense_blocks_cuda
+// Graph-safe compute initializer for dense exported block selection buffers:
+// zeroes block_ids[0..T_tot*cols) and num_selected[0..T_tot), and sets
+// row_is_dense[0..T_tot) = 1 without capturing memset nodes into a CUDA graph.
+// Grid: dim3((max(T_tot, T_tot * cols) + 255) / 256, 1, 1), Block: dim3(256, 1, 1)
+// ----------------------------------------------------------------------------
+__global__ __launch_bounds__(256) void qwen4_qsa_fill_dense_blocks_cuda(
+    int* __restrict__ block_ids,
+    int* __restrict__ num_selected,
+    int* __restrict__ row_is_dense,
+    int T_tot,
+    int cols) {
+  const int tid = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+      static_cast<int>(threadIdx.x);
+  const int total_ids = T_tot * cols;
+  if (tid < total_ids) {
+    block_ids[tid] = 0;
+  }
+  if (tid < T_tot) {
+    num_selected[tid] = 0;
+    row_is_dense[tid] = 1;
+  }
+}
+)cuda"
+R"cuda(
+// ----------------------------------------------------------------------------
+// Kernel 6: qwen4_build_archive_gather_idx_cuda
+// Zero-D2H GPU builder for the DFlash2 long-context archive virtual-window
+// gather index vector [window_rows] int32.
+// Filters QSA-selected block_ids[row_idx, 0..n_sel) to evicted 4-token blocks
+// fully inside [archive_start, archive_end - window_rows), bitonic-sorts
+// ascending, deduplicates via 16-warp scan, caps to newest max_blocks (or 0 if
+// fewer than min_blocks), and fills gather_indices[0..window_rows) modulo
+// archive_cap with retrieved blocks followed by contiguous recent tokens.
+// Grid: dim3(1, 1, 1), Block: dim3(512, 1, 1)
+// ----------------------------------------------------------------------------
+__global__ __launch_bounds__(512, 1) void qwen4_build_archive_gather_idx_cuda(
+    const int* __restrict__ block_ids,
+    const int* __restrict__ num_selected,
+    const int* __restrict__ row_is_dense,
+    int* __restrict__ gather_indices,
+    int cols,
+    int row_idx,
+    long long archive_start,
+    long long archive_end,
+    long long archive_cap,
+    int window_rows,
+    int max_blocks,
+    int min_blocks) {
+  __shared__ int s_blk[512];
+  __shared__ int s_dedup[512];
+  __shared__ int s_wu[16];
+  __shared__ int s_n_blks;
+  __shared__ int s_drop;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int dense = row_is_dense[row_idx];
+  const int raw_sel = num_selected[row_idx];
+  const int n_sel = (raw_sel < 0) ? 0 : ((raw_sel > cols) ? cols : raw_sel);
+  const long long evicted_end = archive_end - static_cast<long long>(window_rows);
+  const bool skip =
+      (dense != 0 || n_sel <= 0 || max_blocks <= 0 || evicted_end <= archive_start);
+
+  if (!skip) {
+    constexpr int kSentinel = 0x7FFFFFFF;
+    int v = kSentinel;
+    if (tid < n_sel) {
+      const int b = block_ids[static_cast<size_t>(row_idx) * static_cast<size_t>(cols) +
+                              static_cast<size_t>(tid)];
+      const long long p0 = static_cast<long long>(b) * 4LL;
+      if (b >= 0 && b < kSentinel && p0 >= archive_start && p0 + 4LL <= evicted_end) {
+        v = b;
+      }
+    }
+    s_blk[tid] = v;
+    __syncthreads();
+
+    // 512-element ascending bitonic sort in shared memory
+    for (int k = 2; k <= 512; k <<= 1) {
+      for (int j = k >> 1; j > 0; j >>= 1) {
+        const int ixj = tid ^ j;
+        if (ixj > tid) {
+          const bool asc = ((tid & k) == 0);
+          const int a = s_blk[tid];
+          const int b = s_blk[ixj];
+          if (asc ? (a > b) : (a < b)) {
+            s_blk[tid] = b;
+            s_blk[ixj] = a;
+          }
+        }
+        __syncthreads();
+      }
+    }
+
+    // Parallel 16-warp deduplication prefix scan
+    const int val = s_blk[tid];
+    const int is_uniq =
+        (val != kSentinel && (tid == 0 || val != s_blk[tid - 1])) ? 1 : 0;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    int w_inc = is_uniq;
+#pragma unroll
+    for (int delta = 1; delta < 32; delta <<= 1) {
+      const int n = __shfl_up_sync(0xFFFFFFFFu, w_inc, delta);
+      if (lane >= delta) {
+        w_inc += n;
+      }
+    }
+    const int warp_excl = w_inc - is_uniq;
+    if (lane == 31) {
+      s_wu[warp] = w_inc;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+      int u = (lane < 16) ? s_wu[lane] : 0;
+#pragma unroll
+      for (int delta = 1; delta < 16; delta <<= 1) {
+        const int n = __shfl_up_sync(0xFFFFFFFFu, u, delta);
+        if (lane >= delta) {
+          u += n;
+        }
+      }
+      if (lane < 16) {
+        s_wu[lane] = u;
+      }
+    }
+    __syncthreads();
+
+    const int excl_u = warp_excl + ((warp > 0) ? s_wu[warp - 1] : 0);
+    if (is_uniq) {
+      s_dedup[excl_u] = val;
+    }
+    if (tid == 0) {
+      const int tot = s_wu[15];
+      const int max_by_win = window_rows / 4;
+      const int eff_max = (max_blocks < max_by_win) ? max_blocks : max_by_win;
+      if (tot < min_blocks || eff_max <= 0) {
+        s_n_blks = 0;
+        s_drop = 0;
+      } else if (tot > eff_max) {
+        s_n_blks = eff_max;
+        s_drop = tot - eff_max;
+      } else {
+        s_n_blks = tot;
+        s_drop = 0;
+      }
+    }
+  } else {
+    if (tid == 0) {
+      s_n_blks = 0;
+      s_drop = 0;
+    }
+  }
+  __syncthreads();
+
+  const int n_ret = s_n_blks * 4;
+  const int drop = s_drop;
+  const long long recent_start =
+      archive_end - static_cast<long long>(window_rows - n_ret);
+  for (int i = tid; i < window_rows; i += 512) {
+    const long long p = (i < n_ret)
+        ? (static_cast<long long>(s_dedup[drop + (i >> 2)]) * 4LL +
+           static_cast<long long>(i & 3))
+        : (recent_start + static_cast<long long>(i - n_ret));
+    long long r = p % archive_cap;
+    if (r < 0) {
+      r += archive_cap;
+    }
+    gather_indices[i] = static_cast<int>(r);
+  }
+}
+)cuda"

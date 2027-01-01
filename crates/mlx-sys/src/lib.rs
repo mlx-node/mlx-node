@@ -7226,6 +7226,35 @@ unsafe extern "C" {
         tail_mask_h: *mut mlx_array,
     ) -> *mut mlx_array;
 
+    pub fn mlx_qwen4_paged_qsa_attention_batch_with_blocks_cuda(
+        q_h: *mut mlx_array,
+        iq_h: *mut mlx_array,
+        iw_h: *mut mlx_array,
+        k_pool_h: *mut mlx_array,
+        v_pool_h: *mut mlx_array,
+        k_scales_h: *mut mlx_array,
+        v_scales_h: *mut mlx_array,
+        index_pool_h: *mut mlx_array,
+        block_table_h: *mut mlx_array,
+        row_to_lane_h: *mut mlx_array,
+        query_ends_h: *mut mlx_array,
+        lane_num_blocks_h: *mut mlx_array,
+        tree_mask_h: *mut mlx_array,
+        lane_tree_base_pos_h: *mut mlx_array,
+        lane_tree_len_h: *mut mlx_array,
+        scale: f32,
+        top_k_blocks: i32,
+        extra_index_keys_h: *mut mlx_array,
+        extra_kv_slots_h: *mut mlx_array,
+        row_extra_ids_h: *mut mlx_array,
+        row_extra_cnt_h: *mut mlx_array,
+        tail_mask_h: *mut mlx_array,
+        out_attn: *mut *mut mlx_array,
+        out_block_ids: *mut *mut mlx_array,
+        out_num_selected: *mut *mut mlx_array,
+        out_row_is_dense: *mut *mut mlx_array,
+    ) -> bool;
+
     pub fn mlx_qwen4_gather_pages_cuda(
         keys_h: *mut mlx_array,
         values_h: *mut mlx_array,
@@ -7267,6 +7296,34 @@ unsafe extern "C" {
         out_k_scales: *mut *mut mlx_array,
         out_v_scales: *mut *mut mlx_array,
     ) -> bool;
+
+    pub fn mlx_qwen4_paged_kv_compact_rows_batch_cuda(
+        k_pool: *mut mlx_array,
+        v_pool: *mut mlx_array,
+        k_scales: *mut mlx_array,
+        v_scales: *mut mlx_array,
+        src_slots: *mut mlx_array,
+        dst_slots: *mut mlx_array,
+        lane_offsets: *const i32,
+        num_lanes: i32,
+        out_k_pool: *mut *mut mlx_array,
+        out_v_pool: *mut *mut mlx_array,
+        out_k_scales: *mut *mut mlx_array,
+        out_v_scales: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_build_archive_gather_idx_cuda(
+        block_ids: *mut mlx_array,
+        num_selected: *mut mlx_array,
+        row_is_dense: *mut mlx_array,
+        row_idx: i32,
+        archive_start: i64,
+        archive_end: i64,
+        archive_cap: i64,
+        window_rows: i32,
+        max_blocks: i32,
+        min_blocks: i32,
+    ) -> *mut mlx_array;
 
     pub fn mlx_qwen4_ssd_kv_index_select_cuda(
         iq_h: *mut mlx_array,
@@ -7407,12 +7464,14 @@ unsafe extern "C" {
         prev_indices_h: *mut mlx_array,
         state_ins_h: *const *const mlx_array,
         conv_ins_h: *const *const mlx_array,
+        prev_qkvs_h: *const *const mlx_array,
         prev_ks_h: *const *const mlx_array,
         prev_vs_h: *const *const mlx_array,
         prev_gs_h: *const *const mlx_array,
         prev_betas_h: *const *const mlx_array,
         num_lanes: i32,
         active_prev_mask: u32,
+        active_prev_conv_mask: u32,
         inplace_state_mask: u32,
         eps: f64,
         tiled_heads: bool,

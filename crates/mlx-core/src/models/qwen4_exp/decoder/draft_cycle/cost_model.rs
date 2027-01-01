@@ -564,7 +564,17 @@ struct TreeCtxBucket {
     obs_ema_ms: [f64; MAX_WAVE_ROWS + 1],
     /// Clean (non-outlier-clamped) EMA baseline (ms) for >35% regime-shift detection.
     shift_ref_ms: [f64; MAX_WAVE_ROWS + 1],
+    /// Count of clean (non-outlier-clamped) observations contributing to
+    /// `shift_ref_ms` so clamped samples never satisfy the `>= 2` clean-sample
+    /// regime-shift reset gate (matching `WaveCtxBucket`).
+    shift_ref_count: [u32; MAX_WAVE_ROWS + 1],
     obs_count: [u32; MAX_WAVE_ROWS + 1],
+    /// Monotonic lane-1 observation counter in this context bucket.
+    step: u64,
+    /// `step` at which width `t` was last directly observed.
+    obs_step: [u64; MAX_WAVE_ROWS + 1],
+    /// Consecutive lane-1 observations at or below `min_nodes_for_backend`.
+    consecutive_low_width: u32,
 }
 
 impl TreeCtxBucket {
@@ -572,14 +582,22 @@ impl TreeCtxBucket {
         Self {
             obs_ema_ms: [0.0; MAX_WAVE_ROWS + 1],
             shift_ref_ms: [0.0; MAX_WAVE_ROWS + 1],
+            shift_ref_count: [0; MAX_WAVE_ROWS + 1],
             obs_count: [0; MAX_WAVE_ROWS + 1],
+            step: 0,
+            obs_step: [0; MAX_WAVE_ROWS + 1],
+            consecutive_low_width: 0,
         }
     }
 
     fn reset(&mut self) {
         self.obs_ema_ms.fill(0.0);
         self.shift_ref_ms.fill(0.0);
+        self.shift_ref_count.fill(0);
         self.obs_count.fill(0);
+        self.step = 0;
+        self.obs_step.fill(0);
+        self.consecutive_low_width = 0;
     }
 }
 
@@ -842,6 +860,16 @@ impl WaveCostModel {
         }
     }
 
+    #[inline]
+    fn min_nodes_for_backend(&self) -> usize {
+        if self.is_compact_metal_moe() {
+            crate::models::qwen3_5::verify_tree::TreeCostModel::QWEN4_COMPACT_METAL_DEFAULT
+                .min_nodes
+        } else {
+            crate::models::qwen3_5::verify_tree::TreeCostModel::QWEN4_MOE_DEFAULT.min_nodes
+        }
+    }
+
     pub fn fit_tree_cost_model(&self) -> crate::models::qwen3_5::verify_tree::TreeCostModel {
         self.fit_tree_cost_model_for_ctx(0)
     }
@@ -854,6 +882,7 @@ impl WaveCostModel {
         let bucket = &self.tree_ctx_buckets[bucket_idx];
         let p1 = self.propose_ms_for_tree(1);
         let prior_ratio = self.tree_slope_prior_ratio_for_bucket(bucket_idx);
+        let step = bucket.step;
 
         let mut min_t = usize::MAX;
         let mut max_t = 0usize;
@@ -867,7 +896,8 @@ impl WaveCostModel {
             }
             min_t = min_t.min(t);
             max_t = max_t.max(t);
-            let w = f64::from(count.min(8));
+            let staleness = wave_staleness_factor(step, bucket.obs_step[t]);
+            let w = f64::from(count.min(8)) * staleness;
             w_sum += w;
             wt_sum += w * (t as f64);
             wv_sum += w * bucket.obs_ema_ms[t];
@@ -903,7 +933,8 @@ impl WaveCostModel {
                     if count == 0 {
                         continue;
                     }
-                    let w = f64::from(count.min(8));
+                    let staleness = wave_staleness_factor(step, bucket.obs_step[t]);
+                    let w = f64::from(count.min(8)) * staleness;
                     let dt = (t as f64) - t_bar;
                     let dv = bucket.obs_ema_ms[t] - v_bar;
                     s_tt += w * dt * dt;
@@ -916,22 +947,38 @@ impl WaveCostModel {
                 // fits cannot collapse slope to ~0 and lock trees at T=16.
                 let min_slope_frac = if bucket_idx >= 3 { 0.25 } else { 0.40 };
                 let min_slope = (prior_slope * min_slope_frac).max(0.05);
-                let clamped_fitted = fitted_slope.clamp(min_slope, total_bar.max(1.0));
                 let min_end_count = bucket.obs_count[min_t].min(bucket.obs_count[max_t]);
                 let fit_weight = f64::from(min_end_count.min(2)) / 2.0;
-                let slope =
-                    (fit_weight * clamped_fitted + (1.0 - fit_weight) * prior_slope).max(0.05);
-                let base = (total_bar - slope * t_bar).max(1.0);
+                let (base, slope) = if min_end_count < 3 {
+                    // Under-sampled endpoints (`min_end_count < 3`): enforce a
+                    // physical verify-base lower floor (`>= 35%` of mean verify
+                    // latency, `>= 1.0 ms`) and cap slope at `3.0 * prior_slope`
+                    // so a noisy wider burst cannot collapse `verify_base < 0`
+                    // or explode `slope` and pin solo trees at `min_nodes`.
+                    let min_verify_base = (0.35 * v_bar).max(1.0);
+                    let max_slope_from_base =
+                        ((v_bar - min_verify_base) / t_bar.max(1.0)).max(min_slope);
+                    let max_slope = max_slope_from_base.min((3.0 * prior_slope).max(min_slope));
+                    let clamped_fitted = fitted_slope.clamp(min_slope, max_slope);
+                    let slope =
+                        (fit_weight * clamped_fitted + (1.0 - fit_weight) * prior_slope).max(0.05);
+                    let verify_base = (v_bar - slope * t_bar).max(min_verify_base);
+                    (p1 + verify_base, slope)
+                } else {
+                    // Well-sampled endpoints (`min_end_count >= 3`): allow
+                    // genuinely steep curves up to `3.2 * prior_slope` without
+                    // artificially clipping against `0.35 * v_bar`, while
+                    // preventing negative verify base (`base >= p1.max(1.0)`).
+                    let max_slope = (3.2 * prior_slope).max(min_slope);
+                    let slope = fitted_slope.clamp(min_slope, max_slope).max(0.05);
+                    let base = (total_bar - slope * t_bar).max(p1.max(1.0));
+                    (base, slope)
+                };
                 (base, slope)
             }
         };
 
-        let min_nodes = if self.is_compact_metal_moe() {
-            crate::models::qwen3_5::verify_tree::TreeCostModel::QWEN4_COMPACT_METAL_DEFAULT
-                .min_nodes
-        } else {
-            crate::models::qwen3_5::verify_tree::TreeCostModel::QWEN4_MOE_DEFAULT.min_nodes
-        };
+        let min_nodes = self.min_nodes_for_backend();
         crate::models::qwen3_5::verify_tree::TreeCostModel {
             base_ms: base,
             slope_ms: slope,
@@ -1074,18 +1121,22 @@ impl WaveCostModel {
         self.tree_explore_hint_for_ctx(cap, 0)
     }
 
-    /// Per-context-bucket early-width probe hint for solo Metal verify trees.
+    /// Per-context-bucket width probe hint for solo verify trees.
     ///
-    /// Fires on at most 3 early cycles per bucket (`total_obs_in_bucket in {2, 5, 8}`)
-    /// while that bucket's observations either span `< MIN_TREE_SLOPE_SPAN` (4)
-    /// or still have `< 2` observations at one span endpoint (`fit_weight < 1.0`).
-    /// When observations clustered high (`min_t >= 11`), probes `AtMost(8)`
-    /// directly so OLS compares `T=8` against `T=14..16` across a `>= 6` span.
+    /// - Early cycles (`total_obs_in_bucket in {2, 5, 8}`): acquires a width span
+    ///   `>= MIN_TREE_SLOPE_SPAN` (4) with `>= 2` observations at each endpoint.
+    /// - Low-width escape re-probe: if `consecutive_low_width >= 32` (firing
+    ///   periodically on multiples of 32) and no wider width
+    ///   `t >= min_nodes + MIN_TREE_SLOPE_SPAN` has been observed within the last
+    ///   32 steps, emits `AtLeast((min_nodes + MIN_TREE_SLOPE_SPAN).min(cap))` so
+    ///   a stale steep fit can never lock solo trees at `min_nodes` permanently.
     pub fn tree_explore_hint_for_ctx(&self, cap: usize, ctx_len: usize) -> TreeExploreHint {
+        const TREE_LOW_WIDTH_PROBE_INTERVAL: u32 = 32;
         let cap = cap.min(MAX_WAVE_ROWS);
         if cap < 1 + MIN_TREE_SLOPE_SPAN {
             return TreeExploreHint::None;
         }
+        let min_nodes = self.min_nodes_for_backend();
         let bucket = &self.tree_ctx_buckets[tree_ctx_bucket(ctx_len)];
         let mut total_obs = 0u32;
         let mut min_t = usize::MAX;
@@ -1098,30 +1149,45 @@ impl WaveCostModel {
             min_t = min_t.min(t);
             max_t = max_t.max(t);
         }
-        if !matches!(total_obs, 2 | 5 | 8) {
-            return TreeExploreHint::None;
-        }
-        let span = max_t.saturating_sub(min_t);
-        if span < MIN_TREE_SLOPE_SPAN {
-            if min_t >= 11 {
-                TreeExploreHint::AtMost(8.min(cap))
-            } else {
-                let widen = min_t.saturating_add(MIN_TREE_SLOPE_SPAN);
-                if widen <= cap {
-                    TreeExploreHint::AtLeast(widen)
-                } else if max_t > MIN_TREE_SLOPE_SPAN {
-                    TreeExploreHint::AtMost(max_t - MIN_TREE_SLOPE_SPAN)
+        if matches!(total_obs, 2 | 5 | 8) {
+            let span = max_t.saturating_sub(min_t);
+            if span < MIN_TREE_SLOPE_SPAN {
+                if min_t >= 11 {
+                    return TreeExploreHint::AtMost(8.min(cap));
                 } else {
-                    TreeExploreHint::None
+                    let widen = min_t.saturating_add(MIN_TREE_SLOPE_SPAN);
+                    if widen <= cap {
+                        return TreeExploreHint::AtLeast(widen);
+                    } else if max_t > MIN_TREE_SLOPE_SPAN {
+                        return TreeExploreHint::AtMost(max_t - MIN_TREE_SLOPE_SPAN);
+                    } else {
+                        return TreeExploreHint::None;
+                    }
+                }
+            } else if bucket.obs_count[max_t] < 2 && max_t <= cap {
+                return TreeExploreHint::AtLeast(max_t);
+            } else if bucket.obs_count[min_t] < 2 && min_t >= 1 {
+                return TreeExploreHint::AtMost(min_t);
+            }
+        }
+        if bucket.consecutive_low_width >= TREE_LOW_WIDTH_PROBE_INTERVAL
+            && bucket
+                .consecutive_low_width
+                .is_multiple_of(TREE_LOW_WIDTH_PROBE_INTERVAL)
+        {
+            let wide_target = min_nodes.saturating_add(MIN_TREE_SLOPE_SPAN).min(cap);
+            if wide_target > min_nodes {
+                let has_fresh_wide = (wide_target..=MAX_WAVE_ROWS).any(|t| {
+                    bucket.obs_count[t] > 0
+                        && bucket.step.saturating_sub(bucket.obs_step[t])
+                            < u64::from(TREE_LOW_WIDTH_PROBE_INTERVAL)
+                });
+                if !has_fresh_wide {
+                    return TreeExploreHint::AtLeast(wide_target);
                 }
             }
-        } else if bucket.obs_count[max_t] < 2 && max_t <= cap {
-            TreeExploreHint::AtLeast(max_t)
-        } else if bucket.obs_count[min_t] < 2 && min_t >= 1 {
-            TreeExploreHint::AtMost(min_t)
-        } else {
-            TreeExploreHint::None
         }
+        TreeExploreHint::None
     }
 
     /// Build a live-calibrated `TreeCostModel` for Metal solo verify trees in
@@ -1200,6 +1266,36 @@ impl WaveCostModel {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn propose_cost(&self, lanes: usize) -> f64 {
         self.propose_ms.get(lanes).copied().unwrap_or(0.0)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn tree_bucket_obs_count(&self, ctx_len: usize, width: usize) -> u32 {
+        self.tree_ctx_buckets[tree_ctx_bucket(ctx_len)]
+            .obs_count
+            .get(width)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn tree_bucket_shift_ref_count(&self, ctx_len: usize, width: usize) -> u32 {
+        self.tree_ctx_buckets[tree_ctx_bucket(ctx_len)]
+            .shift_ref_count
+            .get(width)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn tree_bucket_consecutive_low_width(&self, ctx_len: usize) -> u32 {
+        self.tree_ctx_buckets[tree_ctx_bucket(ctx_len)].consecutive_low_width
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn tree_bucket_staleness_factor(&self, ctx_len: usize, width: usize) -> f64 {
+        let bucket = &self.tree_ctx_buckets[tree_ctx_bucket(ctx_len)];
+        let obs_step = bucket.obs_step.get(width).copied().unwrap_or(0);
+        wave_staleness_factor(bucket.step, obs_step)
     }
 
     /// Mark that the previous `commit_mtp` queued async checkpoint GPU work so
@@ -1590,36 +1686,65 @@ impl WaveCostModel {
             (elapsed_ms, false)
         };
         if lanes == 1 {
+            let min_nodes = self.min_nodes_for_backend();
             let bucket = &mut self.tree_ctx_buckets[tree_bucket_idx];
-            // Only trigger a >35% regime-shift reset against a clean (unclamped)
-            // width EMA on non-outlier samples; Winsorized single-step spikes
-            // must blend smoothly via EMA without erasing sibling widths on
-            // either the spike itself or the first clean sample after it.
-            if !outlier_clamped && bucket.obs_count[total_rows] > 0 {
+            // Only trigger a >35% regime-shift reset against an established
+            // clean baseline (`shift_ref_count >= 2`, matching `WaveCtxBucket`)
+            // on non-outlier samples; Winsorized single-step spikes must blend
+            // smoothly via EMA without erasing sibling widths on either the
+            // spike itself or the first clean sample after it.
+            let mut shifted_reset = false;
+            if !outlier_clamped && bucket.shift_ref_count[total_rows] >= 2 {
                 let expected_ms = bucket.shift_ref_ms[total_rows];
                 if expected_ms > MIN_SAMPLE_MS
                     && ((elapsed_ms - expected_ms).abs() / expected_ms)
                         > TREE_BUCKET_SHIFT_RESET_FRAC
                 {
                     bucket.reset();
+                    shifted_reset = true;
                 }
             }
             let b_count = bucket.obs_count[total_rows];
-            let b_alpha = (1.0 / f64::from(b_count.saturating_add(1))).max(EMA_ALPHA);
-            bucket.obs_ema_ms[total_rows] = if b_count == 0 {
-                elapsed_ms
-            } else {
-                (1.0 - b_alpha) * bucket.obs_ema_ms[total_rows] + b_alpha * elapsed_ms
-            };
-            if !outlier_clamped {
-                let prev_ref = bucket.shift_ref_ms[total_rows];
-                bucket.shift_ref_ms[total_rows] = if b_count == 0 || prev_ref <= MIN_SAMPLE_MS {
+            let any_tree_peer = (1..=max_rows).any(|t| t != total_rows && bucket.obs_count[t] > 0);
+            let tree_cold_spike = !shifted_reset
+                && b_count == 0
+                && (outlier_clamped
+                    || (!any_tree_peer
+                        && cell_count == 0
+                        && elapsed_ms > VERIFY_OUTLIER_CLAMP_RATIO * prior_obs.max(MIN_SAMPLE_MS)));
+            // Never let a one-off cold spike (e.g. cold CUDA Graph capture,
+            // JIT, or OS preemption) seed a previously unobserved width at
+            // `alpha = 1.0` in `TreeCtxBucket`.
+            if !tree_cold_spike {
+                let step = bucket.step.saturating_add(1);
+                bucket.step = step;
+                if total_rows <= min_nodes {
+                    bucket.consecutive_low_width = bucket.consecutive_low_width.saturating_add(1);
+                } else {
+                    bucket.consecutive_low_width = 0;
+                }
+                let b_alpha = (1.0 / f64::from(b_count.saturating_add(1))).max(EMA_ALPHA);
+                bucket.obs_ema_ms[total_rows] = if b_count == 0 {
                     elapsed_ms
                 } else {
-                    (1.0 - b_alpha) * prev_ref + b_alpha * elapsed_ms
+                    (1.0 - b_alpha) * bucket.obs_ema_ms[total_rows] + b_alpha * elapsed_ms
                 };
+                if !outlier_clamped {
+                    let prev_ref_count = bucket.shift_ref_count[total_rows];
+                    let prev_ref = bucket.shift_ref_ms[total_rows];
+                    let ref_alpha =
+                        (1.0 / f64::from(prev_ref_count.saturating_add(1))).max(EMA_ALPHA);
+                    bucket.shift_ref_ms[total_rows] =
+                        if prev_ref_count == 0 || prev_ref <= MIN_SAMPLE_MS {
+                            elapsed_ms
+                        } else {
+                            (1.0 - ref_alpha) * prev_ref + ref_alpha * elapsed_ms
+                        };
+                    bucket.shift_ref_count[total_rows] = prev_ref_count.saturating_add(1);
+                }
+                bucket.obs_count[total_rows] = b_count.saturating_add(1);
+                bucket.obs_step[total_rows] = step;
             }
-            bucket.obs_count[total_rows] = b_count.saturating_add(1);
         }
 
         let high_threshold = self.high_width_threshold(lanes);

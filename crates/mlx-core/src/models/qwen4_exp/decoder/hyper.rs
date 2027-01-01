@@ -361,6 +361,19 @@ impl Decoder {
         self.hyper_with_norm(x, hf, gg, inject, None)
     }
 
+    fn cuda_hc_inject_mxfp8(bank: &super::super::weights::Weight) -> Option<(&MxArray, &MxArray)> {
+        if bank.mode == crate::models::quantized_linear::MXFP8_MODE
+            && bank.bits == crate::models::quantized_linear::MXFP8_BITS
+            && bank.group == crate::models::quantized_linear::MXFP8_GROUP_SIZE
+            && bank.biases.is_none()
+            && let Some(scales) = &bank.scales
+        {
+            Some((&bank.values, scales))
+        } else {
+            None
+        }
+    }
+
     fn cuda_hc_inject_weight(
         bank: &super::super::weights::Weight,
     ) -> Option<crate::kernels::qwen4::Qwen4HcInjectWeight<'_>> {
@@ -801,7 +814,7 @@ impl Decoder {
                 } else if down_bank.mode == "affine"
                     && down_bank.bits == 8
                     && down_bank.group == 32
-                    && (rows <= 16 || (rows >= 129 && down_bank.q8_symmetric_128))
+                    && (rows <= 64 || (rows >= 129 && down_bank.q8_symmetric_128))
                     && let (Some(s_down), Some(b_down)) = (&down_bank.scales, &down_bank.biases)
                 {
                     let inj_bank = if inject {
@@ -823,6 +836,56 @@ impl Decoder {
                         b_down,
                         inj_w,
                     )? {
+                        let gate = if inject {
+                            if fused_inj {
+                                gate_ready = true;
+                                inj_out
+                            } else {
+                                Some(self.linear_rows_by_key(&n, &keys.inject)?)
+                            }
+                        } else {
+                            None
+                        };
+                        Some((down_act, gate))
+                    } else {
+                        None
+                    }
+                } else if down_bank.mode == crate::models::quantized_linear::MXFP8_MODE
+                    && down_bank.bits == crate::models::quantized_linear::MXFP8_BITS
+                    && down_bank.group == crate::models::quantized_linear::MXFP8_GROUP_SIZE
+                    && down_bank.biases.is_none()
+                    && rows <= 64
+                    && let Some(s_down) = &down_bank.scales
+                {
+                    let inj_bank = if inject {
+                        self.weights.resident_bank(&keys.inject)
+                    } else {
+                        None
+                    };
+                    let mxfp8_inj = inj_bank.as_deref().and_then(Self::cuda_hc_inject_mxfp8);
+                    let inj_w = if mxfp8_inj.is_some() {
+                        crate::kernels::qwen4::Qwen4HcInjectWeight::None
+                    } else {
+                        match inj_bank.as_deref().and_then(Self::cuda_hc_inject_weight) {
+                            Some(w @ crate::kernels::qwen4::Qwen4HcInjectWeight::DenseBf16(_))
+                            | Some(w @ crate::kernels::qwen4::Qwen4HcInjectWeight::DenseFp16(_))
+                            | Some(w @ crate::kernels::qwen4::Qwen4HcInjectWeight::DenseFp32(_)) => {
+                                w
+                            }
+                            _ => crate::kernels::qwen4::Qwen4HcInjectWeight::None,
+                        }
+                    };
+                    let fused_inj = mxfp8_inj.is_some()
+                        || !matches!(inj_w, crate::kernels::qwen4::Qwen4HcInjectWeight::None);
+                    if let Some((down_act, inj_out)) =
+                        crate::kernels::qwen4::hc_down_act_mxfp8_cuda(
+                            &n,
+                            &down_bank.values,
+                            s_down,
+                            inj_w,
+                            mxfp8_inj,
+                        )?
+                    {
                         let gate = if inject {
                             if fused_inj {
                                 gate_ready = true;
@@ -951,6 +1014,14 @@ impl Decoder {
                     } else {
                         None
                     }
+                } else if up_bank.mode == crate::models::quantized_linear::MXFP8_MODE
+                    && up_bank.bits == crate::models::quantized_linear::MXFP8_BITS
+                    && up_bank.group == crate::models::quantized_linear::MXFP8_GROUP_SIZE
+                    && up_bank.biases.is_none()
+                    && (1..=128).contains(&rows)
+                    && let Some(s_up) = &up_bank.scales
+                {
+                    crate::kernels::qwen4::hc_up_mix_mxfp8_cuda(&down, &n, &up_bank.values, s_up)?
                 } else {
                     None
                 }
@@ -1378,7 +1449,7 @@ impl Decoder {
         let hc_count = self.config.hc_count;
         let hidden_size = self.config.hidden_size;
         if super::super::cuda_qwen4_fast_enabled()
-            && (2..=32).contains(&rows)
+            && (2..=128).contains(&rows)
             && hc_count == 4
             && matches!(hidden_size, 2048 | 2560)
             && x.dtype()? == DType::BFloat16

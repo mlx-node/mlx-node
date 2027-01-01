@@ -7,8 +7,144 @@ R"cuda(
 // Supported Geometries:
 //   - Qwen4-35B-A3B:     HC = 4, H = 2048, W = 8192,  R = 256
 //   - Qwen3.8-Flash-Next: HC = 4, H = 2560, W = 10240, R = 320
-// Quantization: Q8_0 (affine 8-bit, group_size=32, fp16 s+b) AND dense BF16
+// Quantization: Q8_0 (affine 8-bit, group_size=32, fp16 s+b),
+//               MXFP8 (FP8 E4M3FN + UE8M0, group_size=32), AND dense BF16
 // ============================================================================
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && \
+    (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || \
+     defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)) && \
+    defined(__CUDACC_VER_MAJOR__) && defined(__CUDACC_VER_MINOR__) && \
+    ((__CUDACC_VER_MAJOR__ > 13) || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
+#define Q4MHC_HAS_HW_BF16_CVT 1
+#else
+#define Q4MHC_HAS_HW_BF16_CVT 0
+#endif
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890) && \
+    defined(__CUDACC_VER_MAJOR__) && defined(__CUDACC_VER_MINOR__) && \
+    ((__CUDACC_VER_MAJOR__ > 12) || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 1))
+#define Q4MHC_HAS_HW_FP8_F16_CVT 1
+#else
+#define Q4MHC_HAS_HW_FP8_F16_CVT 0
+#endif
+
+// Exact UE8M0 scale byte -> FP32 (matches MLX / CUTLASS float_ue8m0_t):
+//   e == 0      -> 2^-127 (0x00400000u)
+//   e == 1..254 -> 2^(e - 127) (e << 23)
+//   e == 255    -> quiet NaN (0x7FC00000u)
+__device__ __forceinline__ float q4mhc_decode_ue8m0(unsigned int b) {
+  const unsigned int e = b & 0xFFu;
+  return __uint_as_float(
+      (e == 0u) ? 0x00400000u : ((e == 255u) ? 0x7FC00000u : (e << 23)));
+}
+
+__device__ __forceinline__ float2 q4mhc_decode_fp8_e4m3x2_unscaled(
+    unsigned int pair16) {
+  const unsigned int b0 = pair16 & 0xFFu;
+  const unsigned int b1 = (pair16 >> 8) & 0xFFu;
+  const unsigned int v0 = b0 & 127u;
+  const unsigned int v1 = b1 & 127u;
+  const unsigned int h0 =
+      (v0 << 7) | (((v0 + 1u) >> 7) << 14) | ((b0 & 128u) << 8);
+  const unsigned int h1 =
+      (v1 << 7) | (((v1 + 1u) >> 7) << 14) | ((b1 & 128u) << 8);
+  const unsigned int h2 = h0 | (h1 << 16);
+  return __half22float2(*reinterpret_cast<const __half2*>(&h2));
+}
+
+__device__ __forceinline__ float2 q4mhc_e4m3x2_to_f2(unsigned short pair16) {
+#if Q4MHC_HAS_HW_BF16_CVT
+  unsigned int bf2;
+  asm("{ cvt.rn.bf16x2.e4m3x2 %0, %1; }" : "=r"(bf2) : "h"(pair16));
+  return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bf2));
+#elif Q4MHC_HAS_HW_FP8_F16_CVT
+  unsigned int h2;
+  asm("{ cvt.rn.f16x2.e4m3x2 %0, %1; }" : "=r"(h2) : "h"(pair16));
+  return __half22float2(*reinterpret_cast<const __half2*>(&h2));
+#else
+  const float2 f = q4mhc_decode_fp8_e4m3x2_unscaled(pair16);
+  return make_float2(f.x * 256.0f, f.y * 256.0f);
+#endif
+}
+
+template <int PAIR>
+__device__ __forceinline__ unsigned int q4mhc_unpack_e4m3x2_bf16x2(unsigned int w) {
+  const unsigned short pair16 =
+      static_cast<unsigned short>((w >> (PAIR * 16)) & 0xFFFFu);
+#if Q4MHC_HAS_HW_BF16_CVT
+  unsigned int bf2;
+  asm("{ cvt.rn.bf16x2.e4m3x2 %0, %1; }" : "=r"(bf2) : "h"(pair16));
+  return bf2;
+#elif Q4MHC_HAS_HW_FP8_F16_CVT
+  unsigned int h2;
+  asm("{ cvt.rn.f16x2.e4m3x2 %0, %1; }" : "=r"(h2) : "h"(pair16));
+  const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h2));
+  const __nv_bfloat162 bf = __floats2bfloat162_rn(f.x, f.y);
+  return *reinterpret_cast<const unsigned int*>(&bf);
+#else
+  const float2 f = q4mhc_decode_fp8_e4m3x2_unscaled(pair16);
+  const __nv_bfloat162 bf = __floats2bfloat162_rn(f.x * 256.0f, f.y * 256.0f);
+  return *reinterpret_cast<const unsigned int*>(&bf);
+#endif
+}
+
+__device__ __forceinline__ float q4mhc_mxfp8_dot8_bf16x8(
+    unsigned int u0, unsigned int u1, const uint4& xv) {
+  const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&xv);
+  const float2 f0 = __bfloat1622float2(p[0]);
+  const float2 f1 = __bfloat1622float2(p[1]);
+  const float2 f2 = __bfloat1622float2(p[2]);
+  const float2 f3 = __bfloat1622float2(p[3]);
+  const float2 w0 = q4mhc_e4m3x2_to_f2(static_cast<unsigned short>(u0 & 0xFFFFu));
+  const float2 w1 = q4mhc_e4m3x2_to_f2(static_cast<unsigned short>(u0 >> 16));
+  const float2 w2 = q4mhc_e4m3x2_to_f2(static_cast<unsigned short>(u1 & 0xFFFFu));
+  const float2 w3 = q4mhc_e4m3x2_to_f2(static_cast<unsigned short>(u1 >> 16));
+  float d = fmaf(f0.x, w0.x, f0.y * w0.y);
+  d = fmaf(f1.x, w1.x, fmaf(f1.y, w1.y, d));
+  d = fmaf(f2.x, w2.x, fmaf(f2.y, w2.y, d));
+  d = fmaf(f3.x, w3.x, fmaf(f3.y, w3.y, d));
+  return d;
+}
+
+__device__ __forceinline__ float q4mhc_mxfp8_dot4_f32(
+    unsigned int u, const float* sx) {
+  const float2 w0 = q4mhc_e4m3x2_to_f2(static_cast<unsigned short>(u & 0xFFFFu));
+  const float2 w1 = q4mhc_e4m3x2_to_f2(static_cast<unsigned short>(u >> 16));
+  return fmaf(sx[0], w0.x, fmaf(sx[1], w0.y, fmaf(sx[2], w1.x, sx[3] * w1.y)));
+}
+
+template <bool IS_MXFP8>
+struct Q4MhcDownN8Pipe;
+
+template <>
+struct Q4MhcDownN8Pipe<false> {
+  uint4 w[2][8][128];   // 32,768 B
+  __half sc[2][8][64];  // 2,048 B
+  __half bi[2][8][64];  // 2,048 B
+};
+
+template <>
+struct Q4MhcDownN8Pipe<true> {
+  uint4 w[2][8][128];          // 32,768 B
+  unsigned char sc[2][8][64];  // 1,024 B
+};
+
+template <bool IS_MXFP8, int ROW_U4, int GROUPS>
+struct Q4MhcUpMmaStage;
+
+template <int ROW_U4, int GROUPS>
+struct Q4MhcUpMmaStage<false, ROW_U4, GROUPS> {
+  uint4 w[4][16 * ROW_U4];
+  __half sc[4][16 * GROUPS];
+  __half bi[4][16 * GROUPS];
+};
+
+template <int ROW_U4, int GROUPS>
+struct Q4MhcUpMmaStage<true, ROW_U4, GROUPS> {
+  uint4 w[4][16 * ROW_U4];
+  unsigned char sc[4][16 * GROUPS];
+};
 
 __device__ __forceinline__ float q4mhc_warp_sum(float v) {
 #pragma unroll
@@ -230,20 +366,20 @@ __global__ __launch_bounds__(H / 8, 4) void qwen4_inject_only_cuda(
 R"cuda(
 // ----------------------------------------------------------------------------
 // Kernel 2A: qwen4_hc_down_act_u4_cuda (M_CAP in {1, 4} for M in 1..=4)
-// Fuses Q8_0 (affine 8b g32 fp16 s+b) matmul:
+// Fuses Q8_0 (IS_MXFP8=false) or MXFP8 (IS_MXFP8=true) matmul:
 //   down_act[m, n] = SiLU(bf16((normed[m] . W_down[n]) * 0.25f))    (n in 0..RANK-1)
 //   inject_gate[m, s] = bf16(2.0f * sigmoid((normed[m] . W_inj[s]) * 0.25f)) (s in 0..3)
-// INJ_MODE: 0=none, 1=Q8_0 (g32 fp16 s+b), 2=dense BF16, 3=dense FP16, 4=dense FP32
+// INJ_MODE: 0=none, 1=same quant (Q8_0 or MXFP8), 2=dense BF16, 3=dense FP16, 4=dense FP32
 // Grid: dim3(INJ_MODE ? (RANK+4) : RANK, 1, 1), Block: dim3(32, 4, 1).
 // ----------------------------------------------------------------------------
-template <int W_DIM, int RANK, int M_CAP, int INJ_MODE>
+template <int W_DIM, int RANK, int M_CAP, int INJ_MODE, bool IS_MXFP8 = false>
 __global__ __launch_bounds__(128, 4) void qwen4_hc_down_act_u4_cuda(
     const nv_bfloat16* __restrict__ normed,
     const unsigned int* __restrict__ w_down,
-    const __half* __restrict__ sc_down,
+    const void* __restrict__ sc_down,
     const __half* __restrict__ bi_down,
     const void* __restrict__ w_inj,
-    const __half* __restrict__ sc_inj,
+    const void* __restrict__ sc_inj,
     const __half* __restrict__ bi_inj,
     nv_bfloat16* __restrict__ down_act,
     nv_bfloat16* __restrict__ inject_gate,
@@ -271,73 +407,103 @@ __global__ __launch_bounds__(128, 4) void qwen4_hc_down_act_u4_cuda(
     const uint4* w_row = is_inj
         ? (reinterpret_cast<const uint4*>(w_inj) + static_cast<size_t>(row) * NUM_U4)
         : (reinterpret_cast<const uint4*>(w_down) + static_cast<size_t>(row) * NUM_U4);
-    const __half* sc_row = (is_inj ? sc_inj : sc_down) + static_cast<size_t>(row) * GROUPS;
-    const __half* bi_row = (is_inj ? bi_inj : bi_down) + static_cast<size_t>(row) * GROUPS;
+    if constexpr (IS_MXFP8) {
+      const unsigned char* sc_row =
+          reinterpret_cast<const unsigned char*>(is_inj ? sc_inj : sc_down) +
+          static_cast<size_t>(row) * GROUPS;
 
 #pragma unroll
-    for (int it = 0; it < ITERS; ++it) {
-      const int u = it * 128 + warp * 32 + lane;
-      const uint4 wv = q4mhc_ld_cs_u4(w_row + u);
-      const int g = u >> 1;
-      const float sc = __half2float(sc_row[g]);
-      const float bi = __half2float(bi_row[g]);
-      const size_t x_off = static_cast<size_t>(u) * 2;
+      for (int it = 0; it < ITERS; ++it) {
+        const int u = it * 128 + warp * 32 + lane;
+        const uint4 wv = q4mhc_ld_cs_u4(w_row + u);
+        const int g = u >> 1;
+        const float sc = q4mhc_decode_ue8m0(sc_row[g]);
+        const size_t x_off = static_cast<size_t>(u) * 2;
 
 #pragma unroll
-      for (int m = 0; m < M_CAP; ++m) {
-        if (M_CAP == 1 || m < M) {
-          const uint4* xp = reinterpret_cast<const uint4*>(normed) +
-              static_cast<size_t>(m) * X_U4 + x_off;
-          const uint4 x0 = xp[0];
-          const uint4 x1 = xp[1];
-          const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
-          const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
-          float d = 0.0f;
-          float s = 0.0f;
-          float2 f;
-          unsigned int uu;
+        for (int m = 0; m < M_CAP; ++m) {
+          if (M_CAP == 1 || m < M) {
+            const uint4* xp = reinterpret_cast<const uint4*>(normed) +
+                static_cast<size_t>(m) * X_U4 + x_off;
+            const uint4 x0 = xp[0];
+            const uint4 x1 = xp[1];
+            const float d = q4mhc_mxfp8_dot8_bf16x8(wv.x, wv.y, x0) +
+                            q4mhc_mxfp8_dot8_bf16x8(wv.z, wv.w, x1);
+            acc[m] = fmaf(sc, d, acc[m]);
+          }
+        }
+      }
+    } else {
+      const __half* sc_row =
+          reinterpret_cast<const __half*>(is_inj ? sc_inj : sc_down) +
+          static_cast<size_t>(row) * GROUPS;
+      const __half* bi_row = (is_inj ? bi_inj : bi_down) + static_cast<size_t>(row) * GROUPS;
 
-          uu = wv.x;
-          f = __bfloat1622float2(p0[0]);
-          d = fmaf(f.x, static_cast<float>(uu & 0xFFu),
-                   fmaf(f.y, static_cast<float>((uu >> 8) & 0xFFu), d));
-          s += f.x + f.y;
-          f = __bfloat1622float2(p0[1]);
-          d = fmaf(f.x, static_cast<float>((uu >> 16) & 0xFFu),
-                   fmaf(f.y, static_cast<float>(uu >> 24), d));
-          s += f.x + f.y;
+#pragma unroll
+      for (int it = 0; it < ITERS; ++it) {
+        const int u = it * 128 + warp * 32 + lane;
+        const uint4 wv = q4mhc_ld_cs_u4(w_row + u);
+        const int g = u >> 1;
+        const float sc = __half2float(sc_row[g]);
+        const float bi = __half2float(bi_row[g]);
+        const size_t x_off = static_cast<size_t>(u) * 2;
 
-          uu = wv.y;
-          f = __bfloat1622float2(p0[2]);
-          d = fmaf(f.x, static_cast<float>(uu & 0xFFu),
-                   fmaf(f.y, static_cast<float>((uu >> 8) & 0xFFu), d));
-          s += f.x + f.y;
-          f = __bfloat1622float2(p0[3]);
-          d = fmaf(f.x, static_cast<float>((uu >> 16) & 0xFFu),
-                   fmaf(f.y, static_cast<float>(uu >> 24), d));
-          s += f.x + f.y;
+#pragma unroll
+        for (int m = 0; m < M_CAP; ++m) {
+          if (M_CAP == 1 || m < M) {
+            const uint4* xp = reinterpret_cast<const uint4*>(normed) +
+                static_cast<size_t>(m) * X_U4 + x_off;
+            const uint4 x0 = xp[0];
+            const uint4 x1 = xp[1];
+            const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+            const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+            float d = 0.0f;
+            float s = 0.0f;
+            float2 f;
+            unsigned int uu;
 
-          uu = wv.z;
-          f = __bfloat1622float2(p1[0]);
-          d = fmaf(f.x, static_cast<float>(uu & 0xFFu),
-                   fmaf(f.y, static_cast<float>((uu >> 8) & 0xFFu), d));
-          s += f.x + f.y;
-          f = __bfloat1622float2(p1[1]);
-          d = fmaf(f.x, static_cast<float>((uu >> 16) & 0xFFu),
-                   fmaf(f.y, static_cast<float>(uu >> 24), d));
-          s += f.x + f.y;
+            uu = wv.x;
+            f = __bfloat1622float2(p0[0]);
+            d = fmaf(f.x, static_cast<float>(uu & 0xFFu),
+                     fmaf(f.y, static_cast<float>((uu >> 8) & 0xFFu), d));
+            s += f.x + f.y;
+            f = __bfloat1622float2(p0[1]);
+            d = fmaf(f.x, static_cast<float>((uu >> 16) & 0xFFu),
+                     fmaf(f.y, static_cast<float>(uu >> 24), d));
+            s += f.x + f.y;
 
-          uu = wv.w;
-          f = __bfloat1622float2(p1[2]);
-          d = fmaf(f.x, static_cast<float>(uu & 0xFFu),
-                   fmaf(f.y, static_cast<float>((uu >> 8) & 0xFFu), d));
-          s += f.x + f.y;
-          f = __bfloat1622float2(p1[3]);
-          d = fmaf(f.x, static_cast<float>((uu >> 16) & 0xFFu),
-                   fmaf(f.y, static_cast<float>(uu >> 24), d));
-          s += f.x + f.y;
+            uu = wv.y;
+            f = __bfloat1622float2(p0[2]);
+            d = fmaf(f.x, static_cast<float>(uu & 0xFFu),
+                     fmaf(f.y, static_cast<float>((uu >> 8) & 0xFFu), d));
+            s += f.x + f.y;
+            f = __bfloat1622float2(p0[3]);
+            d = fmaf(f.x, static_cast<float>((uu >> 16) & 0xFFu),
+                     fmaf(f.y, static_cast<float>(uu >> 24), d));
+            s += f.x + f.y;
 
-          acc[m] = fmaf(sc, d, fmaf(bi, s, acc[m]));
+            uu = wv.z;
+            f = __bfloat1622float2(p1[0]);
+            d = fmaf(f.x, static_cast<float>(uu & 0xFFu),
+                     fmaf(f.y, static_cast<float>((uu >> 8) & 0xFFu), d));
+            s += f.x + f.y;
+            f = __bfloat1622float2(p1[1]);
+            d = fmaf(f.x, static_cast<float>((uu >> 16) & 0xFFu),
+                     fmaf(f.y, static_cast<float>(uu >> 24), d));
+            s += f.x + f.y;
+
+            uu = wv.w;
+            f = __bfloat1622float2(p1[2]);
+            d = fmaf(f.x, static_cast<float>(uu & 0xFFu),
+                     fmaf(f.y, static_cast<float>((uu >> 8) & 0xFFu), d));
+            s += f.x + f.y;
+            f = __bfloat1622float2(p1[3]);
+            d = fmaf(f.x, static_cast<float>((uu >> 16) & 0xFFu),
+                     fmaf(f.y, static_cast<float>(uu >> 24), d));
+            s += f.x + f.y;
+
+            acc[m] = fmaf(sc, d, fmaf(bi, s, acc[m]));
+          }
         }
       }
     }
@@ -416,18 +582,19 @@ R"cuda(
 // ----------------------------------------------------------------------------
 // Kernel 2B: qwen4_hc_down_act_mma_n8_cuda (M >= 2, 2-stage cp.async.cg!)
 // 100% full-width mma.m16n8k16 (A = X[16], B = W[8]):
+//   - Supports Q8_0 (IS_MXFP8=false) and MXFP8 (IS_MXFP8=true)
 //   - 8 output rows/CTA -> (RANK/8) CTAs + 1 inject CTA
-//   - grid_y = (M + 15) / 16 supports both verify (M <= 16) and prefill (M > 16)
+//   - grid_y = (M + 15) / 16 supports verify (M <= 64) and larger M
 // Grid: dim3(INJ_MODE ? (RANK/8 + 1) : (RANK/8), (M+15)/16, 1), Block: dim3(32, 8, 1).
 // ----------------------------------------------------------------------------
-template <int W_DIM, int RANK, int INJ_MODE>
+template <int W_DIM, int RANK, int INJ_MODE, bool IS_MXFP8 = false>
 __global__ __launch_bounds__(256, 3) void qwen4_hc_down_act_mma_n8_cuda(
     const nv_bfloat16* __restrict__ normed,
     const unsigned int* __restrict__ w_down,
-    const __half* __restrict__ sc_down,
+    const void* __restrict__ sc_down,
     const __half* __restrict__ bi_down,
     const void* __restrict__ w_inj,
-    const __half* __restrict__ sc_inj,
+    const void* __restrict__ sc_inj,
     const __half* __restrict__ bi_inj,
     nv_bfloat16* __restrict__ down_act,
     nv_bfloat16* __restrict__ inject_gate,
@@ -514,19 +681,17 @@ __global__ __launch_bounds__(256, 3) void qwen4_hc_down_act_mma_n8_cuda(
     return;
   }
 
-  // 2-stage cp.async.cg buffer: 2 * (8 rows * 128 uint4 = 16384 B + 2048 B s/b) = 36,864 B!
+  // 2-stage cp.async.cg buffer:
+  //   Q8_0:  2 * (8*128*16B + 2*8*64*2B) = 36,864 B
+  //   MXFP8: 2 * (8*128*16B +   8*64*1B) = 33,792 B
   union SharedDownN8 {
-    struct {
-      uint4 w[2][8][128];   // 32,768 B
-      __half sc[2][8][64];  // 2,048 B
-      __half bi[2][8][64];  // 2,048 B
-    } pipe;
+    Q4MhcDownN8Pipe<IS_MXFP8> pipe;
     float red[8][16][9];    // 4,608 B
   };
   __shared__ __align__(16) SharedDownN8 sh;
 
   const unsigned int* w_src = is_inj ? reinterpret_cast<const unsigned int*>(w_inj) : w_down;
-  const __half* sc_src = is_inj ? sc_inj : sc_down;
+  const void* sc_src = is_inj ? sc_inj : sc_down;
   const __half* bi_src = is_inj ? bi_inj : bi_down;
 
   // All 256 threads load 8 rows x 128 uint4 = 1024 uint4 (4 cp.async/thread, 16KB in flight!)
@@ -541,14 +706,21 @@ __global__ __launch_bounds__(256, 3) void qwen4_hc_down_act_mma_n8_cuda(
   const uint4* w_ptr2 = reinterpret_cast<const uint4*>(w_src) + static_cast<size_t>(rl2) * W_U4 + ld_col;
   const uint4* w_ptr3 = reinterpret_cast<const uint4*>(w_src) + static_cast<size_t>(rl3) * W_U4 + ld_col;
 
-  // 128 threads load 8 rows x 64 fp16 scales (64 uint4) + 8 rows x 64 fp16 biases (64 uint4)!
-  const bool is_sb = (tid < 128);
-  const int sb_is_bi = (tid >> 6) & 1;
-  const int sb_row = (tid >> 3) & 7;
-  const int sb_c8 = tid & 7; // 0..7 (8 fp16s = 16B each!)
+  // Q8_0:  128 threads load 8x64 fp16 scales + 8x64 fp16 biases (16B each).
+  // MXFP8:  32 threads load 8x64 u8 ue8m0 scales (16B each), zero bias loads!
+  const bool is_sb = IS_MXFP8 ? (tid < 32) : (tid < 128);
+  const int sb_is_bi = IS_MXFP8 ? 0 : ((tid >> 6) & 1);
+  const int sb_row = IS_MXFP8 ? ((tid >> 2) & 7) : ((tid >> 3) & 7);
+  const int sb_col = IS_MXFP8 ? ((tid & 3) * 16) : ((tid & 7) * 8);
   const int r_sb = (sb_row < n_valid) ? (row0 + sb_row) : (row0 + n_valid - 1);
-  const __half* sb_ptr = (sb_is_bi ? bi_src : sc_src) +
-      static_cast<size_t>(r_sb) * GROUPS + sb_c8 * 8;
+  const unsigned char* sc_u8_ptr = IS_MXFP8
+      ? (reinterpret_cast<const unsigned char*>(sc_src) +
+         static_cast<size_t>(r_sb) * GROUPS + sb_col)
+      : nullptr;
+  const __half* sb_f16_ptr = (!IS_MXFP8)
+      ? ((sb_is_bi ? bi_src : reinterpret_cast<const __half*>(sc_src)) +
+         static_cast<size_t>(r_sb) * GROUPS + sb_col)
+      : nullptr;
 
   auto issue_tile = [&](int stage, int tile) {
     const size_t off_u4 = static_cast<size_t>(tile) * 128;
@@ -557,9 +729,14 @@ __global__ __launch_bounds__(256, 3) void qwen4_hc_down_act_mma_n8_cuda(
     q4mhc_cp16(&sh.pipe.w[stage][ld_row0 + 4][ld_col], w_ptr2 + off_u4);
     q4mhc_cp16(&sh.pipe.w[stage][ld_row0 + 6][ld_col], w_ptr3 + off_u4);
     if (is_sb) {
-      __half* dst = sb_is_bi ? &sh.pipe.bi[stage][sb_row][sb_c8 * 8]
-                             : &sh.pipe.sc[stage][sb_row][sb_c8 * 8];
-      q4mhc_cp16(dst, sb_ptr + static_cast<size_t>(tile) * 64);
+      if constexpr (IS_MXFP8) {
+        q4mhc_cp16(&sh.pipe.sc[stage][sb_row][sb_col],
+                   sc_u8_ptr + static_cast<size_t>(tile) * 64);
+      } else {
+        __half* dst = sb_is_bi ? &sh.pipe.bi[stage][sb_row][sb_col]
+                               : &sh.pipe.sc[stage][sb_row][sb_col];
+        q4mhc_cp16(dst, sb_f16_ptr + static_cast<size_t>(tile) * 64);
+      }
     }
     q4mhc_cp_commit();
   };
@@ -595,31 +772,50 @@ __global__ __launch_bounds__(256, 3) void qwen4_hc_down_act_mma_n8_cuda(
 
       const uint4 xv0 = valid_m0 ? x0_u4[x_grp_u4] : make_uint4(0, 0, 0, 0);
       const uint4 xv1 = valid_m1 ? x1_u4[x_grp_u4] : make_uint4(0, 0, 0, 0);
-      float s0 = valid_m0 ? q4mhc_sum_bf16x8(xv0) : 0.0f;
-      float s1 = valid_m1 ? q4mhc_sum_bf16x8(xv1) : 0.0f;
-      s0 += __shfl_xor_sync(0xffffffffu, s0, 1);
-      s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
-      s1 += __shfl_xor_sync(0xffffffffu, s1, 1);
-      s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
-
       const uint2 w2 = reinterpret_cast<const uint2*>(sh.pipe.w[cur][g])[local_grp * 4 + t];
-      const unsigned int b0_0 = q4mhc_unpack_u8x2_bf16x2<0>(w2.x);
-      const unsigned int b1_0 = q4mhc_unpack_u8x2_bf16x2<1>(w2.x);
-      const unsigned int b0_1 = q4mhc_unpack_u8x2_bf16x2<0>(w2.y);
-      const unsigned int b1_1 = q4mhc_unpack_u8x2_bf16x2<1>(w2.y);
 
-      float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-      q4mhc_mma_m16n8k16_bf16(d0, d1, d2, d3, xv0.x, xv1.x, xv0.y, xv1.y, b0_0, b1_0);
-      q4mhc_mma_m16n8k16_bf16(d0, d1, d2, d3, xv0.z, xv1.z, xv0.w, xv1.w, b0_1, b1_1);
+      if constexpr (IS_MXFP8) {
+        const unsigned int b0_0 = q4mhc_unpack_e4m3x2_bf16x2<0>(w2.x);
+        const unsigned int b1_0 = q4mhc_unpack_e4m3x2_bf16x2<1>(w2.x);
+        const unsigned int b0_1 = q4mhc_unpack_e4m3x2_bf16x2<0>(w2.y);
+        const unsigned int b1_1 = q4mhc_unpack_e4m3x2_bf16x2<1>(w2.y);
 
-      const float sc0 = __half2float(sh.pipe.sc[cur][2 * t][local_grp]);
-      const float bi0 = __half2float(sh.pipe.bi[cur][2 * t][local_grp]);
-      const float sc1 = __half2float(sh.pipe.sc[cur][2 * t + 1][local_grp]);
-      const float bi1 = __half2float(sh.pipe.bi[cur][2 * t + 1][local_grp]);
-      total[0] = fmaf(sc0, d0, fmaf(bi0, s0, total[0]));
-      total[1] = fmaf(sc1, d1, fmaf(bi1, s0, total[1]));
-      total[2] = fmaf(sc0, d2, fmaf(bi0, s1, total[2]));
-      total[3] = fmaf(sc1, d3, fmaf(bi1, s1, total[3]));
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        q4mhc_mma_m16n8k16_bf16(d0, d1, d2, d3, xv0.x, xv1.x, xv0.y, xv1.y, b0_0, b1_0);
+        q4mhc_mma_m16n8k16_bf16(d0, d1, d2, d3, xv0.z, xv1.z, xv0.w, xv1.w, b0_1, b1_1);
+
+        const float sc0 = q4mhc_decode_ue8m0(sh.pipe.sc[cur][2 * t][local_grp]);
+        const float sc1 = q4mhc_decode_ue8m0(sh.pipe.sc[cur][2 * t + 1][local_grp]);
+        total[0] = fmaf(sc0, d0, total[0]);
+        total[1] = fmaf(sc1, d1, total[1]);
+        total[2] = fmaf(sc0, d2, total[2]);
+        total[3] = fmaf(sc1, d3, total[3]);
+      } else {
+        float s0 = valid_m0 ? q4mhc_sum_bf16x8(xv0) : 0.0f;
+        float s1 = valid_m1 ? q4mhc_sum_bf16x8(xv1) : 0.0f;
+        s0 += __shfl_xor_sync(0xffffffffu, s0, 1);
+        s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, 1);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
+
+        const unsigned int b0_0 = q4mhc_unpack_u8x2_bf16x2<0>(w2.x);
+        const unsigned int b1_0 = q4mhc_unpack_u8x2_bf16x2<1>(w2.x);
+        const unsigned int b0_1 = q4mhc_unpack_u8x2_bf16x2<0>(w2.y);
+        const unsigned int b1_1 = q4mhc_unpack_u8x2_bf16x2<1>(w2.y);
+
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        q4mhc_mma_m16n8k16_bf16(d0, d1, d2, d3, xv0.x, xv1.x, xv0.y, xv1.y, b0_0, b1_0);
+        q4mhc_mma_m16n8k16_bf16(d0, d1, d2, d3, xv0.z, xv1.z, xv0.w, xv1.w, b0_1, b1_1);
+
+        const float sc0 = __half2float(sh.pipe.sc[cur][2 * t][local_grp]);
+        const float bi0 = __half2float(sh.pipe.bi[cur][2 * t][local_grp]);
+        const float sc1 = __half2float(sh.pipe.sc[cur][2 * t + 1][local_grp]);
+        const float bi1 = __half2float(sh.pipe.bi[cur][2 * t + 1][local_grp]);
+        total[0] = fmaf(sc0, d0, fmaf(bi0, s0, total[0]));
+        total[1] = fmaf(sc1, d1, fmaf(bi1, s0, total[1]));
+        total[2] = fmaf(sc0, d2, fmaf(bi0, s1, total[2]));
+        total[3] = fmaf(sc1, d3, fmaf(bi1, s1, total[3]));
+      }
     }
     __syncthreads();
   }
@@ -651,22 +847,18 @@ __global__ __launch_bounds__(256, 3) void qwen4_hc_down_act_mma_n8_cuda(
 R"cuda(
 // ----------------------------------------------------------------------------
 // Kernel 3: qwen4_hc_up_mix_mma_cuda (ALL M in 1..=128 via M_TILES in {1, 2}!)
-// Fuses Q8_0 up-projection (K=320, 10 groups) + sigmoid(up)*normed + 4-stream mean:
-//   mixed[m, h] = bf16(0.25f * sum_{s=0..3} bf16(sigmoid(bf16(down_act[m] . W_up[s*2560+h]))
-//                                                * normed[m, s*2560+h]))
-// NEVER writes [M, 10240] to DRAM!
-// Optimizations:
-//   - cp.async.cg streams 16 contiguous rows (5120B/warp = 10x 512B bursts!) directly
-//     into SMEM, overlapped with sX load & sXSum precompute!
-//   - Permuted-K uint4 sX loads + uint2 sW loads -> 2 mma.m16n8k16 per group (0 branch!).
-//   - Only ~27-33 KB SMEM -> 2-3 CTAs/SM, 0 spills, saturates LPDDR5X!
-// Grid: dim3(160, (M + M_BLK - 1) / M_BLK, 1), Block: dim3(32, 4, 1) -> 1 warp/stream!
+// Fuses Q8_0 (IS_MXFP8=false) or MXFP8 (IS_MXFP8=true) up-projection (K in {256, 320})
+// + sigmoid(up)*normed + 4-stream mean:
+//   mixed[m, h] = bf16(0.25f * sum_{s=0..3} bf16(sigmoid(bf16(down_act[m] . W_up[s*H+h]))
+//                                                * normed[m, s*H+h]))
+// NEVER writes [M, 4*H] to DRAM!
+// Grid: dim3(H / 16, (M + M_BLK - 1) / M_BLK, 1), Block: dim3(32, 4, 1) -> 1 warp/stream!
 // ----------------------------------------------------------------------------
-template <int H, int RANK, int M_TILES>
+template <int H, int RANK, int M_TILES, bool IS_MXFP8 = false>
 __global__ __launch_bounds__(128, 3) void qwen4_hc_up_mix_mma_cuda(
     const nv_bfloat16* __restrict__ down_act,
     const unsigned int* __restrict__ w_up,
-    const __half* __restrict__ sc_up,
+    const void* __restrict__ sc_up,
     const __half* __restrict__ bi_up,
     const nv_bfloat16* __restrict__ normed,
     nv_bfloat16* __restrict__ mixed,
@@ -676,7 +868,7 @@ __global__ __launch_bounds__(128, 3) void qwen4_hc_up_mix_mma_cuda(
   constexpr int GROUPS = K >> 5;        // 10 (RANK=320) or 8 (RANK=256)
   constexpr int ROW_U4 = K >> 4;        // 20 or 16
   constexpr int W_ITERS = (16 * ROW_U4) / 32; // 10 or 8
-  constexpr int SB_U4 = (16 * GROUPS) / 8;    // 20 or 16
+  constexpr int SB_U4 = IS_MXFP8 ? ((16 * GROUPS) / 16) : ((16 * GROUPS) / 8); // 8/10 or 16/20
   constexpr int X_ROW_U4 = K >> 3;      // 40 or 32
   constexpr int M_BLK = M_TILES * 8;
 
@@ -694,18 +886,14 @@ __global__ __launch_bounds__(128, 3) void qwen4_hc_up_mix_mma_cuda(
   const int t = lane & 3;  // 0..3
 
   union SharedUpMma {
-    struct {
-      uint4 w[4][16 * ROW_U4];     // flat contiguous per stream -> 100% cp.async!
-      __half sc[4][16 * GROUPS];
-      __half bi[4][16 * GROUPS];
-    } stage;
+    Q4MhcUpMmaStage<IS_MXFP8, ROW_U4, GROUPS> stage;
     float prod[4][M_BLK][16];
   };
   __shared__ __align__(16) SharedUpMma sh;
   __shared__ __align__(16) nv_bfloat16 sX[M_BLK][K];
-  __shared__ float sXSum[M_BLK][GROUPS];
+  __shared__ float sXSum[IS_MXFP8 ? 1 : M_BLK][IS_MXFP8 ? 1 : GROUPS];
 
-  // Issue ALL cold-DRAM W_up + scales + biases cp.async.cg FIRST!
+  // Issue ALL cold-DRAM W_up + scales (+ biases for Q8_0) cp.async.cg FIRST!
   const size_t w_row0 = static_cast<size_t>(s) * H + h0;
   const uint4* w_base = reinterpret_cast<const uint4*>(w_up) + w_row0 * ROW_U4;
 #pragma unroll
@@ -713,15 +901,24 @@ __global__ __launch_bounds__(128, 3) void qwen4_hc_up_mix_mma_cuda(
     const int idx = it * 32 + lane;
     q4mhc_cp16(&sh.stage.w[s][idx], w_base + idx);
   }
-  const uint4* sc_base = reinterpret_cast<const uint4*>(sc_up + w_row0 * GROUPS);
-  const uint4* bi_base = reinterpret_cast<const uint4*>(bi_up + w_row0 * GROUPS);
-  if (lane < SB_U4) {
-    q4mhc_cp16(&reinterpret_cast<uint4*>(sh.stage.sc[s])[lane], sc_base + lane);
-    q4mhc_cp16(&reinterpret_cast<uint4*>(sh.stage.bi[s])[lane], bi_base + lane);
+  if constexpr (IS_MXFP8) {
+    const uint4* sc_base = reinterpret_cast<const uint4*>(
+        reinterpret_cast<const unsigned char*>(sc_up) + w_row0 * GROUPS);
+    if (lane < SB_U4) {
+      q4mhc_cp16(&reinterpret_cast<uint4*>(sh.stage.sc[s])[lane], sc_base + lane);
+    }
+  } else {
+    const uint4* sc_base = reinterpret_cast<const uint4*>(
+        reinterpret_cast<const __half*>(sc_up) + w_row0 * GROUPS);
+    const uint4* bi_base = reinterpret_cast<const uint4*>(bi_up + w_row0 * GROUPS);
+    if (lane < SB_U4) {
+      q4mhc_cp16(&reinterpret_cast<uint4*>(sh.stage.sc[s])[lane], sc_base + lane);
+      q4mhc_cp16(&reinterpret_cast<uint4*>(sh.stage.bi[s])[lane], bi_base + lane);
+    }
   }
   q4mhc_cp_commit();
 
-  // Overlap L2-hot down_act load & group sum while DRAM W_up cp.async is in flight!
+  // Overlap L2-hot down_act load (& group sum for Q8_0) while DRAM W_up cp.async is in flight!
   const int total_x_u4 = m_cnt * X_ROW_U4;
   for (int idx = tid; idx < total_x_u4; idx += 128) {
     const int lm = idx / X_ROW_U4;
@@ -729,15 +926,16 @@ __global__ __launch_bounds__(128, 3) void qwen4_hc_up_mix_mma_cuda(
     reinterpret_cast<uint4*>(sX[lm])[c8] =
         reinterpret_cast<const uint4*>(down_act + static_cast<size_t>(m0 + lm) * K)[c8];
   }
-  __syncthreads();
-
-  for (int idx = tid; idx < m_cnt * GROUPS; idx += 128) {
-    const int lm = idx / GROUPS;
-    const int grp = idx - lm * GROUPS;
-    const uint4* xp = reinterpret_cast<const uint4*>(&sX[lm][grp * 32]);
-    float sum = (q4mhc_sum_bf16x8(xp[0]) + q4mhc_sum_bf16x8(xp[1])) +
-                (q4mhc_sum_bf16x8(xp[2]) + q4mhc_sum_bf16x8(xp[3]));
-    sXSum[lm][grp] = sum;
+  if constexpr (!IS_MXFP8) {
+    __syncthreads();
+    for (int idx = tid; idx < m_cnt * GROUPS; idx += 128) {
+      const int lm = idx / GROUPS;
+      const int grp = idx - lm * GROUPS;
+      const uint4* xp = reinterpret_cast<const uint4*>(&sX[lm][grp * 32]);
+      float sum = (q4mhc_sum_bf16x8(xp[0]) + q4mhc_sum_bf16x8(xp[1])) +
+                  (q4mhc_sum_bf16x8(xp[2]) + q4mhc_sum_bf16x8(xp[3]));
+      sXSum[lm][grp] = sum;
+    }
   }
 
   q4mhc_cp_wait<0>();
@@ -758,43 +956,71 @@ __global__ __launch_bounds__(128, 3) void qwen4_hc_up_mix_mma_cuda(
     // Permuted-K uint2 W load + uint4 X load -> 0 branches, 2 MMAs per group!
     const uint2 w0 = sw_r0[grp * 4 + t];
     const uint2 w1 = sw_r1[grp * 4 + t];
-    const unsigned int a0_0 = q4mhc_unpack_u8x2_bf16x2<0>(w0.x);
-    const unsigned int a1_0 = q4mhc_unpack_u8x2_bf16x2<0>(w1.x);
-    const unsigned int a2_0 = q4mhc_unpack_u8x2_bf16x2<1>(w0.x);
-    const unsigned int a3_0 = q4mhc_unpack_u8x2_bf16x2<1>(w1.x);
-    const unsigned int a0_1 = q4mhc_unpack_u8x2_bf16x2<0>(w0.y);
-    const unsigned int a1_1 = q4mhc_unpack_u8x2_bf16x2<0>(w1.y);
-    const unsigned int a2_1 = q4mhc_unpack_u8x2_bf16x2<1>(w0.y);
-    const unsigned int a3_1 = q4mhc_unpack_u8x2_bf16x2<1>(w1.y);
+    const unsigned int a0_0 = IS_MXFP8 ? q4mhc_unpack_e4m3x2_bf16x2<0>(w0.x)
+                                       : q4mhc_unpack_u8x2_bf16x2<0>(w0.x);
+    const unsigned int a1_0 = IS_MXFP8 ? q4mhc_unpack_e4m3x2_bf16x2<0>(w1.x)
+                                       : q4mhc_unpack_u8x2_bf16x2<0>(w1.x);
+    const unsigned int a2_0 = IS_MXFP8 ? q4mhc_unpack_e4m3x2_bf16x2<1>(w0.x)
+                                       : q4mhc_unpack_u8x2_bf16x2<1>(w0.x);
+    const unsigned int a3_0 = IS_MXFP8 ? q4mhc_unpack_e4m3x2_bf16x2<1>(w1.x)
+                                       : q4mhc_unpack_u8x2_bf16x2<1>(w1.x);
+    const unsigned int a0_1 = IS_MXFP8 ? q4mhc_unpack_e4m3x2_bf16x2<0>(w0.y)
+                                       : q4mhc_unpack_u8x2_bf16x2<0>(w0.y);
+    const unsigned int a1_1 = IS_MXFP8 ? q4mhc_unpack_e4m3x2_bf16x2<0>(w1.y)
+                                       : q4mhc_unpack_u8x2_bf16x2<0>(w1.y);
+    const unsigned int a2_1 = IS_MXFP8 ? q4mhc_unpack_e4m3x2_bf16x2<1>(w0.y)
+                                       : q4mhc_unpack_u8x2_bf16x2<1>(w0.y);
+    const unsigned int a3_1 = IS_MXFP8 ? q4mhc_unpack_e4m3x2_bf16x2<1>(w1.y)
+                                       : q4mhc_unpack_u8x2_bf16x2<1>(w1.y);
 
     const uint4 xv0 = valid_b0 ? sx_b0[grp * 4 + t] : make_uint4(0, 0, 0, 0);
     float d0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     q4mhc_mma_m16n8k16_bf16(d0[0], d0[1], d0[2], d0[3], a0_0, a1_0, a2_0, a3_0, xv0.x, xv0.y);
     q4mhc_mma_m16n8k16_bf16(d0[0], d0[1], d0[2], d0[3], a0_1, a1_1, a2_1, a3_1, xv0.z, xv0.w);
 
-    const float sc0 = __half2float(sh.stage.sc[s][g * GROUPS + grp]);
-    const float bi0 = __half2float(sh.stage.bi[s][g * GROUPS + grp]);
-    const float sc1 = __half2float(sh.stage.sc[s][(g + 8) * GROUPS + grp]);
-    const float bi1 = __half2float(sh.stage.bi[s][(g + 8) * GROUPS + grp]);
+    if constexpr (IS_MXFP8) {
+      const float sc0 = q4mhc_decode_ue8m0(sh.stage.sc[s][g * GROUPS + grp]);
+      const float sc1 = q4mhc_decode_ue8m0(sh.stage.sc[s][(g + 8) * GROUPS + grp]);
+      total0[0] = fmaf(sc0, d0[0], total0[0]);
+      total0[1] = fmaf(sc0, d0[1], total0[1]);
+      total0[2] = fmaf(sc1, d0[2], total0[2]);
+      total0[3] = fmaf(sc1, d0[3], total0[3]);
 
-    const float xs00 = (2 * t < m_cnt) ? sXSum[2 * t][grp] : 0.0f;
-    const float xs01 = (2 * t + 1 < m_cnt) ? sXSum[2 * t + 1][grp] : 0.0f;
-    total0[0] = fmaf(sc0, d0[0], fmaf(bi0, xs00, total0[0]));
-    total0[1] = fmaf(sc0, d0[1], fmaf(bi0, xs01, total0[1]));
-    total0[2] = fmaf(sc1, d0[2], fmaf(bi1, xs00, total0[2]));
-    total0[3] = fmaf(sc1, d0[3], fmaf(bi1, xs01, total0[3]));
+      if constexpr (M_TILES == 2) {
+        const uint4 xv1 = valid_b1 ? sx_b1[grp * 4 + t] : make_uint4(0, 0, 0, 0);
+        float d1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        q4mhc_mma_m16n8k16_bf16(d1[0], d1[1], d1[2], d1[3], a0_0, a1_0, a2_0, a3_0, xv1.x, xv1.y);
+        q4mhc_mma_m16n8k16_bf16(d1[0], d1[1], d1[2], d1[3], a0_1, a1_1, a2_1, a3_1, xv1.z, xv1.w);
+        total1[0] = fmaf(sc0, d1[0], total1[0]);
+        total1[1] = fmaf(sc0, d1[1], total1[1]);
+        total1[2] = fmaf(sc1, d1[2], total1[2]);
+        total1[3] = fmaf(sc1, d1[3], total1[3]);
+      }
+    } else {
+      const float sc0 = __half2float(sh.stage.sc[s][g * GROUPS + grp]);
+      const float bi0 = __half2float(sh.stage.bi[s][g * GROUPS + grp]);
+      const float sc1 = __half2float(sh.stage.sc[s][(g + 8) * GROUPS + grp]);
+      const float bi1 = __half2float(sh.stage.bi[s][(g + 8) * GROUPS + grp]);
 
-    if constexpr (M_TILES == 2) {
-      const uint4 xv1 = valid_b1 ? sx_b1[grp * 4 + t] : make_uint4(0, 0, 0, 0);
-      float d1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-      q4mhc_mma_m16n8k16_bf16(d1[0], d1[1], d1[2], d1[3], a0_0, a1_0, a2_0, a3_0, xv1.x, xv1.y);
-      q4mhc_mma_m16n8k16_bf16(d1[0], d1[1], d1[2], d1[3], a0_1, a1_1, a2_1, a3_1, xv1.z, xv1.w);
-      const float xs10 = (8 + 2 * t < m_cnt) ? sXSum[8 + 2 * t][grp] : 0.0f;
-      const float xs11 = (8 + 2 * t + 1 < m_cnt) ? sXSum[8 + 2 * t + 1][grp] : 0.0f;
-      total1[0] = fmaf(sc0, d1[0], fmaf(bi0, xs10, total1[0]));
-      total1[1] = fmaf(sc0, d1[1], fmaf(bi0, xs11, total1[1]));
-      total1[2] = fmaf(sc1, d1[2], fmaf(bi1, xs10, total1[2]));
-      total1[3] = fmaf(sc1, d1[3], fmaf(bi1, xs11, total1[3]));
+      const float xs00 = (2 * t < m_cnt) ? sXSum[2 * t][grp] : 0.0f;
+      const float xs01 = (2 * t + 1 < m_cnt) ? sXSum[2 * t + 1][grp] : 0.0f;
+      total0[0] = fmaf(sc0, d0[0], fmaf(bi0, xs00, total0[0]));
+      total0[1] = fmaf(sc0, d0[1], fmaf(bi0, xs01, total0[1]));
+      total0[2] = fmaf(sc1, d0[2], fmaf(bi1, xs00, total0[2]));
+      total0[3] = fmaf(sc1, d0[3], fmaf(bi1, xs01, total0[3]));
+
+      if constexpr (M_TILES == 2) {
+        const uint4 xv1 = valid_b1 ? sx_b1[grp * 4 + t] : make_uint4(0, 0, 0, 0);
+        float d1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        q4mhc_mma_m16n8k16_bf16(d1[0], d1[1], d1[2], d1[3], a0_0, a1_0, a2_0, a3_0, xv1.x, xv1.y);
+        q4mhc_mma_m16n8k16_bf16(d1[0], d1[1], d1[2], d1[3], a0_1, a1_1, a2_1, a3_1, xv1.z, xv1.w);
+        const float xs10 = (8 + 2 * t < m_cnt) ? sXSum[8 + 2 * t][grp] : 0.0f;
+        const float xs11 = (8 + 2 * t + 1 < m_cnt) ? sXSum[8 + 2 * t + 1][grp] : 0.0f;
+        total1[0] = fmaf(sc0, d1[0], fmaf(bi0, xs10, total1[0]));
+        total1[1] = fmaf(sc0, d1[1], fmaf(bi0, xs11, total1[1]));
+        total1[2] = fmaf(sc1, d1[2], fmaf(bi1, xs10, total1[2]));
+        total1[3] = fmaf(sc1, d1[3], fmaf(bi1, xs11, total1[3]));
+      }
     }
   }
 
@@ -842,14 +1068,14 @@ __global__ __launch_bounds__(128, 3) void qwen4_hc_up_mix_mma_cuda(
 R"cuda(
 // ----------------------------------------------------------------------------
 // Kernel 3B: qwen4_hc_up_mix_u4_m1_cuda (Ultra-high-occupancy M=1 streaming)
-// Fuses Q8_0 up-projection + sigmoid(up)*normed + mean.
+// Fuses Q8_0 (IS_MXFP8=false) or MXFP8 (IS_MXFP8=true) up-projection + sigmoid(up)*normed + mean.
 // Grid: dim3(H / 8, 1, 1) (8 consecutive h per CTA), Block: dim3(32, 4, 1).
 // ----------------------------------------------------------------------------
-template <int H, int RANK>
+template <int H, int RANK, bool IS_MXFP8 = false>
 __global__ __launch_bounds__(128, 6) void qwen4_hc_up_mix_u4_m1_cuda(
     const nv_bfloat16* __restrict__ down_act,
     const unsigned int* __restrict__ w_up,
-    const __half* __restrict__ sc_up,
+    const void* __restrict__ sc_up,
     const __half* __restrict__ bi_up,
     const nv_bfloat16* __restrict__ normed,
     nv_bfloat16* __restrict__ mixed) {
@@ -883,46 +1109,64 @@ __global__ __launch_bounds__(128, 6) void qwen4_hc_up_mix_u4_m1_cuda(
   const int kp = lane & 3;      // 0..3
   const size_t row = static_cast<size_t>(s) * H + h0 + h_sub;
   const uint4* w_row = reinterpret_cast<const uint4*>(w_up) + row * ROW_U4;
-  const __half* sc_row = sc_up + row * GROUPS;
-  const __half* bi_row = bi_up + row * GROUPS;
 
   float acc = 0.0f;
+  if constexpr (IS_MXFP8) {
+    const unsigned char* sc_row =
+        reinterpret_cast<const unsigned char*>(sc_up) + row * GROUPS;
 #pragma unroll
-  for (int it = 0; it < ITERS; ++it) {
-    const int u = it * 4 + kp;
-    const uint4 wv = q4mhc_ld_cs_u4(w_row + u);
-    const float* sx = s_x + u * 16;
-    float d = 0.0f;
-    float xs = 0.0f;
-    unsigned int uu;
-    uu = wv.x;
-    d = fmaf(sx[0], static_cast<float>(uu & 0xFFu),
-        fmaf(sx[1], static_cast<float>((uu >> 8) & 0xFFu),
-        fmaf(sx[2], static_cast<float>((uu >> 16) & 0xFFu),
-        fmaf(sx[3], static_cast<float>(uu >> 24), d))));
-    xs += (sx[0] + sx[1]) + (sx[2] + sx[3]);
-    uu = wv.y;
-    d = fmaf(sx[4], static_cast<float>(uu & 0xFFu),
-        fmaf(sx[5], static_cast<float>((uu >> 8) & 0xFFu),
-        fmaf(sx[6], static_cast<float>((uu >> 16) & 0xFFu),
-        fmaf(sx[7], static_cast<float>(uu >> 24), d))));
-    xs += (sx[4] + sx[5]) + (sx[6] + sx[7]);
-    uu = wv.z;
-    d = fmaf(sx[8], static_cast<float>(uu & 0xFFu),
-        fmaf(sx[9], static_cast<float>((uu >> 8) & 0xFFu),
-        fmaf(sx[10], static_cast<float>((uu >> 16) & 0xFFu),
-        fmaf(sx[11], static_cast<float>(uu >> 24), d))));
-    xs += (sx[8] + sx[9]) + (sx[10] + sx[11]);
-    uu = wv.w;
-    d = fmaf(sx[12], static_cast<float>(uu & 0xFFu),
-        fmaf(sx[13], static_cast<float>((uu >> 8) & 0xFFu),
-        fmaf(sx[14], static_cast<float>((uu >> 16) & 0xFFu),
-        fmaf(sx[15], static_cast<float>(uu >> 24), d))));
-    xs += (sx[12] + sx[13]) + (sx[14] + sx[15]);
-    const int grp = u >> 1;
-    const float sc = __half2float(sc_row[grp]);
-    const float bi = __half2float(bi_row[grp]);
-    acc = fmaf(sc, d, fmaf(bi, xs, acc));
+    for (int it = 0; it < ITERS; ++it) {
+      const int u = it * 4 + kp;
+      const uint4 wv = q4mhc_ld_cs_u4(w_row + u);
+      const float* sx = s_x + u * 16;
+      const float d = q4mhc_mxfp8_dot4_f32(wv.x, sx) +
+                      q4mhc_mxfp8_dot4_f32(wv.y, sx + 4) +
+                      q4mhc_mxfp8_dot4_f32(wv.z, sx + 8) +
+                      q4mhc_mxfp8_dot4_f32(wv.w, sx + 12);
+      const int grp = u >> 1;
+      const float sc = q4mhc_decode_ue8m0(sc_row[grp]);
+      acc = fmaf(sc, d, acc);
+    }
+  } else {
+    const __half* sc_row = reinterpret_cast<const __half*>(sc_up) + row * GROUPS;
+    const __half* bi_row = bi_up + row * GROUPS;
+#pragma unroll
+    for (int it = 0; it < ITERS; ++it) {
+      const int u = it * 4 + kp;
+      const uint4 wv = q4mhc_ld_cs_u4(w_row + u);
+      const float* sx = s_x + u * 16;
+      float d = 0.0f;
+      float xs = 0.0f;
+      unsigned int uu;
+      uu = wv.x;
+      d = fmaf(sx[0], static_cast<float>(uu & 0xFFu),
+          fmaf(sx[1], static_cast<float>((uu >> 8) & 0xFFu),
+          fmaf(sx[2], static_cast<float>((uu >> 16) & 0xFFu),
+          fmaf(sx[3], static_cast<float>(uu >> 24), d))));
+      xs += (sx[0] + sx[1]) + (sx[2] + sx[3]);
+      uu = wv.y;
+      d = fmaf(sx[4], static_cast<float>(uu & 0xFFu),
+          fmaf(sx[5], static_cast<float>((uu >> 8) & 0xFFu),
+          fmaf(sx[6], static_cast<float>((uu >> 16) & 0xFFu),
+          fmaf(sx[7], static_cast<float>(uu >> 24), d))));
+      xs += (sx[4] + sx[5]) + (sx[6] + sx[7]);
+      uu = wv.z;
+      d = fmaf(sx[8], static_cast<float>(uu & 0xFFu),
+          fmaf(sx[9], static_cast<float>((uu >> 8) & 0xFFu),
+          fmaf(sx[10], static_cast<float>((uu >> 16) & 0xFFu),
+          fmaf(sx[11], static_cast<float>(uu >> 24), d))));
+      xs += (sx[8] + sx[9]) + (sx[10] + sx[11]);
+      uu = wv.w;
+      d = fmaf(sx[12], static_cast<float>(uu & 0xFFu),
+          fmaf(sx[13], static_cast<float>((uu >> 8) & 0xFFu),
+          fmaf(sx[14], static_cast<float>((uu >> 16) & 0xFFu),
+          fmaf(sx[15], static_cast<float>(uu >> 24), d))));
+      xs += (sx[12] + sx[13]) + (sx[14] + sx[15]);
+      const int grp = u >> 1;
+      const float sc = __half2float(sc_row[grp]);
+      const float bi = __half2float(bi_row[grp]);
+      acc = fmaf(sc, d, fmaf(bi, xs, acc));
+    }
   }
 
   acc += __shfl_xor_sync(0xffffffffu, acc, 2);

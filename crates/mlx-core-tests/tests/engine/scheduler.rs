@@ -2432,14 +2432,14 @@ mod tests {
             "1D speculative row must reject verified_tokens > planned.num_tokens"
         );
 
-        // Tree (`tree_verified: true`) must still reject `verified_tokens > 16`.
-        let rejected_over_16 = StepResult {
+        // Tree / Chain-32 (`tree_verified: true`) must still reject `verified_tokens > 32`.
+        let rejected_over_32 = StepResult {
             rows: vec![RowStepResult {
                 seq_id: 1,
                 num_computed_tokens: 10,
                 generated_token: None,
                 speculative: Some(SpeculativeRowResult {
-                    verified_tokens: 17,
+                    verified_tokens: 33,
                     generated_tokens: (10..20).collect(),
                     tree_verified: true,
                 }),
@@ -2457,12 +2457,12 @@ mod tests {
         };
         assert!(
             scheduler
-                .apply_result_for_test(&plan, rejected_over_16)
+                .apply_result_for_test(&plan, rejected_over_32)
                 .is_err(),
-            "tree_verified row must still reject verified_tokens > MAX_TREE_NODES (16)"
+            "tree_verified row must still reject verified_tokens > 32"
         );
 
-        // Tree (`tree_verified: true`) accepts `verified_tokens = 16` with `num_computed_tokens = 11`
+        // Tree / Chain-32 (`tree_verified: true`) accepts `verified_tokens = 32` with `num_computed_tokens = 11`
         // while keeping `decode_draft_allowance = 7` untouched.
         let accepted_tree = StepResult {
             rows: vec![RowStepResult {
@@ -2470,7 +2470,7 @@ mod tests {
                 num_computed_tokens: 11,
                 generated_token: None,
                 speculative: Some(SpeculativeRowResult {
-                    verified_tokens: 16,
+                    verified_tokens: 32,
                     generated_tokens: (100..111).collect(),
                     tree_verified: true,
                 }),
@@ -2488,7 +2488,7 @@ mod tests {
         };
         scheduler
             .apply_result_for_test(&plan, accepted_tree)
-            .expect("tree_verified row with <= 16 verified nodes must succeed");
+            .expect("tree_verified row with <= 32 verified nodes must succeed");
         let after = &scheduler.running()[0];
         assert_eq!(after.num_computed_tokens, 15);
         assert_eq!(after.num_tokens, 16);
