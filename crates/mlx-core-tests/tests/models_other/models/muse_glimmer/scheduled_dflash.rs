@@ -9353,6 +9353,24 @@ mod tests {
         assert_eq!(alloc_mixed[2], 1, "AR peer must remain 1 row");
         assert!(alloc_mixed.iter().sum::<usize>() <= 32);
 
+        // 1 long-ctx (208K BF16) speculative lane + 3 short-ctx AR peers:
+        // AR peers contribute to both `e_total` and `cost_wave`, keeping the
+        // marginal admission threshold (`slope_l * cur_rate ~= 0.246`) tight so
+        // low-probability tail candidates (0.10, 0.08, ...) are not admitted.
+        let alloc_ar_peers = allocate_multi_lane_tree_rows(
+            &[&low_chances, &[], &[], &[]],
+            &[true, false, false, false],
+            &[16, 1, 1, 1],
+            &[208_000, 4_000, 4_000, 4_000],
+            None,
+            false,
+        );
+        assert_eq!(
+            alloc_ar_peers,
+            vec![4, 1, 1, 1],
+            "208K BF16 speculative lane with 3 AR peers must not over-allocate low-prob tail rows"
+        );
+
         // `fixed_rows = Some(10)` preserves unconditional filling up to per-lane caps.
         let alloc_fixed = allocate_multi_lane_tree_rows(
             &[&low_chances, &low_chances],

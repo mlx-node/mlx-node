@@ -452,10 +452,10 @@ fn allocate_multi_lane_tree_rows_inner(
     let lane_models: Vec<TreeCostModel> = (0..num_lanes)
         .map(|l| muse_tree_cost_model(anchor_positions[l], effective_caps[l], is_int8_kv))
         .collect();
-    let spec_lanes = (0..num_lanes)
-        .filter(|&l| lane_speculative[l] && effective_caps[l] > 1)
-        .count();
-    let mut e_total = spec_lanes as f64;
+    // Every lane in the wave (speculative and AR peers alike) starts at
+    // `planned_nodes[l] == 1` and emits 1 guaranteed anchor/AR token, matching
+    // `cost_wave`'s sum over all `0..num_lanes`.
+    let mut e_total = num_lanes as f64;
 
     // 1. Seed mandatory `min_nodes` per speculative lane (capped by per-lane cap,
     //    available positive-mass candidates, and total wave budget preserving AR rows).
