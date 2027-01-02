@@ -1,5 +1,5 @@
 import { ActionLink } from '@/components/arc/blocks/hero-section/hero-content';
-import { LEGATO_DOWNLOAD, LEGATO_TESTFLIGHT } from '@/data/links';
+import { LEGATO_DOWNLOAD, LEGATO_TESTFLIGHT, LEGATO_WIN_DOWNLOAD } from '@/data/links';
 import { LegatoIcon } from '@/legato/Mark';
 import { SectionHeader } from '@/ui/SectionHeader';
 import type { ReactNode } from 'react';
@@ -35,6 +35,13 @@ export default function LegatoGet() {
             text="It needs macOS 26 or newer. New versions install when you quit the app, and you can switch that off."
           >
             <ActionLink kind="primary" action={{ label: 'Download for Mac', href: LEGATO_DOWNLOAD }} />
+          </Card>
+          <Card
+            icon={<LegatoIcon size={56} />}
+            title="Legato for Windows"
+            text="It needs Windows 11 on x64 or ARM64. The signed installer brings the full runtime with it."
+          >
+            <ActionLink kind="primary" action={{ label: 'Download for Windows', href: LEGATO_WIN_DOWNLOAD }} />
           </Card>
           <Card
             icon={<LegatoIcon size={56} />}

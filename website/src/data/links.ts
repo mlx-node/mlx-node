@@ -8,6 +8,8 @@ export const gh = (path: string) => `${REPO}/blob/main/${path}`;
 export const DOWNLOAD = '/download';
 /** The same for Legato for Mac (routes/download/legato.ts). */
 export const LEGATO_DOWNLOAD = '/download/legato';
+/** The same for Legato for Windows (routes/download/legato-win.ts). */
+export const LEGATO_WIN_DOWNLOAD = '/download/legato-win';
 /** Links to the release pages. Never a link to a file: file names carry a version (O14). */
 export const RELEASE = `${REPO}/releases/latest`;
 export const RELEASES = `${REPO}/releases`;

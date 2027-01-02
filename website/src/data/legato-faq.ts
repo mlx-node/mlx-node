@@ -31,6 +31,6 @@ export const legatoFaq: FaqItem[] = [
   {
     question: 'Can I get it in the App Store?',
     answer:
-      'Not yet. Legato for Mac is a download from this site, signed by us and checked by Apple. The public beta for the iPhone and the iPad is not open yet.',
+      'Not yet. Legato for Mac and Legato for Windows are signed downloads from this site. The public beta for the iPhone and the iPad is not open yet.',
   },
 ];

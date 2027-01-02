@@ -35,7 +35,7 @@ export default function LegatoHero({ demo }: { demo: ReactNode }) {
       description="Legato fixes, rewrites and translates text in the app you already write in. It works with the model on your own computer, or with your own key for Claude, OpenAI or Gemini."
       primaryAction={{ label: 'Download for Mac', href: LEGATO_DOWNLOAD }}
       secondaryAction={{ label: 'See it on iPhone', href: '#iphone' }}
-      meta={['macOS 26 or newer', 'iOS 26 or newer', 'No account', 'Free and open source']}
+      meta={['macOS 26 or newer', 'Windows 11', 'iOS 26 or newer', 'No account', 'Free and open source']}
       media={
         <figure className={styles.demo}>
           {demo}

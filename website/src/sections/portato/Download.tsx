@@ -1,6 +1,6 @@
 import { Badge } from '@/components/arc/badge/badge';
 import { ActionLink } from '@/components/arc/blocks/hero-section/hero-content';
-import { LEGATO_DOWNLOAD, RELEASE, TESTFLIGHT } from '@/data/links';
+import { LEGATO_DOWNLOAD, LEGATO_WIN_DOWNLOAD, RELEASE, TESTFLIGHT } from '@/data/links';
 import { portatoBuilds, statusLabel, type SupportStatus } from '@/data/models';
 import { LegatoIcon } from '@/legato/Mark';
 import { FactTable, type FactColumn } from '@/ui/FactTable';
@@ -35,6 +35,13 @@ const FAMILY: { name: string; text: string; href: string; link: string; icon: Re
     text: 'Fixes and translates what you write in other apps. macOS 26 or newer.',
     href: LEGATO_DOWNLOAD,
     link: 'Download Legato',
+    icon: <LegatoIcon size={44} />,
+  },
+  {
+    name: 'Legato for Windows',
+    text: 'Fixes and translates what you write in other apps. Windows 11 (x64 and ARM64).',
+    href: LEGATO_WIN_DOWNLOAD,
+    link: 'Download Legato for Windows',
     icon: <LegatoIcon size={44} />,
   },
   {

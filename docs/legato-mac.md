@@ -392,38 +392,42 @@ appcast.xml ──► newer? ──► Legato-<version>.dmg ──► signed wit
 ## Release
 
 ```
-first run    CHANGELOG.md ─► merge ─► test, build ─► sign ─► notarize ─► disk image and feed, in the files of the run
-second run   a person tried that disk image ─► publish the same file ─► offer it to installed apps
+tag push (legato-v<ver>) ─► build & test (Mac + Win x64/ARM64) ─► sign & notarize/smoke-test ─► publish prerelease + update rolling channels
 ```
 
-1. Write a new first section in `apps/legato/LegatoMacRelease/CHANGELOG.md`: the version and what is new. Merge it.
-2. Run `legato-mac-release.yml` on `main`. Install the disk image `legato-mac` of the run on a Mac and try it.
-3. Run it again with the number of the first run. That publishes the file that you tried, and builds nothing.
+1. Optional: write a new `## <version>` section at the top of `apps/legato/LegatoMacRelease/CHANGELOG.md` and merge it to `main`.
+2. Tag and push a Legato version tag (never a `v*` tag):
+   - `legato-v<version>` — builds, signs, notarizes/smoke-tests, and publishes **both Mac and Windows (x64 + ARM64)**.
+   - `legato-mac-v<version>` — releases **Mac only**.
+   - `legato-win-v<version>` — releases **Windows (x64 + ARM64) only**.
 
 ```bash
-gh workflow run legato-mac-release.yml --ref main
+git tag legato-v0.1.0 && git push origin legato-v0.1.0
 ```
+
+You can also run a dry run (build & sign without Apple notarization or GitHub publishing) via `workflow_dispatch`:
 
 ```bash
-gh workflow run legato-mac-release.yml --ref main -f run=<number of the first run>
+gh workflow run legato-release.yml --ref main -f dry_run=true
 ```
 
-| Result                                                  | For                                                                                |
-| ------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| Release `legato-v<version>` with `Legato-<version>.dmg` | The version, for good                                                              |
-| Release `legato-mac` with `appcast.xml`                 | The feed that installed apps read                                                  |
-| Release `legato-mac` with `Legato.dmg`                  | A link that always has the newest version. `portato.si/download/legato` goes to it |
+| Result                                                                            | For                                                                                           |
+| --------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| Release `legato-v<version>` (or `legato-{mac,win}-v<version>`)                    | Permanent per-version archive (`Legato-<ver>.dmg`, `Legato-<ver>-win-{x64,arm64}-setup.exe`)  |
+| Release `legato-mac` with `Legato.dmg` and `appcast.xml`                          | Stable Mac download (`portato.si/download/legato`) and Sparkle update feed                    |
+| Release `legato-win` with `Legato-win-{x64,arm64}-setup.exe` and `SHA256SUMS.txt` | Stable Windows download (`portato.si/download/legato-win`)                                    |
 
 - **Each release of Legato stays a "prerelease" on GitHub.** Installed Portato apps and the download page of portato.si
   read the latest release of the repository, and a prerelease can never become that one.
-- A run stopped while it published? Start it again with the same number: it goes on where it stopped.
-- **Never use a `v*` tag.** It starts the release of Portato.
-- The secrets are those of Portato in the `desktop-release` environment, and `LEGATO_UPDATE_KEY`. Its owner makes it once
-  with `release.sh new-key`, which also keeps a copy in the login keychain ("Legato update key").
-- The number in the CHANGELOG.md is the version and the build number. The number in the Xcode project is only for the
-  builds of a developer.
-- Each pull request packages the app without a certificate, so a mistake in the script shows there. Notarization has no
-  test before `main`.
+- **Never use a `v*` tag.** It starts the release of Portato (`desktop-release.yml`).
+- The secrets come from the `desktop-release` GitHub Environment (whose deployment policy must include `legato-v*`,
+  `legato-mac-v*`, and `legato-win-v*` tags alongside `main` and `v*`): Apple Developer ID + Notary keys, SSL.com
+  eSigner keys (`ES_USERNAME`, `ES_PASSWORD`, `CREDENTIAL_ID`, `ES_TOTP_SECRET`), and optional `LEGATO_UPDATE_KEY` (made
+  once with `apps/legato/LegatoMacRelease/release.sh new-key`).
+- The tag sets the shipped version for both Mac (`CFBundleShortVersionString` / `CFBundleVersion`) and Windows
+  (`Version` / `AssemblyVersion` / `FileVersion`).
+- Each pull request touching `apps/legato/**` packages both Mac (ad-hoc) and Windows (unsigned NSIS + x64 smoke test) in
+  `legato.yml` without needing signing secrets.
 - A build that was signed as "Apple Development" and this one are two apps for macOS: the person allows Accessibility and
   Screen Recording once more.
 
