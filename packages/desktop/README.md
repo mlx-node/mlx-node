@@ -202,6 +202,14 @@ Stable Windows ARM64 builds also produce two workflow artifacts (kept off GitHub
 - `mlx-node-desktop-winget-manifests`: WinGet 1.12.0 multi-file manifests pointing at
   the GitHub Release `win32-arm64-setup.exe` installer.
 
+Stable tagged releases also mirror the macOS `.dmg` and Linux ARM64 `.deb` installers to
+Cloudflare R2 at `https://dl.portato.si/portato/<tag>/Portato-<version>-arm64.dmg` and
+`https://dl.portato.si/portato/<tag>/Portato-<version>-linux-arm64.deb`, and update
+`https://dl.portato.si/portato/latest` monotonically once both uploaded object sizes are
+verified. The `r2` job uses the optional `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and
+`R2_ENDPOINT` secrets from the `desktop-release` environment (all three, or none to skip
+with a warning).
+
 ## Microsoft Store (Windows ARM64 MSIX)
 
 Stable `package:windows` runs invoke the Windows SDK's `MakePri.exe` and `MakeAppx.exe`
