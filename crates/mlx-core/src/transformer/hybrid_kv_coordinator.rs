@@ -12,7 +12,7 @@ use crate::engine::spec_paged::SpecPagedCache;
 use crate::transformer::kv_cache_spec::{
     AttentionKind, KVCacheCoordinator, KVCacheGroup, LayerKVCacheRoute, LayerKVCacheSpec,
 };
-use crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter;
+use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, SeqId};
 
 /// The runtime manager owned by one model-independent KV cache group.
 ///
@@ -552,12 +552,13 @@ impl HybridKVCacheCoordinator {
         Ok(())
     }
 
-    /// Compact accepted speculative verify-tree KV slots across multiple distinct sequences in
-    /// ONE batched GPU launch per KV group (Global + SWA). Restores `pending_pool_writes` across
-    /// all groups if any group fails validation or graph construction so no partial mutation leaks.
+    /// Compact accepted speculative verify-tree KV slots `[anchor + accepted_rows[d]] -> [anchor + d]`
+    /// across multiple distinct sequences in ONE batched GPU launch per KV group (Global + SWA).
+    /// Restores `pending_pool_writes` across all groups if any group fails validation or graph
+    /// construction so no partial mutation leaks.
     pub fn compact_kv_paths_batch_all(
         &mut self,
-        lanes: &[(u32, u32, &[usize])],
+        lanes: &[(SeqId, u32, &[usize])],
     ) -> std::result::Result<(), String> {
         if lanes.is_empty() {
             return Ok(());

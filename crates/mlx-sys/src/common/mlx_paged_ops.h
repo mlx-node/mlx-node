@@ -1099,6 +1099,34 @@ extern "C" bool mlx_muse_qkv_prep_d128(
     mlx_array** out_k_scale,
     mlx_array** out_v_scale);
 
+extern "C" bool mlx_muse_verify_batch_supported();
+
+extern "C" bool mlx_paged_prefill_attention_multi_lane(
+    mlx_array* q_staged,
+    mlx_array* k_pool,
+    mlx_array* v_pool,
+    mlx_array* k_scale,
+    mlx_array* v_scale,
+    mlx_array* workspace,
+    mlx_array* gate,
+    int num_lanes,
+    mlx_array* const* block_tables,
+    mlx_array* const* tree_rows,
+    const int* committed_tokens,
+    const int* rows,
+    const int* q_row_offsets,
+    const int* splits,
+    const uint8_t* int8_queries,
+    int block_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_size,
+    int sliding_window,
+    uint8_t kv_dtype,
+    float scale,
+    mlx_array** out_attention,
+    mlx_array** out_workspace);
+
 // Inkling-2-Mini relative-bias + LSE varlen paged attention (KTM INT8 & BF16),
 // with optional on-the-fly `rel_bias_w [rel_extent, 16]` and optional fused `gate`/`sink`.
 // `out_lse` may be null when `gate` & `sink` are provided (skips LSE allocation & write).

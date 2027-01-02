@@ -21,6 +21,21 @@ static const char dflash2_select_tree_source[] =
 #include "cuda/dflash2_select_tree.cu.inc"
     ;
 
+static constexpr const char* kDflash2SelectTreeEntries[] = {
+    "mlx_dflash2_select_tree_cuda_kernel",
+    "mlx_dflash2_select_tree_v2_cuda_kernel",
+};
+
+CUfunction dflash2_select_tree_kernel(cu::Device& device, std::string_view entry) {
+  return cu::jit_bundled_kernel(
+      device,
+      "mlx_node_dflash2_select_tree",
+      std::string_view(
+          dflash2_select_tree_source, sizeof(dflash2_select_tree_source) - 1),
+      kDflash2SelectTreeEntries,
+      entry);
+}
+
 class DFlash2SelectTreeCuda : public Primitive {
 public:
   DFlash2SelectTreeCuda(
@@ -58,9 +73,8 @@ public:
     const int32_t rates_by_agreement =
         (lookup_rates.ndim() == 2 && lookup_rates.shape(1) == 4) ? 1 : 0;
 
-    auto kernel = cu::jit_kernel(
-        encoder.device(), dflash2_select_tree_source,
-        "mlx_dflash2_select_tree_cuda_kernel");
+    auto kernel = dflash2_select_tree_kernel(
+        encoder.device(), "mlx_dflash2_select_tree_cuda_kernel");
     cu::KernelArgs args;
     args.append(candidates);
     args.append(scores);
@@ -216,9 +230,8 @@ public:
       params.stop_tokens[i] = stop_tokens_[static_cast<size_t>(i)];
     }
 
-    auto kernel = cu::jit_kernel(
-        encoder.device(), dflash2_select_tree_source,
-        "mlx_dflash2_select_tree_v2_cuda_kernel");
+    auto kernel = dflash2_select_tree_kernel(
+        encoder.device(), "mlx_dflash2_select_tree_v2_cuda_kernel");
     cu::KernelArgs args;
     args.append(candidates);
     args.append(scores);
@@ -292,10 +305,8 @@ private:
 } // namespace
 
 void precompile_dflash2_select_tree_v2_kernel(cu::Device& device) {
-  (void)cu::jit_kernel(
-      device,
-      dflash2_select_tree_source,
-      "mlx_dflash2_select_tree_v2_cuda_kernel");
+  (void)dflash2_select_tree_kernel(
+      device, "mlx_dflash2_select_tree_v2_cuda_kernel");
 }
 
 } // namespace mlx::core

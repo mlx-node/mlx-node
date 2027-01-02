@@ -165,11 +165,6 @@ unsafe extern "C" {
         out_attention: *mut *mut mlx_sys::mlx_array,
         out_workspace: *mut *mut mlx_sys::mlx_array,
     ) -> bool;
-}
-
-#[cfg(target_os = "macos")]
-unsafe extern "C" {
-    fn mlx_muse_verify_batch_supported() -> bool;
 
     fn mlx_paged_prefill_attention_multi_lane(
         q_staged: *mut mlx_sys::mlx_array,
@@ -197,6 +192,11 @@ unsafe extern "C" {
         out_attention: *mut *mut mlx_sys::mlx_array,
         out_workspace: *mut *mut mlx_sys::mlx_array,
     ) -> bool;
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn mlx_muse_verify_batch_supported() -> bool;
 }
 
 thread_local! {
@@ -931,6 +931,177 @@ fn device_gpu_cores() -> u32 {
             0
         }
     })
+}
+
+/// Streaming-multiprocessor count of the active NVIDIA CUDA GPU
+/// (falls back to `48` SMs when unreported).
+fn device_cuda_sm_count() -> u32 {
+    crate::accelerator::caps()
+        .gpu_core_count
+        .filter(|&c| c > 0)
+        .unwrap_or(48)
+}
+
+/// Active 32-token KV tiles visible to a CUDA `D=128, G=16` paged attention pass.
+#[inline]
+fn cuda_d128_active_kv_tiles(effective_history: u32, rows: u32) -> u32 {
+    let visible = u64::from(effective_history).saturating_add(u64::from(rows.max(1)));
+    visible
+        .div_ceil(u64::from(mlx_paged_attn::prefill_plan::PAGE_TOKENS))
+        .min(u64::from(u32::MAX)) as u32
+}
+
+/// CUDA Split-K heuristic for `Pass::Prefill` on `D=128, G=16` (`BR_FUSED = 128`).
+///
+/// Forces `splits = 1` whenever `base_ctas >= num_sms * 2` (eliminating FP32
+/// workspace writeback and Stage-2 reduce on normal prefill chunks). For smaller
+/// `query_len` (e.g. `17..=32` Chain-32 or small incremental prefills), targets
+/// exact 1–2 SM waves capped by active KV tiles.
+fn cuda_d128_g16_prefill_splits(
+    effective_history: u32,
+    rows: u32,
+    num_kv_heads: u32,
+    group: u32,
+    num_sms: u32,
+) -> u32 {
+    let base_ctas = rows
+        .saturating_mul(group)
+        .div_ceil(128)
+        .saturating_mul(num_kv_heads)
+        .max(1);
+    let sms = num_sms.max(1);
+    let target_ctas = sms.saturating_mul(2);
+    if base_ctas >= target_ctas {
+        return 1;
+    }
+    let active_tiles = cuda_d128_active_kv_tiles(effective_history, rows);
+    if active_tiles <= 16 {
+        return 1;
+    }
+    let wave_splits = (target_ctas / base_ctas).max(1);
+    let tile_cap = if active_tiles <= 65 {
+        let one_wave = (sms / base_ctas).max(1);
+        let by_tiles = (active_tiles / 8).max(1);
+        if by_tiles >= wave_splits {
+            wave_splits
+        } else if by_tiles >= one_wave {
+            one_wave
+        } else {
+            by_tiles
+        }
+    } else {
+        (active_tiles / 16).max(1)
+    };
+    let max_splits =
+        mlx_paged_attn::prefill_plan::most_splits(mlx_paged_attn::prefill_plan::tiles(rows.max(1)));
+    let raw = wave_splits.min(tile_cap).clamp(1, max_splits);
+    let per_split = active_tiles.div_ceil(raw).max(1);
+    active_tiles.div_ceil(per_split).max(1)
+}
+
+/// CUDA Split-K heuristic for `Pass::Verify` / `Pass::VerifyTree` on `D=128, G=16`
+/// (`BR_FUSED = 128`), snapping `splits` to clean 1–2 SM wave multiples for
+/// `base_ctas = ceil(rows * group / 128) * num_kv_heads` (`rows=8 -> base=2`,
+/// `rows=16 -> base=4`).
+fn cuda_d128_g16_verify_splits(
+    effective_history: u32,
+    rows: u32,
+    num_kv_heads: u32,
+    group: u32,
+    num_sms: u32,
+    max_splits: u32,
+) -> u32 {
+    let active_tiles = cuda_d128_active_kv_tiles(effective_history, rows);
+    if active_tiles <= 16 {
+        return 1;
+    }
+    let base_ctas = rows
+        .saturating_mul(group)
+        .div_ceil(128)
+        .saturating_mul(num_kv_heads)
+        .max(1);
+    let sms = num_sms.max(1);
+    let one_wave = (sms / base_ctas).max(1);
+    let two_waves = (sms.saturating_mul(2) / base_ctas).max(one_wave);
+    let target = if active_tiles <= 65 {
+        let by_tiles = (active_tiles / 5).max(1);
+        if by_tiles >= one_wave {
+            one_wave
+        } else {
+            active_tiles.div_ceil(8).clamp(2, one_wave)
+        }
+    } else if active_tiles / 16 >= two_waves {
+        two_waves
+    } else if active_tiles / 8 >= one_wave {
+        one_wave
+    } else {
+        active_tiles.div_ceil(8).clamp(2, one_wave)
+    };
+    let raw = target.clamp(1, max_splits.max(1));
+    let per_split = active_tiles.div_ceil(raw).max(1);
+    active_tiles.div_ceil(per_split).max(1)
+}
+
+/// Joint per-lane CUDA Split-K heuristic for single-dispatch batched multi-lane
+/// VerifyTree (`D=128, G=16, BR_FUSED = 128`). Sizes per-lane `splits_l` so
+/// `sum_l(num_q_tiles_l * num_kv_heads * splits_l)` fills ~1–2 SM waves while
+/// keeping `splits_l = 1` on tiny active KV (SWA or short contexts).
+fn cuda_d128_g16_multi_lane_splits(
+    lanes: &[(u32, u32)],
+    sliding_window: u32,
+    num_kv_heads: u32,
+    num_sms: u32,
+) -> Vec<u32> {
+    if lanes.is_empty() {
+        return Vec::new();
+    }
+    let sms = num_sms.max(1);
+    let mut active_tiles = Vec::with_capacity(lanes.len());
+    let mut total_base_ctas = 0u32;
+    let mut long_base_ctas = 0u32;
+    for &(committed, rows) in lanes {
+        let clamped_rows = rows.clamp(1, mlx_paged_attn::prefill_plan::VERIFY_TREE_ROWS);
+        let tiles = mlx_paged_attn::prefill_plan::verify_tree_active_pages(
+            committed,
+            clamped_rows,
+            sliding_window,
+        );
+        let num_q_tiles = clamped_rows.saturating_mul(16).div_ceil(128).max(1);
+        let lane_base = num_q_tiles.saturating_mul(num_kv_heads).max(1);
+        total_base_ctas = total_base_ctas.saturating_add(lane_base);
+        if tiles > 65 {
+            long_base_ctas = long_base_ctas.saturating_add(lane_base);
+        }
+        active_tiles.push(tiles);
+    }
+    active_tiles
+        .into_iter()
+        .map(|tiles| {
+            if tiles <= 32 || (tiles <= 65 && total_base_ctas >= 8) {
+                return 1;
+            }
+            let eff_base = if tiles > 65 && long_base_ctas > 0 {
+                long_base_ctas
+            } else {
+                total_base_ctas
+            }
+            .max(1);
+            let one_wave = (sms / eff_base).max(1);
+            let two_waves = (sms.saturating_mul(2) / eff_base).max(one_wave);
+            let target = if tiles <= 65 {
+                one_wave.min((tiles / 16).max(1))
+            } else if tiles / 16 >= two_waves {
+                two_waves
+            } else if tiles / 8 >= one_wave {
+                one_wave
+            } else {
+                tiles.div_ceil(16).clamp(1, one_wave)
+            };
+            let raw = target.clamp(1, mlx_paged_attn::prefill_plan::VERIFY_MAX_SPLITS);
+            let per_split = tiles.div_ceil(raw).max(1);
+            tiles.div_ceil(per_split).max(1)
+        })
+        .collect()
 }
 
 /// Pages per split of this device's prefill launches (Splash
@@ -8650,13 +8821,17 @@ impl PagedKVCacheAdapter {
         )
     }
 
-    /// Compact accepted speculative tree KV slots across multiple distinct sequences in ONE
-    /// batched GPU launch across all layers of this KV group.
+    /// Compact accepted speculative tree KV slots in-place across multiple
+    /// sequences in a single batched dispatch per pool (`lanes` holds
+    /// `(seq_id, anchor, accepted_rows)`).
     ///
-    /// Validates every lane upfront (no duplicate `seq_id`, strictly increasing `accepted_rows`,
-    /// physical slot bounds) before scheduling any pool mutation, then concatenates every
-    /// non-contiguous `(src_slot, dst_slot)` copy pair across all lanes into a single
-    /// `compact_kv_path_batched` call (sequential within each `(layer, kv_head)` CTA).
+    /// Validates ALL lanes up front (strictly increasing `accepted_rows`, no
+    /// duplicate `seq_id`, valid block/slot bounds) before mutating anything.
+    /// Physical blocks are disjoint per `seq_id` and intra-lane ascending `d`
+    /// copy order is preserved identically, so concatenating all `(src, dst)`
+    /// pairs across lanes into ONE `compact_kv_path_batched` call is
+    /// bit-identical to per-lane `compact_kv_path_for` calls while cutting
+    /// launch count from `L` to `1` per pool.
     pub fn compact_kv_paths_batch(
         &mut self,
         lanes: &[(SeqId, u32, &[usize])],
@@ -8664,18 +8839,19 @@ impl PagedKVCacheAdapter {
         if lanes.is_empty() {
             return Ok(());
         }
-        let mut seen_seqs: Vec<SeqId> = Vec::with_capacity(lanes.len());
+        let mut seen_seqs: std::collections::HashSet<SeqId> =
+            std::collections::HashSet::with_capacity(lanes.len());
         let mut src_slots: Vec<i64> = Vec::new();
         let mut dst_slots: Vec<i64> = Vec::new();
         for &(seq_id, anchor, accepted_rows) in lanes {
-            if seen_seqs.contains(&seq_id) {
+            if !seen_seqs.insert(seq_id) {
                 return Err(format!("compact_kv_paths_batch: duplicate seq_id {seq_id}"));
             }
-            seen_seqs.push(seq_id);
             for (d, &row) in accepted_rows.iter().enumerate() {
                 if d > 0 && row <= accepted_rows[d - 1] {
                     return Err(format!(
-                        "compact_kv_paths_batch: accepted_rows must be strictly increasing for seq {seq_id} (got {} then {row})",
+                        "compact_kv_paths_batch: accepted_rows for seq {seq_id} must be \
+                         strictly increasing (got {} then {row})",
                         accepted_rows[d - 1]
                     ));
                 }
@@ -8683,8 +8859,7 @@ impl PagedKVCacheAdapter {
             if accepted_rows.iter().enumerate().all(|(d, &row)| row == d) {
                 continue;
             }
-            self.activate_request(seq_id)?;
-            let table = self.block_table.as_ref().ok_or_else(|| {
+            let table = self.block_table_for(seq_id).ok_or_else(|| {
                 format!("compact_kv_paths_batch: missing block table for seq {seq_id}")
             })?;
             let recorded = table.num_tokens();
@@ -8706,17 +8881,20 @@ impl PagedKVCacheAdapter {
                 })?;
                 if src_pos >= recorded || dst_pos >= recorded {
                     return Err(format!(
-                        "compact_kv_paths_batch: positions ({src_pos} -> {dst_pos}) exceed recorded tokens {recorded} for seq {seq_id}"
+                        "compact_kv_paths_batch: seq {seq_id} positions ({src_pos} -> {dst_pos}) \
+                         exceed recorded tokens {recorded}"
                     ));
                 }
                 let src_slot = table.absolute_slot_index(src_pos).ok_or_else(|| {
                     format!(
-                        "compact_kv_paths_batch: missing physical slot for src_pos {src_pos} (seq {seq_id})"
+                        "compact_kv_paths_batch: seq {seq_id} missing physical slot for \
+                         src_pos {src_pos}"
                     )
                 })?;
                 let dst_slot = table.absolute_slot_index(dst_pos).ok_or_else(|| {
                     format!(
-                        "compact_kv_paths_batch: missing physical slot for dst_pos {dst_pos} (seq {seq_id})"
+                        "compact_kv_paths_batch: seq {seq_id} missing physical slot for \
+                         dst_pos {dst_pos}"
                     )
                 })?;
                 src_slots.push(src_slot);
@@ -8724,6 +8902,12 @@ impl PagedKVCacheAdapter {
             }
         }
         if src_slots.is_empty() {
+            return Ok(());
+        }
+        if !crate::accelerator::cuda_ops_available() || lanes.len() == 1 {
+            for &(seq_id, anchor, accepted_rows) in lanes {
+                self.compact_kv_path_for(seq_id, anchor, accepted_rows)?;
+            }
             return Ok(());
         }
         require_paged_gpu_backend("compact_kv_paths_batch")?;
@@ -8740,10 +8924,7 @@ impl PagedKVCacheAdapter {
             self.layer_kv_pool.cache_dtype(),
             mlx_paged_attn::metal::MetalDtype::BFloat16 | mlx_paged_attn::metal::MetalDtype::Int8
         );
-        if num_layers > 1
-            && batched_kv_mode_ok
-            && (crate::accelerator::host_has_metal() || crate::accelerator::cuda_ops_available())
-        {
+        if num_layers > 1 && batched_kv_mode_ok {
             return self.compact_kv_path_batched(
                 &src_arr,
                 &dst_arr,
@@ -10324,12 +10505,36 @@ impl PagedKVCacheAdapter {
         } else {
             committed
         };
-        let splits = if crate::accelerator::cuda_ops_available()
+        let is_cuda_d128_g16 = crate::accelerator::cuda_ops_available()
+            && head_size == 128
+            && num_kv_heads > 0
+            && query_heads == num_kv_heads.saturating_mul(16);
+        let splits = if is_cuda_d128_g16 && pass == prefill_plan::Pass::Prefill {
+            cuda_d128_g16_prefill_splits(
+                effective_history,
+                rows,
+                num_kv_heads,
+                16,
+                device_cuda_sm_count(),
+            )
+        } else if crate::accelerator::cuda_ops_available()
             && matches!(
                 pass,
                 prefill_plan::Pass::Verify | prefill_plan::Pass::VerifyTree
-            ) {
-            prefill_plan::cuda_verify_splits(effective_history, rows)
+            )
+        {
+            if is_cuda_d128_g16 {
+                cuda_d128_g16_verify_splits(
+                    effective_history,
+                    rows,
+                    num_kv_heads,
+                    16,
+                    device_cuda_sm_count(),
+                    pass.max_splits(),
+                )
+            } else {
+                prefill_plan::cuda_verify_splits(effective_history, rows)
+            }
         } else if pass == prefill_plan::Pass::VerifyTree {
             if self.supports_muse_verify_multi_lane_inner(query_heads) {
                 let active_pages =
@@ -10663,12 +10868,27 @@ impl PagedKVCacheAdapter {
             } else {
                 committed
             };
+            let is_cuda_d128_g16 = crate::accelerator::cuda_ops_available()
+                && head_size == 128
+                && num_kv_heads > 0
+                && query_heads == num_kv_heads.saturating_mul(16);
             let splits = if crate::accelerator::cuda_ops_available()
                 && matches!(
                     pass,
                     prefill_plan::Pass::Verify | prefill_plan::Pass::VerifyTree
                 ) {
-                prefill_plan::cuda_verify_splits(effective_history, rows)
+                if is_cuda_d128_g16 {
+                    cuda_d128_g16_verify_splits(
+                        effective_history,
+                        rows,
+                        num_kv_heads,
+                        16,
+                        device_cuda_sm_count(),
+                        pass.max_splits(),
+                    )
+                } else {
+                    prefill_plan::cuda_verify_splits(effective_history, rows)
+                }
             } else if pass == prefill_plan::Pass::VerifyTree {
                 if self.supports_muse_verify_multi_lane_inner(query_heads) {
                     let active_pages = prefill_plan::verify_tree_active_pages(
@@ -10778,13 +10998,28 @@ impl PagedKVCacheAdapter {
     }
 
     fn supports_muse_verify_multi_lane_inner(&self, num_q_heads: u32) -> bool {
-        if !device_muse_verify_batch_supported() || !self.paged_prefill_attention_supported_inner()
-        {
+        if !self.paged_prefill_attention_supported_inner() {
+            return false;
+        }
+        let is_cuda = crate::accelerator::cuda_ops_available();
+        let backend_ok = if is_cuda {
+            crate::accelerator::caps()
+                .cuda_sm
+                .is_some_and(|(major, _)| major >= 8)
+        } else {
+            device_muse_verify_batch_supported()
+        };
+        if !backend_ok {
             return false;
         }
         let config = self.layer_kv_pool.config();
         let layout = self.layer_kv_pool.layout();
-        self.block_size == 16
+        let block_size_ok = if is_cuda {
+            matches!(self.block_size, 16 | 32)
+        } else {
+            self.block_size == 16
+        };
+        block_size_ok
             && config.head_size == 128
             && config.num_kv_heads > 0
             && num_q_heads == config.num_kv_heads.saturating_mul(16)
@@ -10859,104 +11094,156 @@ impl PagedKVCacheAdapter {
         num_q_heads: u32,
         scale: f32,
     ) -> Result<MxArray, String> {
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (layer_idx, q_staged, gate, lanes, num_q_heads, scale);
+        use mlx_paged_attn::prefill_plan;
+        let is_cuda = crate::accelerator::cuda_ops_available();
+        if !is_cuda && !cfg!(target_os = "macos") {
             return Err(
-                "paged_prefill_attention_multi_lane_m32 is only supported on macOS Metal"
+                "paged_prefill_attention_multi_lane_m32 requires macOS Metal or SM80+ CUDA"
                     .to_string(),
             );
         }
-        #[cfg(target_os = "macos")]
-        {
-            use mlx_paged_attn::prefill_plan;
-            if (layer_idx as usize) >= self.layer_kv_pool.num_layers() {
+        require_paged_gpu_backend("paged_prefill_attention_multi_lane_m32")?;
+        if (layer_idx as usize) >= self.layer_kv_pool.num_layers() {
+            return Err(format!(
+                "paged_prefill_attention_multi_lane_m32: layer_idx {layer_idx} out of range \
+                 (num_layers = {})",
+                self.layer_kv_pool.num_layers()
+            ));
+        }
+        if lanes.is_empty() || lanes.len() > 8 {
+            return Err(format!(
+                "paged_prefill_attention_multi_lane_m32: num_lanes {} outside 1..=8",
+                lanes.len()
+            ));
+        }
+        if !self.supports_muse_verify_multi_lane_inner(num_q_heads) {
+            return Err(
+                "paged_prefill_attention_multi_lane_m32: unsupported device or pool geometry"
+                    .to_string(),
+            );
+        }
+        let config = self.layer_kv_pool.config();
+        let (num_kv_heads, head_size) = (config.num_kv_heads, config.head_size);
+        let q_total_rows_3d = if is_cuda {
+            let q_meta = KvTensorMeta::from_array(q_staged, "multi_lane_queries")?;
+            if q_meta.ndim != 3
+                || q_meta.shape.len() < 3
+                || q_meta.shape[1] != i64::from(num_q_heads)
+                || q_meta.shape[2] != i64::from(head_size)
+            {
                 return Err(format!(
-                    "paged_prefill_attention_multi_lane_m32: layer_idx {layer_idx} out of range \
-                     (num_layers = {})",
-                    self.layer_kv_pool.num_layers()
+                    "paged_prefill_attention_multi_lane_m32: CUDA queries must be \
+                     [total_rows, {num_q_heads}, {head_size}], got {:?}",
+                    q_meta.shape
                 ));
             }
-            if lanes.is_empty() || lanes.len() > 8 {
+            Some(q_meta.shape[0])
+        } else {
+            None
+        };
+        let kv_dtype_raw = match self.layer_kv_pool.cache_dtype() {
+            mlx_paged_attn::metal::MetalDtype::BFloat16 => 1u8,
+            mlx_paged_attn::metal::MetalDtype::Int8 => 3u8,
+            other => {
                 return Err(format!(
-                    "paged_prefill_attention_multi_lane_m32: num_lanes {} outside 1..=8",
-                    lanes.len()
+                    "paged_prefill_attention_multi_lane_m32: requires bf16 or int8 pool, \
+                     got {other:?}"
                 ));
             }
-            if !self.supports_muse_verify_multi_lane_inner(num_q_heads) {
-                return Err(
-                    "paged_prefill_attention_multi_lane_m32: unsupported device or pool geometry"
-                        .to_string(),
-                );
+        };
+        let int8_from = self.int8_queries_from();
+        let mut block_tables: Vec<MxArray> = Vec::with_capacity(lanes.len());
+        let mut wave_specs: Vec<(u32, u32)> = Vec::with_capacity(lanes.len());
+        let mut lane_committed: Vec<i32> = Vec::with_capacity(lanes.len());
+        let mut lane_rows: Vec<i32> = Vec::with_capacity(lanes.len());
+        let mut lane_q_offsets: Vec<i32> = Vec::with_capacity(lanes.len());
+        let mut lane_int8_q: Vec<u8> = Vec::with_capacity(lanes.len());
+        let mut tree_ptrs: Vec<*mut mlx_sys::mlx_array> = Vec::with_capacity(lanes.len());
+
+        let mut expected_q_offset: u32 = 0;
+        for lane in lanes {
+            if lane.rows == 0 || lane.rows > prefill_plan::VERIFY_TREE_ROWS {
+                return Err(format!(
+                    "paged_prefill_attention_multi_lane_m32: lane rows {} outside 1..={}",
+                    lane.rows,
+                    prefill_plan::VERIFY_TREE_ROWS
+                ));
             }
-            let config = self.layer_kv_pool.config();
-            let (num_kv_heads, head_size) = (config.num_kv_heads, config.head_size);
-            let kv_dtype_raw = match self.layer_kv_pool.cache_dtype() {
-                mlx_paged_attn::metal::MetalDtype::BFloat16 => 1u8,
-                mlx_paged_attn::metal::MetalDtype::Int8 => 3u8,
-                other => {
+            if let Some(total_rows) = q_total_rows_3d {
+                if lane.q_row_offset != expected_q_offset {
                     return Err(format!(
-                        "paged_prefill_attention_multi_lane_m32: requires bf16 or int8 pool, \
-                         got {other:?}"
+                        "paged_prefill_attention_multi_lane_m32: CUDA lane q_row_offset {} \
+                         must match contiguous packed offset {expected_q_offset}",
+                        lane.q_row_offset
                     ));
                 }
-            };
-            let int8_from = self.int8_queries_from();
-            let mut block_tables: Vec<MxArray> = Vec::with_capacity(lanes.len());
-            let mut wave_specs: Vec<(u32, u32)> = Vec::with_capacity(lanes.len());
-            let mut lane_committed: Vec<i32> = Vec::with_capacity(lanes.len());
-            let mut lane_rows: Vec<i32> = Vec::with_capacity(lanes.len());
-            let mut lane_q_offsets: Vec<i32> = Vec::with_capacity(lanes.len());
-            let mut lane_int8_q: Vec<u8> = Vec::with_capacity(lanes.len());
-            let mut tree_ptrs: Vec<*mut mlx_sys::mlx_array> = Vec::with_capacity(lanes.len());
-
-            for lane in lanes {
-                if lane.rows == 0 || lane.rows > prefill_plan::VERIFY_TREE_ROWS {
+                if i64::from(lane.q_row_offset) + i64::from(lane.rows) > total_rows {
                     return Err(format!(
-                        "paged_prefill_attention_multi_lane_m32: lane rows {} outside 1..={}",
+                        "paged_prefill_attention_multi_lane_m32: lane q range {}..{} exceeds \
+                         total_rows {total_rows}",
+                        lane.q_row_offset,
+                        lane.q_row_offset.saturating_add(lane.rows)
+                    ));
+                }
+                expected_q_offset = expected_q_offset.saturating_add(lane.rows);
+            }
+            if let Some(tr) = lane.tree_rows {
+                let tr_dtype = tr.dtype().map_err(|e| {
+                    format!("paged_prefill_attention_multi_lane_m32: tree_rows dtype: {e}")
+                })?;
+                let tr_shape = tr.shape().map_err(|e| {
+                    format!("paged_prefill_attention_multi_lane_m32: tree_rows shape: {e}")
+                })?;
+                if tr_dtype != DType::Uint32 || tr_shape.as_ref() != [i64::from(lane.rows), 2] {
+                    return Err(format!(
+                        "paged_prefill_attention_multi_lane_m32: tree_rows must be UInt32 \
+                         [{}, 2], got {tr_dtype:?} {:?}",
                         lane.rows,
-                        prefill_plan::VERIFY_TREE_ROWS
+                        tr_shape.as_ref()
                     ));
                 }
-                if let Some(tr) = lane.tree_rows {
-                    let tr_dtype = tr.dtype().map_err(|e| {
-                        format!("paged_prefill_attention_multi_lane_m32: tree_rows dtype: {e}")
-                    })?;
-                    let tr_shape = tr.shape().map_err(|e| {
-                        format!("paged_prefill_attention_multi_lane_m32: tree_rows shape: {e}")
-                    })?;
-                    if tr_dtype != DType::Uint32 || tr_shape.as_ref() != [i64::from(lane.rows), 2] {
-                        return Err(format!(
-                            "paged_prefill_attention_multi_lane_m32: tree_rows must be UInt32 \
-                             [{}, 2], got {tr_dtype:?} {:?}",
-                            lane.rows,
-                            tr_shape.as_ref()
-                        ));
-                    }
-                    tree_ptrs.push(tr.as_raw_ptr());
-                } else {
-                    tree_ptrs.push(std::ptr::null_mut());
-                }
-                self.activate_request(lane.seq_id)?;
-                let (bt, _, _) = self.varlen_prefill_block_table(lane.committed, lane.rows)?;
-                block_tables.push(bt);
-                wave_specs.push((lane.committed, lane.rows));
-                lane_committed.push(lane.committed as i32);
-                lane_rows.push(lane.rows as i32);
-                lane_q_offsets.push(lane.q_row_offset as i32);
-                let use_i8q = int8_from.is_some_and(|from| lane.committed >= from);
-                lane_int8_q.push(u8::from(use_i8q));
+                tree_ptrs.push(tr.as_raw_ptr());
+            } else {
+                tree_ptrs.push(std::ptr::null_mut());
             }
+            self.activate_request(lane.seq_id)?;
+            let (bt, _, _) = self.varlen_prefill_block_table(lane.committed, lane.rows)?;
+            block_tables.push(bt);
+            wave_specs.push((lane.committed, lane.rows));
+            lane_committed.push(lane.committed as i32);
+            lane_rows.push(lane.rows as i32);
+            lane_q_offsets.push(lane.q_row_offset as i32);
+            let use_i8q = !is_cuda && int8_from.is_some_and(|from| lane.committed >= from);
+            lane_int8_q.push(u8::from(use_i8q));
+        }
 
-            let lane_splits_u32 = prefill_plan::verify_tree_wave_splits_for_device(
+        let lane_splits_u32 = if is_cuda {
+            cuda_d128_g16_multi_lane_splits(
+                &wave_specs,
+                self.sliding_window,
+                num_kv_heads,
+                device_cuda_sm_count(),
+            )
+        } else {
+            prefill_plan::verify_tree_wave_splits_for_device(
                 &wave_specs,
                 self.sliding_window,
                 num_kv_heads,
                 device_gpu_cores(),
-            );
-            let lane_splits: Vec<i32> = lane_splits_u32.iter().map(|&s| s as i32).collect();
+            )
+        };
+        let lane_splits: Vec<i32> = lane_splits_u32.iter().map(|&s| s as i32).collect();
 
-            let mut ws_needed = 0u64;
+        let mut ws_needed = 0u64;
+        if is_cuda {
+            for (&rows_l, &split_l) in lane_rows.iter().zip(lane_splits.iter()) {
+                let eff_splits = (split_l as u32).clamp(1, prefill_plan::VERIFY_MAX_SPLITS);
+                ws_needed += u64::from(rows_l as u32)
+                    * u64::from(num_q_heads)
+                    * u64::from(eff_splits)
+                    * (u64::from(head_size) + 2);
+            }
+        } else {
             for (&rows_l, (&split_l, &i8q_l)) in lane_rows
                 .iter()
                 .zip(lane_splits.iter().zip(lane_int8_q.iter()))
@@ -10968,72 +11255,71 @@ impl PagedKVCacheAdapter {
                     ws_needed += slots * 32 * (u64::from(head_size) + 2);
                 }
             }
-            let alloc_floats = ws_needed.max(1);
-            let workspace = match self.prefill_workspaces[0].take() {
-                Some(held) if held.size().map_err(|e| e.to_string())? >= alloc_floats => held,
-                _ => MxArray::zeros(&[alloc_floats as i64], Some(DType::Float32)).map_err(|e| {
-                    format!("paged_prefill_attention_multi_lane_m32: workspace: {e}")
-                })?,
-            };
-
-            let PoolLayerArrays {
-                key: k_pool,
-                value: v_pool,
-                k_scale,
-                v_scale,
-            } = self.native_pool_arrays_for_layer(layer_idx)?;
-
-            let bt_ptrs: Vec<*mut mlx_sys::mlx_array> =
-                block_tables.iter().map(MxArray::as_raw_ptr).collect();
-            let gate_ptr = gate.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
-            let mut attention = std::ptr::null_mut();
-            let mut workspace_out = std::ptr::null_mut();
-            // SAFETY: all input arrays and slices stay alive for the duration of the FFI call.
-            let ok = unsafe {
-                mlx_paged_prefill_attention_multi_lane(
-                    q_staged.as_raw_ptr(),
-                    k_pool.as_raw_ptr(),
-                    v_pool.as_raw_ptr(),
-                    k_scale.as_raw_ptr(),
-                    v_scale.as_raw_ptr(),
-                    workspace.as_raw_ptr(),
-                    gate_ptr,
-                    lanes.len() as i32,
-                    bt_ptrs.as_ptr(),
-                    tree_ptrs.as_ptr(),
-                    lane_committed.as_ptr(),
-                    lane_rows.as_ptr(),
-                    lane_q_offsets.as_ptr(),
-                    lane_splits.as_ptr(),
-                    lane_int8_q.as_ptr(),
-                    self.block_size as i32,
-                    num_q_heads as i32,
-                    num_kv_heads as i32,
-                    head_size as i32,
-                    self.sliding_window as i32,
-                    kv_dtype_raw,
-                    scale,
-                    &mut attention,
-                    &mut workspace_out,
-                )
-            };
-            if !ok || attention.is_null() || workspace_out.is_null() {
-                return Err(format!(
-                    "paged_prefill_attention_multi_lane_m32: native op refused layer {layer_idx} \
-                     ({} lanes)",
-                    lanes.len()
-                ));
-            }
-            for &i8q in &lane_int8_q {
-                self.tile_query_launches[usize::from(i8q != 0)] += 1;
-            }
-            let attention = MxArray::from_handle(attention, "paged_prefill_attention_multi_lane")
-                .map_err(|e| format!("paged_prefill_attention_multi_lane_m32: {e}"))?;
-            let workspace = MxArray::from_handle(workspace_out, "paged_prefill_workspace")
-                .map_err(|e| format!("paged_prefill_attention_multi_lane_m32: {e}"))?;
-            self.prefill_workspaces[0] = Some(workspace);
-            Ok(attention)
         }
+        let alloc_floats = ws_needed.max(1);
+        let workspace = match self.prefill_workspaces[0].take() {
+            Some(held) if held.size().map_err(|e| e.to_string())? >= alloc_floats => held,
+            _ => MxArray::zeros(&[alloc_floats as i64], Some(DType::Float32))
+                .map_err(|e| format!("paged_prefill_attention_multi_lane_m32: workspace: {e}"))?,
+        };
+
+        let PoolLayerArrays {
+            key: k_pool,
+            value: v_pool,
+            k_scale,
+            v_scale,
+        } = self.native_pool_arrays_for_layer(layer_idx)?;
+
+        let bt_ptrs: Vec<*mut mlx_sys::mlx_array> =
+            block_tables.iter().map(MxArray::as_raw_ptr).collect();
+        let gate_ptr = gate.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+        let mut attention = std::ptr::null_mut();
+        let mut workspace_out = std::ptr::null_mut();
+        // SAFETY: all input arrays and slices stay alive for the duration of the FFI call.
+        let ok = unsafe {
+            mlx_paged_prefill_attention_multi_lane(
+                q_staged.as_raw_ptr(),
+                k_pool.as_raw_ptr(),
+                v_pool.as_raw_ptr(),
+                k_scale.as_raw_ptr(),
+                v_scale.as_raw_ptr(),
+                workspace.as_raw_ptr(),
+                gate_ptr,
+                lanes.len() as i32,
+                bt_ptrs.as_ptr(),
+                tree_ptrs.as_ptr(),
+                lane_committed.as_ptr(),
+                lane_rows.as_ptr(),
+                lane_q_offsets.as_ptr(),
+                lane_splits.as_ptr(),
+                lane_int8_q.as_ptr(),
+                self.block_size as i32,
+                num_q_heads as i32,
+                num_kv_heads as i32,
+                head_size as i32,
+                self.sliding_window as i32,
+                kv_dtype_raw,
+                scale,
+                &mut attention,
+                &mut workspace_out,
+            )
+        };
+        if !ok || attention.is_null() || workspace_out.is_null() {
+            return Err(format!(
+                "paged_prefill_attention_multi_lane_m32: native op refused layer {layer_idx} \
+                 ({} lanes)",
+                lanes.len()
+            ));
+        }
+        for &i8q in &lane_int8_q {
+            self.tile_query_launches[usize::from(i8q != 0)] += 1;
+        }
+        let attention = MxArray::from_handle(attention, "paged_prefill_attention_multi_lane")
+            .map_err(|e| format!("paged_prefill_attention_multi_lane_m32: {e}"))?;
+        let workspace = MxArray::from_handle(workspace_out, "paged_prefill_workspace")
+            .map_err(|e| format!("paged_prefill_attention_multi_lane_m32: {e}"))?;
+        self.prefill_workspaces[0] = Some(workspace);
+        Ok(attention)
     }
 
     /// Gather the first `total_context` paged K/V positions into flat,
@@ -14823,7 +15109,7 @@ mod muse_verify_m32_tests {
         sliding_window: Option<u32>,
         activations: crate::transformer::Activations,
     ) -> Option<PagedKVCacheAdapter> {
-        if !crate::accelerator::host_has_metal() {
+        if !crate::accelerator::host_has_metal() && !crate::accelerator::cuda_ops_available() {
             return None;
         }
         let cfg = PagedAttentionConfig {
@@ -15494,7 +15780,11 @@ mod muse_verify_m32_tests {
             // Run ONE single-dispatch batched multi-lane call!
             let q_all_3d =
                 MxArray::from_float32(&q_all_raw, &[total_rows as i64, 32, 128]).unwrap();
-            let q_staged = stage_q_4d(&q_all_3d, total_rows);
+            let q_staged = if crate::accelerator::cuda_ops_available() {
+                q_all_3d.astype(DType::BFloat16).unwrap()
+            } else {
+                stage_q_4d(&q_all_3d, total_rows)
+            };
             let mut specs = Vec::with_capacity(lane_cfgs.len());
             let mut q_off = 0u32;
             for (idx, &(committed, rows, _)) in lane_cfgs.iter().enumerate() {
@@ -15657,7 +15947,11 @@ mod muse_verify_m32_tests {
 
         // Also check single-dispatch multi-lane (2 lanes pointing at seq 1) matches solo!
         let q_2x = MxArray::concatenate(&q_arr, &q_arr, 0).unwrap();
-        let q_staged = stage_q_4d(&q_2x, (rows * 2) as usize);
+        let q_staged = if crate::accelerator::cuda_ops_available() {
+            q_2x.astype(DType::BFloat16).unwrap()
+        } else {
+            stage_q_4d(&q_2x, (rows * 2) as usize)
+        };
         let specs = [
             PagedVerifyMultiLaneSpec {
                 seq_id: 1,
@@ -16358,6 +16652,59 @@ mod muse_verify_m32_tests {
                 worst_max <= 0.02 && worst_l2 <= 0.02,
                 "long ctx {ctx_len}: worst_max={worst_max}, worst_l2={worst_l2}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod cuda_d128_g16_splits_tests {
+    use super::cuda_d128_g16_prefill_splits;
+    use mlx_paged_attn::prefill_plan;
+
+    #[test]
+    fn cuda_d128_g16_prefill_splits_respects_workspace_bound() {
+        let rows = 528u32;
+        let committed = 4096u32;
+        let num_kv_heads = 1u32;
+        let group = 16u32;
+        let num_sms = 132u32;
+        let splits = cuda_d128_g16_prefill_splits(committed, rows, num_kv_heads, group, num_sms);
+        let max_allowed = prefill_plan::most_splits(rows.div_ceil(8));
+        assert!(
+            splits <= max_allowed,
+            "splits={splits} exceeded most_splits(tiles({rows}))={max_allowed}"
+        );
+        assert!(
+            prefill_plan::workspace_floats(rows, splits, num_kv_heads * group, 128)
+                <= prefill_plan::workspace_bound_floats(
+                    prefill_plan::Pass::Prefill,
+                    num_kv_heads * group,
+                    128,
+                ),
+            "workspace_floats exceeded Pass::Prefill workspace_bound_floats for rows={rows}, splits={splits}"
+        );
+
+        let max_slots = prefill_plan::prefill_workspace_slots(prefill_plan::PREFILL_MAX_ROWS);
+        for &sms in &[48u32, 80, 132, 168] {
+            for &kv_heads in &[1u32, 2, 4] {
+                for &r in &[1u32, 16, 32, 128, 512, 528, 1024, 2048, 4096] {
+                    let s = cuda_d128_g16_prefill_splits(16_384, r, kv_heads, group, sms);
+                    let bound = prefill_plan::most_splits(prefill_plan::tiles(r));
+                    assert!(
+                        s >= 1 && s <= bound,
+                        "sms={sms}, kv_heads={kv_heads}, rows={r}: splits={s} outside 1..={bound}"
+                    );
+                    if r <= prefill_plan::PREFILL_MAX_ROWS {
+                        assert!(
+                            prefill_plan::tiles(r) * s <= max_slots,
+                            "sms={sms}, kv_heads={kv_heads}, rows={r}: tiles*splits={} > {max_slots}",
+                            prefill_plan::tiles(r) * s
+                        );
+                    } else {
+                        assert_eq!(s, 1, "rows={r} > PREFILL_MAX_ROWS must force splits=1");
+                    }
+                }
+            }
         }
     }
 }

@@ -370,7 +370,7 @@ describe('the genui harness scene', () => {
       const id = conversation.id;
       const events: ConversationEvent[] = [];
       const off = fake.service.watchConversation(id, (event) => events.push(event), 'local', 1);
-      await until(() => turnsEnded(events) === 1, 10_000);
+      await until(() => turnsEnded(events) === 1 && passFailures(events) > 0, 10_000);
       off();
       await fake.service.close();
       const file = join(fake.paths.uiState, `${id}.json`);

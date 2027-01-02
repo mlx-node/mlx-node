@@ -452,40 +452,123 @@ pub fn build_governor_paged_pools(
     build_governor_paged_pools_inner(model_id, config, plan, governor, activations)
 }
 
-/// Clamp upfront `initial_blocks` and shrink-floor `runway_blocks` for growable
-/// zero-copy CUDA VMM KV pools to the exact 2 MiB-aligned VMM block floor per
-/// attention kind and KV format, leaving `max_blocks` untouched.
+/// Size upfront `initial_blocks` and shrink-floor `runway_blocks` for growable
+/// zero-copy CUDA VMM KV pools, leaving `max_blocks` untouched.
 ///
 /// When `!zero_copy_cuda_vmm` (Metal, CPU, or legacy non-VMM CUDA) or the pool
 /// is fixed-capacity (`runway_blocks >= max_blocks`, e.g. 1-lane SWA where
 /// `swa_runway_blocks == swa_max_blocks`), returns `(initial_blocks, runway_blocks)`
-/// unchanged. Clamping a fixed-capacity pool below `max_blocks` would convert a
-/// contiguous Legacy pool into a VMM pool whose 2 MiB-per-layer-plane rounding
-/// overhead exceeds the fixed Legacy budget, whereas growable/shrinkable pools
-/// (`runway_blocks < max_blocks`, including Group 1 SWA when `swa_initial_blocks
-/// == swa_max_blocks` on high-RAM plans) clamp cleanly so CUDA VMM stays at the
-/// exact 2 MiB-aligned floor without raising peak VMM.
+/// unchanged.
+///
+/// For growable zero-copy CUDA VMM pools:
+/// - `runway_blocks` stays clamped to the lean 2 MiB VMM floor (`256` BF16 /
+///   `512` INT8 for Full, `256` for SWA).
+/// - `initial_blocks` scales with `available_headroom_bytes`
+///   (`plan.memory_plan.dynamic_budget_bytes`) so hosts with generous VRAM
+///   avoid mid-run Windows WDDM `D3DKMTMakeResident` VMM grow stalls:
+///   - **Group 0 (Full)**: `>= 16 GiB -> 4 GiB`, `>= 8 GiB -> 2 GiB`,
+///     `>= 4 GiB -> 1 GiB`, `< 4 GiB -> runway`, capped at `headroom / 4` and
+///     `max_blocks`, aligned down to 256-block (512 for INT8) multiples
+///     (`>= clamped_runway`).
+///   - **Group 1 (SWA)**: when `headroom >= 16 GiB` and
+///     `max_blocks * bytes_per_block <= headroom / 8`, start at `max_blocks`;
+///     otherwise cap by `headroom / 8` and align down to 256-block multiples
+///     (`>= clamped_runway`).
 pub fn clamp_cuda_vmm_pool_blocks(
     attention_kind: AttentionKind,
     kv_format: KvFormat,
     initial_blocks: u32,
     runway_blocks: u32,
     max_blocks: u32,
+    bytes_per_block: u64,
+    available_headroom_bytes: u64,
     zero_copy_cuda_vmm: bool,
 ) -> (u32, u32) {
     if !zero_copy_cuda_vmm || runway_blocks >= max_blocks {
         return (initial_blocks, runway_blocks);
     }
-    let target = match attention_kind {
+    const GIB: u64 = 1u64 << 30;
+    let align = match attention_kind {
         AttentionKind::Full => match kv_format {
-            KvFormat::Int8 => 512,
-            KvFormat::Bf16 | KvFormat::Nvfp4 | KvFormat::Fp8 => 256,
+            KvFormat::Int8 => 512u32,
+            KvFormat::Bf16 | KvFormat::Nvfp4 | KvFormat::Fp8 => 256u32,
         },
-        AttentionKind::SlidingWindow { .. } => 256,
+        AttentionKind::SlidingWindow { .. } => 256u32,
     };
-    let clamped_runway = runway_blocks.min(target).min(max_blocks).max(1);
-    let clamped_initial = initial_blocks.min(clamped_runway).min(max_blocks).max(1);
+    let clamped_runway = runway_blocks.min(align).min(max_blocks).max(1);
+    let bpb = bytes_per_block.max(1);
+    let clamped_initial = match attention_kind {
+        AttentionKind::Full => {
+            let target_bytes = if available_headroom_bytes >= 16 * GIB {
+                4 * GIB
+            } else if available_headroom_bytes >= 8 * GIB {
+                2 * GIB
+            } else if available_headroom_bytes >= 4 * GIB {
+                GIB
+            } else {
+                0
+            };
+            let capped_bytes = target_bytes.min(available_headroom_bytes / 4);
+            let raw_blocks = (capped_bytes / bpb).min(u64::from(u32::MAX)) as u32;
+            let aligned_blocks = (raw_blocks / align) * align;
+            aligned_blocks.max(clamped_runway).min(max_blocks).max(1)
+        }
+        AttentionKind::SlidingWindow { .. } => {
+            if available_headroom_bytes >= 16 * GIB
+                && u64::from(max_blocks).saturating_mul(bpb) <= available_headroom_bytes / 8
+            {
+                max_blocks.max(clamped_runway).max(1)
+            } else {
+                let headroom_cap_blocks =
+                    ((available_headroom_bytes / 8) / bpb).min(u64::from(u32::MAX)) as u32;
+                let aligned_blocks =
+                    (initial_blocks.min(headroom_cap_blocks).min(max_blocks) / align) * align;
+                aligned_blocks.max(clamped_runway).min(max_blocks).max(1)
+            }
+        }
+    };
     (clamped_initial, clamped_runway)
+}
+
+/// Compute aligned CUDA VMM extent growth step and geometric `max_step` in blocks.
+///
+/// On CUDA VMM (`zero_copy_cuda_vmm == true`):
+/// - Aligns `extent` to `256` blocks (`512` for INT8 Full) so each VMM grow
+///   matches exact 2 MiB physical granularity boundaries.
+/// - On Windows (`is_windows == true`), caps geometric `max_step` to at most
+///   `512 MiB` worth of blocks (aligned to `256`/`512`, floored at `extent`)
+///   to avoid multi-second WDDM `D3DKMTMakeResident` stalls during rare grows.
+pub fn effective_cuda_vmm_growth_blocks(
+    attention_kind: AttentionKind,
+    kv_format: KvFormat,
+    extent_blocks: u32,
+    max_blocks: u32,
+    bytes_per_block: u64,
+    zero_copy_cuda_vmm: bool,
+    is_windows: bool,
+) -> (u32, u32) {
+    let max_b = max_blocks.max(1);
+    if !zero_copy_cuda_vmm {
+        let extent = extent_blocks.max(1).min(max_b);
+        let max_step = extent.saturating_mul(16).min(max_b).max(extent);
+        return (extent, max_step);
+    }
+    let align = match attention_kind {
+        AttentionKind::Full if matches!(kv_format, KvFormat::Int8) => 512u32,
+        _ => 256u32,
+    };
+    let extent = ((extent_blocks.max(align) / align) * align)
+        .min(max_b)
+        .max(1);
+    let mut max_step = extent.saturating_mul(16).min(max_b).max(extent);
+    if is_windows {
+        const WINDOWS_MAX_GROW_BYTES: u64 = 512u64 << 20;
+        let bpb = bytes_per_block.max(1);
+        let cap_raw = (WINDOWS_MAX_GROW_BYTES / bpb).min(u64::from(u32::MAX)) as u32;
+        let cap_aligned = ((cap_raw / align) * align).max(extent);
+        max_step = max_step.min(cap_aligned).max(extent);
+    }
+    (extent, max_step.min(max_b).max(extent))
 }
 
 fn build_governor_paged_pools_inner(
@@ -546,6 +629,7 @@ fn build_governor_paged_pools_inner(
         && crate::accelerator::cuda_ops_available()
         && unsafe { mlx_sys::mlx_cuda_kv_vmm_is_supported() };
 
+    let headroom_bytes = plan.memory_plan.dynamic_budget_bytes;
     let raw_global_initial = plan
         .global_initial_blocks
         .max(plan.global_runway_blocks)
@@ -557,6 +641,8 @@ fn build_governor_paged_pools_inner(
         raw_global_initial,
         raw_global_runway,
         plan.global_max_blocks,
+        plan.global_bytes_per_block,
+        headroom_bytes,
         zero_copy_cuda_vmm,
     );
     let min_global_initial = global_runway_blocks.min(plan.global_max_blocks);
@@ -574,6 +660,8 @@ fn build_governor_paged_pools_inner(
         raw_swa_initial,
         raw_swa_runway,
         plan.swa_max_blocks,
+        plan.swa_bytes_per_block,
+        headroom_bytes,
         zero_copy_cuda_vmm,
     );
     let min_swa_initial = swa_runway_blocks.min(plan.swa_max_blocks);
@@ -676,6 +764,11 @@ fn build_governor_paged_pools_inner(
                         group.group_id
                     )
                 })?;
+                // Every Muse-Glimmer CUDA paged reader (`mlx_paged_attention_grouped_gqa16_d128_cuda`
+                // and `mlx_paged_prefill_tc_d128_gqa16_cuda`) strictly predicates accesses on
+                // written token/block bounds, and `BlockAllocator` recycles freed blocks without
+                // zeroing; skip CUDA VMM tail `cudaMemsetAsync` to avoid WDDM alloc-stream stalls.
+                pool.set_zero_on_vmm_grow(false);
                 let mut adapter = match group.attention_kind {
                     AttentionKind::Full => {
                         PagedKVCacheAdapter::new(allocator, Arc::new(pool), block_size)
@@ -697,15 +790,41 @@ fn build_governor_paged_pools_inner(
                     )
                 })?;
                 adapter.set_admission(Arc::new(governor));
+                let pool_vmm =
+                    zero_copy_cuda_vmm || adapter.layer_kv_pool().is_zero_copy_resizable();
                 match group.attention_kind {
                     AttentionKind::Full if runway_blocks < max_blocks => {
-                        let extent = extent_blocks.max(1);
-                        let max_step = extent.saturating_mul(16).min(max_blocks).max(extent);
+                        let actual_bpb = adapter
+                            .bytes_per_block()
+                            .unwrap_or(plan.global_bytes_per_block)
+                            .max(1);
+                        let (extent, max_step) = effective_cuda_vmm_growth_blocks(
+                            group.attention_kind,
+                            plan.kv_format,
+                            extent_blocks,
+                            max_blocks,
+                            actual_bpb,
+                            pool_vmm,
+                            cfg!(target_os = "windows"),
+                        );
                         adapter.set_extent_growth_geometric(extent, max_step);
                         adapter.set_extent_runway_blocks(runway_blocks.min(initial_blocks));
                     }
                     AttentionKind::SlidingWindow { .. } if runway_blocks < max_blocks => {
-                        adapter.set_extent_growth(extent_blocks.max(1));
+                        let actual_bpb = adapter
+                            .bytes_per_block()
+                            .unwrap_or(plan.swa_bytes_per_block)
+                            .max(1);
+                        let (extent, _) = effective_cuda_vmm_growth_blocks(
+                            group.attention_kind,
+                            KvFormat::Bf16,
+                            extent_blocks,
+                            max_blocks,
+                            actual_bpb,
+                            pool_vmm,
+                            cfg!(target_os = "windows"),
+                        );
+                        adapter.set_extent_growth(extent);
                         adapter.set_extent_runway_blocks(runway_blocks.min(initial_blocks));
                     }
                     _ => {}

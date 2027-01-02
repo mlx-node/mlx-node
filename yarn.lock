@@ -1319,10 +1319,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@fontsource-variable/inter@npm:6.0.2":
-  version: 6.0.2
-  resolution: "@fontsource-variable/inter@npm:6.0.2"
-  checksum: 10c0/e7fbbb637b38fa1413f87229f02cea94ba88996a733a04a7b7f3f14cde4d71793ee2907f702c5587d91e5b22ff4a3fd273c94ef0e1bc4ce7d034d735b91d204a
+"@fontsource-variable/inter@npm:6.0.3":
+  version: 6.0.3
+  resolution: "@fontsource-variable/inter@npm:6.0.3"
+  checksum: 10c0/8be6699a4ca9524126ce5e5eb090738daeb296c9b2badf67f47a0e4026cbe4bc1ebd9120d298caba988f4b7f8e89a58eb6d7fc01b6f3b3cd3dbf727fe872f216
   languageName: node
   linkType: hard
 
@@ -1333,10 +1333,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@fontsource/inter@npm:6.0.2":
-  version: 6.0.2
-  resolution: "@fontsource/inter@npm:6.0.2"
-  checksum: 10c0/68df98a53ba2d2bec0428a5547ed2a91d46b57714e9c11de077322c581e720cf798be88d1a61b0f51b67cef7db60aedf1759f9a0b6ae10d08f1ea5303e24d3e5
+"@fontsource/inter@npm:6.0.3":
+  version: 6.0.3
+  resolution: "@fontsource/inter@npm:6.0.3"
+  checksum: 10c0/03f29bdca33cfbf986461b0b66ada86842907f97d756fb060442b41fa7d3ee0f396083936645eac672bc18d055a588bf40fcb9ff18d715753ae9e77202de0de5
   languageName: node
   linkType: hard
 
@@ -1382,9 +1382,9 @@ __metadata:
   linkType: hard
 
 "@huggingface/tasks@npm:^0.22.77":
-  version: 0.22.77
-  resolution: "@huggingface/tasks@npm:0.22.77"
-  checksum: 10c0/8c155c5dc320f2b50b2100193991506b38a04c152eb72e1b33422ec9a63e65cac645f894eaf313514692b862680ebedab2ebe790edbb855e0c95169684f11f8f
+  version: 0.22.78
+  resolution: "@huggingface/tasks@npm:0.22.78"
+  checksum: 10c0/1d2d21c801b065bbc597b6ce121e1b7a4427bd0f7df75ff7e2f850ed2ff22c1800ce2659c4062b6b7152b10acb3e4b98eb4f3d49cfcb027d406b0689aab44887
   languageName: node
   linkType: hard
 
@@ -1891,10 +1891,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@isaacs/nonrecursive-glob-match@npm:^1.1.14":
-  version: 1.1.14
-  resolution: "@isaacs/nonrecursive-glob-match@npm:1.1.14"
-  checksum: 10c0/34808cc6563d1768c67ee57347c6dc49cbc62c27d7e436282c33b825ea25e13cccf31eb40b655cae99ed821da43d3d9d05bbb4b247ddeae4ecfb10df73d33aa9
+"@isaacs/nonrecursive-glob-match@npm:^1.1.15":
+  version: 1.1.15
+  resolution: "@isaacs/nonrecursive-glob-match@npm:1.1.15"
+  checksum: 10c0/b6f8d858ac06ab85504438b9e89f0c88491487719a2a83e0157bff9dc539a6958fa1b4e63c7c9b385263a7d839bb416bfed6f7154df632aaecdce64f8ae9d7c8
   languageName: node
   linkType: hard
 
@@ -1954,8 +1954,8 @@ __metadata:
 
 "@jsr/std__collections@npm:^1.1.3":
   version: 1.4.0
-  resolution: "@jsr/std__collections@npm:1.4.0::__archiveUrl=https%3A%2F%2Fnpm.jsr.io%2F~%2F11%2F%40jsr%2Fstd__collections%2F1.4.0.tgz"
-  checksum: 10c0/3dc6df3caf022fe9af75d0495108b375bf9b6483fa699155673cae0ecd64c5b390aa51cfa97f30d848630075ee7dcb0f9025921475309a630f23c0c2a02c6a98
+  resolution: "@jsr/std__collections@npm:1.4.0"
+  checksum: 10c0/e5f82a9eefb9fa59b624023f9dba4dd00cfb98d9a2e359ec6354ec8c19a919257ec1a04d0092f0b67f40bad4283fc1c50187203b9eb021cbc89d743a00de01a5
   languageName: node
   linkType: hard
 
@@ -2073,7 +2073,7 @@ __metadata:
   dependencies:
     "@fontsource-variable/geist": "npm:6.0.2"
     "@fontsource-variable/geist-mono": "npm:6.0.2"
-    "@fontsource-variable/inter": "npm:6.0.2"
+    "@fontsource-variable/inter": "npm:6.0.3"
     "@huggingface/hub": "npm:^2.17.10"
     "@mlx-node/agent": "workspace:*"
     "@mlx-node/asr": "workspace:*"
@@ -2101,7 +2101,7 @@ __metadata:
     drizzle-orm: "npm:1.0.0-rc.5-ab785fc"
     happy-dom: "npm:21.0.4"
     lucide-react: "npm:^1.70.0"
-    markstream-react: "npm:2.0.45"
+    markstream-react: "npm:2.0.46"
     motion: "npm:15.1.0"
     oxc-parser: "npm:^0.165.0"
     pdfjs-dist: "npm:^6.5.438"
@@ -2109,7 +2109,7 @@ __metadata:
     react: "npm:^19.3.1"
     react-dom: "npm:^19.3.1"
     react-router-dom: "npm:^7.18.5"
-    stream-markdown-parser: "npm:1.2.43"
+    stream-markdown-parser: "npm:1.2.44"
     tailwindcss: "npm:^4.3.5"
     tldts: "npm:7.6.10"
     tm-grammars: "npm:1.34.8"
@@ -5559,10 +5559,10 @@ __metadata:
 
 "@std/toml@npm:@jsr/std__toml@^1.0.11":
   version: 1.0.11
-  resolution: "@jsr/std__toml@npm:1.0.11::__archiveUrl=https%3A%2F%2Fnpm.jsr.io%2F~%2F11%2F%40jsr%2Fstd__toml%2F1.0.11.tgz"
+  resolution: "@jsr/std__toml@npm:1.0.11"
   dependencies:
     "@jsr/std__collections": "npm:^1.1.3"
-  checksum: 10c0/6024a0e991b5214fe6262aac12458191e5d99450586dc7cb36f74190180b8c26fc757acaa970a0992a63f4cb59b25c4b27070ca644c86f19e3f76ce9f04c51c5
+  checksum: 10c0/7121046bd98d14d63deed1c1bcfc44bbab0dda6025d1fc69de22b80cb0c7a367f37654087cc067822a51020306f9467777226c48f902ffe241855adff1ac8271
   languageName: node
   linkType: hard
 
@@ -9120,9 +9120,9 @@ __metadata:
   linkType: hard
 
 "ignore@npm:^7.0.18":
-  version: 7.0.18
-  resolution: "ignore@npm:7.0.18"
-  checksum: 10c0/7aaf2c46f9cc1f5324025e649dddb523c831ed7b0d24c7559b46e6c44cd950b411d362d443cdc6834987bb0a6574ef44c4bee23b587d55b698cbc69ea37dcfb7
+  version: 7.0.19
+  resolution: "ignore@npm:7.0.19"
+  checksum: 10c0/bb90b254a456a556d54e942fec77231cff2e60c4b7e9b3c313f7d76f88419828111c298a89627900ef744c1464c7b70843a74fe4c077b7524c5697c852674772
   languageName: node
   linkType: hard
 
@@ -9631,9 +9631,9 @@ __metadata:
   linkType: hard
 
 "lru-cache@npm:^11.0.0":
-  version: 11.6.8
-  resolution: "lru-cache@npm:11.6.8"
-  checksum: 10c0/f425b8dd4f91c43985da6e0cb35bb55ff15fde73b56080302b252955b88520d2e03b25d2d662c328f047f88e2e71d2ecf50d980eb8aeb8141f8255285f6f59e6
+  version: 11.6.9
+  resolution: "lru-cache@npm:11.6.9"
+  checksum: 10c0/cd096239f855829b90241f9e05adf5ecd8d1ec92d0bb8d8efd469392024fdc14260c9bdb8239d65534ab24d035c45f365e39e9a83dd59d1e5535191f37097d21
   languageName: node
   linkType: hard
 
@@ -9653,7 +9653,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"lucide-react@npm:1.98.0":
+"lucide-react@npm:1.98.0, lucide-react@npm:^1.70.0":
   version: 1.98.0
   resolution: "lucide-react@npm:1.98.0"
   peerDependencies:
@@ -9663,19 +9663,6 @@ __metadata:
     "@types/react":
       optional: true
   checksum: 10c0/1f4af1e37202d7f9be79c62df8e94fc73c9abe6e9ce821e989f7230739eb9cdf3fc7e12ccf397c764c11507133cbe421e654a9bf949eee0c84991b3706a93163
-  languageName: node
-  linkType: hard
-
-"lucide-react@npm:^1.70.0":
-  version: 1.97.0
-  resolution: "lucide-react@npm:1.97.0"
-  peerDependencies:
-    "@types/react": "*"
-    react: ^16.5.1 || ^17.0.0 || ^18.0.0 || ^19.0.0
-  peerDependenciesMeta:
-    "@types/react":
-      optional: true
-  checksum: 10c0/243414885002e2da1c406f4aab24b2ce2ee76bc74419bd6a46014d04840d7aaf40032b1e1f865f09021236c5bbc9494e403205b7c57322b1a788f82964aa6ddb
   languageName: node
   linkType: hard
 
@@ -9698,15 +9685,15 @@ __metadata:
   linkType: hard
 
 "markdown-exit@npm:^2.1.3":
-  version: 2.2.0
-  resolution: "markdown-exit@npm:2.2.0"
+  version: 2.3.0
+  resolution: "markdown-exit@npm:2.3.0"
   dependencies:
     character-entities: "npm:^2.0.2"
     linkify-it: "npm:^6.1.2"
     mdurl: "npm:^2.1.0"
     punycode.js: "npm:^2.3.1"
     uc.micro: "npm:^3.0.0"
-  checksum: 10c0/f044cea45f77dce82c158e868bd7be54790f1970c4fe20d8d05e2dc405fc448a31ae7b5de5d2fd9dc267aa976f845fa85948c114cd73a23c194ec851aa6e19e5
+  checksum: 10c0/81f6f474ddc55496bdb5808bf31769b8d38b0d9d69262cdf95e9fbb524da5ac7d8e9f9abe91653a0fb12dc53f281bd24a465fbb5c900bb1db57921e8b0b30bc1
   languageName: node
   linkType: hard
 
@@ -9809,21 +9796,21 @@ __metadata:
   languageName: node
   linkType: hard
 
-"markstream-core@npm:2.0.45":
-  version: 2.0.45
-  resolution: "markstream-core@npm:2.0.45"
-  checksum: 10c0/012ec23f4013e31790b173731cfb9285c5457cf891c9cafd08819c200a423b6ba1fbbc2314560aeb1b40260d96cd467f7790867e138cd1ed1fe638e8916ec25b
+"markstream-core@npm:2.0.46":
+  version: 2.0.46
+  resolution: "markstream-core@npm:2.0.46"
+  checksum: 10c0/fa8269aee77a38877a55ce81ae678b75e271fd52f21d953bf570007370cc5c373e635b3da1b3681544c4aff2a4bda93d15e87a26d1a461af353cab9e4bb929d9
   languageName: node
   linkType: hard
 
-"markstream-react@npm:2.0.45":
-  version: 2.0.45
-  resolution: "markstream-react@npm:2.0.45"
+"markstream-react@npm:2.0.46":
+  version: 2.0.46
+  resolution: "markstream-react@npm:2.0.46"
   dependencies:
     "@floating-ui/dom": "npm:^1.8.0"
     clsx: "npm:^2.1.1"
-    markstream-core: "npm:2.0.45"
-    stream-markdown-parser: "npm:1.2.43"
+    markstream-core: "npm:2.0.46"
+    stream-markdown-parser: "npm:1.2.44"
   peerDependencies:
     "@antv/infographic": ^0.2.3
     "@d2lang/d2": ">=0.1.33"
@@ -9843,7 +9830,7 @@ __metadata:
       optional: true
     stream-diffs:
       optional: true
-  checksum: 10c0/6056cf4cf8eb749481ddda6002f78898adb65349b39e41dbfe0822788f6af31e1b2d85dd911a8f29488bd28faac3f06f0ff617ab9fdc8c9062b79c5290021cb2
+  checksum: 10c0/c13f2345606aab981ec175e0e94a3326957534e373566b45c41548c345c7836a1c7be08415a22f448b723d246d5a0f93fef218950a02e48f49a06c044fce5fd1
   languageName: node
   linkType: hard
 
@@ -9988,12 +9975,12 @@ __metadata:
   linkType: hard
 
 "minimatch@npm:^11.0.1, minimatch@npm:^11.0.30, minimatch@npm:^11.0.8":
-  version: 11.0.31
-  resolution: "minimatch@npm:11.0.31"
+  version: 11.0.33
+  resolution: "minimatch@npm:11.0.33"
   dependencies:
-    "@isaacs/nonrecursive-glob-match": "npm:^1.1.14"
+    "@isaacs/nonrecursive-glob-match": "npm:^1.1.15"
     brace-expansion: "npm:^5.1.6"
-  checksum: 10c0/9117250396cee1f71bb6e191f76193fe0ed802e955913ca6dfe0f4dc7b0858a340f729abb34ca235043edb805e59126a120830d60d3cbbd5a9dfa7ed34dc4a34
+  checksum: 10c0/ae1b4ae52bffefdcf7e991e20e9b72c902c076cecf749ddffd7e266b708404a172fe4a7b51d20fa16110b4518fa585daa12392b6d03acad2ea3c226d77f0cb77
   languageName: node
   linkType: hard
 
@@ -10053,9 +10040,9 @@ __metadata:
   dependencies:
     "@fontsource-variable/geist": "npm:6.0.2"
     "@fontsource-variable/geist-mono": "npm:6.0.2"
-    "@fontsource-variable/inter": "npm:6.0.2"
+    "@fontsource-variable/inter": "npm:6.0.3"
     "@fontsource/geist": "npm:6.0.2"
-    "@fontsource/inter": "npm:6.0.2"
+    "@fontsource/inter": "npm:6.0.3"
     "@radix-ui/react-portal": "npm:1.3.3"
     "@radix-ui/react-tabs": "npm:1.2.8"
     "@resvg/resvg-js": "npm:2.6.2"
@@ -11709,9 +11696,9 @@ __metadata:
   languageName: node
   linkType: hard
 
-"stream-markdown-parser@npm:1.2.43":
-  version: 1.2.43
-  resolution: "stream-markdown-parser@npm:1.2.43"
+"stream-markdown-parser@npm:1.2.44":
+  version: 1.2.44
+  resolution: "stream-markdown-parser@npm:1.2.44"
   dependencies:
     markdown-it-container: "npm:^4.0.0"
     markdown-it-footnote: "npm:^4.0.0"
@@ -11720,7 +11707,7 @@ __metadata:
     markdown-it-sup: "npm:^2.0.0"
     markdown-it-task-checkbox: "npm:^1.0.6"
     markdown-it-ts: "npm:^1.1.8"
-  checksum: 10c0/cee2880c7b4b4badf0aaa2ff85d27de8616b7b4b99ddc058c7402349d81090bbf8a42fe5f81069cb2a1d8d83991b94218dec2a9059717bdc09d73969eebf5c73
+  checksum: 10c0/7604ebdda8ccf7204bef5cfcbb0f8e8c2a886091c9ef408324ad4eff8efc4d0ed95a7962bd75cbd4599b9457e4ffa4d06f96bbb0b4d52e3afac32b21063ee572
   languageName: node
   linkType: hard
 
@@ -11844,9 +11831,9 @@ __metadata:
   linkType: hard
 
 "tar@npm:^8.0.2":
-  version: 8.2.3
-  resolution: "tar@npm:8.2.3"
-  checksum: 10c0/a77d440c82e2bca987b5213d13d93cf631f8b907fc96acdc304d8ff0edb195ab37f042c891bd45f7fe9ce82c692c8ee04f2c7bdb9f370d47e70fbe827a3cc2aa
+  version: 8.2.4
+  resolution: "tar@npm:8.2.4"
+  checksum: 10c0/4b5a94435b661e0f84e56712d53c89bd8d15d6c51f39d92095a41a8a67c6f59c95402ecce1c9089b6976b749fd5216b2d633c43b46770a39c423e6e8a37840da
   languageName: node
   linkType: hard
 

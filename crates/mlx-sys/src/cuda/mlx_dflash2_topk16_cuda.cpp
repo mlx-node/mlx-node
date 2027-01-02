@@ -16,6 +16,23 @@ static const char dflash2_topk16_source[] =
 #include "cuda/dflash2_topk16.cu.inc"
     ;
 
+static constexpr const char* kDflash2Topk16Entries[] = {
+    "mlx_dflash2_topk16_slice<0>",
+    "mlx_dflash2_topk16_slice<1>",
+    "mlx_dflash2_topk16_slice<2>",
+    "mlx_dflash2_topk16_merge",
+    "mlx_dflash2_topk16_cuda_kernel",
+};
+
+CUfunction dflash2_topk16_kernel(cu::Device& device, std::string_view entry) {
+  return cu::jit_bundled_kernel(
+      device,
+      "mlx_node_dflash2_topk16",
+      std::string_view(dflash2_topk16_source, sizeof(dflash2_topk16_source) - 1),
+      kDflash2Topk16Entries,
+      entry);
+}
+
 static const char dflash2_selector_edges_source[] =
 #include "cuda/dflash2_selector_edges.cu.inc"
     ;
@@ -96,8 +113,8 @@ public:
           "mlx_dflash2_topk16_slice<1>",
           "mlx_dflash2_topk16_slice<2>",
       };
-      auto slice_kernel = cu::jit_kernel(
-          encoder.device(), dflash2_topk16_source, kSliceEntries[dtype]);
+      auto slice_kernel =
+          dflash2_topk16_kernel(encoder.device(), kSliceEntries[dtype]);
       cu::KernelArgs sargs;
       sargs.append(input);
       sargs.append<int32_t>(vocab);
@@ -114,8 +131,8 @@ public:
       encoder.set_input_array(part_values);
       encoder.set_output_array(ids);
       encoder.set_output_array(values);
-      auto merge_kernel = cu::jit_kernel(
-          encoder.device(), dflash2_topk16_source, "mlx_dflash2_topk16_merge");
+      auto merge_kernel =
+          dflash2_topk16_kernel(encoder.device(), "mlx_dflash2_topk16_merge");
       cu::KernelArgs margs;
       margs.append(part_ids);
       margs.append(part_values);
@@ -136,8 +153,8 @@ public:
     args.append<int64_t>(row_stride);
     args.append(ids);
     args.append(values);
-    auto kernel = cu::jit_kernel(
-        encoder.device(), dflash2_topk16_source, "mlx_dflash2_topk16_cuda_kernel");
+    auto kernel = dflash2_topk16_kernel(
+        encoder.device(), "mlx_dflash2_topk16_cuda_kernel");
     encoder.add_kernel_node_raw(
         kernel, dim3(rows, 1, 1), dim3(256, 1, 1), {}, 0, args.args());
   }
