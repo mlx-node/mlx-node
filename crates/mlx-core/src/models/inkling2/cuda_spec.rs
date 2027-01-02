@@ -1067,13 +1067,14 @@ impl DsparkStepper for Inkling2CudaDFlash2Stepper<'_> {
             cache.eval_pending_state()?;
         }
         self.ctx.eval()?;
-        let empty = DFlash2ContextCache::new(
+        let empty = DFlash2ContextCache::new_with_guard_slots(
             &self
                 .inner
                 .dflash2
                 .as_ref()
                 .ok_or_else(|| Error::from_reason("Inkling2 DFlash2 disappeared"))?
                 .config,
+            crate::models::qwen3_5::dflash2::DRAFT_RING_GUARD_SLOTS,
         );
         let ctx = std::mem::replace(&mut self.ctx, empty);
         self.inner.cuda_dflash2_ctx = Some(ctx);
@@ -1784,7 +1785,10 @@ impl Inkling2Inner {
         self.cuda_cache = Some(alloc_cache(self)?);
         if let Some(ref draft) = self.dflash2 {
             if self.cuda_dflash2_ctx.is_none() {
-                self.cuda_dflash2_ctx = Some(DFlash2ContextCache::new(&draft.config));
+                self.cuda_dflash2_ctx = Some(DFlash2ContextCache::new_with_guard_slots(
+                    &draft.config,
+                    crate::models::qwen3_5::dflash2::DRAFT_RING_GUARD_SLOTS,
+                ));
             }
             self.cuda_dspark_ctx = None;
         } else if let Some(ref draft) = self.dspark {
@@ -1851,10 +1855,12 @@ impl FlatDsparkBackend for Inkling2Inner {
         }
 
         if let Some(ref draft) = self.dflash2 {
-            let mut ctx = self
-                .cuda_dflash2_ctx
-                .take()
-                .unwrap_or_else(|| DFlash2ContextCache::new(&draft.config));
+            let mut ctx = self.cuda_dflash2_ctx.take().unwrap_or_else(|| {
+                DFlash2ContextCache::new_with_guard_slots(
+                    &draft.config,
+                    crate::models::qwen3_5::dflash2::DRAFT_RING_GUARD_SLOTS,
+                )
+            });
             // Scan all prompt tokens up front so adaptive narrow/wide draft
             // head selection is established before the first decode proposal.
             ctx.observe_tokens(&prefix.prefill_tokens);

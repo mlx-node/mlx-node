@@ -12,7 +12,7 @@ use crate::engine::spec_paged::SpecPagedCache;
 use crate::transformer::kv_cache_spec::{
     AttentionKind, KVCacheCoordinator, KVCacheGroup, LayerKVCacheRoute, LayerKVCacheSpec,
 };
-use crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter;
+use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, SeqId};
 
 /// The runtime manager owned by one model-independent KV cache group.
 ///
@@ -548,6 +548,30 @@ impl HybridKVCacheCoordinator {
         for group_id in 0..self.inner.groups().len() {
             self.adapter_mut(group_id)?
                 .compact_kv_path_for(seq_id, anchor, accepted_rows)?;
+        }
+        Ok(())
+    }
+
+    /// Compact accepted speculative verify-tree KV slots `[anchor + accepted_rows[d]] -> [anchor + d]`
+    /// across multiple distinct sequences in ONE batched GPU launch per KV group (Global + SWA).
+    /// Restores `pending_pool_writes` across all groups if any group fails validation or graph
+    /// construction so no partial mutation leaks.
+    pub fn compact_kv_paths_batch_all(
+        &mut self,
+        lanes: &[(SeqId, u32, &[usize])],
+    ) -> std::result::Result<(), String> {
+        if lanes.is_empty() {
+            return Ok(());
+        }
+        let snapshot = self.snapshot_pending_pool_writes_all();
+        for group_id in 0..self.inner.groups().len() {
+            if let Err(err) = self
+                .adapter_mut(group_id)
+                .and_then(|adapter| adapter.compact_kv_paths_batch(lanes))
+            {
+                self.restore_pending_pool_writes_all(snapshot);
+                return Err(err);
+            }
         }
         Ok(())
     }

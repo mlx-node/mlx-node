@@ -6,6 +6,16 @@
 // Compiles cleanly as an empty translation unit when `MLX_NODE_CUDA_ENABLED`
 // is not defined (macOS Metal and CPU-only builds).
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #include "cuda/inkling2/common.h"
 
 #ifdef MLX_NODE_CUDA_ENABLED
@@ -20,7 +30,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -46,11 +58,223 @@ void commit_if_kv_pool_read(
 
 namespace {
 
+bool ink2_disk_cache_enabled() {
+  static const bool enabled = []() {
+#if defined(_WIN32)
+    wchar_t buf[16] = {};
+    DWORD len = GetEnvironmentVariableW(L"MLX_CUDA_DISK_CACHE", buf, 16);
+    if (len == 1 && buf[0] == L'0') {
+      return false;
+    }
+    return true;
+#else
+    const char* v = std::getenv("MLX_CUDA_DISK_CACHE");
+    return !(v && v[0] == '0' && v[1] == '\0');
+#endif
+  }();
+  return enabled;
+}
+
+struct Ink2BundledTable {
+  std::deque<std::string> entry_storage;
+  std::unordered_map<std::string_view, CUfunction> kernels;
+};
+
+struct Ink2TlBundleKey {
+  int dev_id;
+  const char* tag;
+  bool operator==(const Ink2TlBundleKey& o) const noexcept {
+    return dev_id == o.dev_id && (tag == o.tag || std::strcmp(tag, o.tag) == 0);
+  }
+};
+
+struct Ink2TlBundleKeyHash {
+  size_t operator()(const Ink2TlBundleKey& k) const noexcept {
+    size_t h = std::hash<int>{}(k.dev_id);
+    h ^= std::hash<std::string_view>{}(std::string_view(k.tag)) +
+        0x9e3779b9u + (h << 6) + (h >> 2);
+    return h;
+  }
+};
+
+std::shared_ptr<const Ink2BundledTable> get_or_build_bundled_table(
+    mlx::core::cu::Device& device,
+    const char* tag,
+    std::string_view src,
+    const std::vector<const char*>& entries) {
+  namespace cu = mlx::core::cu;
+  const int dev_id = device.cuda_device();
+  const std::string map_key = std::to_string(dev_id) + ":" + tag;
+
+  static auto* mu = new std::mutex();
+  static auto* tables =
+      new std::unordered_map<std::string, std::shared_ptr<const Ink2BundledTable>>();
+
+  std::lock_guard<std::mutex> lk(*mu);
+  if (auto it = tables->find(map_key); it != tables->end()) {
+    return it->second;
+  }
+
+  uint64_t module_hash = cu::fnv1a_64(src);
+  for (const char* name : entries) {
+    module_hash ^=
+        cu::fnv1a_64(name) + 0x9e3779b97f4a7c15ULL + (module_hash << 6) + (module_hash >> 2);
+  }
+  const bool use_disk_cache = ink2_disk_cache_enabled();
+  const std::string module_name = use_disk_cache
+      ? ("mlx_node_ink2_" + std::string(tag) + "_" + std::to_string(module_hash) +
+         "_" + cu::jit_cache_signature(device))
+      : ("mlx_node_ink2_" + std::string(tag) + "_" + std::to_string(module_hash) +
+         "_" + std::to_string(device.compute_capability_major()) + "_" +
+         std::to_string(device.compute_capability_minor()));
+
+  auto& module = cu::get_jit_module(
+      device,
+      module_name,
+      [&] {
+        std::vector<std::string> names;
+        names.reserve(entries.size());
+        for (const char* name : entries) {
+          names.emplace_back(name);
+        }
+        return std::make_tuple(false, std::string(src), std::move(names));
+      },
+      /*use_disk_cache=*/use_disk_cache);
+
+  auto built = std::make_shared<Ink2BundledTable>();
+  built->kernels.reserve(entries.size());
+  for (const char* name : entries) {
+    CUfunction fn = module.get_kernel(name);
+    built->entry_storage.emplace_back(name);
+    built->kernels.emplace(std::string_view(built->entry_storage.back()), fn);
+  }
+  std::shared_ptr<const Ink2BundledTable> table = std::move(built);
+  tables->emplace(map_key, table);
+  return table;
+}
+
+}  // namespace
+
+CUfunction ink2_jit_bundled_kernel(
+    mlx::core::cu::Device& device,
+    const char* tag,
+    std::string_view src,
+    const std::vector<const char*>& entries,
+    std::string_view entry) {
+  const int dev_id = device.cuda_device();
+  thread_local std::unordered_map<
+      Ink2TlBundleKey,
+      std::shared_ptr<const Ink2BundledTable>,
+      Ink2TlBundleKeyHash>
+      tl_tables;
+
+  const Ink2TlBundleKey key{dev_id, tag};
+  if (auto it = tl_tables.find(key); it != tl_tables.end()) {
+    const auto& kernels = it->second->kernels;
+    if (auto kit = kernels.find(entry); kit != kernels.end()) {
+      return kit->second;
+    }
+    return mlx::core::cu::jit_kernel(device, src, entry);
+  }
+
+  bool in_bundle = false;
+  for (const char* name : entries) {
+    if (entry == name) {
+      in_bundle = true;
+      break;
+    }
+  }
+  if (!in_bundle) {
+    return mlx::core::cu::jit_kernel(device, src, entry);
+  }
+
+  auto table = get_or_build_bundled_table(device, tag, src, entries);
+  tl_tables[key] = table;
+  if (auto kit = table->kernels.find(entry); kit != table->kernels.end()) {
+    return kit->second;
+  }
+  return mlx::core::cu::jit_kernel(device, src, entry);
+}
+
+void ink2_jit_warm_bundle(
+    mlx::core::cu::Device& device,
+    const char* tag,
+    std::string_view src,
+    const std::vector<const char*>& entries) {
+  if (entries.empty()) {
+    return;
+  }
+  (void)get_or_build_bundled_table(device, tag, src, entries);
+}
+
+namespace {
+
 using namespace mlx::core;
 
 static const char kInk2PagedOpsCudaSrc[] =
+#include "cuda/ptx_helpers.cu.inc"
 #include "cuda/inkling2_paged_ops.cu.inc"
     ;
+
+const std::vector<const char*>& paged_ops_bundle_entries(
+    mlx::core::cu::Device& device) {
+  static const std::vector<const char*> kEntriesSm80 = {
+      "ink2_gate_sink_cuda<false>",
+      "ink2_gate_sink_cuda<true>",
+      "ink2_situ_cuda<false>",
+      "ink2_situ_cuda<true>",
+      "ink2_loop_blend_rms_norm_cuda<false>",
+      "ink2_loop_blend_rms_norm_cuda<true>",
+      "ink2_pair_rms_norm_cuda<false>",
+      "ink2_pair_rms_norm_cuda<true>",
+      "ink2_sconv_k4_cuda<false>",
+      "ink2_sconv_k4_cuda<true>",
+      "ink2_sconv_k4_ragged_cuda<false>",
+      "ink2_sconv_k4_ragged_cuda<true>",
+      "ink2_qr_clip_cuda<false>",
+      "ink2_qr_clip_cuda<true>",
+      "ink2_sconv_k4_kv_prep_cuda<false>",
+      "ink2_sconv_k4_kv_prep_cuda<true>",
+      "ink2_sconv_k4_kv_prep_paged_cuda",
+      "ink2_sconv_k4_kv_prep_paged_i8_tile32_cuda",
+      "ink2_qr_clip_sconv_k4_kv_prep_paged_cuda",
+      "ink2_qr_clip_sconv_k4_kv_prep_paged_i8_tile32_cuda",
+      "ink2_paged_kv_path_commit_cuda",
+      "ink2_paged_kv_path_commit_batch_cuda",
+      "ink2_block_attn_res_u8_cuda<false, false>",
+      "ink2_block_attn_res_u8_cuda<false, true>",
+      "ink2_block_attn_res_u8_cuda<true, false>",
+      "ink2_block_attn_res_u8_cuda<true, true>",
+      "ink2_block_attn_res_cuda<false, false>",
+      "ink2_block_attn_res_cuda<false, true>",
+      "ink2_block_attn_res_cuda<true, false>",
+      "ink2_block_attn_res_cuda<true, true>",
+      "ink2_lm_head_softcap_cuda",
+      "ink2_lm_head_softcap_argmax_stage1_cuda",
+      "ink2_lm_head_softcap_argmax_stage2_cuda",
+      "ink2_oproj_sconv_k4_ragged_cuda<false, 1>",
+      "ink2_oproj_sconv_k4_ragged_cuda<false, 2>",
+      "ink2_oproj_sconv_k4_ragged_cuda<false, 3>",
+      "ink2_oproj_sconv_k4_ragged_cuda<false, 4>",
+      "ink2_oproj_sconv_k4_ragged_cuda<true, 1>",
+      "ink2_oproj_sconv_k4_ragged_cuda<true, 2>",
+      "ink2_oproj_sconv_k4_ragged_cuda<true, 3>",
+      "ink2_oproj_sconv_k4_ragged_cuda<true, 4>",
+  };
+  static const std::vector<const char*> kEntriesBase(
+      kEntriesSm80.begin(), kEntriesSm80.end() - 8);
+  return (device.compute_capability_major() >= 8) ? kEntriesSm80 : kEntriesBase;
+}
+
+inline CUfunction paged_ops_kernel(
+    mlx::core::cu::Device& device, std::string_view entry) {
+  return ink2_jit_bundled_kernel(
+      device,
+      "paged_ops",
+      std::string_view(kInk2PagedOpsCudaSrc, sizeof(kInk2PagedOpsCudaSrc) - 1),
+      paged_ops_bundle_entries(device),
+      entry);
+}
 
 // ============================================================================
 // Host-side parameter structs matching `inkling2_paged_ops.cu.inc` byte-for-byte
@@ -266,6 +490,18 @@ struct Ink2LmHeadSoftcapParams {
   uint32_t _pad;
 };
 static_assert(sizeof(Ink2LmHeadSoftcapParams) == 32);
+
+struct Ink2OProjSconvRaggedParams {
+  uint32_t seq_len;
+  uint32_t out_dim;
+  uint32_t in_dim;
+  uint32_t num_seqs;
+  uint32_t packed_hist;
+  uint32_t res_a_stride;
+  uint32_t flags;
+  uint32_t hist_f32_mask;
+};
+static_assert(sizeof(Ink2OProjSconvRaggedParams) == 32);
 
 // ============================================================================
 // Common CUDA helpers
@@ -829,7 +1065,7 @@ class Inkling2GateSinkCuda final : public Primitive {
     const char* entry = (out_dtype_ == float32)
         ? "ink2_gate_sink_cuda<true>"
         : "ink2_gate_sink_cuda<false>";
-    CUfunction fn = cu::jit_kernel(encoder.device(), kInk2PagedOpsCudaSrc, entry);
+    CUfunction fn = paged_ops_kernel(encoder.device(), entry);
 
     cu::KernelArgs args;
     args.append(o);
@@ -930,7 +1166,7 @@ class Inkling2SituCuda final : public Primitive {
     const char* entry = (out_dtype_ == float32)
         ? "ink2_situ_cuda<true>"
         : "ink2_situ_cuda<false>";
-    CUfunction fn = cu::jit_kernel(encoder.device(), kInk2PagedOpsCudaSrc, entry);
+    CUfunction fn = paged_ops_kernel(encoder.device(), entry);
 
     cu::KernelArgs args;
     args.append(gate_up);
@@ -1052,7 +1288,7 @@ class Inkling2LoopBlendRmsNormCuda final : public Primitive {
     const char* entry = (out_dtype_ == float32)
         ? "ink2_loop_blend_rms_norm_cuda<true>"
         : "ink2_loop_blend_rms_norm_cuda<false>";
-    CUfunction fn = cu::jit_kernel(encoder.device(), kInk2PagedOpsCudaSrc, entry);
+    CUfunction fn = paged_ops_kernel(encoder.device(), entry);
 
     cu::KernelArgs args;
     args.append(dest);
@@ -1140,7 +1376,7 @@ class Inkling2PairRmsNormCuda final : public Primitive {
     const char* entry = (out_dtype_ == float32)
         ? "ink2_pair_rms_norm_cuda<true>"
         : "ink2_pair_rms_norm_cuda<false>";
-    CUfunction fn = cu::jit_kernel(encoder.device(), kInk2PagedOpsCudaSrc, entry);
+    CUfunction fn = paged_ops_kernel(encoder.device(), entry);
 
     cu::KernelArgs args;
     args.append(dest);
@@ -1250,7 +1486,7 @@ class Inkling2ShortConvK4Cuda final : public Primitive {
     const char* entry = (out_dtype_ == float32)
         ? "ink2_sconv_k4_cuda<true>"
         : "ink2_sconv_k4_cuda<false>";
-    CUfunction fn = cu::jit_kernel(encoder.device(), kInk2PagedOpsCudaSrc, entry);
+    CUfunction fn = paged_ops_kernel(encoder.device(), entry);
 
     cu::KernelArgs args;
     args.append(x);
@@ -1426,7 +1662,7 @@ class Inkling2ShortConvK4RaggedCuda final : public Primitive {
     const char* entry = (out_dtype_ == float32)
         ? "ink2_sconv_k4_ragged_cuda<true>"
         : "ink2_sconv_k4_ragged_cuda<false>";
-    CUfunction fn = cu::jit_kernel(encoder.device(), kInk2PagedOpsCudaSrc, entry);
+    CUfunction fn = paged_ops_kernel(encoder.device(), entry);
 
     cu::KernelArgs args;
     args.append(x);
@@ -1574,7 +1810,7 @@ class Inkling2QrClipCuda final : public Primitive {
     const char* entry = (q_dtype_ == float32)
         ? "ink2_qr_clip_cuda<true>"
         : "ink2_qr_clip_cuda<false>";
-    CUfunction fn = cu::jit_kernel(encoder.device(), kInk2PagedOpsCudaSrc, entry);
+    CUfunction fn = paged_ops_kernel(encoder.device(), entry);
 
     cu::KernelArgs args;
     args.append(q_in);
@@ -1786,7 +2022,7 @@ class Inkling2ShortConvK4KvPrepCuda final : public Primitive {
     const char* entry = (out_dtype_ == float32)
         ? "ink2_sconv_k4_kv_prep_cuda<true>"
         : "ink2_sconv_k4_kv_prep_cuda<false>";
-    CUfunction fn = cu::jit_kernel(encoder.device(), kInk2PagedOpsCudaSrc, entry);
+    CUfunction fn = paged_ops_kernel(encoder.device(), entry);
 
     cu::KernelArgs args;
     args.append(k_in);
@@ -2073,9 +2309,8 @@ class Inkling2ShortConvK4KvPrepPagedCuda final : public Primitive {
     const bool use_tile32 = seq_len >= 32u && kv_mode_ == 0u &&
         block_size_ == 32u && head_dim_ == 128u &&
         is_ptr_aligned(outputs[1], 16u);
-    CUfunction fn = cu::jit_kernel(
+    CUfunction fn = paged_ops_kernel(
         encoder.device(),
-        kInk2PagedOpsCudaSrc,
         use_tile32 ? "ink2_sconv_k4_kv_prep_paged_i8_tile32_cuda"
                    : "ink2_sconv_k4_kv_prep_paged_cuda");
 
@@ -2441,9 +2676,8 @@ class Inkling2QrClipSconvK4KvPrepPagedCuda final : public Primitive {
     const bool use_tile32 = seq_len >= 32u && kv_mode_ == 0u &&
         block_size_ == 32u && head_dim_ == 128u &&
         is_ptr_aligned(outputs[3], 16u);
-    CUfunction fn = cu::jit_kernel(
+    CUfunction fn = paged_ops_kernel(
         encoder.device(),
-        kInk2PagedOpsCudaSrc,
         use_tile32 ? "ink2_qr_clip_sconv_k4_kv_prep_paged_i8_tile32_cuda"
                    : "ink2_qr_clip_sconv_k4_kv_prep_paged_cuda");
 
@@ -2636,8 +2870,8 @@ class Inkling2PagedKvPathCommitCuda final : public Primitive {
         0u,
         static_cast<uint64_t>(pool_capacity)};
 
-    CUfunction fn = cu::jit_kernel(
-        encoder.device(), kInk2PagedOpsCudaSrc, "ink2_paged_kv_path_commit_cuda");
+    CUfunction fn = paged_ops_kernel(
+        encoder.device(), "ink2_paged_kv_path_commit_cuda");
 
     cu::KernelArgs args;
     args.append(outputs[0]);
@@ -2770,10 +3004,8 @@ class Inkling2PagedKvPathCommitBatchCuda final : public Primitive {
     if (src_copied) encoder.add_temporary(src_c);
     if (dst_copied) encoder.add_temporary(dst_c);
 
-    CUfunction fn = cu::jit_kernel(
-        encoder.device(),
-        kInk2PagedOpsCudaSrc,
-        "ink2_paged_kv_path_commit_batch_cuda");
+    CUfunction fn = paged_ops_kernel(
+        encoder.device(), "ink2_paged_kv_path_commit_batch_cuda");
 
     constexpr size_t kMaxChunkLayers = 64u;
     for (size_t l0 = 0; l0 < num_layers_;) {
@@ -3033,7 +3265,7 @@ class Inkling2BlockAttnResCuda final : public Primitive {
     const char* entry = vec8_ok
         ? kU8Entries[out_dtype_ == float32 ? 1 : 0][all_bf16 ? 1 : 0]
         : kEntries[out_dtype_ == float32 ? 1 : 0][vec4_ok ? 1 : 0];
-    CUfunction fn = cu::jit_kernel(encoder.device(), kInk2PagedOpsCudaSrc, entry);
+    CUfunction fn = paged_ops_kernel(encoder.device(), entry);
 
     cu::KernelArgs args;
     for (uint32_t k = 0; k < 8u; ++k) {
@@ -3130,8 +3362,8 @@ class Inkling2LmHeadSoftcapCuda final : public Primitive {
     Ink2LmHeadSoftcapParams params{
         rows, out_cols_, logits_stride, bias_stride, softcap_, 0u, flags, 0u};
 
-    CUfunction fn = cu::jit_kernel(
-        encoder.device(), kInk2PagedOpsCudaSrc, "ink2_lm_head_softcap_cuda");
+    CUfunction fn = paged_ops_kernel(
+        encoder.device(), "ink2_lm_head_softcap_cuda");
 
     cu::KernelArgs args;
     args.append(logits);
@@ -3227,10 +3459,8 @@ class Inkling2LmHeadSoftcapArgmaxCuda final : public Primitive {
     encoder.set_output_array(partial_vals);
     encoder.set_output_array(partial_idxs);
 
-    CUfunction fn1 = cu::jit_kernel(
-        encoder.device(),
-        kInk2PagedOpsCudaSrc,
-        "ink2_lm_head_softcap_argmax_stage1_cuda");
+    CUfunction fn1 = paged_ops_kernel(
+        encoder.device(), "ink2_lm_head_softcap_argmax_stage1_cuda");
 
     cu::KernelArgs args1;
     args1.append(logits);
@@ -3250,10 +3480,8 @@ class Inkling2LmHeadSoftcapArgmaxCuda final : public Primitive {
     encoder.set_input_array(partial_idxs);
     encoder.set_output_array(out_ids);
 
-    CUfunction fn2 = cu::jit_kernel(
-        encoder.device(),
-        kInk2PagedOpsCudaSrc,
-        "ink2_lm_head_softcap_argmax_stage2_cuda");
+    CUfunction fn2 = paged_ops_kernel(
+        encoder.device(), "ink2_lm_head_softcap_argmax_stage2_cuda");
 
     cu::KernelArgs args2;
     args2.append(partial_vals);
@@ -3270,6 +3498,210 @@ class Inkling2LmHeadSoftcapArgmaxCuda final : public Primitive {
   float softcap_;
   bool has_bias_;
   bool bias_round_bf16_;
+};
+
+// ============================================================================
+// 15. Inkling2OProjSconvResidualCuda
+//     Single-kernel fused o_proj (BF16 dense or SymQ8 U32/I8) + static k=4
+//     ragged/tree ShortConv + optional residual + optional tape (T <= 32).
+// ============================================================================
+class Inkling2OProjSconvResidualCuda final : public Primitive {
+ public:
+  Inkling2OProjSconvResidualCuda(
+      Stream s,
+      uint32_t rows,
+      uint32_t out_dim,
+      uint32_t in_dim,
+      bool is_q8,
+      bool w_is_signed_i8,
+      uint32_t num_seqs,
+      bool packed_hist,
+      bool has_res_a,
+      bool has_tree,
+      bool emit_tape)
+      : Primitive(s),
+        rows_(rows),
+        out_dim_(out_dim),
+        in_dim_(in_dim),
+        is_q8_(is_q8),
+        w_is_signed_i8_(w_is_signed_i8),
+        num_seqs_(num_seqs),
+        packed_hist_(packed_hist),
+        has_res_a_(has_res_a),
+        has_tree_(has_tree),
+        emit_tape_(emit_tape) {}
+
+  DEFINE_NAME(Inkling2OProjSconvResidualCuda)
+
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs = dynamic_cast<const Inkling2OProjSconvResidualCuda*>(&other);
+    return rhs && rows_ == rhs->rows_ && out_dim_ == rhs->out_dim_ &&
+        in_dim_ == rhs->in_dim_ && is_q8_ == rhs->is_q8_ &&
+        w_is_signed_i8_ == rhs->w_is_signed_i8_ &&
+        num_seqs_ == rhs->num_seqs_ && packed_hist_ == rhs->packed_hist_ &&
+        has_res_a_ == rhs->has_res_a_ && has_tree_ == rhs->has_tree_ &&
+        emit_tape_ == rhs->emit_tape_;
+  }
+
+  std::vector<Shape> output_shapes(const std::vector<array>&) override {
+    Shape y_s{static_cast<int>(rows_), static_cast<int>(out_dim_)};
+    Shape h_s = (num_seqs_ == 1u && !packed_hist_)
+        ? Shape{3, static_cast<int>(out_dim_)}
+        : Shape{static_cast<int>(num_seqs_), 3, static_cast<int>(out_dim_)};
+    if (emit_tape_) {
+      return {y_s, h_s, y_s};
+    }
+    return {y_s, h_s};
+  }
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error(
+        "Inkling2OProjSconvResidualCuda requires CUDA GPU");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
+      override {
+    auto& s = stream();
+    auto& encoder = cu::get_command_encoder(s);
+
+    array y_in = cu::ensure_row_contiguous_aligned<16>(inputs[0], s, encoder);
+    array w = cu::ensure_row_contiguous_aligned<16>(inputs[1], s, encoder);
+    size_t idx = 2;
+    std::optional<array> scales_arr;
+    uint32_t scales_dt = 2u;
+    if (is_q8_) {
+      const auto& sc_in = inputs[idx++];
+      if (sc_in.dtype() == float32) {
+        scales_dt = 0u;
+        scales_arr = cu::ensure_row_contiguous_aligned<4>(sc_in, s, encoder);
+      } else {
+        scales_dt = (sc_in.dtype() == bfloat16) ? 1u : 2u;
+        scales_arr = (((in_dim_ >> 5) & 7u) == 0u)
+            ? cu::ensure_row_contiguous_aligned<16>(sc_in, s, encoder)
+            : cu::ensure_row_contiguous_aligned<2>(sc_in, s, encoder);
+      }
+    }
+    array conv_w = ensure_row_contiguous_cuda(inputs[idx++], s, encoder);
+
+    std::optional<array> cu_arr;
+    if (num_seqs_ > 1u) {
+      cu_arr = cu::ensure_row_contiguous_aligned<4>(inputs[idx++], s, encoder);
+    }
+
+    std::optional<array> ra_arr;
+    uint32_t ra_stride = out_dim_;
+    if (has_res_a_) {
+      auto [ra, rs] =
+          ensure_2d_strided_cuda(inputs[idx++], rows_, out_dim_, s, encoder);
+      ra_stride = rs;
+      ra_arr = std::move(ra);
+    }
+
+    const uint32_t h_count = packed_hist_ ? 1u : num_seqs_;
+    std::vector<array> h_arrs;
+    h_arrs.reserve(h_count);
+    uint32_t hist_f32_mask = 0u;
+    for (uint32_t i = 0; i < h_count; ++i) {
+      array h = ensure_row_contiguous_cuda(inputs[idx++], s, encoder);
+      if (h.dtype() == float32) {
+        hist_f32_mask |= (1u << i);
+      }
+      h_arrs.push_back(std::move(h));
+    }
+
+    std::optional<array> tree_arr;
+    if (has_tree_) {
+      tree_arr = cu::ensure_row_contiguous_aligned<8>(inputs[idx++], s, encoder);
+    }
+
+    auto& y_out = outputs[0];
+    auto& hist_out = outputs[1];
+    y_out.set_data(cu::malloc_async(y_out.nbytes(), encoder));
+    hist_out.set_data(cu::malloc_async(hist_out.nbytes(), encoder));
+    array* tape_out = nullptr;
+    if (emit_tape_) {
+      tape_out = &outputs[2];
+      tape_out->set_data(cu::malloc_async(tape_out->nbytes(), encoder));
+    }
+
+    encoder.set_input_array(y_in);
+    encoder.set_input_array(w);
+    if (is_q8_) encoder.set_input_array(*scales_arr);
+    encoder.set_input_array(conv_w);
+    if (num_seqs_ > 1u) encoder.set_input_array(*cu_arr);
+    if (has_res_a_) encoder.set_input_array(*ra_arr);
+    for (uint32_t i = 0; i < h_count; ++i) {
+      encoder.set_input_array(h_arrs[i]);
+    }
+    if (has_tree_) encoder.set_input_array(*tree_arr);
+    encoder.set_output_array(y_out);
+    encoder.set_output_array(hist_out);
+    if (emit_tape_) encoder.set_output_array(*tape_out);
+
+    const uint32_t flags =
+        (conv_w.dtype() == float32 ? 1u : 0u) |
+        ((has_res_a_ ? 1u : 0u) << 1u) |
+        ((has_res_a_ && ra_arr->dtype() == float32 ? 1u : 0u) << 2u) |
+        ((has_tree_ ? 1u : 0u) << 3u) |
+        ((emit_tape_ ? 1u : 0u) << 4u) |
+        ((w_is_signed_i8_ ? 1u : 0u) << 5u) |
+        (scales_dt << 6u);
+
+    Ink2OProjSconvRaggedParams params{
+        rows_,
+        out_dim_,
+        in_dim_,
+        num_seqs_,
+        packed_hist_ ? 1u : 0u,
+        ra_stride,
+        flags,
+        hist_f32_mask};
+
+    static constexpr const char* kEntries[2][4] = {
+        {"ink2_oproj_sconv_k4_ragged_cuda<false, 1>",
+         "ink2_oproj_sconv_k4_ragged_cuda<false, 2>",
+         "ink2_oproj_sconv_k4_ragged_cuda<false, 3>",
+         "ink2_oproj_sconv_k4_ragged_cuda<false, 4>"},
+        {"ink2_oproj_sconv_k4_ragged_cuda<true, 1>",
+         "ink2_oproj_sconv_k4_ragged_cuda<true, 2>",
+         "ink2_oproj_sconv_k4_ragged_cuda<true, 3>",
+         "ink2_oproj_sconv_k4_ragged_cuda<true, 4>"},
+    };
+    const uint32_t t_tile_idx = (rows_ - 1u) >> 3;
+    CUfunction fn = paged_ops_kernel(
+        encoder.device(), kEntries[is_q8_ ? 1 : 0][t_tile_idx]);
+
+    cu::KernelArgs args;
+    args.append(y_in);
+    args.append(w);
+    if (is_q8_) args.append(*scales_arr); else args.append<CUdeviceptr>(0);
+    args.append(conv_w);
+    if (num_seqs_ > 1u) args.append(*cu_arr); else args.append<CUdeviceptr>(0);
+    if (has_res_a_) args.append(*ra_arr); else args.append<CUdeviceptr>(0);
+    for (uint32_t i = 0; i < 4u; ++i) {
+      if (i < h_count) args.append(h_arrs[i]); else args.append<CUdeviceptr>(0);
+    }
+    if (has_tree_) args.append(*tree_arr); else args.append<CUdeviceptr>(0);
+    args.append(y_out);
+    args.append(hist_out);
+    if (emit_tape_) args.append(*tape_out); else args.append<CUdeviceptr>(0);
+    args.append_ptr(&params);
+
+    encoder.add_kernel_node_raw(
+        fn, dim3(out_dim_ / 16u, 1, 1), dim3(32, 8, 1), {}, 0, args.args());
+  }
+
+ private:
+  uint32_t rows_;
+  uint32_t out_dim_;
+  uint32_t in_dim_;
+  bool is_q8_;
+  bool w_is_signed_i8_;
+  uint32_t num_seqs_;
+  bool packed_hist_;
+  bool has_res_a_;
+  bool has_tree_;
+  bool emit_tape_;
 };
 
 }  // namespace
@@ -4784,6 +5216,153 @@ bool sconv_k4_ragged_cuda(
   }
 }
 
+bool oproj_sconv_k4_ragged_cuda(
+    mlx_array* y_ptr,
+    mlx_array* weight_ptr,
+    mlx_array* scales_ptr,
+    mlx_array* conv_weight_ptr,
+    mlx_array* cu_seqlens_ptr,
+    mlx_array* res_a_ptr,
+    mlx_array* const* hists_ptr,
+    uint32_t num_seqs,
+    bool packed_hist,
+    mlx_array* tree_rows_ptr,
+    mlx_array** out_y,
+    mlx_array** out_history,
+    mlx_array** out_tape) {
+  if (out_y) *out_y = nullptr;
+  if (out_history) *out_history = nullptr;
+  if (out_tape) *out_tape = nullptr;
+  if (!y_ptr || !weight_ptr || !conv_weight_ptr || !hists_ptr ||
+      !out_y || !out_history || num_seqs == 0u || num_seqs > 4u) {
+    return false;
+  }
+  if (num_seqs > 1u && !cu_seqlens_ptr) {
+    return false;
+  }
+  try {
+    if (!cu::is_available() || default_device() != Device::gpu ||
+        cu::device(Device::gpu).compute_capability_major() < 8) {
+      return false;
+    }
+    const auto& y = *reinterpret_cast<array*>(y_ptr);
+    const auto& w = *reinterpret_cast<array*>(weight_ptr);
+    const auto& conv_w = *reinterpret_cast<array*>(conv_weight_ptr);
+    const bool is_q8 = scales_ptr != nullptr;
+    if ((y.ndim() != 2 && y.ndim() != 3) || y.dtype() != bfloat16 ||
+        w.ndim() != 2 || conv_w.ndim() != 2 ||
+        !is_bf16_or_f32(conv_w.dtype())) {
+      return false;
+    }
+    const int t = y.shape(0);
+    const int in_dim = (y.ndim() == 2) ? y.shape(1) : (y.shape(1) * y.shape(2));
+    const int out_dim = w.shape(0);
+    if (t <= 0 || t > 32 || in_dim <= 0 || out_dim <= 0 ||
+        (out_dim % 16) != 0 ||
+        conv_w.shape(0) != out_dim || conv_w.shape(1) != 4) {
+      return false;
+    }
+
+    std::vector<array> inputs = {y, w};
+    bool w_is_signed_i8 = false;
+    if (is_q8) {
+      const auto& sc = *reinterpret_cast<array*>(scales_ptr);
+      if ((in_dim % 32) != 0 || sc.ndim() != 2 ||
+          (sc.dtype() != float16 && sc.dtype() != bfloat16 &&
+           sc.dtype() != float32) ||
+          sc.shape(0) != out_dim || sc.shape(1) != in_dim / 32) {
+        return false;
+      }
+      if (w.dtype() == uint32 && w.shape(1) == in_dim / 4) {
+        w_is_signed_i8 = false;
+      } else if (w.dtype() == int8 && w.shape(1) == in_dim) {
+        w_is_signed_i8 = true;
+      } else {
+        return false;
+      }
+      inputs.push_back(sc);
+    } else {
+      if (w.dtype() != bfloat16 || (in_dim % 16) != 0 ||
+          w.shape(1) != in_dim) {
+        return false;
+      }
+    }
+    inputs.push_back(conv_w);
+
+    if (num_seqs > 1u) {
+      const auto& cu = *reinterpret_cast<array*>(cu_seqlens_ptr);
+      if (cu.ndim() != 1 || cu.dtype() != int32 ||
+          cu.shape(0) != static_cast<int>(num_seqs + 1u)) {
+        return false;
+      }
+      inputs.push_back(cu);
+    }
+    const bool has_res_a = res_a_ptr != nullptr;
+    if (has_res_a) {
+      const auto& ra = *reinterpret_cast<array*>(res_a_ptr);
+      if (ra.ndim() != 2 || ra.shape(0) != t || ra.shape(1) != out_dim ||
+          !is_bf16_or_f32(ra.dtype())) {
+        return false;
+      }
+      inputs.push_back(ra);
+    }
+    const uint32_t h_count = packed_hist ? 1u : num_seqs;
+    for (uint32_t i = 0; i < h_count; ++i) {
+      if (!hists_ptr[i]) return false;
+      const auto& h = *reinterpret_cast<array*>(hists_ptr[i]);
+      if (!is_bf16_or_f32(h.dtype())) return false;
+      if (packed_hist) {
+        if (h.ndim() != 3 || h.shape(0) != static_cast<int>(num_seqs) ||
+            h.shape(1) != 3 || h.shape(2) != out_dim) {
+          return false;
+        }
+      } else {
+        if (h.ndim() != 2 || h.shape(0) != 3 || h.shape(1) != out_dim) {
+          return false;
+        }
+      }
+      inputs.push_back(h);
+    }
+    const bool has_tree = tree_rows_ptr != nullptr;
+    if (has_tree) {
+      const auto& tr = *reinterpret_cast<array*>(tree_rows_ptr);
+      if (!validate_tree_rows_array(tr, t)) {
+        return false;
+      }
+      inputs.push_back(tr);
+    }
+
+    const bool emit_tape = out_tape != nullptr;
+    Shape y_s{t, out_dim};
+    Shape h_s = (num_seqs == 1u && !packed_hist)
+        ? Shape{3, out_dim}
+        : Shape{static_cast<int>(num_seqs), 3, out_dim};
+    auto s = to_stream(Device::gpu);
+    auto prim = std::make_shared<Inkling2OProjSconvResidualCuda>(
+        s, static_cast<uint32_t>(t), static_cast<uint32_t>(out_dim),
+        static_cast<uint32_t>(in_dim), is_q8, w_is_signed_i8, num_seqs,
+        packed_hist, has_res_a, has_tree, emit_tape);
+    std::vector<Shape> out_shapes = {y_s, h_s};
+    std::vector<Dtype> out_dtypes = {bfloat16, bfloat16};
+    if (emit_tape) {
+      out_shapes.push_back(y_s);
+      out_dtypes.push_back(bfloat16);
+    }
+    auto results = array::make_arrays(
+        std::move(out_shapes), std::move(out_dtypes), std::move(prim),
+        std::move(inputs));
+    *out_y = reinterpret_cast<mlx_array*>(new array(std::move(results[0])));
+    *out_history = reinterpret_cast<mlx_array*>(new array(std::move(results[1])));
+    if (emit_tape) {
+      *out_tape = reinterpret_cast<mlx_array*>(new array(std::move(results[2])));
+    }
+    return true;
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("inkling2_oproj_sconv_k4_ragged", e.what());
+    return false;
+  }
+}
+
 mlx_array* lm_head_softcap_cuda_generic(
     mlx_array* logits_ptr,
     mlx_array* bias_ptr,
@@ -4879,10 +5458,13 @@ mlx_array* lm_head_softcap_argmax_cuda_generic(
 namespace mlx_node::muse_glimmer_cuda {
 
 void precompile_inkling2_path_commit_module(mlx::core::cu::Device& device) {
-  (void)mlx::core::cu::jit_kernel(
+  mlx_node::inkling2_cuda::ink2_jit_warm_bundle(
       device,
-      mlx_node::inkling2_cuda::kInk2PagedOpsCudaSrc,
-      "ink2_paged_kv_path_commit_batch_cuda");
+      "paged_ops",
+      std::string_view(
+          mlx_node::inkling2_cuda::kInk2PagedOpsCudaSrc,
+          sizeof(mlx_node::inkling2_cuda::kInk2PagedOpsCudaSrc) - 1),
+      mlx_node::inkling2_cuda::paged_ops_bundle_entries(device));
 }
 
 }  // namespace mlx_node::muse_glimmer_cuda

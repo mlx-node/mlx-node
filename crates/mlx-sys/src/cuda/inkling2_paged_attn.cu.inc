@@ -1836,7 +1836,6 @@ void ink2_paged_prefill_tc_cuda(
   const i32_t w_min_q_pos =
       has_tree ? seq_committed : (seq_committed + w_first_tok);
   const i32_t w_max_q_pos = seq_committed + w_last_tok;
-  const i32_t w_idx_base = cta_last_tok - w_last_tok;
 
   const i32_t pair0 = w0 + group_id;
   const i32_t pair1 = pair0 + 8;
@@ -1866,6 +1865,30 @@ void ink2_paged_prefill_tc_cuda(
   const i32_t q_pos1 = has_tree
       ? (seq_committed + static_cast<i32_t>(depth1))
       : (seq_committed + row1);
+  i32_t w_rel_max_q_pos = w_max_q_pos;
+  i32_t w_rel_min_q_pos = w_min_q_pos;
+  if (has_tree && warp_active) {
+    i32_t tmax = ok0 ? q_pos0 : -0x3fffffff;
+    i32_t tmin = ok0 ? q_pos0 : 0x3fffffff;
+    if (ok1) {
+      tmax = (q_pos1 > tmax) ? q_pos1 : tmax;
+      tmin = (q_pos1 < tmin) ? q_pos1 : tmin;
+    }
+    #pragma unroll
+    for (i32_t off = 16; off >= 1; off >>= 1) {
+      const i32_t omax = __shfl_xor_sync(0xffffffffu, tmax, off);
+      const i32_t omin = __shfl_xor_sync(0xffffffffu, tmin, off);
+      tmax = (omax > tmax) ? omax : tmax;
+      tmin = (omin < tmin) ? omin : tmin;
+    }
+    w_rel_max_q_pos = tmax;
+    w_rel_min_q_pos = tmin;
+  }
+  const i32_t w_rel_idx_base = cta_max_q_pos - w_rel_max_q_pos;
+  const bool warp_tc_relw_ok = !has_tree ||
+      ((w_rel_idx_base >= 0) &&
+       (w_rel_idx_base <= 56) &&
+       ((w_rel_max_q_pos - w_rel_min_q_pos) <= 8));
   const i32_t causal_end0 = seq_committed + row0 + 1;
   const i32_t causal_end1 = seq_committed + row1 + 1;
   const i32_t row_lower0 =
@@ -1961,11 +1984,13 @@ R"cuda(
   // Load R[16, 16] permanently into 4 BF16x2 warp registers (zero sR SMEM!).
   // Pack shifts into 1 register and materialize Toeplitz lanes inside the bias block.
   u32_t a_r[4] = {0u, 0u, 0u, 0u};
-  const i32_t shifts_packed =
-      (ok0 ? (w_last_tok - row0) : 0) | ((ok1 ? (w_last_tok - row1) : 0) << 4);
+  const i32_t shift0_raw = ok0 ? (w_rel_max_q_pos - q_pos0) : 0;
+  const i32_t shift1_raw = ok1 ? (w_rel_max_q_pos - q_pos1) : 0;
+  const i32_t shifts_packed = (shift0_raw & 15) | ((shift1_raw & 15) << 4);
   (void)a_r;
   (void)shifts_packed;
-  (void)w_idx_base;
+  (void)w_rel_idx_base;
+  (void)warp_tc_relw_ok;
 
   const float* r_ptr0 = nullptr;
   const float* r_ptr1 = nullptr;
@@ -1974,21 +1999,20 @@ R"cuda(
     if (has_tree) {
       r_ptr0 = R_base + (static_cast<i64_t>(g_row0) * num_q_heads + q_head0) * 16;
       r_ptr1 = R_base + (static_cast<i64_t>(g_row1) * num_q_heads + q_head1) * 16;
-    } else {
-      if (ok0) {
-        const float* rp0 = R_base + (static_cast<i64_t>(g_row0) * num_q_heads + q_head0) * 16;
-        const float2 r0a = __ldg(reinterpret_cast<const float2*>(rp0 + 2 * tid_in_grp));
-        const float2 r0b = __ldg(reinterpret_cast<const float2*>(rp0 + 8 + 2 * tid_in_grp));
-        a_r[0] = ink2_tc_pack_bf16x2(r0a.x, r0a.y);
-        a_r[2] = ink2_tc_pack_bf16x2(r0b.x, r0b.y);
-      }
-      if (ok1) {
-        const float* rp1 = R_base + (static_cast<i64_t>(g_row1) * num_q_heads + q_head1) * 16;
-        const float2 r1a = __ldg(reinterpret_cast<const float2*>(rp1 + 2 * tid_in_grp));
-        const float2 r1b = __ldg(reinterpret_cast<const float2*>(rp1 + 8 + 2 * tid_in_grp));
-        a_r[1] = ink2_tc_pack_bf16x2(r1a.x, r1a.y);
-        a_r[3] = ink2_tc_pack_bf16x2(r1b.x, r1b.y);
-      }
+    }
+    if (ok0) {
+      const float* rp0 = R_base + (static_cast<i64_t>(g_row0) * num_q_heads + q_head0) * 16;
+      const float2 r0a = __ldg(reinterpret_cast<const float2*>(rp0 + 2 * tid_in_grp));
+      const float2 r0b = __ldg(reinterpret_cast<const float2*>(rp0 + 8 + 2 * tid_in_grp));
+      a_r[0] = ink2_tc_pack_bf16x2(r0a.x, r0a.y);
+      a_r[2] = ink2_tc_pack_bf16x2(r0b.x, r0b.y);
+    }
+    if (ok1) {
+      const float* rp1 = R_base + (static_cast<i64_t>(g_row1) * num_q_heads + q_head1) * 16;
+      const float2 r1a = __ldg(reinterpret_cast<const float2*>(rp1 + 2 * tid_in_grp));
+      const float2 r1b = __ldg(reinterpret_cast<const float2*>(rp1 + 8 + 2 * tid_in_grp));
+      a_r[1] = ink2_tc_pack_bf16x2(r1a.x, r1a.y);
+      a_r[3] = ink2_tc_pack_bf16x2(r1b.x, r1b.y);
     }
   }
   (void)r_ptr0;
@@ -2072,12 +2096,12 @@ R"cuda(
         sK_bf, k_pool_u4, bh0, blk_tokens0, has_b1, bh1, blk_tokens1, tid);
   }
   if constexpr (HAS_REL_W) {
-    if (!has_tree) {
-      const i32_t k_start0 = blk_begin << 5;
-      const i32_t tile_last0 = k_start0 + blk_tokens0 + blk_tokens1 - 1;
-      if (rel_extent > 0 && (cta_min_q_pos - tile_last0) < rel_extent) {
-        ink2_tc_load_wrel_bf16(sW_rel, w4_base, cta_max_q_pos - k_start0, rel_extent, tid);
-      }
+    const i32_t k_start0 = blk_begin << 5;
+    const i32_t tile_last0 = k_start0 + blk_tokens0 + blk_tokens1 - 1;
+    const bool first_tile_has_tree = has_tree && (tile_last0 >= seq_committed);
+    if (!first_tile_has_tree && rel_extent > 0 &&
+        (cta_min_q_pos - tile_last0) < rel_extent) {
+      ink2_tc_load_wrel_bf16(sW_rel, w4_base, cta_max_q_pos - k_start0, rel_extent, tid);
     }
   }
 )cuda"
@@ -2103,11 +2127,11 @@ R"cuda(
     const bool tile_has_tree = has_tree && (tile_last_k >= seq_committed);
     const bool warp_tile_active = warp_active &&
         (k_start <= w_max_q_pos) &&
-        (!LOCAL || (w_min_q_pos - tile_last_k < sliding_window));
+        (!LOCAL || (w_rel_min_q_pos - tile_last_k < sliding_window));
     const bool warp_is_full = !tile_has_tree &&
         (tile_tokens == BK) &&
-        (w_min_q_pos >= k_start + (BK - 1)) &&
-        (!LOCAL || (w_max_q_pos - k_start < sliding_window));
+        (w_rel_min_q_pos >= k_start + (BK - 1)) &&
+        (!LOCAL || (w_rel_max_q_pos - k_start < sliding_window));
 
     u32_t p_frag[4][4];
     if (warp_tile_active) {
@@ -2141,7 +2165,7 @@ R"cuda(
 
       const bool warp_needs_rel = (rel_extent > 0) &&
           (HAS_REL_W || extra.rel_mode != 0u) &&
-          ((w_min_q_pos - tile_last_k) < rel_extent);
+          (tile_has_tree || ((w_rel_min_q_pos - tile_last_k) < rel_extent));
 
       float local_max0 = ink2_neg_inf();
       float local_max1 = ink2_neg_inf();
@@ -2159,7 +2183,7 @@ R"cuda(
           local_max0 = fmaxf(local_max0, fmaxf(s_acc[nt][0], s_acc[nt][1]));
           local_max1 = fmaxf(local_max1, fmaxf(s_acc[nt][2], s_acc[nt][3]));
         }
-      } else if (has_tree) {
+      } else if (has_tree && (tile_has_tree || (HAS_REL_W && !warp_tc_relw_ok))) {
 )cuda"
 R"cuda(
         #pragma unroll
@@ -2279,7 +2303,7 @@ R"cuda(
           const bool odd1 = ((shift1 & 1) != 0);
           float raw_b[4], cur_s[4], nxt_s[4];
           u32_t wb0, wb1, wb2, wb3;
-          ptx_ldmatrix_x4(wb0, wb1, wb2, wb3, &sW_rel[ink2_tc_swiz_wrel(w_idx_base + ld_r0, ld_c8)]);
+          ptx_ldmatrix_x4(wb0, wb1, wb2, wb3, &sW_rel[ink2_tc_swiz_wrel(w_rel_idx_base + ld_r0, ld_c8)]);
           ptx_mma_m16n8k16_bf16_z(raw_b[0], raw_b[1], raw_b[2], raw_b[3], a_r[0], a_r[1], a_r[2], a_r[3], wb0, wb1);
           ink2_tc_shfl_bias_tile(cur_s, raw_b, lane0_e, lane0_o, lane1_e, lane1_o);
           ptx_mma_m16n8k16_bf16_z(raw_b[0], raw_b[1], raw_b[2], raw_b[3], a_r[0], a_r[1], a_r[2], a_r[3], wb2, wb3);
@@ -2292,7 +2316,7 @@ R"cuda(
 
           #pragma unroll
           for (i32_t m = 1; m < 4; ++m) {
-            ptx_ldmatrix_x4(wb0, wb1, wb2, wb3, &sW_rel[ink2_tc_swiz_wrel(w_idx_base + m * 16 + ld_r0, ld_c8)]);
+            ptx_ldmatrix_x4(wb0, wb1, wb2, wb3, &sW_rel[ink2_tc_swiz_wrel(w_rel_idx_base + m * 16 + ld_r0, ld_c8)]);
             ptx_mma_m16n8k16_bf16_z(raw_b[0], raw_b[1], raw_b[2], raw_b[3], a_r[0], a_r[1], a_r[2], a_r[3], wb0, wb1);
             ink2_tc_shfl_bias_tile(nxt_s, raw_b, lane0_e, lane0_o, lane1_e, lane1_o);
             ink2_tc_apply_relw_tile_nt<IS_INT8, LOCAL>(
@@ -2310,7 +2334,7 @@ R"cuda(
             cur_s[0] = nxt_s[0]; cur_s[1] = nxt_s[1]; cur_s[2] = nxt_s[2]; cur_s[3] = nxt_s[3];
           }
 
-          ptx_ldmatrix_x2(wb0, wb1, &sW_rel[ink2_tc_swiz_wrel(w_idx_base + 64 + (lane & 7), ld_c8)]);
+          ptx_ldmatrix_x2(wb0, wb1, &sW_rel[ink2_tc_swiz_wrel(w_rel_idx_base + 64 + (lane & 7), ld_c8)]);
           ptx_mma_m16n8k16_bf16_z(raw_b[0], raw_b[1], raw_b[2], raw_b[3], a_r[0], a_r[1], a_r[2], a_r[3], wb0, wb1);
           ink2_tc_shfl_bias_tile(nxt_s, raw_b, lane0_e, lane0_o, lane1_e, lane1_o);
           ink2_tc_apply_relw_tile_nt<IS_INT8, LOCAL>(
@@ -2603,13 +2627,13 @@ R"cuda(
             sK_bf, k_pool_u4, next_bh0, next_bt0, next_has_b1, next_bh1, next_bt1, tid);
       }
       if constexpr (HAS_REL_W) {
-        if (!has_tree) {
-          const i32_t next_k_start = nlb << 5;
-          const i32_t next_tile_last = next_k_start + next_bt0 + next_bt1 - 1;
-          if (rel_extent > 0 && (cta_min_q_pos - next_tile_last) < rel_extent) {
-            next_has_wrel = true;
-            ink2_tc_fetch_wrel(w_pref0, w_pref1, w4_base, cta_max_q_pos - next_k_start, rel_extent, tid);
-          }
+        const i32_t next_k_start = nlb << 5;
+        const i32_t next_tile_last = next_k_start + next_bt0 + next_bt1 - 1;
+        const bool next_tile_has_tree = has_tree && (next_tile_last >= seq_committed);
+        if (!next_tile_has_tree && rel_extent > 0 &&
+            (cta_min_q_pos - next_tile_last) < rel_extent) {
+          next_has_wrel = true;
+          ink2_tc_fetch_wrel(w_pref0, w_pref1, w4_base, cta_max_q_pos - next_k_start, rel_extent, tid);
         }
       }
     }

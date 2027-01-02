@@ -11,6 +11,20 @@ static const char kv_window_tail_source[] =
 #include "cuda/kv_window_tail.cu.inc"
     ;
 
+static constexpr const char* kKvWindowTailEntries[] = {
+    "mlx_kv_window_tail_cuda_kernel",
+    "mlx_kv_window_tail_batched_cuda_kernel",
+};
+
+CUfunction kv_window_tail_kernel(cu::Device& device, std::string_view entry) {
+  return cu::jit_bundled_kernel(
+      device,
+      "mlx_node_kv_window_tail",
+      std::string_view(kv_window_tail_source, sizeof(kv_window_tail_source) - 1),
+      kKvWindowTailEntries,
+      entry);
+}
+
 struct KvTailCopyParams {
   int64_t src_strides[4];
   int64_t dst_strides[4];
@@ -97,8 +111,8 @@ public:
     args.append<int32_t>(rows);
     args.append<int32_t>(offset);
     args.append<int32_t>(dims);
-    auto kernel = cu::jit_kernel(
-        encoder.device(), kv_window_tail_source, "mlx_kv_window_tail_cuda_kernel");
+    auto kernel = kv_window_tail_kernel(
+        encoder.device(), "mlx_kv_window_tail_cuda_kernel");
     encoder.add_kernel_node_raw(
         kernel, dim3((max_elems + 255) / 256, 2), dim3(256), {}, 0,
         args.args());
@@ -243,9 +257,8 @@ public:
     args.append(block_k);
     args.append(block_v);
     args.append_ptr(&params);
-    auto kernel = cu::jit_kernel(
-        encoder.device(), kv_window_tail_source,
-        "mlx_kv_window_tail_batched_cuda_kernel");
+    auto kernel = kv_window_tail_kernel(
+        encoder.device(), "mlx_kv_window_tail_batched_cuda_kernel");
     encoder.add_kernel_node_raw(
         kernel,
         dim3((params.elems_per_lane + 255) / 256, 2, static_cast<uint32_t>(n)),

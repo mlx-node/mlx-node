@@ -36,8 +36,21 @@ namespace {
 #ifdef MLX_NODE_CUDA_ENABLED
 using mlx::core::array;
 
+constexpr int32_t kHostUploadBoolDTypeCode = 7;
+
 bool known_dtype_code(int32_t code) {
   return code >= 0 && code <= 6;
+}
+
+bool known_host_upload_dtype_code(int32_t code) {
+  return known_dtype_code(code) || code == kHostUploadBoolDTypeCode;
+}
+
+mlx::core::Dtype host_upload_dtype_from_code(int32_t code) {
+  if (code == kHostUploadBoolDTypeCode) {
+    return mlx::core::bool_;
+  }
+  return to_mlx_dtype(code);
 }
 
 mlx_array* wrap(array a) {
@@ -2913,10 +2926,10 @@ mlx_array* mlx_array_from_host_bytes_cuda_pooled(const void* data,
     if (!mlx::core::cu::is_available() ||
         mlx::core::default_device() != mlx::core::Device::gpu ||
         data == nullptr || nbytes <= 8 || (ndim > 0 && shape == nullptr) ||
-        !known_dtype_code(dtype_code)) {
+        !known_host_upload_dtype_code(dtype_code)) {
       return nullptr;
     }
-    const auto dtype = to_mlx_dtype(dtype_code);
+    const auto dtype = host_upload_dtype_from_code(dtype_code);
     mlx::core::Shape target;
     target.reserve(ndim);
     size_t numel = 1;

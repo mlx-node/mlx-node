@@ -113,6 +113,8 @@ bool paged_ops_disk_cache_enabled() {
 static constexpr const char* kHotMusePagedEntries[] = {
     "mlx_muse_qkv_prep_d128_cuda<false>",
     "mlx_muse_qkv_prep_d128_cuda<true>",
+    "mlx_paged_kv_write_f16<false>",
+    "mlx_paged_kv_write_int8<0>",
     "mlx_paged_prefill_tc_d128_gqa16_cuda<0,false,false>",
     "mlx_paged_prefill_tc_d128_gqa16_cuda<0,false,true>",
     "mlx_paged_prefill_tc_d128_gqa16_cuda<0,true,false>",
@@ -121,8 +123,14 @@ static constexpr const char* kHotMusePagedEntries[] = {
     "mlx_paged_prefill_tc_d128_gqa16_cuda<1,false,true>",
     "mlx_paged_prefill_tc_d128_gqa16_cuda<1,true,false>",
     "mlx_paged_prefill_tc_d128_gqa16_cuda<1,true,true>",
+    "mlx_paged_prefill_tc_d128_gqa16_multi_lane_cuda<0,false>",
+    "mlx_paged_prefill_tc_d128_gqa16_multi_lane_cuda<0,true>",
+    "mlx_paged_prefill_tc_d128_gqa16_multi_lane_cuda<1,false>",
+    "mlx_paged_prefill_tc_d128_gqa16_multi_lane_cuda<1,true>",
     "mlx_paged_prefill_reduce_cuda<false>",
     "mlx_paged_prefill_reduce_cuda<true>",
+    "mlx_paged_prefill_reduce_multi_lane_cuda<false>",
+    "mlx_paged_prefill_reduce_multi_lane_cuda<true>",
     "mlx_paged_attention_grouped_gqa16_d128_cuda<1,false,false>",
     "mlx_paged_attention_grouped_gqa16_d128_cuda<1,false,true>",
     "mlx_paged_attention_grouped_gqa16_d128_cuda<1,true,false>",
@@ -2266,8 +2274,8 @@ class PagedKVWriteCuda final : public Primitive {
           "mlx_paged_kv_write_int8<1>",
           "mlx_paged_kv_write_int8<2>",
       };
-      auto kernel = cu::jit_kernel(
-          encoder.device(), kPagedOpsCudaSrc, kInt8Entries[layout_mode]);
+      auto kernel =
+          paged_ops_hot_kernel(encoder.device(), kInt8Entries[layout_mode]);
       cu::KernelArgs args;
       args.append(new_k);
       args.append(new_v);
@@ -2294,7 +2302,7 @@ class PagedKVWriteCuda final : public Primitive {
       const char* entry = values_token_major_
           ? "mlx_paged_kv_write_f16<true>"
           : "mlx_paged_kv_write_f16<false>";
-      auto kernel = cu::jit_kernel(encoder.device(), kPagedOpsCudaSrc, entry);
+      auto kernel = paged_ops_hot_kernel(encoder.device(), entry);
       cu::KernelArgs args;
       args.append(new_k);
       args.append(new_v);
@@ -2980,7 +2988,7 @@ class PagedPrefillAttentionCuda final : public Primitive {
       auto tc_kernel = paged_ops_hot_kernel(encoder.device(), tc_entry);
       constexpr float kLog2E = 1.4426950408889634f;
       const int num_fused = rows_ * group;
-      const uint32_t grid_x = static_cast<uint32_t>((num_fused + 63) / 64);
+      const uint32_t grid_x = static_cast<uint32_t>((num_fused + 127) / 128);
 
       cu::KernelArgs tc_args;
       tc_args.append(q);
@@ -3011,7 +3019,7 @@ class PagedPrefillAttentionCuda final : public Primitive {
 
       encoder.add_kernel_node_raw(
           tc_kernel, dim3(grid_x, num_kv_heads_, splits_),
-          dim3(128, 1, 1), {}, 0, tc_args.args());
+          dim3(256, 1, 1), {}, 0, tc_args.args());
     } else if (use_tc_d256) {
       const bool use_gqa4 = (group >= 4) && ((group % 4) == 0);
       static constexpr const char* kTcEntries[3][2] = {
@@ -3141,9 +3149,12 @@ class PagedPrefillAttentionCuda final : public Primitive {
       reduce_args.append<int32_t>(num_q_heads_);
       reduce_args.append<int32_t>(head_size_);
 
+      const uint32_t reduce_block_x = (head_size_ == 128)
+          ? 128u
+          : static_cast<uint32_t>(kPagedAttnThreads);
       encoder.add_kernel_node_raw(
           reduce_kernel, dim3(rows_, num_q_heads_, 1),
-          dim3(kPagedAttnThreads, 1, 1), {}, 0, reduce_args.args());
+          dim3(reduce_block_x, 1, 1), {}, 0, reduce_args.args());
     }
   }
 
@@ -3195,6 +3206,572 @@ class PagedPrefillAttentionCuda final : public Primitive {
   bool has_gate_;
   int sliding_window_;
   bool has_tree_;
+};
+
+// =============================================================================
+// Primitive 5A: PagedPrefillMultiLaneCuda (batched VerifyTree / prefill, D=128)
+// =============================================================================
+constexpr size_t kPagedMultiLaneMaxLanes = 8;
+
+struct PagedPrefillMultiLaneDesc {
+  uint64_t block_table[8];
+  uint64_t tree_rows[8];
+  int32_t committed[8];
+  int32_t rows[8];
+  int32_t q_row_offset[8];
+  int32_t out_row_offset[8];
+  int32_t splits[8];
+  int32_t tile_base[8];
+  int32_t ws_row_offset[8];
+  int32_t num_lanes;
+  int32_t total_q_tiles;
+  int32_t total_rows;
+  int32_t max_splits;
+};
+static_assert(sizeof(PagedPrefillMultiLaneDesc) == 368);
+
+struct MultiLaneVerifyMetaCuda {
+  int committed_tokens{0};
+  int rows{0};
+  int q_row_offset{0};
+  int out_row_offset{0};
+  int splits{1};
+  bool int8_queries{false};
+  bool has_tree{false};
+
+  bool operator==(const MultiLaneVerifyMetaCuda& o) const {
+    return committed_tokens == o.committed_tokens && rows == o.rows &&
+        q_row_offset == o.q_row_offset && out_row_offset == o.out_row_offset &&
+        splits == o.splits && int8_queries == o.int8_queries &&
+        has_tree == o.has_tree;
+  }
+};
+
+int64_t multi_lane_workspace_floats_cuda(
+    const std::vector<MultiLaneVerifyMetaCuda>& lanes,
+    int num_q_heads,
+    int head_size) {
+  int64_t total_row_splits = 0;
+  for (const auto& ln : lanes) {
+    if (ln.splits > 1) {
+      total_row_splits +=
+          static_cast<int64_t>(ln.rows) * static_cast<int64_t>(ln.splits);
+    }
+  }
+  return total_row_splits * static_cast<int64_t>(num_q_heads) *
+      static_cast<int64_t>(head_size + 2);
+}
+
+void validate_paged_prefill_multi_lane_inputs_cuda(
+    const array& q,
+    const array& k_pool,
+    const array& v_pool,
+    const array& k_scale,
+    const array& v_scale,
+    const array& workspace,
+    const array* gate,
+    const std::vector<const array*>& block_tables,
+    const std::vector<const array*>& tree_rows,
+    const std::vector<MultiLaneVerifyMetaCuda>& lanes,
+    int total_rows,
+    int block_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_size,
+    int sliding_window,
+    KvDtype kv_dtype,
+    float scale,
+    const char* op_name) {
+  auto reject = [&](const char* what) {
+    std::ostringstream msg;
+    msg << "[validator] [" << op_name << "] " << what;
+    throw std::invalid_argument(msg.str());
+  };
+  if (lanes.empty() || lanes.size() > kPagedMultiLaneMaxLanes ||
+      block_tables.size() != lanes.size() || tree_rows.size() != lanes.size()) {
+    reject("num_lanes must be in 1..=8");
+  }
+  if (kv_dtype != KvDtype::Bf16 && kv_dtype != KvDtype::Int8) {
+    reject("kv_dtype must be bf16 or int8");
+  }
+  if (head_size != 128 || (block_size != 16 && block_size != 32)) {
+    reject("requires head_size == 128 and block_size in {16, 32}");
+  }
+  if (num_kv_heads <= 0 || num_q_heads <= 0 || num_q_heads > 65535 ||
+      num_q_heads % num_kv_heads != 0) {
+    reject("invalid head counts");
+  }
+  if (sliding_window < 0) {
+    reject("sliding_window must be >= 0");
+  }
+  if (std::abs(scale * std::sqrt(static_cast<float>(head_size)) - 1.0f) >
+      1e-6f) {
+    reject("scale must be 1/sqrt(head_size)");
+  }
+
+  require_row_contiguous_zero_offset(k_pool, op_name, "k_pool");
+  require_row_contiguous_zero_offset(v_pool, op_name, "v_pool");
+  require_row_contiguous_zero_offset(k_scale, op_name, "k_scale");
+  require_row_contiguous_zero_offset(v_scale, op_name, "v_scale");
+  require_row_contiguous_zero_offset(workspace, op_name, "workspace");
+
+  if (q.dtype() != bfloat16 || q.ndim() != 3 ||
+      q.shape(1) != num_q_heads || q.shape(2) != head_size) {
+    reject("q must be bf16 [total_q_rows, num_q_heads, 128]");
+  }
+  const int q_total_rows = q.shape(0);
+
+  const int x = x_pack_for(kv_dtype);
+  const auto cache_dtype = cache_dtype_for_kv_dtype(kv_dtype);
+  if (k_pool.dtype() != cache_dtype || v_pool.dtype() != cache_dtype ||
+      k_pool.ndim() != 5 || v_pool.ndim() != 4) {
+    reject("requires vLLM rank-5 k_pool and rank-4 v_pool matching kv_dtype");
+  }
+  const int num_blocks = k_pool.shape(0);
+  if (num_blocks <= 0 ||
+      k_pool.shape() !=
+          Shape{num_blocks, num_kv_heads, head_size / x, block_size, x} ||
+      v_pool.shape() !=
+          Shape{num_blocks, num_kv_heads, head_size, block_size}) {
+    reject("vLLM pool shape mismatch");
+  }
+  validate_kv_scales(
+      k_pool, k_scale, v_scale, num_kv_heads, block_size, head_size, kv_dtype,
+      /*read=*/true, op_name);
+
+  int expected_q_offset = 0;
+  int expected_out_offset = 0;
+  for (size_t i = 0; i < lanes.size(); ++i) {
+    const auto& ln = lanes[i];
+    const int max_lane_rows = ln.has_tree ? 32 : kPagedPrefillMaxRows;
+    if (ln.committed_tokens < 0 || ln.rows <= 0 || ln.rows > max_lane_rows ||
+        ln.splits <= 0 || ln.splits > kPagedVerifyMaxSplits) {
+      reject("lane committed/rows/splits out of range");
+    }
+    if (ln.int8_queries) {
+      reject("INT8 queries are not supported by CUDA multi-lane paged prefill");
+    }
+    if (ln.q_row_offset != expected_q_offset) {
+      reject("lane q_row_offset must be packed contiguously");
+    }
+    if (static_cast<int64_t>(ln.q_row_offset) + ln.rows > q_total_rows) {
+      reject("lane q_row_offset + rows exceeds q.shape(0)");
+    }
+    expected_q_offset += ln.rows;
+    if (ln.out_row_offset != expected_out_offset) {
+      reject("lane out_row_offset must be packed contiguously");
+    }
+    expected_out_offset += ln.rows;
+
+    const array* bt = block_tables[i];
+    if (bt == nullptr || bt->dtype() != int32 ||
+        !(bt->ndim() == 1 || (bt->ndim() == 2 && bt->shape(0) == 1))) {
+      reject("block_table must be int32 [table_entries] or [1, table_entries]");
+    }
+    const int64_t needed_blocks =
+        (static_cast<int64_t>(ln.committed_tokens) + ln.rows + block_size - 1) /
+        block_size;
+    if (static_cast<int64_t>(bt->size()) < needed_blocks) {
+      reject("block_table too small for lane");
+    }
+
+    const array* tr = tree_rows[i];
+    if (ln.has_tree) {
+      if (tr == nullptr || tr->dtype() != uint32 || tr->ndim() != 2 ||
+          tr->shape() != Shape{ln.rows, 2}) {
+        reject("tree_rows must be uint32 [rows, 2]");
+      }
+    } else if (tr != nullptr) {
+      reject("unexpected tree_rows for non-tree lane");
+    }
+  }
+  if (expected_out_offset != total_rows || total_rows <= 0) {
+    reject("total_rows mismatch");
+  }
+
+  const int64_t ws_needed =
+      multi_lane_workspace_floats_cuda(lanes, num_q_heads, head_size);
+  if (workspace.dtype() != float32 ||
+      static_cast<int64_t>(workspace.size()) < ws_needed) {
+    reject("workspace too small or wrong dtype");
+  }
+  if (ws_needed > 0) {
+    const array::Data* ws_data = workspace.data_shared_ptr().get();
+    if (ws_data != nullptr) {
+      bool aliases_input =
+          ws_data == q.data_shared_ptr().get() ||
+          ws_data == k_pool.data_shared_ptr().get() ||
+          ws_data == v_pool.data_shared_ptr().get() ||
+          ws_data == k_scale.data_shared_ptr().get() ||
+          ws_data == v_scale.data_shared_ptr().get() ||
+          (gate != nullptr && ws_data == gate->data_shared_ptr().get());
+      for (size_t i = 0; !aliases_input && i < lanes.size(); ++i) {
+        if (block_tables[i] != nullptr &&
+            ws_data == block_tables[i]->data_shared_ptr().get()) {
+          aliases_input = true;
+        }
+        if (tree_rows[i] != nullptr &&
+            ws_data == tree_rows[i]->data_shared_ptr().get()) {
+          aliases_input = true;
+        }
+      }
+      if (aliases_input) {
+        reject(
+            "workspace must not alias q, gate, metadata, or KV pool/scale inputs");
+      }
+    }
+  }
+
+  if (gate != nullptr) {
+    const int gate_cols = num_q_heads * head_size;
+    if (gate->dtype() != bfloat16 ||
+        !((gate->ndim() == 2 && gate->shape() == Shape{total_rows, gate_cols}) ||
+          (gate->ndim() == 3 &&
+           gate->shape() == Shape{total_rows, num_q_heads, head_size}))) {
+      reject("gate must be bf16 [total_rows, Hq*128] or [total_rows, Hq, 128]");
+    }
+  }
+}
+
+class PagedPrefillMultiLaneCuda final : public Primitive {
+ public:
+  PagedPrefillMultiLaneCuda(
+      Stream stream,
+      std::vector<MultiLaneVerifyMetaCuda> lanes,
+      int total_rows,
+      int block_size,
+      int num_q_heads,
+      int num_kv_heads,
+      int head_size,
+      int sliding_window,
+      KvDtype kv_dtype,
+      float scale,
+      bool has_gate)
+      : Primitive(stream),
+        lanes_(std::move(lanes)),
+        total_rows_(total_rows),
+        block_size_(block_size),
+        num_q_heads_(num_q_heads),
+        num_kv_heads_(num_kv_heads),
+        head_size_(head_size),
+        sliding_window_(sliding_window),
+        kv_dtype_(kv_dtype),
+        scale_(scale),
+        has_gate_(has_gate) {
+    tree_count_ = 0;
+    for (const auto& ln : lanes_) {
+      if (ln.has_tree) {
+        ++tree_count_;
+      }
+    }
+  }
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("PagedPrefillMultiLaneCuda requires CUDA");
+  }
+
+  void eval_gpu(
+      const std::vector<array>& inputs,
+      std::vector<array>& outputs) override {
+    const size_t expected_inputs =
+        6u + (has_gate_ ? 1u : 0u) + lanes_.size() + tree_count_;
+    if (inputs.size() != expected_inputs || outputs.size() != 2u) {
+      throw std::runtime_error(
+          "PagedPrefillMultiLaneCuda: unexpected input/output count");
+    }
+    auto& encoder = cu::get_command_encoder(stream());
+    if (encoder.device().compute_capability_major() < 8) {
+      throw std::runtime_error(
+          "PagedPrefillMultiLaneCuda requires sm_80+ CUDA GPU");
+    }
+
+    array q = inputs[0];
+    const array& k_pool = inputs[1];
+    const array& v_pool = inputs[2];
+    const array& k_scale = inputs[3];
+    const array& v_scale = inputs[4];
+    const array& workspace = inputs[5];
+    size_t next_idx = 6u;
+    const array* gate_in = has_gate_ ? &inputs[next_idx++] : nullptr;
+
+    std::vector<const array*> bt_in_ptrs(lanes_.size(), nullptr);
+    for (size_t i = 0; i < lanes_.size(); ++i) {
+      bt_in_ptrs[i] = &inputs[next_idx++];
+    }
+    std::vector<const array*> tr_in_ptrs(lanes_.size(), nullptr);
+    for (size_t i = 0; i < lanes_.size(); ++i) {
+      if (lanes_[i].has_tree) {
+        tr_in_ptrs[i] = &inputs[next_idx++];
+      }
+    }
+
+    validate_paged_prefill_multi_lane_inputs_cuda(
+        q, k_pool, v_pool, k_scale, v_scale, workspace, gate_in, bt_in_ptrs,
+        tr_in_ptrs, lanes_, total_rows_, block_size_, num_q_heads_,
+        num_kv_heads_, head_size_, sliding_window_, kv_dtype_, scale_,
+        "PagedPrefillMultiLaneCuda::eval_gpu");
+
+    // Materialize unaligned / non-contiguous Q, metadata, and gate BEFORE
+    // registering kernel inputs on `encoder`.
+    if (!q.flags().row_contiguous ||
+        (reinterpret_cast<uintptr_t>(gpu_ptr<void>(q)) & 15u) != 0) {
+      auto copy = contiguous_copy_gpu(q, stream());
+      encoder.add_temporary(copy);
+      q = std::move(copy);
+    }
+
+    const int32_t num_blocks = static_cast<int32_t>(k_pool.shape(0));
+    std::vector<array> bt_arrs;
+    bt_arrs.reserve(lanes_.size());
+    std::vector<std::optional<array>> tr_arrs;
+    tr_arrs.reserve(lanes_.size());
+    for (size_t i = 0; i < lanes_.size(); ++i) {
+      array bt = cu::ensure_row_contiguous_aligned<4>(
+          *bt_in_ptrs[i], stream(), encoder);
+      const int64_t used =
+          (static_cast<int64_t>(lanes_[i].committed_tokens) + lanes_[i].rows +
+           block_size_ - 1) /
+          block_size_;
+      validate_block_table_1d(
+          bt, used, num_blocks, encoder, "PagedPrefillMultiLaneCuda::eval_gpu");
+      bt_arrs.push_back(std::move(bt));
+
+      if (lanes_[i].has_tree) {
+        array tr = cu::ensure_row_contiguous_aligned<4>(
+            *tr_in_ptrs[i], stream(), encoder);
+        tr_arrs.push_back(std::move(tr));
+      } else {
+        tr_arrs.push_back(std::nullopt);
+      }
+    }
+
+    std::optional<array> gate_arr;
+    CUdeviceptr gate_ptr = 0;
+    int64_t gate_row_stride = 0;
+    if (gate_in != nullptr) {
+      const array& g_in = *gate_in;
+      const int64_t gate_cols =
+          static_cast<int64_t>(num_q_heads_) * static_cast<int64_t>(head_size_);
+      if (g_in.ndim() == 2) {
+        const bool gate_ok = g_in.strides(1) == 1 &&
+            g_in.strides(0) >= gate_cols && (g_in.strides(0) % 2 == 0) &&
+            (reinterpret_cast<uintptr_t>(gpu_ptr<void>(g_in)) % 4 == 0);
+        if (gate_ok) {
+          gate_arr = g_in;
+          gate_row_stride = g_in.strides(0);
+        } else {
+          auto copy = contiguous_copy_gpu(g_in, stream());
+          encoder.add_temporary(copy);
+          gate_arr = std::move(copy);
+          gate_row_stride = gate_cols;
+        }
+      } else {
+        const bool gate_ok = g_in.flags().row_contiguous &&
+            (reinterpret_cast<uintptr_t>(gpu_ptr<void>(g_in)) % 4 == 0);
+        if (gate_ok) {
+          gate_arr = g_in;
+        } else {
+          auto copy = contiguous_copy_gpu(g_in, stream());
+          encoder.add_temporary(copy);
+          gate_arr = std::move(copy);
+        }
+        gate_row_stride = gate_cols;
+      }
+      gate_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*gate_arr));
+    }
+
+    array& out_attn = outputs[0];
+    array& out_ws = outputs[1];
+    out_attn.set_data(cu::malloc_async(out_attn.nbytes(), encoder));
+    out_ws.copy_shared_buffer(workspace);
+
+    if ((reinterpret_cast<uintptr_t>(gpu_ptr<void>(k_pool)) & 15u) != 0 ||
+        (reinterpret_cast<uintptr_t>(gpu_ptr<void>(v_pool)) & 15u) != 0) {
+      throw std::invalid_argument(
+          "PagedPrefillMultiLaneCuda: k_pool / v_pool must be 16-byte aligned");
+    }
+
+    const int group = num_q_heads_ / num_kv_heads_;
+    constexpr int kBrFused = 128;
+    PagedPrefillMultiLaneDesc desc{};
+    desc.num_lanes = static_cast<int32_t>(lanes_.size());
+    desc.total_rows = total_rows_;
+
+    int32_t tile_cursor = 0;
+    int32_t ws_row_cursor = 0;
+    int32_t max_splits = 1;
+    bool any_split1 = false;
+    for (size_t i = 0; i < lanes_.size(); ++i) {
+      const auto& ln = lanes_[i];
+      desc.block_table[i] =
+          reinterpret_cast<uint64_t>(gpu_ptr<void>(bt_arrs[i]));
+      desc.tree_rows[i] = tr_arrs[i].has_value()
+          ? reinterpret_cast<uint64_t>(gpu_ptr<void>(*tr_arrs[i]))
+          : 0ULL;
+      desc.committed[i] = ln.committed_tokens;
+      desc.rows[i] = ln.rows;
+      desc.q_row_offset[i] = ln.q_row_offset;
+      desc.out_row_offset[i] = ln.out_row_offset;
+      desc.splits[i] = ln.splits;
+      desc.tile_base[i] = tile_cursor;
+      desc.ws_row_offset[i] = ws_row_cursor;
+      const int32_t lane_tiles = (ln.rows * group + kBrFused - 1) / kBrFused;
+      tile_cursor += lane_tiles;
+      if (ln.splits > 1) {
+        ws_row_cursor += ln.rows * ln.splits;
+        if (ln.splits > max_splits) {
+          max_splits = ln.splits;
+        }
+      } else {
+        any_split1 = true;
+      }
+    }
+    desc.total_q_tiles = tile_cursor;
+    desc.max_splits = max_splits;
+
+    if (max_splits > 1 &&
+        (reinterpret_cast<uintptr_t>(gpu_ptr<void>(out_ws)) & 7u) != 0) {
+      throw std::invalid_argument(
+          "PagedPrefillMultiLaneCuda: workspace must be 8-byte aligned");
+    }
+
+    const int64_t stats_offset = static_cast<int64_t>(ws_row_cursor) *
+        static_cast<int64_t>(num_q_heads_) * static_cast<int64_t>(head_size_);
+    const int cache_mode = (kv_dtype_ == KvDtype::Bf16) ? 0 : 1;
+    const bool stage1_gate = has_gate_ && any_split1;
+
+    mlx_node::inkling2_cuda::record_kv_pool_read(
+        encoder, k_pool, v_pool,
+        kv_dtype_ == KvDtype::Int8 ? &k_scale : nullptr,
+        kv_dtype_ == KvDtype::Int8 ? &v_scale : nullptr);
+
+    // Stage 1: register ALL inputs and outputs on CommandEncoder.
+    encoder.set_input_array(q);
+    encoder.set_input_array(k_pool);
+    encoder.set_input_array(v_pool);
+    encoder.set_input_array(k_scale);
+    encoder.set_input_array(v_scale);
+    if (stage1_gate) {
+      encoder.set_input_array(*gate_arr);
+    }
+    for (size_t i = 0; i < lanes_.size(); ++i) {
+      encoder.set_input_array(bt_arrs[i]);
+      if (tr_arrs[i].has_value()) {
+        encoder.set_input_array(*tr_arrs[i]);
+      }
+    }
+    // Do NOT call set_input_array(workspace): out_ws aliases workspace.
+    encoder.set_output_array(out_ws);
+    if (any_split1) {
+      encoder.set_output_array(out_attn);
+    }
+
+    static constexpr const char* kMultiLaneEntries[2][2] = {
+        {"mlx_paged_prefill_tc_d128_gqa16_multi_lane_cuda<0,false>",
+         "mlx_paged_prefill_tc_d128_gqa16_multi_lane_cuda<0,true>"},
+        {"mlx_paged_prefill_tc_d128_gqa16_multi_lane_cuda<1,false>",
+         "mlx_paged_prefill_tc_d128_gqa16_multi_lane_cuda<1,true>"},
+    };
+    auto tc_kernel = paged_ops_hot_kernel(
+        encoder.device(), kMultiLaneEntries[cache_mode][stage1_gate ? 1 : 0]);
+    constexpr float kLog2E = 1.4426950408889634f;
+
+    cu::KernelArgs tc_args;
+    tc_args.append(q);
+    tc_args.append(k_pool);
+    tc_args.append(v_pool);
+    tc_args.append(k_scale);
+    tc_args.append(v_scale);
+    tc_args.append(out_ws);
+    tc_args.append(out_attn);
+    tc_args.append<CUdeviceptr>(stage1_gate ? gate_ptr : CUdeviceptr{0});
+    tc_args.append_ptr(&desc);
+    tc_args.append<int64_t>(stats_offset);
+    tc_args.append<int64_t>(stage1_gate ? gate_row_stride : int64_t{0});
+    tc_args.append<int32_t>(block_size_);
+    tc_args.append<int32_t>(num_q_heads_);
+    tc_args.append<int32_t>(num_kv_heads_);
+    tc_args.append<int32_t>(sliding_window_);
+    tc_args.append<int32_t>(num_blocks);
+    tc_args.append<float>(scale_ * kLog2E);
+
+    encoder.add_kernel_node_raw(
+        tc_kernel,
+        dim3(static_cast<uint32_t>(desc.total_q_tiles), num_kv_heads_,
+             static_cast<uint32_t>(max_splits)),
+        dim3(256, 1, 1), {}, 0, tc_args.args());
+
+    // Stage 2: reduce splits > 1 lanes from out_ws into BF16 out_attn.
+    if (max_splits > 1) {
+      if (has_gate_) {
+        encoder.set_input_array(*gate_arr);
+      }
+      encoder.set_output_array(out_ws);
+      encoder.set_output_array(out_attn);
+
+      const char* reduce_entry = has_gate_
+          ? "mlx_paged_prefill_reduce_multi_lane_cuda<true>"
+          : "mlx_paged_prefill_reduce_multi_lane_cuda<false>";
+      auto reduce_kernel = paged_ops_hot_kernel(encoder.device(), reduce_entry);
+
+      cu::KernelArgs reduce_args;
+      reduce_args.append(out_ws);
+      reduce_args.append(out_attn);
+      reduce_args.append<CUdeviceptr>(has_gate_ ? gate_ptr : CUdeviceptr{0});
+      reduce_args.append_ptr(&desc);
+      reduce_args.append<int64_t>(stats_offset);
+      reduce_args.append<int64_t>(has_gate_ ? gate_row_stride : int64_t{0});
+      reduce_args.append<int32_t>(num_q_heads_);
+
+      encoder.add_kernel_node_raw(
+          reduce_kernel,
+          dim3(static_cast<uint32_t>(total_rows_), num_q_heads_, 1),
+          dim3(128, 1, 1), {}, 0, reduce_args.args());
+    }
+  }
+
+  std::vector<array> vjp(
+      const std::vector<array>&,
+      const std::vector<array>&,
+      const std::vector<int>&,
+      const std::vector<array>&) override {
+    throw std::runtime_error("PagedPrefillMultiLaneCuda is inference-only");
+  }
+
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    const size_t expected_inputs =
+        6u + (has_gate_ ? 1u : 0u) + lanes_.size() + tree_count_;
+    if (inputs.size() != expected_inputs) {
+      throw std::runtime_error(
+          "PagedPrefillMultiLaneCuda::output_shapes: unexpected input count");
+    }
+    return {Shape{total_rows_, num_q_heads_, head_size_}, inputs[5].shape()};
+  }
+
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs = dynamic_cast<const PagedPrefillMultiLaneCuda*>(&other);
+    return rhs && lanes_ == rhs->lanes_ && total_rows_ == rhs->total_rows_ &&
+        block_size_ == rhs->block_size_ && num_q_heads_ == rhs->num_q_heads_ &&
+        num_kv_heads_ == rhs->num_kv_heads_ && head_size_ == rhs->head_size_ &&
+        sliding_window_ == rhs->sliding_window_ &&
+        kv_dtype_ == rhs->kv_dtype_ && scale_ == rhs->scale_ &&
+        has_gate_ == rhs->has_gate_;
+  }
+
+  DEFINE_NAME(PagedPrefillMultiLaneCuda);
+
+ private:
+  std::vector<MultiLaneVerifyMetaCuda> lanes_;
+  int total_rows_;
+  int block_size_;
+  int num_q_heads_;
+  int num_kv_heads_;
+  int head_size_;
+  int sliding_window_;
+  KvDtype kv_dtype_;
+  float scale_;
+  bool has_gate_;
+  size_t tree_count_{0};
 };
 
 // =============================================================================
@@ -4899,6 +5476,191 @@ bool mlx_paged_prefill_mpp_builds() {
 
 bool mlx_paged_prefill_swa_supported() {
   return mlx::core::cu::is_available();
+}
+
+bool mlx_muse_verify_batch_supported() {
+  try {
+    return mlx::core::cu::is_available() &&
+        mlx::core::cu::device(mlx::core::Device::gpu)
+            .compute_capability_major() >= 8;
+  } catch (...) {
+    return false;
+  }
+}
+
+bool mlx_paged_prefill_attention_multi_lane(
+    mlx_array* q_staged_ptr,
+    mlx_array* k_pool_ptr,
+    mlx_array* v_pool_ptr,
+    mlx_array* k_scale_ptr,
+    mlx_array* v_scale_ptr,
+    mlx_array* workspace_ptr,
+    mlx_array* gate_ptr,
+    int num_lanes,
+    mlx_array* const* block_tables_ptr,
+    mlx_array* const* tree_rows_ptr,
+    const int* committed_tokens,
+    const int* rows,
+    const int* q_row_offsets,
+    const int* splits,
+    const uint8_t* int8_queries,
+    int block_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_size,
+    int sliding_window,
+    uint8_t kv_dtype_raw,
+    float scale,
+    mlx_array** out_attention,
+    mlx_array** out_workspace) {
+  if (out_attention) {
+    *out_attention = nullptr;
+  }
+  if (out_workspace) {
+    *out_workspace = nullptr;
+  }
+  if (!q_staged_ptr || !k_pool_ptr || !v_pool_ptr || !k_scale_ptr ||
+      !v_scale_ptr || !workspace_ptr || !block_tables_ptr ||
+      !committed_tokens || !rows || !q_row_offsets || !splits ||
+      !int8_queries || !out_attention || !out_workspace || num_lanes <= 0 ||
+      static_cast<size_t>(num_lanes) > kPagedMultiLaneMaxLanes) {
+    return false;
+  }
+  try {
+    using namespace mlx::core;
+    using namespace mlx::core::fast;
+    if (!cu::is_available() || default_device() != Device::gpu ||
+        cu::device(Device::gpu).compute_capability_major() < 8) {
+      return false;
+    }
+    require_known_kv_dtype(kv_dtype_raw);
+    const auto kv_dtype = static_cast<KvDtype>(kv_dtype_raw);
+
+    auto s = to_stream(StreamOrDevice{});
+    const auto& q_raw = *reinterpret_cast<array*>(q_staged_ptr);
+    const auto& k_pool = *reinterpret_cast<array*>(k_pool_ptr);
+    const auto& v_pool = *reinterpret_cast<array*>(v_pool_ptr);
+    const auto& k_scale = *reinterpret_cast<array*>(k_scale_ptr);
+    const auto& v_scale = *reinterpret_cast<array*>(v_scale_ptr);
+    const auto& workspace = *reinterpret_cast<array*>(workspace_ptr);
+
+    array q = q_raw;
+    if (q.ndim() == 4 && num_kv_heads > 0 && num_q_heads % num_kv_heads == 0 &&
+        q.shape(0) == num_kv_heads &&
+        q.shape(2) == (num_q_heads / num_kv_heads) && q.shape(3) == head_size) {
+      q = reshape(
+          transpose(q, {1, 0, 2, 3}, s), {q.shape(1), num_q_heads, head_size},
+          s);
+    }
+
+    std::vector<MultiLaneVerifyMetaCuda> lanes;
+    lanes.reserve(static_cast<size_t>(num_lanes));
+    std::vector<array> bt_arrays;
+    bt_arrays.reserve(static_cast<size_t>(num_lanes));
+    std::vector<std::optional<array>> tr_arrays;
+    tr_arrays.reserve(static_cast<size_t>(num_lanes));
+
+    int total_rows = 0;
+    for (int i = 0; i < num_lanes; ++i) {
+      if (!block_tables_ptr[i]) {
+        throw std::invalid_argument(
+            "mlx_paged_prefill_attention_multi_lane: null block_table");
+      }
+      const auto& bt_raw = *reinterpret_cast<array*>(block_tables_ptr[i]);
+      array bt = ensure_row_contiguous(bt_raw, s, /*require_zero_offset=*/false);
+      if (!detail::in_tracing()) {
+        (void)bt.is_available();
+      }
+      bt_arrays.push_back(std::move(bt));
+
+      const bool has_tree =
+          (tree_rows_ptr != nullptr && tree_rows_ptr[i] != nullptr);
+      if (has_tree) {
+        const auto& tr_raw = *reinterpret_cast<array*>(tree_rows_ptr[i]);
+        tr_arrays.push_back(
+            ensure_row_contiguous(tr_raw, s, /*require_zero_offset=*/false));
+      } else {
+        tr_arrays.push_back(std::nullopt);
+      }
+
+      lanes.push_back(MultiLaneVerifyMetaCuda{
+          committed_tokens[i],
+          rows[i],
+          q_row_offsets[i],
+          total_rows,
+          splits[i],
+          int8_queries[i] != 0,
+          has_tree});
+      total_rows += rows[i];
+    }
+
+    std::optional<array> gate_in;
+    if (gate_ptr != nullptr) {
+      const auto& gate_raw = *reinterpret_cast<array*>(gate_ptr);
+      if (gate_raw.ndim() == 3 && gate_raw.shape(0) == 1 &&
+          gate_raw.shape(1) == total_rows &&
+          gate_raw.shape(2) == num_q_heads * head_size) {
+        gate_in = squeeze(gate_raw, 0, s);
+      } else {
+        gate_in = gate_raw;
+      }
+    }
+
+    std::vector<const array*> bt_ptrs;
+    std::vector<const array*> tr_ptrs;
+    bt_ptrs.reserve(lanes.size());
+    tr_ptrs.reserve(lanes.size());
+    for (size_t i = 0; i < lanes.size(); ++i) {
+      bt_ptrs.push_back(&bt_arrays[i]);
+      tr_ptrs.push_back(tr_arrays[i] ? &*tr_arrays[i] : nullptr);
+    }
+
+    validate_paged_prefill_multi_lane_inputs_cuda(
+        q, k_pool, v_pool, k_scale, v_scale, workspace,
+        gate_in ? &*gate_in : nullptr, bt_ptrs, tr_ptrs, lanes, total_rows,
+        block_size, num_q_heads, num_kv_heads, head_size, sliding_window,
+        kv_dtype, scale, "mlx_paged_prefill_attention_multi_lane");
+
+    auto prim = std::make_shared<PagedPrefillMultiLaneCuda>(
+        s, std::move(lanes), total_rows, block_size, num_q_heads, num_kv_heads,
+        head_size, sliding_window, kv_dtype, scale, gate_in.has_value());
+
+    std::vector<array> prim_inputs;
+    prim_inputs.reserve(6u + (gate_in ? 1u : 0u) + bt_arrays.size() * 2u);
+    prim_inputs.push_back(std::move(q));
+    prim_inputs.push_back(k_pool);
+    prim_inputs.push_back(v_pool);
+    prim_inputs.push_back(k_scale);
+    prim_inputs.push_back(v_scale);
+    prim_inputs.push_back(workspace);
+    if (gate_in.has_value()) {
+      prim_inputs.push_back(std::move(*gate_in));
+    }
+    for (auto& bt : bt_arrays) {
+      prim_inputs.push_back(std::move(bt));
+    }
+    for (auto& tr : tr_arrays) {
+      if (tr.has_value()) {
+        prim_inputs.push_back(std::move(*tr));
+      }
+    }
+
+    auto results = array::make_arrays(
+        {Shape{total_rows, num_q_heads, head_size}, workspace.shape()},
+        {bfloat16, float32}, std::move(prim), std::move(prim_inputs));
+    *out_attention =
+        reinterpret_cast<mlx_array*>(new array(std::move(results[0])));
+    *out_workspace =
+        reinterpret_cast<mlx_array*>(new array(std::move(results[1])));
+    return true;
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("paged_prefill_attention_multi_lane", e.what());
+    return false;
+  } catch (...) {
+    mlx_trace_native_error(
+        "paged_prefill_attention_multi_lane", "unknown exception");
+    return false;
+  }
 }
 
 bool mlx_paged_prefill_gate_scope_arm_cuda(

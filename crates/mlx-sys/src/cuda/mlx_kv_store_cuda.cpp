@@ -29,6 +29,56 @@ static const char kKvStoreRowsCudaSrc[] =
 #include "cuda/kv_store_rows.cu.inc"
     ;
 
+static constexpr const char* kQ4KEmbedEntries[] = {
+    "mlx_node_q4k_embed_cuda_kernel<nv_bfloat16>",
+    "mlx_node_q4k_embed_cuda_kernel<__half>",
+    "mlx_node_q4k_embed_cuda_kernel<float>",
+};
+
+static constexpr const char* kKvStoreRowsEntries[] = {
+    "mlx_node_kv_store_rows_cuda",
+    "mlx_node_kv_store_rows_vec16_cuda",
+};
+
+static constexpr const char* kHotQkNormRopeKvEntries[] = {
+    "mlx_qk_norm_rope_kv_store_ext_cuda_kernel<nv_bfloat16,128,false,false,true>",
+    "mlx_qk_norm_rope_kv_store_ext_cuda_kernel<nv_bfloat16,128,false,true,true>",
+    "mlx_qk_norm_rope_kv_store_ext_cuda_kernel<nv_bfloat16,128,false,false,false>",
+    "mlx_qk_norm_rope_kv_store_ext_cuda_kernel<nv_bfloat16,128,false,true,false>",
+    "mlx_qk_norm_rope_kv_store_ext_cuda_kernel<nv_bfloat16,256,false,false,true>",
+    "mlx_qk_norm_rope_kv_store_ext_cuda_kernel<nv_bfloat16,256,true,false,true>",
+    "mlx_qk_norm_rope_kv_store_tree_cuda_kernel<false>",
+    "mlx_qk_norm_rope_kv_store_tree_cuda_kernel<true>",
+    "mlx_qk_norm_rope_kv_store_positions_cuda_kernel<false,false>",
+    "mlx_qk_norm_rope_kv_store_positions_cuda_kernel<true,false>",
+    "mlx_kv_compact_rows_vec16_cuda_kernel",
+    "mlx_kv_compact_rows_generic_cuda_kernel",
+    "mlx_qk_norm_rope_cuda_kernel<nv_bfloat16,128,false,false,true>",
+    "mlx_qk_norm_rope_cuda_kernel<nv_bfloat16,128,false,true,true>",
+    "mlx_qk_norm_rope_cuda_kernel<nv_bfloat16,128,false,false,false>",
+    "mlx_qk_norm_rope_cuda_kernel<nv_bfloat16,128,false,true,false>",
+    "mlx_qk_norm_rope_cuda_kernel<nv_bfloat16,256,false,false,true>",
+    "mlx_qk_norm_rope_cuda_kernel<nv_bfloat16,256,true,false,true>",
+};
+
+CUfunction qk_norm_rope_kv_kernel(cu::Device& device, std::string_view entry) {
+  return cu::jit_bundled_kernel(
+      device,
+      "mlx_node_qk_norm_rope_kv_hot",
+      std::string_view(kQkNormRopeKvCudaSrc, sizeof(kQkNormRopeKvCudaSrc) - 1),
+      kHotQkNormRopeKvEntries,
+      entry);
+}
+
+CUfunction kv_store_rows_kernel(cu::Device& device, std::string_view entry) {
+  return cu::jit_bundled_kernel(
+      device,
+      "mlx_node_kv_store_rows",
+      std::string_view(kKvStoreRowsCudaSrc, sizeof(kKvStoreRowsCudaSrc) - 1),
+      kKvStoreRowsEntries,
+      entry);
+}
+
 static const char kQ4KEmbedCudaSrc[] = R"cuda(
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -306,7 +356,12 @@ class Q4KEmbeddingLookupCuda final : public UnaryPrimitive {
         out.dtype() == bfloat16 ? "mlx_node_q4k_embed_cuda_kernel<nv_bfloat16>"
         : out.dtype() == float16 ? "mlx_node_q4k_embed_cuda_kernel<__half>"
                                  : "mlx_node_q4k_embed_cuda_kernel<float>";
-    auto kernel = cu::jit_kernel(encoder.device(), kQ4KEmbedCudaSrc, entry);
+    auto kernel = cu::jit_bundled_kernel(
+        encoder.device(),
+        "mlx_node_q4k_embed",
+        std::string_view(kQ4KEmbedCudaSrc, sizeof(kQ4KEmbedCudaSrc) - 1),
+        kQ4KEmbedEntries,
+        entry);
 
     encoder.set_input_array(ids);
     encoder.set_input_array(w);
@@ -542,8 +597,8 @@ class QkNormRopeKvStoreCuda final : public Primitive {
     };
 #undef QKNR_KV_ENTRY_DT
 #undef QKNR_KV_ENTRY_MODES
-    auto kernel = cu::jit_kernel(
-        encoder.device(), kQkNormRopeKvCudaSrc, kEntries[dt_idx][d_idx][mode_idx]);
+    auto kernel = qk_norm_rope_kv_kernel(
+        encoder.device(), kEntries[dt_idx][d_idx][mode_idx]);
 
     cu::KernelArgs args;
     args.append(q_in);
@@ -716,7 +771,7 @@ class QkNormRopeKvStoreTreeCuda final : public Primitive {
     const char* entry = D == 256
         ? "mlx_qk_norm_rope_kv_store_tree_cuda_kernel<true>"
         : "mlx_qk_norm_rope_kv_store_tree_cuda_kernel<false>";
-    auto kernel = cu::jit_kernel(encoder.device(), kQkNormRopeKvCudaSrc, entry);
+    auto kernel = qk_norm_rope_kv_kernel(encoder.device(), entry);
 
     cu::KernelArgs args;
     args.append(q_in);
@@ -902,7 +957,7 @@ class QkNormRopeKvStorePositionsCuda final : public Primitive {
          "mlx_qk_norm_rope_kv_store_positions_cuda_kernel<true,true>"},
     };
     const char* entry = kEntries[D == 256 ? 1 : 0][precise_f32_ ? 1 : 0];
-    auto kernel = cu::jit_kernel(encoder.device(), kQkNormRopeKvCudaSrc, entry);
+    auto kernel = qk_norm_rope_kv_kernel(encoder.device(), entry);
 
     const int32_t pos_is_2d = is_2d ? 1 : 0;
     const int64_t pos_sb = positions.strides(0);
@@ -1045,9 +1100,8 @@ class KvCompactRowsCuda final : public Primitive {
           static_cast<uintptr_t>(vc_sh_b) | static_cast<uintptr_t>(vc_st_b)) & 15u) == 0;
 
     if (use_vec16) {
-      auto kernel = cu::jit_kernel(
-          encoder.device(), kQkNormRopeKvCudaSrc,
-          "mlx_kv_compact_rows_vec16_cuda_kernel");
+      auto kernel = qk_norm_rope_kv_kernel(
+          encoder.device(), "mlx_kv_compact_rows_vec16_cuda_kernel");
       cu::KernelArgs args;
       args.append(k_out);
       args.append(v_out);
@@ -1065,9 +1119,8 @@ class KvCompactRowsCuda final : public Primitive {
       encoder.add_kernel_node_raw(
           kernel, dim3(2 * Hkv, B, 1), dim3(nvec, 1, 1), {}, 0, args.args());
     } else {
-      auto kernel = cu::jit_kernel(
-          encoder.device(), kQkNormRopeKvCudaSrc,
-          "mlx_kv_compact_rows_generic_cuda_kernel");
+      auto kernel = qk_norm_rope_kv_kernel(
+          encoder.device(), "mlx_kv_compact_rows_generic_cuda_kernel");
       cu::KernelArgs args;
       args.append(k_out);
       args.append(v_out);
@@ -1228,8 +1281,8 @@ class QkNormRopeCuda final : public Primitive {
     };
 #undef QKNR_ENTRY_DT
 #undef QKNR_ENTRY_MODES
-    auto kernel = cu::jit_kernel(
-        encoder.device(), kQkNormRopeKvCudaSrc, kEntries[dt_idx][d_idx][mode_idx]);
+    auto kernel = qk_norm_rope_kv_kernel(
+        encoder.device(), kEntries[dt_idx][d_idx][mode_idx]);
 
     const int32_t pos_is_2d = is_2d ? 1 : 0;
     const int64_t pos_sb = is_0d ? 0 : positions.strides(0);
@@ -1314,10 +1367,10 @@ class KvStoreRowsCuda final : public Primitive {
                 std::vector<array>& outputs) override {
     const int n = static_cast<int>(offsets_.size());
     auto& encoder = cu::get_command_encoder(stream());
-    auto kernel = cu::jit_kernel(
-        encoder.device(), kKvStoreRowsCudaSrc, "mlx_node_kv_store_rows_cuda");
-    auto vec16_kernel = cu::jit_kernel(
-        encoder.device(), kKvStoreRowsCudaSrc, "mlx_node_kv_store_rows_vec16_cuda");
+    auto kernel = kv_store_rows_kernel(
+        encoder.device(), "mlx_node_kv_store_rows_cuda");
+    auto vec16_kernel = kv_store_rows_kernel(
+        encoder.device(), "mlx_node_kv_store_rows_vec16_cuda");
     for (int i = 0; i < n; ++i) {
       const auto& d = inputs[i];
       const auto& s = inputs[n + i];

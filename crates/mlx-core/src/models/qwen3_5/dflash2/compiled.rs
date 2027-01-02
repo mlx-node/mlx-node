@@ -1708,6 +1708,9 @@ impl DFlash2Model {
         if !(2..=256).contains(&rows) || embedded.shape_at(0)? != 1 {
             return Ok(None);
         }
+        if !self.selector_and_head_weights_materialized(Some(target_lm_head), draft_head) {
+            return Ok(None);
+        }
         let mut inputs = vec![
             embedded.clone(),
             MxArray::from_int32(&[context.logical_len], &[1])?,

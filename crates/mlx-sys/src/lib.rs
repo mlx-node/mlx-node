@@ -1985,6 +1985,40 @@ unsafe extern "C-unwind" {
     /// (on Metal, verifies `paged_prefill_attention_swa_abi_v1` in `paged_attn.metallib`).
     pub fn mlx_paged_prefill_swa_supported() -> bool;
 
+    /// True when the active GPU backend supports batched multi-lane VerifyTree
+    /// paged prefill attention (`mlx_paged_prefill_attention_multi_lane`).
+    pub fn mlx_muse_verify_batch_supported() -> bool;
+
+    /// Batched multi-lane paged prefill / VerifyTree attention (up to 8 lanes,
+    /// D=128, BF16 or INT8 vLLM pools, optional fused gate and per-lane tree masks).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_paged_prefill_attention_multi_lane(
+        q_staged: *mut mlx_array,
+        k_pool: *mut mlx_array,
+        v_pool: *mut mlx_array,
+        k_scale: *mut mlx_array,
+        v_scale: *mut mlx_array,
+        workspace: *mut mlx_array,
+        gate: *mut mlx_array,
+        num_lanes: i32,
+        block_tables: *const *mut mlx_array,
+        tree_rows: *const *mut mlx_array,
+        committed_tokens: *const i32,
+        rows: *const i32,
+        q_row_offsets: *const i32,
+        splits: *const i32,
+        int8_queries: *const u8,
+        block_size: i32,
+        num_q_heads: i32,
+        num_kv_heads: i32,
+        head_size: i32,
+        sliding_window: i32,
+        kv_dtype: u8,
+        scale: f32,
+        out_attention: *mut *mut mlx_array,
+        out_workspace: *mut *mut mlx_array,
+    ) -> bool;
+
     /// Arm a thread-local CUDA gate scope for the next
     /// `mlx_paged_prefill_attention_forward` call(s) covering `total_rows`.
     /// Returns false on non-CUDA builds or validation failure.
@@ -7782,6 +7816,42 @@ unsafe extern "C" {
         route_scale: f32,
         post_conv_w: *mut mlx_array,
         hist_in: *mut mlx_array,
+        residual: *mut mlx_array,
+        conv_taps: *mut mlx_array,
+        update_hist: bool,
+        emit_pre_conv: bool,
+        out_y: *mut *mut mlx_array,
+        out_hist: *mut *mut mlx_array,
+        out_pre_conv: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Inkling-2-Mini ragged + tree fused MoE (`M <= 32`, `num_seqs in 1..=4`):
+    /// identical to `mlx_inkling2_moe_forward_cuda` except `post_conv_hists`
+    /// (`num_seqs` `[3, 2304]` handles when `!packed_hist`, or 1 `[num_seqs, 3, 2304]`
+    /// handle when `packed_hist`), `cu_seqlens`, and optional `tree_rows` (`[M, 2]` Uint32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_inkling2_moe_forward_ragged_cuda(
+        x: *mut mlx_array,
+        router_w: *mut mlx_array,
+        router_bias: *mut mlx_array,
+        gu_w: *mut mlx_array,
+        gu_scales: *mut mlx_array,
+        gu_biases: *mut mlx_array,
+        gu_outer_scale: *mut mlx_array,
+        gu_mode: i32,
+        gu_interleaved: bool,
+        dn_w: *mut mlx_array,
+        dn_scales: *mut mlx_array,
+        dn_biases: *mut mlx_array,
+        dn_outer_scale: *mut mlx_array,
+        dn_mode: i32,
+        route_scale: f32,
+        post_conv_w: *mut mlx_array,
+        post_conv_hists: *const *mut mlx_array,
+        num_seqs: u32,
+        packed_hist: bool,
+        cu_seqlens: *mut mlx_array,
+        tree_rows: *mut mlx_array,
         residual: *mut mlx_array,
         conv_taps: *mut mlx_array,
         update_hist: bool,

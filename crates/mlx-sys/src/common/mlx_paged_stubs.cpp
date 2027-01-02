@@ -351,6 +351,42 @@ bool mlx_muse_qkv_prep_d128(
   return false;
 }
 
+bool mlx_muse_verify_batch_supported() { return false; }
+
+bool mlx_paged_prefill_attention_multi_lane(
+    mlx_array*,
+    mlx_array*,
+    mlx_array*,
+    mlx_array*,
+    mlx_array*,
+    mlx_array*,
+    mlx_array*,
+    int,
+    mlx_array* const*,
+    mlx_array* const*,
+    const int*,
+    const int*,
+    const int*,
+    const int*,
+    const uint8_t*,
+    int,
+    int,
+    int,
+    int,
+    int,
+    uint8_t,
+    float,
+    mlx_array** out_attention,
+    mlx_array** out_workspace) {
+  if (out_attention) {
+    *out_attention = nullptr;
+  }
+  if (out_workspace) {
+    *out_workspace = nullptr;
+  }
+  return false;
+}
+
 bool mlx_inkling2_paged_attention_forward(
     mlx_array*,
     mlx_array*,

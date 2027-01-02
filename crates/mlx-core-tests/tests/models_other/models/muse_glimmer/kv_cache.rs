@@ -2005,6 +2005,11 @@ mod tests {
     fn clamp_cuda_vmm_pool_blocks_clamps_only_when_vmm_active() {
         use mlx_core::transformer::KvFormat;
 
+        const GIB: u64 = 1u64 << 30;
+        const FULL_BF16_BPB: u64 = 212_992; // 13 layers * 2 kv_heads * 16 tok * 128 hd * 2 * 2 B
+        const FULL_INT8_BPB: u64 = 109_824; // 13 layers INT8 + scales
+        const SWA_BF16_BPB: u64 = 638_976; // 39 layers * 2 kv_heads * 16 tok * 128 hd * 2 * 2 B
+
         // Non-VMM (Metal / CPU / legacy non-VMM CUDA) preserves inputs verbatim.
         assert_eq!(
             clamp_cuda_vmm_pool_blocks(
@@ -2013,6 +2018,8 @@ mod tests {
                 4096,
                 512,
                 32768,
+                FULL_BF16_BPB,
+                64 * GIB,
                 false
             ),
             (4096, 512)
@@ -2024,6 +2031,8 @@ mod tests {
                 8192,
                 1024,
                 65536,
+                FULL_INT8_BPB,
+                64 * GIB,
                 false
             ),
             (8192, 1024)
@@ -2037,15 +2046,26 @@ mod tests {
                 389,
                 389,
                 389,
+                SWA_BF16_BPB,
+                64 * GIB,
                 false,
             ),
             (389, 389)
         );
 
-        // Zero-copy CUDA VMM clamps growable pools (`initial_blocks < max_blocks`)
-        // to exact 2 MiB-aligned floors without touching `max_blocks`.
+        // Zero-copy CUDA VMM on tight headroom (< 4 GiB) clamps growable pools
+        // to exact 2 MiB-aligned runway floors without touching `max_blocks`.
         assert_eq!(
-            clamp_cuda_vmm_pool_blocks(AttentionKind::Full, KvFormat::Bf16, 4096, 512, 32768, true),
+            clamp_cuda_vmm_pool_blocks(
+                AttentionKind::Full,
+                KvFormat::Bf16,
+                4096,
+                512,
+                32768,
+                FULL_BF16_BPB,
+                2 * GIB,
+                true
+            ),
             (256, 256)
         );
         assert_eq!(
@@ -2055,6 +2075,8 @@ mod tests {
                 8192,
                 1024,
                 65536,
+                FULL_INT8_BPB,
+                2 * GIB,
                 true
             ),
             (512, 512)
@@ -2068,12 +2090,14 @@ mod tests {
                 389,
                 389,
                 778,
+                SWA_BF16_BPB,
+                2 * GIB,
                 true,
             ),
             (256, 256)
         );
 
-        // Fixed-capacity pools (`initial_blocks == max_blocks`, e.g. 1-lane SWA
+        // Fixed-capacity pools (`runway_blocks >= max_blocks`, e.g. 1-lane SWA
         // `389 == 389` or fixed Full `256 == 256` / `512 == 512`) stay unchanged even
         // when `zero_copy_cuda_vmm == true`, avoiding converting a Legacy pool into a
         // larger 2 MiB-rounded VMM pool.
@@ -2086,41 +2110,56 @@ mod tests {
                 389,
                 389,
                 389,
+                SWA_BF16_BPB,
+                64 * GIB,
                 true,
             ),
             (389, 389)
         );
         assert_eq!(
-            clamp_cuda_vmm_pool_blocks(AttentionKind::Full, KvFormat::Bf16, 256, 256, 256, true),
-            (256, 256)
-        );
-        assert_eq!(
-            clamp_cuda_vmm_pool_blocks(AttentionKind::Full, KvFormat::Bf16, 512, 512, 512, true),
-            (512, 512)
-        );
-        assert_eq!(
-            clamp_cuda_vmm_pool_blocks(AttentionKind::Full, KvFormat::Int8, 1024, 1024, 1024, true),
-            (1024, 1024)
-        );
-
-        // High-RAM SWA pre-sized to full capacity (`swa_initial_blocks == swa_max_blocks == 1041`
-        // while `swa_runway_blocks == 261 < 1041`): CUDA VMM MUST still clamp Group 1 to `(256, 256)`
-        // because the guard checks `runway_blocks >= max_blocks`, not `initial_blocks >= max_blocks`.
-        assert_eq!(
             clamp_cuda_vmm_pool_blocks(
-                AttentionKind::SlidingWindow {
-                    sliding_window: 2048
-                },
+                AttentionKind::Full,
                 KvFormat::Bf16,
-                1041,
-                261,
-                1041,
-                true,
+                256,
+                256,
+                256,
+                FULL_BF16_BPB,
+                64 * GIB,
+                true
             ),
             (256, 256)
         );
         assert_eq!(
             clamp_cuda_vmm_pool_blocks(
+                AttentionKind::Full,
+                KvFormat::Bf16,
+                512,
+                512,
+                512,
+                FULL_BF16_BPB,
+                64 * GIB,
+                true
+            ),
+            (512, 512)
+        );
+        assert_eq!(
+            clamp_cuda_vmm_pool_blocks(
+                AttentionKind::Full,
+                KvFormat::Int8,
+                1024,
+                1024,
+                1024,
+                FULL_INT8_BPB,
+                64 * GIB,
+                true
+            ),
+            (1024, 1024)
+        );
+
+        // High-RAM SWA (`headroom >= 16 GiB`, `1041 * 638_976 = 634 MiB <= headroom / 8`)
+        // starts at `swa_max_blocks` (`1041`) while keeping `runway_blocks` clamped to `256`.
+        assert_eq!(
+            clamp_cuda_vmm_pool_blocks(
                 AttentionKind::SlidingWindow {
                     sliding_window: 2048
                 },
@@ -2128,18 +2167,54 @@ mod tests {
                 1041,
                 261,
                 1041,
+                SWA_BF16_BPB,
+                64 * GIB,
+                true,
+            ),
+            (1041, 256)
+        );
+        assert_eq!(
+            clamp_cuda_vmm_pool_blocks(
+                AttentionKind::SlidingWindow {
+                    sliding_window: 2048
+                },
+                KvFormat::Bf16,
+                1041,
+                261,
+                1041,
+                SWA_BF16_BPB,
+                64 * GIB,
                 false,
             ),
             (1041, 261)
         );
 
-        // Safely clamps growable pools when `max_blocks < target` or `runway_blocks < target`.
+        // Safely clamps growable pools when `max_blocks < target` or `runway_blocks < target`
+        // under tight headroom.
         assert_eq!(
-            clamp_cuda_vmm_pool_blocks(AttentionKind::Full, KvFormat::Bf16, 64, 128, 128, true),
+            clamp_cuda_vmm_pool_blocks(
+                AttentionKind::Full,
+                KvFormat::Bf16,
+                64,
+                128,
+                128,
+                FULL_BF16_BPB,
+                0,
+                true
+            ),
             (64, 128)
         );
         assert_eq!(
-            clamp_cuda_vmm_pool_blocks(AttentionKind::Full, KvFormat::Int8, 1024, 128, 4096, true),
+            clamp_cuda_vmm_pool_blocks(
+                AttentionKind::Full,
+                KvFormat::Int8,
+                1024,
+                128,
+                4096,
+                FULL_INT8_BPB,
+                0,
+                true
+            ),
             (128, 128)
         );
         assert_eq!(
@@ -2151,9 +2226,217 @@ mod tests {
                 200,
                 160,
                 400,
+                SWA_BF16_BPB,
+                0,
                 true,
             ),
             (160, 160)
+        );
+    }
+
+    #[test]
+    fn cuda_vmm_headroom_scaling_alignment_and_zero_on_vmm_grow_disabled() {
+        use mlx_core::disk_tier::CacheDisk;
+        use mlx_core::engine::governor::governor;
+        use mlx_core::engine::memory_plan::LiveMemory;
+        use mlx_core::models::muse_glimmer::memory::evaluate_muse_plan;
+        use mlx_core::transformer::{Activations, KvFormat};
+
+        const GIB: u64 = 1u64 << 30;
+        const FULL_BF16_BPB: u64 = 212_992;
+        const FULL_INT8_BPB: u64 = 109_824;
+        const SWA_BF16_BPB: u64 = 638_976;
+
+        // 1. Group 0 (Full BF16): headroom tiers (>=16G -> 4G, >=8G -> 2G, >=4G -> 1G, <4G -> runway),
+        //    aligned down to 256-block multiples while keeping runway clamped at 256.
+        let (init_64g, rw_64g) = clamp_cuda_vmm_pool_blocks(
+            AttentionKind::Full,
+            KvFormat::Bf16,
+            4096,
+            512,
+            32768,
+            FULL_BF16_BPB,
+            64 * GIB,
+            true,
+        );
+        assert_eq!(rw_64g, 256);
+        assert_eq!(init_64g % 256, 0);
+        assert_eq!(init_64g, (((4 * GIB) / FULL_BF16_BPB) as u32 / 256) * 256);
+
+        let (init_10g, rw_10g) = clamp_cuda_vmm_pool_blocks(
+            AttentionKind::Full,
+            KvFormat::Bf16,
+            4096,
+            512,
+            32768,
+            FULL_BF16_BPB,
+            10 * GIB,
+            true,
+        );
+        assert_eq!(rw_10g, 256);
+        assert_eq!(init_10g % 256, 0);
+        assert_eq!(init_10g, (((2 * GIB) / FULL_BF16_BPB) as u32 / 256) * 256);
+
+        let (init_6g, rw_6g) = clamp_cuda_vmm_pool_blocks(
+            AttentionKind::Full,
+            KvFormat::Bf16,
+            4096,
+            512,
+            32768,
+            FULL_BF16_BPB,
+            6 * GIB,
+            true,
+        );
+        assert_eq!(rw_6g, 256);
+        assert_eq!(init_6g % 256, 0);
+        assert_eq!(init_6g, ((GIB / FULL_BF16_BPB) as u32 / 256) * 256);
+
+        let (init_3g, rw_3g) = clamp_cuda_vmm_pool_blocks(
+            AttentionKind::Full,
+            KvFormat::Bf16,
+            4096,
+            512,
+            32768,
+            FULL_BF16_BPB,
+            3 * GIB,
+            true,
+        );
+        assert_eq!((init_3g, rw_3g), (256, 256));
+
+        // 2. Group 0 (Full INT8): aligned down to 512-block multiples, runway clamped at 512.
+        let (init_i8, rw_i8) = clamp_cuda_vmm_pool_blocks(
+            AttentionKind::Full,
+            KvFormat::Int8,
+            4096,
+            1024,
+            65536,
+            FULL_INT8_BPB,
+            32 * GIB,
+            true,
+        );
+        assert_eq!(rw_i8, 512);
+        assert_eq!(init_i8 % 512, 0);
+        assert_eq!(init_i8, (((4 * GIB) / FULL_INT8_BPB) as u32 / 512) * 512);
+
+        // 3. Group 1 (SWA BF16): >=16 GiB headroom fits swa_max_blocks -> starts at max_blocks;
+        //    below 16 GiB aligns down to 256-block multiples (>= runway).
+        let swa = AttentionKind::SlidingWindow {
+            sliding_window: 2048,
+        };
+        assert_eq!(
+            clamp_cuda_vmm_pool_blocks(
+                swa,
+                KvFormat::Bf16,
+                1041,
+                261,
+                1041,
+                SWA_BF16_BPB,
+                32 * GIB,
+                true,
+            ),
+            (1041, 256)
+        );
+        let (swa_mid_init, swa_mid_rw) = clamp_cuda_vmm_pool_blocks(
+            swa,
+            KvFormat::Bf16,
+            1041,
+            261,
+            1041,
+            SWA_BF16_BPB,
+            8 * GIB,
+            true,
+        );
+        assert_eq!(swa_mid_rw, 256);
+        assert_eq!(swa_mid_init % 256, 0);
+        assert_eq!(swa_mid_init, 1024);
+
+        // 4. CUDA VMM extent alignment (256 BF16 / 512 INT8) and Windows 512 MiB max_step cap.
+        let (bf16_ext, bf16_win_max) = effective_cuda_vmm_growth_blocks(
+            AttentionKind::Full,
+            KvFormat::Bf16,
+            630,
+            32768,
+            FULL_BF16_BPB,
+            true,
+            true,
+        );
+        assert_eq!(bf16_ext, 512);
+        assert_eq!(bf16_win_max % 256, 0);
+        assert!(u64::from(bf16_win_max) * FULL_BF16_BPB <= (512u64 << 20));
+        assert!(bf16_win_max >= bf16_ext);
+
+        let (i8_ext, i8_win_max) = effective_cuda_vmm_growth_blocks(
+            AttentionKind::Full,
+            KvFormat::Int8,
+            1222,
+            65536,
+            FULL_INT8_BPB,
+            true,
+            true,
+        );
+        assert_eq!(i8_ext, 1024);
+        assert_eq!(i8_win_max % 512, 0);
+        assert!(u64::from(i8_win_max) * FULL_INT8_BPB <= (512u64 << 20));
+
+        let (swa_ext, _) = effective_cuda_vmm_growth_blocks(
+            swa,
+            KvFormat::Bf16,
+            210,
+            1041,
+            SWA_BF16_BPB,
+            true,
+            true,
+        );
+        assert_eq!(swa_ext, 256);
+
+        // 5. `build_governor_paged_pools` sets `zero_on_vmm_grow == false` on both Full & SWA pools.
+        let cfg = MuseGlimmerConfig::from_json_str(&config_json(&text_config_json(4)))
+            .expect("4-layer Muse-Glimmer fixture must validate");
+        let live = LiveMemory {
+            working_set_bytes: 8 * GIB,
+            active_bytes: 256 << 20,
+            registered_pool_bytes: 0,
+        };
+        let Ok(mut plan) = evaluate_muse_plan(
+            "test-vmm",
+            &cfg,
+            KvFormat::Bf16,
+            live,
+            Some(2 * GIB),
+            Some(256),
+            1,
+            CacheDisk::Off,
+            None,
+        ) else {
+            return;
+        };
+        plan.global_initial_blocks = 8;
+        plan.global_runway_blocks = 8;
+        plan.global_max_blocks = 16;
+        plan.swa_initial_blocks = 8;
+        plan.swa_runway_blocks = 8;
+        plan.swa_max_blocks = 16;
+        let Ok(pools) =
+            build_governor_paged_pools(9_900_001, &cfg, &plan, governor(), Activations::Bf16)
+        else {
+            return;
+        };
+        assert!(
+            !pools
+                .coordinator
+                .full_adapter()
+                .layer_kv_pool()
+                .zero_on_vmm_grow(),
+            "Full pool must disable zero_on_vmm_grow"
+        );
+        assert!(
+            !pools
+                .coordinator
+                .sliding_adapter()
+                .expect("sliding adapter must exist")
+                .layer_kv_pool()
+                .zero_on_vmm_grow(),
+            "SWA pool must disable zero_on_vmm_grow"
         );
     }
 

@@ -38,6 +38,198 @@ static const char inkling2_moe_prefill_source[] =
 #include "cuda/inkling2_moe_prefill.cu.inc"
     ;
 
+inline std::string_view moe_few_src() {
+  return std::string_view(
+      inkling2_moe_few_source, sizeof(inkling2_moe_few_source) - 1);
+}
+
+inline std::string_view moe_prefill_src() {
+  return std::string_view(
+      inkling2_moe_prefill_source, sizeof(inkling2_moe_prefill_source) - 1);
+}
+
+inline CUfunction moe_few_core_kernel(cu::Device& device, std::string_view entry) {
+  static const std::vector<const char*> kEntries = {
+      "inkling2_moe_zero_u32",
+      "inkling2_moe_router_plan_few<false>",
+      "inkling2_moe_router_plan_few<true>",
+      "inkling2_moe_combine_only_few<false>",
+      "inkling2_moe_combine_only_few<true>",
+      "inkling2_moe_combine_sconv_res_few<false, false, false>",
+      "inkling2_moe_combine_sconv_res_few<false, false, true>",
+      "inkling2_moe_combine_sconv_res_few<false, true, false>",
+      "inkling2_moe_combine_sconv_res_few<false, true, true>",
+      "inkling2_moe_combine_sconv_res_few<true, false, false>",
+      "inkling2_moe_combine_sconv_res_few<true, false, true>",
+      "inkling2_moe_combine_sconv_res_few<true, true, false>",
+      "inkling2_moe_combine_sconv_res_few<true, true, true>",
+      "inkling2_moe_combine_sconv_res_ragged_few<false, false, false, false>",
+      "inkling2_moe_combine_sconv_res_ragged_few<false, false, false, true>",
+      "inkling2_moe_combine_sconv_res_ragged_few<false, false, true, false>",
+      "inkling2_moe_combine_sconv_res_ragged_few<false, false, true, true>",
+      "inkling2_moe_combine_sconv_res_ragged_few<false, true, false, false>",
+      "inkling2_moe_combine_sconv_res_ragged_few<false, true, false, true>",
+      "inkling2_moe_combine_sconv_res_ragged_few<false, true, true, false>",
+      "inkling2_moe_combine_sconv_res_ragged_few<false, true, true, true>",
+      "inkling2_moe_combine_sconv_res_ragged_few<true, false, false, false>",
+      "inkling2_moe_combine_sconv_res_ragged_few<true, false, false, true>",
+      "inkling2_moe_combine_sconv_res_ragged_few<true, false, true, false>",
+      "inkling2_moe_combine_sconv_res_ragged_few<true, false, true, true>",
+      "inkling2_moe_combine_sconv_res_ragged_few<true, true, false, false>",
+      "inkling2_moe_combine_sconv_res_ragged_few<true, true, false, true>",
+      "inkling2_moe_combine_sconv_res_ragged_few<true, true, true, false>",
+      "inkling2_moe_combine_sconv_res_ragged_few<true, true, true, true>",
+  };
+  return ink2_jit_bundled_kernel(
+      device, "moe_few_core", moe_few_src(), kEntries, entry);
+}
+
+inline CUfunction moe_few_nvfp4_kernel(cu::Device& device, std::string_view entry) {
+  static const std::vector<const char*> kEntries = {
+      "inkling2_moe_gate_up_situ_nvfp4_few<false, false>",
+      "inkling2_moe_gate_up_situ_nvfp4_few<false, true>",
+      "inkling2_moe_gate_up_situ_nvfp4_few<true, false>",
+      "inkling2_moe_gate_up_situ_nvfp4_few<true, true>",
+      "inkling2_moe_down_nvfp4_few<false>",
+      "inkling2_moe_down_nvfp4_few<true>",
+  };
+  return ink2_jit_bundled_kernel(
+      device, "moe_few_nvfp4", moe_few_src(), kEntries, entry);
+}
+
+inline CUfunction moe_few_symq8_kernel(cu::Device& device, std::string_view entry) {
+  static const std::vector<const char*> kEntries = {
+      "inkling2_moe_gate_up_situ_symq8_few<false, false>",
+      "inkling2_moe_gate_up_situ_symq8_few<false, true>",
+      "inkling2_moe_gate_up_situ_symq8_few<true, false>",
+      "inkling2_moe_gate_up_situ_symq8_few<true, true>",
+      "inkling2_moe_down_symq8_few<false>",
+      "inkling2_moe_down_symq8_few<true>",
+  };
+  return ink2_jit_bundled_kernel(
+      device, "moe_few_symq8", moe_few_src(), kEntries, entry);
+}
+
+inline CUfunction moe_few_mxfp8_kernel(cu::Device& device, std::string_view entry) {
+  static const std::vector<const char*> kEntries = {
+      "inkling2_moe_gate_up_situ_mxfp8_few<false, false>",
+      "inkling2_moe_gate_up_situ_mxfp8_few<false, true>",
+      "inkling2_moe_gate_up_situ_mxfp8_few<true, false>",
+      "inkling2_moe_gate_up_situ_mxfp8_few<true, true>",
+      "inkling2_moe_down_mxfp8_few<false>",
+      "inkling2_moe_down_mxfp8_few<true>",
+  };
+  return ink2_jit_bundled_kernel(
+      device, "moe_few_mxfp8", moe_few_src(), kEntries, entry);
+}
+
+inline CUfunction moe_few_q5k_kernel(cu::Device& device, std::string_view entry) {
+  static const std::vector<const char*> kEntries = {
+      "inkling2_moe_gate_up_situ_q5k_linear_few<false, false>",
+      "inkling2_moe_gate_up_situ_q5k_linear_few<false, true>",
+      "inkling2_moe_gate_up_situ_q5k_linear_few<true, false>",
+      "inkling2_moe_gate_up_situ_q5k_linear_few<true, true>",
+  };
+  return ink2_jit_bundled_kernel(
+      device, "moe_few_q5k", moe_few_src(), kEntries, entry);
+}
+
+inline CUfunction moe_pre_core_kernel(cu::Device& device, std::string_view entry) {
+  static const std::vector<const char*> kEntries = {
+      "inkling2_moe_prefill_router_gemm_tc",
+      "inkling2_moe_prefill_topk",
+      "inkling2_moe_prefill_route_sort_v2",
+      "inkling2_moe_prefill_combine<false>",
+      "inkling2_moe_prefill_combine<true>",
+      "inkling2_moe_prefill_combine_sconv_res<false, false>",
+      "inkling2_moe_prefill_combine_sconv_res<false, true>",
+      "inkling2_moe_prefill_combine_sconv_res<true, false>",
+      "inkling2_moe_prefill_combine_sconv_res<true, true>",
+      "inkling2_moe_prefill_sconv_res<false, true>",
+      "inkling2_moe_prefill_sconv_res<true, true>",
+  };
+  return ink2_jit_bundled_kernel(
+      device, "moe_pre_core", moe_prefill_src(), kEntries, entry);
+}
+
+inline CUfunction moe_pre_fp4_kernel(cu::Device& device, std::string_view entry) {
+  // CRITICAL ARCH-GATE: ONLY bundle sm_120+ FP4 entries when cc_major >= 12!
+  if (device.compute_capability_major() < 12) {
+    return cu::jit_kernel(device, moe_prefill_src(), entry);
+  }
+  static const std::vector<const char*> kEntries = {
+      "ink2_quant_bf16_to_nvfp4_cuda",
+      "ink2_moe_fp4_gate_up_situ_cuda<128, false, false, false>",
+      "ink2_moe_fp4_gate_up_situ_cuda<128, false, false, true>",
+      "ink2_moe_fp4_gate_up_situ_cuda<128, true, false, false>",
+      "ink2_moe_fp4_gate_up_situ_cuda<128, true, false, true>",
+      "ink2_moe_fp4_gate_up_situ_cuda<32, false, true, false>",
+      "ink2_moe_fp4_gate_up_situ_cuda<32, false, true, true>",
+      "ink2_moe_fp4_gate_up_situ_cuda<32, true, true, false>",
+      "ink2_moe_fp4_gate_up_situ_cuda<32, true, true, true>",
+      "ink2_moe_fp4_down_cuda<128, false>",
+      "ink2_moe_fp4_down_cuda<32, true>",
+  };
+  return ink2_jit_bundled_kernel(
+      device, "moe_pre_fp4", moe_prefill_src(), kEntries, entry);
+}
+
+inline CUfunction moe_pre_fp8_kernel(cu::Device& device, std::string_view entry) {
+  // CRITICAL ARCH-GATE: ONLY bundle FP8 entries when cc >= 8.9!
+  const int maj = device.compute_capability_major();
+  const int min = device.compute_capability_minor();
+  if (!(maj > 8 || (maj == 8 && min >= 9))) {
+    return cu::jit_kernel(device, moe_prefill_src(), entry);
+  }
+  static const std::vector<const char*> kEntries = {
+      "ink2_quant_bf16_to_fp8_g32_cuda",
+      "ink2_moe_fp8_gate_up_situ_cuda<128, false, false, 0>",
+      "ink2_moe_fp8_gate_up_situ_cuda<128, false, false, 2>",
+      "ink2_moe_fp8_gate_up_situ_cuda<128, true, false, 0>",
+      "ink2_moe_fp8_gate_up_situ_cuda<128, true, false, 2>",
+      "ink2_moe_fp8_gate_up_situ_cuda<32, false, true, 0>",
+      "ink2_moe_fp8_gate_up_situ_cuda<32, false, true, 2>",
+      "ink2_moe_fp8_gate_up_situ_cuda<32, true, true, 0>",
+      "ink2_moe_fp8_gate_up_situ_cuda<32, true, true, 2>",
+      "ink2_moe_fp8_down_cuda<128, false>",
+      "ink2_moe_fp8_down_cuda<32, true>",
+  };
+  return ink2_jit_bundled_kernel(
+      device, "moe_pre_fp8", moe_prefill_src(), kEntries, entry);
+}
+
+inline CUfunction moe_pre_i8_kernel(cu::Device& device, std::string_view entry) {
+  if (device.compute_capability_major() < 8) {
+    return cu::jit_kernel(device, moe_prefill_src(), entry);
+  }
+  static const std::vector<const char*> kEntries = {
+      "ink2_quant_bf16_to_i8_g32_cuda",
+      "ink2_moe_i8_gate_up_situ_cuda<1, 128, false, false, 0>",
+      "ink2_moe_i8_gate_up_situ_cuda<1, 128, false, false, 1>",
+      "ink2_moe_i8_gate_up_situ_cuda<1, 128, true, false, 0>",
+      "ink2_moe_i8_gate_up_situ_cuda<1, 128, true, false, 1>",
+      "ink2_moe_i8_gate_up_situ_cuda<1, 32, false, true, 0>",
+      "ink2_moe_i8_gate_up_situ_cuda<1, 32, false, true, 1>",
+      "ink2_moe_i8_gate_up_situ_cuda<1, 32, true, true, 0>",
+      "ink2_moe_i8_gate_up_situ_cuda<1, 32, true, true, 1>",
+      "ink2_moe_i8_down_cuda<1, 128, false>",
+      "ink2_moe_i8_down_cuda<1, 32, true>",
+  };
+  return ink2_jit_bundled_kernel(
+      device, "moe_pre_i8", moe_prefill_src(), kEntries, entry);
+}
+
+inline CUfunction moe_pre_q5k_kernel(cu::Device& device, std::string_view entry) {
+  static const std::vector<const char*> kEntries = {
+      "inkling2_moe_prefill_route_sort",
+      "inkling2_moe_prefill_quantize_x_q5k",
+      "inkling2_moe_prefill_gate_up_situ_q5k_bm32<false>",
+      "inkling2_moe_prefill_gate_up_situ_q5k_bm32<true>",
+  };
+  return ink2_jit_bundled_kernel(
+      device, "moe_pre_q5k", moe_prefill_src(), kEntries, entry);
+}
+
 // Best-effort SMEM/L1 carveout hint (100% = 100 KB SMEM on Blackwell sm_121a
 // so 2 CTAs/SM x 38-42.5 KB SMEM fit for BM=128 persistent MoE kernels).
 void ensure_smem_carveout(CUfunction fn, int carveout_pct) {
@@ -473,6 +665,10 @@ struct Inkling2MoeConfig {
   bool update_hist;
   bool emit_hist;
   bool emit_pre_conv;
+  bool is_ragged;
+  uint32_t num_seqs;
+  bool packed_hist;
+  bool has_tree;
 
   bool operator==(const Inkling2MoeConfig& o) const noexcept {
     return gu_mode == o.gu_mode && dn_mode == o.dn_mode &&
@@ -484,7 +680,9 @@ struct Inkling2MoeConfig {
         has_dn_outer_scale == o.has_dn_outer_scale &&
         has_post_conv == o.has_post_conv && has_residual == o.has_residual &&
         has_taps == o.has_taps && update_hist == o.update_hist &&
-        emit_hist == o.emit_hist && emit_pre_conv == o.emit_pre_conv;
+        emit_hist == o.emit_hist && emit_pre_conv == o.emit_pre_conv &&
+        is_ragged == o.is_ragged && num_seqs == o.num_seqs &&
+        packed_hist == o.packed_hist && has_tree == o.has_tree;
   }
 };
 
@@ -502,6 +700,9 @@ struct UnpackedInputs {
   std::optional<array> dn_outer_scale;
   std::optional<array> post_conv_w;
   std::optional<array> hist_in;
+  std::vector<array> ragged_hists;
+  std::optional<array> cu_seqlens;
+  std::optional<array> tree_rows;
   std::optional<array> residual;
   std::optional<array> conv_taps;
 };
@@ -550,8 +751,25 @@ class Inkling2MoeCuda final : public Primitive {
     if (cfg_.has_post_conv) {
       in.post_conv_w =
           cu::ensure_row_contiguous_aligned<16>(inputs[idx++], stream(), encoder);
-      in.hist_in =
-          cu::ensure_row_contiguous_aligned<2>(inputs[idx++], stream(), encoder);
+      if (cfg_.is_ragged) {
+        const uint32_t h_count = cfg_.packed_hist ? 1u : cfg_.num_seqs;
+        in.ragged_hists.reserve(h_count);
+        for (uint32_t i = 0; i < h_count; ++i) {
+          in.ragged_hists.push_back(
+              cu::ensure_row_contiguous_aligned<2>(inputs[idx++], stream(), encoder));
+        }
+        if (cfg_.num_seqs > 1u) {
+          in.cu_seqlens =
+              cu::ensure_row_contiguous_aligned<4>(inputs[idx++], stream(), encoder);
+        }
+        if (cfg_.has_tree) {
+          in.tree_rows =
+              cu::ensure_row_contiguous_aligned<8>(inputs[idx++], stream(), encoder);
+        }
+      } else {
+        in.hist_in =
+            cu::ensure_row_contiguous_aligned<2>(inputs[idx++], stream(), encoder);
+      }
     }
     if (cfg_.has_residual) {
       in.residual =
@@ -563,7 +781,7 @@ class Inkling2MoeCuda final : public Primitive {
     }
 
     const int M = static_cast<int>(in.x.size() / kHidden);
-    if (M < 1 || M > 65535) {
+    if (M < 1 || M > 65535 || (cfg_.is_ragged && M > 32)) {
       throw std::invalid_argument("Inkling2MoeCuda: unsupported M");
     }
 
@@ -598,7 +816,11 @@ class Inkling2MoeCuda final : public Primitive {
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
     std::vector<Shape> shapes{inputs[0].shape()};
     if (cfg_.emit_hist) {
-      shapes.push_back(Shape{3, kHidden});
+      if (cfg_.is_ragged && (cfg_.num_seqs > 1u || cfg_.packed_hist)) {
+        shapes.push_back(Shape{static_cast<int>(cfg_.num_seqs), 3, kHidden});
+      } else {
+        shapes.push_back(Shape{3, kHidden});
+      }
     }
     if (cfg_.emit_pre_conv) {
       const int m = static_cast<int>(inputs[0].size() / kHidden);
@@ -683,8 +905,8 @@ class Inkling2MoeCuda final : public Primitive {
     // 1A. Zero CTA arrival counter (no inputs -> scheduled off critical path in CUDA graphs).
     {
       encoder.set_output_array(scratch);
-      auto k_zero = cu::jit_kernel(
-          encoder.device(), inkling2_moe_few_source, "inkling2_moe_zero_u32");
+      auto k_zero =
+          moe_few_core_kernel(encoder.device(), "inkling2_moe_zero_u32");
       cu::KernelArgs args;
       args.append<CUdeviceptr>(arrive_counter_ptr);
       encoder.add_kernel_node_raw(
@@ -699,8 +921,8 @@ class Inkling2MoeCuda final : public Primitive {
       if (in.dn_outer_scale) encoder.set_input_array(*in.dn_outer_scale);
       // set_output_array(scratch) adds the dependency edge from k_zero above.
       encoder.set_output_array(scratch);
-      auto k_rp = cu::jit_kernel(
-          encoder.device(), inkling2_moe_few_source,
+      auto k_rp = moe_few_core_kernel(
+          encoder.device(),
           is_q5k ? "inkling2_moe_router_plan_few<true>"
                  : "inkling2_moe_router_plan_few<false>");
       cu::KernelArgs args;
@@ -740,8 +962,8 @@ class Inkling2MoeCuda final : public Primitive {
           {"inkling2_moe_gate_up_situ_q5k_linear_few<true, false>",
            "inkling2_moe_gate_up_situ_q5k_linear_few<true, true>"},
       };
-      auto k_gu = cu::jit_kernel(
-          encoder.device(), inkling2_moe_few_source,
+      auto k_gu = moe_few_q5k_kernel(
+          encoder.device(),
           kQ5kLinEntries[cfg_.gu_interleaved ? 1 : 0][allow_hi ? 1 : 0]);
       ensure_smem_carveout(k_gu, 50);
       cu::KernelArgs args;
@@ -775,8 +997,8 @@ class Inkling2MoeCuda final : public Primitive {
            "inkling2_moe_gate_up_situ_q5k_few<true, 1>",
            "inkling2_moe_gate_up_situ_q5k_few<true, 2>"},
       };
-      auto k_gu = cu::jit_kernel(
-          encoder.device(), inkling2_moe_few_source,
+      auto k_gu = moe_few_q5k_kernel(
+          encoder.device(),
           kQ5kGuEntries[cfg_.gu_interleaved ? 1 : 0][m_bucket]);
       ensure_smem_carveout(k_gu, 50);
       cu::KernelArgs args;
@@ -808,8 +1030,8 @@ class Inkling2MoeCuda final : public Primitive {
           {"inkling2_moe_gate_up_situ_nvfp4_few<true, false>",
            "inkling2_moe_gate_up_situ_nvfp4_few<true, true>"},
       };
-      auto k_gu = cu::jit_kernel(
-          encoder.device(), inkling2_moe_few_source,
+      auto k_gu = moe_few_nvfp4_kernel(
+          encoder.device(),
           kNvfp4GuEntries[cfg_.gu_interleaved ? 1 : 0][allow_hi ? 1 : 0]);
       ensure_smem_carveout(k_gu, 50);
       cu::KernelArgs args;
@@ -838,8 +1060,8 @@ class Inkling2MoeCuda final : public Primitive {
           {"inkling2_moe_gate_up_situ_symq8_few<true, false>",
            "inkling2_moe_gate_up_situ_symq8_few<true, true>"},
       };
-      auto k_gu = cu::jit_kernel(
-          encoder.device(), inkling2_moe_few_source,
+      auto k_gu = moe_few_symq8_kernel(
+          encoder.device(),
           kSymQ8GuEntries[cfg_.gu_interleaved ? 1 : 0][allow_hi ? 1 : 0]);
       ensure_smem_carveout(k_gu, 50);
       cu::KernelArgs args;
@@ -869,8 +1091,8 @@ class Inkling2MoeCuda final : public Primitive {
           {"inkling2_moe_gate_up_situ_mxfp8_few<true, false>",
            "inkling2_moe_gate_up_situ_mxfp8_few<true, true>"},
       };
-      auto k_gu = cu::jit_kernel(
-          encoder.device(), inkling2_moe_few_source,
+      auto k_gu = moe_few_mxfp8_kernel(
+          encoder.device(),
           kMxfp8GuEntries[cfg_.gu_interleaved ? 1 : 0][allow_hi ? 1 : 0]);
       ensure_smem_carveout(k_gu, 50);
       cu::KernelArgs args;
@@ -921,8 +1143,8 @@ class Inkling2MoeCuda final : public Primitive {
             "inkling2_moe_gate_up_situ_few<4, true, 2>"}},
       };
       const int gm = nonq5k_mode_index(cfg_.gu_mode);
-      auto k_gu = cu::jit_kernel(
-          encoder.device(), inkling2_moe_few_source,
+      auto k_gu = moe_few_core_kernel(
+          encoder.device(),
           kGuEntries[gm][cfg_.gu_interleaved ? 1 : 0][m_bucket]);
       ensure_smem_carveout(k_gu, 50);
       cu::KernelArgs args;
@@ -952,8 +1174,7 @@ class Inkling2MoeCuda final : public Primitive {
       const char* dn_entry = allow_hi
           ? "inkling2_moe_down_nvfp4_few<true>"
           : "inkling2_moe_down_nvfp4_few<false>";
-      auto k_dn = cu::jit_kernel(
-          encoder.device(), inkling2_moe_few_source, dn_entry);
+      auto k_dn = moe_few_nvfp4_kernel(encoder.device(), dn_entry);
       ensure_smem_carveout(k_dn, 50);
       cu::KernelArgs args;
       args.append(in.dn_w);
@@ -974,8 +1195,7 @@ class Inkling2MoeCuda final : public Primitive {
       const char* dn_entry = allow_hi
           ? "inkling2_moe_down_symq8_few<true>"
           : "inkling2_moe_down_symq8_few<false>";
-      auto k_dn = cu::jit_kernel(
-          encoder.device(), inkling2_moe_few_source, dn_entry);
+      auto k_dn = moe_few_symq8_kernel(encoder.device(), dn_entry);
       ensure_smem_carveout(k_dn, 50);
       cu::KernelArgs args;
       args.append(in.dn_w);
@@ -997,8 +1217,7 @@ class Inkling2MoeCuda final : public Primitive {
       const char* dn_entry = allow_hi
           ? "inkling2_moe_down_mxfp8_few<true>"
           : "inkling2_moe_down_mxfp8_few<false>";
-      auto k_dn = cu::jit_kernel(
-          encoder.device(), inkling2_moe_few_source, dn_entry);
+      auto k_dn = moe_few_mxfp8_kernel(encoder.device(), dn_entry);
       ensure_smem_carveout(k_dn, 50);
       cu::KernelArgs args;
       args.append(in.dn_w);
@@ -1028,8 +1247,7 @@ class Inkling2MoeCuda final : public Primitive {
            "inkling2_moe_down_few<4, 2>"},
       };
       const int dm = nonq5k_mode_index(cfg_.dn_mode);
-      auto k_dn = cu::jit_kernel(
-          encoder.device(), inkling2_moe_few_source, kDnEntries[dm][m_bucket]);
+      auto k_dn = moe_few_core_kernel(encoder.device(), kDnEntries[dm][m_bucket]);
       ensure_smem_carveout(k_dn, 50);
       cu::KernelArgs args;
       args.append(in.dn_w);
@@ -1047,13 +1265,13 @@ class Inkling2MoeCuda final : public Primitive {
           k_dn, dim3(kHidden / 64, max_unique, 1), dim3(32, 4, 1), {}, 0, args.args());
     }
 
-    // 4. Fused Combine (+ Optional Static ShortConv k=4 Linear/Tree + Residual + Tape + Hist)
+    // 4. Fused Combine (+ Optional Static ShortConv k=4 Linear/Tree/Ragged + Residual + Tape + Hist)
     if (!cfg_.has_post_conv) {
       encoder.set_input_array(scratch);
       encoder.set_output_array(out_y);
       if (out_pre_conv) encoder.set_output_array(*out_pre_conv);
-      auto k_comb = cu::jit_kernel(
-          encoder.device(), inkling2_moe_few_source,
+      auto k_comb = moe_few_core_kernel(
+          encoder.device(),
           cfg_.emit_pre_conv ? "inkling2_moe_combine_only_few<true>"
                              : "inkling2_moe_combine_only_few<false>");
       cu::KernelArgs args;
@@ -1065,6 +1283,73 @@ class Inkling2MoeCuda final : public Primitive {
       args.append<int32_t>(M);
       encoder.add_kernel_node_raw(
           k_comb, dim3(3, M, 1), dim3(96, 1, 1), {}, 0, args.args());
+    } else if (cfg_.is_ragged) {
+      encoder.set_input_array(scratch);
+      encoder.set_input_array(*in.post_conv_w);
+      uint32_t hist_f32_mask = 0u;
+      for (size_t i = 0; i < in.ragged_hists.size(); ++i) {
+        encoder.set_input_array(in.ragged_hists[i]);
+        if (in.ragged_hists[i].dtype() == float32) {
+          hist_f32_mask |= (1u << i);
+        }
+      }
+      if (in.cu_seqlens) encoder.set_input_array(*in.cu_seqlens);
+      if (in.tree_rows) encoder.set_input_array(*in.tree_rows);
+      if (in.residual) encoder.set_input_array(*in.residual);
+      encoder.set_output_array(out_y);
+      if (out_hist) encoder.set_output_array(*out_hist);
+      if (out_pre_conv) encoder.set_output_array(*out_pre_conv);
+      static constexpr const char* kCombConvRaggedEntries[2][2][2][2] = {
+          {{{"inkling2_moe_combine_sconv_res_ragged_few<false, false, false, false>",
+             "inkling2_moe_combine_sconv_res_ragged_few<false, false, false, true>"},
+            {"inkling2_moe_combine_sconv_res_ragged_few<false, false, true, false>",
+             "inkling2_moe_combine_sconv_res_ragged_few<false, false, true, true>"}},
+           {{"inkling2_moe_combine_sconv_res_ragged_few<false, true, false, false>",
+             "inkling2_moe_combine_sconv_res_ragged_few<false, true, false, true>"},
+            {"inkling2_moe_combine_sconv_res_ragged_few<false, true, true, false>",
+             "inkling2_moe_combine_sconv_res_ragged_few<false, true, true, true>"}}},
+          {{{"inkling2_moe_combine_sconv_res_ragged_few<true, false, false, false>",
+             "inkling2_moe_combine_sconv_res_ragged_few<true, false, false, true>"},
+            {"inkling2_moe_combine_sconv_res_ragged_few<true, false, true, false>",
+             "inkling2_moe_combine_sconv_res_ragged_few<true, false, true, true>"}},
+           {{"inkling2_moe_combine_sconv_res_ragged_few<true, true, false, false>",
+             "inkling2_moe_combine_sconv_res_ragged_few<true, true, false, true>"},
+            {"inkling2_moe_combine_sconv_res_ragged_few<true, true, true, false>",
+             "inkling2_moe_combine_sconv_res_ragged_few<true, true, true, true>"}}},
+      };
+      auto k_cc = moe_few_core_kernel(
+          encoder.device(),
+          kCombConvRaggedEntries[cfg_.has_residual ? 1 : 0][cfg_.has_tree ? 1 : 0]
+                                [cfg_.emit_pre_conv ? 1 : 0][cfg_.packed_hist ? 1 : 0]);
+      const uint32_t flags =
+          (in.post_conv_w->dtype() == float32 ? 1u : 0u) |
+          ((in.residual && in.residual->dtype() == float32 ? 1u : 0u) << 1u) |
+          (hist_f32_mask << 4u);
+      cu::KernelArgs args;
+      args.append<CUdeviceptr>(down_pairs_ptr);
+      args.append<CUdeviceptr>(gamma_ptr);
+      args.append(*in.post_conv_w);
+      for (size_t i = 0; i < 4u; ++i) {
+        if (i < in.ragged_hists.size()) args.append(in.ragged_hists[i]);
+        else args.append<CUdeviceptr>(0);
+      }
+      if (in.residual) args.append(*in.residual);
+      else args.append<CUdeviceptr>(0);
+      if (in.cu_seqlens) args.append(*in.cu_seqlens);
+      else args.append<CUdeviceptr>(0);
+      if (in.tree_rows) args.append(*in.tree_rows);
+      else args.append<CUdeviceptr>(0);
+      args.append(out_y);
+      if (out_hist) args.append(*out_hist);
+      else args.append<CUdeviceptr>(0);
+      if (out_pre_conv) args.append(*out_pre_conv);
+      else args.append<CUdeviceptr>(0);
+      args.append<int32_t>(M);
+      args.append<int32_t>(static_cast<int32_t>(cfg_.num_seqs));
+      args.append<int32_t>(cfg_.update_hist ? 1 : 0);
+      args.append<uint32_t>(flags);
+      encoder.add_kernel_node_raw(
+          k_cc, dim3(kHidden / 16, 1, 1), dim3(128, 1, 1), {}, 0, args.args());
     } else {
       encoder.set_input_array(scratch);
       encoder.set_input_array(*in.post_conv_w);
@@ -1084,8 +1369,8 @@ class Inkling2MoeCuda final : public Primitive {
            {"inkling2_moe_combine_sconv_res_few<true, true, false>",
             "inkling2_moe_combine_sconv_res_few<true, true, true>"}},
       };
-      auto k_cc = cu::jit_kernel(
-          encoder.device(), inkling2_moe_few_source,
+      auto k_cc = moe_few_core_kernel(
+          encoder.device(),
           kCombConvEntries[cfg_.has_residual ? 1 : 0][cfg_.has_taps ? 1 : 0]
                           [cfg_.emit_pre_conv ? 1 : 0]);
       cu::KernelArgs args;
@@ -1281,9 +1566,8 @@ class Inkling2MoeCuda final : public Primitive {
       encoder.set_input_array(in.router_w);
       encoder.set_output_array(logits);
       if (!exact) {
-        auto k_rg = cu::jit_kernel(
-            encoder.device(), inkling2_moe_prefill_source,
-            "inkling2_moe_prefill_router_gemm_tc");
+        auto k_rg = moe_pre_core_kernel(
+            encoder.device(), "inkling2_moe_prefill_router_gemm_tc");
         cu::KernelArgs args;
         args.append(in.x);
         args.append(in.router_w);
@@ -1293,9 +1577,8 @@ class Inkling2MoeCuda final : public Primitive {
             k_rg, dim3(kNumExperts / 64, (M + 63) / 64, 1), dim3(32, 4, 1),
             {}, 0, args.args());
       } else {
-        auto k_rg = cu::jit_kernel(
-            encoder.device(), inkling2_moe_prefill_source,
-            "inkling2_moe_prefill_router_gemm");
+        auto k_rg = moe_pre_core_kernel(
+            encoder.device(), "inkling2_moe_prefill_router_gemm");
         cu::KernelArgs args;
         args.append(in.x);
         args.append(in.router_w);
@@ -1314,9 +1597,8 @@ class Inkling2MoeCuda final : public Primitive {
       if (in.dn_outer_scale) encoder.set_input_array(*in.dn_outer_scale);
       encoder.set_output_array(expert_ids);
       encoder.set_output_array(gamma);
-      auto k_tk = cu::jit_kernel(
-          encoder.device(), inkling2_moe_prefill_source,
-          "inkling2_moe_prefill_topk");
+      auto k_tk =
+          moe_pre_core_kernel(encoder.device(), "inkling2_moe_prefill_topk");
       cu::KernelArgs args;
       args.append(logits);
       if (in.router_bias) args.append(*in.router_bias);
@@ -1342,9 +1624,8 @@ class Inkling2MoeCuda final : public Primitive {
       encoder.set_output_array(tile_end);
       encoder.set_output_array(num_tiles);
       if (is_q5k) {
-        auto k_rs = cu::jit_kernel(
-            encoder.device(), inkling2_moe_prefill_source,
-            "inkling2_moe_prefill_route_sort");
+        auto k_rs = moe_pre_q5k_kernel(
+            encoder.device(), "inkling2_moe_prefill_route_sort");
         cu::KernelArgs args;
         args.append(expert_ids);
         args.append(sorted_pairs);
@@ -1358,9 +1639,8 @@ class Inkling2MoeCuda final : public Primitive {
         encoder.add_kernel_node_raw(
             k_rs, dim3(1, 1, 1), dim3(256, 1, 1), {}, 0, args.args());
       } else {
-        auto k_rs = cu::jit_kernel(
-            encoder.device(), inkling2_moe_prefill_source,
-            "inkling2_moe_prefill_route_sort_v2");
+        auto k_rs = moe_pre_core_kernel(
+            encoder.device(), "inkling2_moe_prefill_route_sort_v2");
         cu::KernelArgs args;
         args.append(expert_ids);
         args.append(sorted_pairs);
@@ -1382,9 +1662,8 @@ class Inkling2MoeCuda final : public Primitive {
       encoder.set_output_array(*x_q8_ref);
       encoder.set_output_array(*x_sc32_ref);
       encoder.set_output_array(*x_aux32_ref);
-      auto k_qx = cu::jit_kernel(
-          encoder.device(), inkling2_moe_prefill_source,
-          "inkling2_moe_prefill_quantize_x_q5k");
+      auto k_qx = moe_pre_q5k_kernel(
+          encoder.device(), "inkling2_moe_prefill_quantize_x_q5k");
       cu::KernelArgs args;
       args.append(in.x);
       args.append(*x_q8_ref);
@@ -1400,9 +1679,8 @@ class Inkling2MoeCuda final : public Primitive {
       encoder.set_output_array(*x_qfp4_ref);
       encoder.set_output_array(*x_sfp4_ref);
       encoder.set_output_array(*x_invg_ref);
-      auto k_qx = cu::jit_kernel(
-          encoder.device(), inkling2_moe_prefill_source,
-          "ink2_quant_bf16_to_nvfp4_cuda");
+      auto k_qx = moe_pre_fp4_kernel(
+          encoder.device(), "ink2_quant_bf16_to_nvfp4_cuda");
       cu::KernelArgs args;
       args.append(in.x);
       args.append(*x_qfp4_ref);
@@ -1417,9 +1695,8 @@ class Inkling2MoeCuda final : public Primitive {
       encoder.set_output_array(*x_q8_ref);
       encoder.set_output_array(*x_sc32_ref);
       if (cfg_.gu_mode == 2) encoder.set_output_array(*x_aux32_ref);
-      auto k_qx = cu::jit_kernel(
-          encoder.device(), inkling2_moe_prefill_source,
-          "ink2_quant_bf16_to_i8_g32_cuda");
+      auto k_qx = moe_pre_i8_kernel(
+          encoder.device(), "ink2_quant_bf16_to_i8_g32_cuda");
       cu::KernelArgs args;
       args.append(in.x);
       args.append(*x_q8_ref);
@@ -1435,9 +1712,8 @@ class Inkling2MoeCuda final : public Primitive {
       encoder.set_input_array(in.x);
       encoder.set_output_array(*x_q8_ref);
       encoder.set_output_array(*x_sc32_ref);
-      auto k_qx = cu::jit_kernel(
-          encoder.device(), inkling2_moe_prefill_source,
-          "ink2_quant_bf16_to_fp8_g32_cuda");
+      auto k_qx = moe_pre_fp8_kernel(
+          encoder.device(), "ink2_quant_bf16_to_fp8_g32_cuda");
       cu::KernelArgs args;
       args.append(in.x);
       args.append(*x_q8_ref);
@@ -1464,8 +1740,8 @@ class Inkling2MoeCuda final : public Primitive {
       encoder.set_input_array(tile_end);
       encoder.set_input_array(num_tiles);
       encoder.set_output_array(*m_bf16_ref);
-      auto k_gu = cu::jit_kernel(
-          encoder.device(), inkling2_moe_prefill_source,
+      auto k_gu = moe_pre_q5k_kernel(
+          encoder.device(),
           cfg_.gu_interleaved
               ? "inkling2_moe_prefill_gate_up_situ_q5k_bm32<true>"
               : "inkling2_moe_prefill_gate_up_situ_q5k_bm32<false>");
@@ -1519,8 +1795,8 @@ class Inkling2MoeCuda final : public Primitive {
         } else {
           encoder.set_output_array(*m_bf16_ref);
         }
-        auto k_gu = cu::jit_kernel(
-            encoder.device(), inkling2_moe_prefill_source,
+        auto k_gu = moe_pre_fp4_kernel(
+            encoder.device(),
             kFp4GuEntries[is_cold ? 1 : 0][cfg_.gu_interleaved ? 1 : 0][fuse_mid_fp4 ? 1 : 0]);
         const int block_sz = is_cold ? 128 : 256;
         ensure_smem_carveout(k_gu, 100);
@@ -1597,8 +1873,8 @@ class Inkling2MoeCuda final : public Primitive {
         } else {
           encoder.set_output_array(*m_bf16_ref);
         }
-        auto k_gu = cu::jit_kernel(
-            encoder.device(), inkling2_moe_prefill_source,
+        auto k_gu = moe_pre_i8_kernel(
+            encoder.device(),
             kI8GuEntries[mi][is_cold ? 1 : 0][cfg_.gu_interleaved ? 1 : 0][fuse_mid_i8 ? 1 : 0]);
         const int block_sz = is_cold ? 128 : 256;
         ensure_smem_carveout(k_gu, 100);
@@ -1670,8 +1946,8 @@ class Inkling2MoeCuda final : public Primitive {
         } else {
           encoder.set_output_array(*m_bf16_ref);
         }
-        auto k_gu = cu::jit_kernel(
-            encoder.device(), inkling2_moe_prefill_source,
+        auto k_gu = moe_pre_fp8_kernel(
+            encoder.device(),
             kFp8GuEntries[is_cold ? 1 : 0][cfg_.gu_interleaved ? 1 : 0][fuse_mid_fp8 ? 1 : 0]);
         const int block_sz = is_cold ? 128 : 256;
         ensure_smem_carveout(k_gu, 100);
@@ -1728,9 +2004,8 @@ class Inkling2MoeCuda final : public Primitive {
            "inkling2_moe_prefill_gate_up_situ_bm64<4, true>"},
       };
       const int gm = nonq5k_mode_index(cfg_.gu_mode);
-      auto k_gu = cu::jit_kernel(
-          encoder.device(), inkling2_moe_prefill_source,
-          kPreGuEntries[gm][cfg_.gu_interleaved ? 1 : 0]);
+      auto k_gu = moe_pre_core_kernel(
+          encoder.device(), kPreGuEntries[gm][cfg_.gu_interleaved ? 1 : 0]);
       ensure_smem_carveout(k_gu, cfg_.gu_mode == 0 ? 50 : 100);
       cu::KernelArgs args;
       args.append(in.gu_w);
@@ -1761,9 +2036,8 @@ class Inkling2MoeCuda final : public Primitive {
         encoder.set_output_array(*m_qfp4_ref);
         encoder.set_output_array(*m_sfp4_ref);
         encoder.set_output_array(*m_invg_ref);
-        auto k_qm = cu::jit_kernel(
-            encoder.device(), inkling2_moe_prefill_source,
-            "ink2_quant_bf16_to_nvfp4_cuda");
+        auto k_qm = moe_pre_fp4_kernel(
+            encoder.device(), "ink2_quant_bf16_to_nvfp4_cuda");
         cu::KernelArgs args;
         args.append(*m_bf16_ref);
         args.append(*m_qfp4_ref);
@@ -1786,8 +2060,8 @@ class Inkling2MoeCuda final : public Primitive {
         encoder.set_input_array(tile_end);
         encoder.set_input_array(num_tiles);
         encoder.set_output_array(down_out);
-        auto k_dn = cu::jit_kernel(
-            encoder.device(), inkling2_moe_prefill_source,
+        auto k_dn = moe_pre_fp4_kernel(
+            encoder.device(),
             is_cold ? "ink2_moe_fp4_down_cuda<32, true>"
                     : "ink2_moe_fp4_down_cuda<128, false>");
         const int block_sz = is_cold ? 128 : 256;
@@ -1816,9 +2090,8 @@ class Inkling2MoeCuda final : public Primitive {
         encoder.set_output_array(*m_q8_ref);
         encoder.set_output_array(*m_sc32_ref);
         if (need_mid_sum) encoder.set_output_array(*m_sum32_ref);
-        auto k_qm = cu::jit_kernel(
-            encoder.device(), inkling2_moe_prefill_source,
-            "ink2_quant_bf16_to_i8_g32_cuda");
+        auto k_qm = moe_pre_i8_kernel(
+            encoder.device(), "ink2_quant_bf16_to_i8_g32_cuda");
         cu::KernelArgs args;
         args.append(*m_bf16_ref);
         args.append(*m_q8_ref);
@@ -1849,9 +2122,8 @@ class Inkling2MoeCuda final : public Primitive {
         encoder.set_input_array(tile_end);
         encoder.set_input_array(num_tiles);
         encoder.set_output_array(down_out);
-        auto k_dn = cu::jit_kernel(
-            encoder.device(), inkling2_moe_prefill_source,
-            kI8DnEntries[di][is_cold ? 1 : 0]);
+        auto k_dn = moe_pre_i8_kernel(
+            encoder.device(), kI8DnEntries[di][is_cold ? 1 : 0]);
         const int block_sz = is_cold ? 128 : 256;
         ensure_smem_carveout(k_dn, 100);
         cu::KernelArgs args;
@@ -1880,9 +2152,8 @@ class Inkling2MoeCuda final : public Primitive {
         encoder.set_input_array(*m_bf16_ref);
         encoder.set_output_array(*m_q8_ref);
         encoder.set_output_array(*m_sc32_ref);
-        auto k_qm = cu::jit_kernel(
-            encoder.device(), inkling2_moe_prefill_source,
-            "ink2_quant_bf16_to_fp8_g32_cuda");
+        auto k_qm = moe_pre_fp8_kernel(
+            encoder.device(), "ink2_quant_bf16_to_fp8_g32_cuda");
         cu::KernelArgs args;
         args.append(*m_bf16_ref);
         args.append(*m_q8_ref);
@@ -1904,8 +2175,8 @@ class Inkling2MoeCuda final : public Primitive {
         encoder.set_input_array(tile_end);
         encoder.set_input_array(num_tiles);
         encoder.set_output_array(down_out);
-        auto k_dn = cu::jit_kernel(
-            encoder.device(), inkling2_moe_prefill_source,
+        auto k_dn = moe_pre_fp8_kernel(
+            encoder.device(),
             is_cold ? "ink2_moe_fp8_down_cuda<32, true>"
                     : "ink2_moe_fp8_down_cuda<128, false>");
         const int block_sz = is_cold ? 128 : 256;
@@ -1943,8 +2214,7 @@ class Inkling2MoeCuda final : public Primitive {
           "inkling2_moe_prefill_down_bm64<4>",
       };
       const int dm = nonq5k_mode_index(cfg_.dn_mode);
-      auto k_dn = cu::jit_kernel(
-          encoder.device(), inkling2_moe_prefill_source, kPreDnEntries[dm]);
+      auto k_dn = moe_pre_core_kernel(encoder.device(), kPreDnEntries[dm]);
       ensure_smem_carveout(k_dn, 100);
       cu::KernelArgs args;
       args.append(in.dn_w);
@@ -1971,8 +2241,8 @@ class Inkling2MoeCuda final : public Primitive {
       encoder.set_output_array(out_y);
       if (out_pre_conv) encoder.set_output_array(*out_pre_conv);
       mark_ws_released();
-      auto k_comb = cu::jit_kernel(
-          encoder.device(), inkling2_moe_prefill_source,
+      auto k_comb = moe_pre_core_kernel(
+          encoder.device(),
           cfg_.emit_pre_conv ? "inkling2_moe_prefill_combine<true>"
                              : "inkling2_moe_prefill_combine<false>");
       cu::KernelArgs args;
@@ -2004,8 +2274,8 @@ class Inkling2MoeCuda final : public Primitive {
           {"inkling2_moe_prefill_combine_sconv_res<true, false>",
            "inkling2_moe_prefill_combine_sconv_res<true, true>"},
       };
-      auto k_cc = cu::jit_kernel(
-          encoder.device(), inkling2_moe_prefill_source,
+      auto k_cc = moe_pre_core_kernel(
+          encoder.device(),
           kCombConvEntries[cfg_.has_residual ? 1 : 0][cfg_.emit_pre_conv ? 1 : 0]);
       cu::KernelArgs args;
       args.append(down_out);
@@ -2037,9 +2307,8 @@ class Inkling2MoeCuda final : public Primitive {
         encoder.set_input_array(gamma);
         encoder.set_input_array(inv_perm);
         encoder.set_output_array(pre_conv_buf);
-        auto k_comb = cu::jit_kernel(
-            encoder.device(), inkling2_moe_prefill_source,
-            "inkling2_moe_prefill_combine<false>");
+        auto k_comb = moe_pre_core_kernel(
+            encoder.device(), "inkling2_moe_prefill_combine<false>");
         cu::KernelArgs args;
         args.append(down_out);
         args.append(gamma);
@@ -2064,9 +2333,8 @@ class Inkling2MoeCuda final : public Primitive {
             "inkling2_moe_prefill_sconv_res<false, true>",
             "inkling2_moe_prefill_sconv_res<true, true>",
         };
-        auto k_sc = cu::jit_kernel(
-            encoder.device(), inkling2_moe_prefill_source,
-            kPreConvTreeEntries[cfg_.has_residual ? 1 : 0]);
+        auto k_sc = moe_pre_core_kernel(
+            encoder.device(), kPreConvTreeEntries[cfg_.has_residual ? 1 : 0]);
         cu::KernelArgs args;
         args.append(pre_conv_buf);
         args.append(*in.post_conv_w);
@@ -2347,6 +2615,302 @@ extern "C" bool mlx_inkling2_moe_forward_cuda(
   }
 }
 
+extern "C" bool mlx_inkling2_moe_forward_ragged_cuda(
+    mlx_array* x_h,
+    mlx_array* router_w_h,
+    mlx_array* router_bias_h,
+    mlx_array* gu_w_h,
+    mlx_array* gu_scales_h,
+    mlx_array* gu_biases_h,
+    mlx_array* gu_outer_scale_h,
+    int gu_mode,
+    bool gu_interleaved,
+    mlx_array* dn_w_h,
+    mlx_array* dn_scales_h,
+    mlx_array* dn_biases_h,
+    mlx_array* dn_outer_scale_h,
+    int dn_mode,
+    float route_scale,
+    mlx_array* post_conv_w_h,
+    mlx_array* const* post_conv_hists_h,
+    uint32_t num_seqs,
+    bool packed_hist,
+    mlx_array* cu_seqlens_h,
+    mlx_array* tree_rows_h,
+    mlx_array* residual_h,
+    mlx_array* conv_taps_h,
+    bool update_hist,
+    bool emit_pre_conv,
+    mlx_array** out_y,
+    mlx_array** out_hist,
+    mlx_array** out_pre_conv) {
+  if (out_y) *out_y = nullptr;
+  if (out_hist) *out_hist = nullptr;
+  if (out_pre_conv) *out_pre_conv = nullptr;
+  try {
+    using namespace mlx::core;
+    using namespace mlx::core::inkling2_moe_cuda;
+    using namespace mlx_node::inkling2_cuda;
+
+    if (!x_h || !router_w_h || !gu_w_h || !gu_scales_h || !dn_w_h ||
+        !dn_scales_h || !out_y || (emit_pre_conv && !out_pre_conv) ||
+        default_device() != Device::gpu ||
+        cu::device(Device::gpu).compute_capability_major() < 8) {
+      return false;
+    }
+
+    const auto& x = *reinterpret_cast<array*>(x_h);
+    const auto& router_w = *reinterpret_cast<array*>(router_w_h);
+    const auto& gu_w = *reinterpret_cast<array*>(gu_w_h);
+    const auto& gu_scales = *reinterpret_cast<array*>(gu_scales_h);
+    const auto& dn_w = *reinterpret_cast<array*>(dn_w_h);
+    const auto& dn_scales = *reinterpret_cast<array*>(dn_scales_h);
+
+    if (x.dtype() != bfloat16 || x.ndim() < 2 || x.shape(-1) != kHidden) {
+      return false;
+    }
+    const int64_t m64 = static_cast<int64_t>(x.size()) / kHidden;
+    if (m64 < 1 || m64 > 32) {
+      return false;
+    }
+    const int M = static_cast<int>(m64);
+
+    if (router_w.dtype() != float32 || router_w.ndim() != 2 ||
+        router_w.shape(0) != kNumExperts || router_w.shape(1) != kHidden) {
+      return false;
+    }
+
+    constexpr int kN2 = 2 * kInter;
+    if (gu_mode == 0) {
+      if (gu_biases_h != nullptr ||
+          !check_expert_bank(gu_w, uint32, kN2, kHidden / 8) ||
+          !check_expert_bank(gu_scales, uint8, kN2, kHidden / 16)) {
+        return false;
+      }
+    } else if (gu_mode == 1) {
+      if (gu_biases_h != nullptr ||
+          !check_expert_bank(gu_w, uint32, kN2, kHidden / 4) ||
+          !is_f16_or_bf16(gu_scales.dtype()) ||
+          !check_expert_bank(gu_scales, gu_scales.dtype(), kN2, kHidden / 32)) {
+        return false;
+      }
+    } else if (gu_mode == 2) {
+      if (gu_biases_h == nullptr ||
+          !check_expert_bank(gu_w, uint32, kN2, kHidden / 4) ||
+          !is_f16_or_bf16(gu_scales.dtype()) ||
+          !check_expert_bank(gu_scales, gu_scales.dtype(), kN2, kHidden / 32)) {
+        return false;
+      }
+      const auto& gu_b = *reinterpret_cast<array*>(gu_biases_h);
+      if (!check_expert_bank(gu_b, gu_scales.dtype(), kN2, kHidden / 32)) {
+        return false;
+      }
+    } else if (gu_mode == 3) {
+      if (gu_biases_h == nullptr ||
+          !check_expert_bank(gu_w, uint32, kN2, (kHidden / 32) * 5) ||
+          !check_expert_bank(gu_scales, uint8, kN2, kHidden / 16)) {
+        return false;
+      }
+      const auto& gu_b = *reinterpret_cast<array*>(gu_biases_h);
+      if (!check_expert_bank(gu_b, float16, kN2, kHidden / 128)) {
+        return false;
+      }
+    } else if (gu_mode == 4) {
+      if (gu_biases_h != nullptr ||
+          !check_expert_bank(gu_w, uint32, kN2, kHidden / 4) ||
+          !check_expert_bank(gu_scales, uint8, kN2, kHidden / 32)) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+
+    if (dn_mode == 0) {
+      if (dn_biases_h != nullptr ||
+          !check_expert_bank(dn_w, uint32, kHidden, kInter / 8) ||
+          !check_expert_bank(dn_scales, uint8, kHidden, kInter / 16)) {
+        return false;
+      }
+    } else if (dn_mode == 1) {
+      if (dn_biases_h != nullptr ||
+          !check_expert_bank(dn_w, uint32, kHidden, kInter / 4) ||
+          !is_f16_or_bf16(dn_scales.dtype()) ||
+          !check_expert_bank(dn_scales, dn_scales.dtype(), kHidden, kInter / 32)) {
+        return false;
+      }
+    } else if (dn_mode == 2) {
+      if (dn_biases_h == nullptr ||
+          !check_expert_bank(dn_w, uint32, kHidden, kInter / 4) ||
+          !is_f16_or_bf16(dn_scales.dtype()) ||
+          !check_expert_bank(dn_scales, dn_scales.dtype(), kHidden, kInter / 32)) {
+        return false;
+      }
+      const auto& dn_b = *reinterpret_cast<array*>(dn_biases_h);
+      if (!check_expert_bank(dn_b, dn_scales.dtype(), kHidden, kInter / 32)) {
+        return false;
+      }
+    } else if (dn_mode == 4) {
+      if (dn_biases_h != nullptr ||
+          !check_expert_bank(dn_w, uint32, kHidden, kInter / 4) ||
+          !check_expert_bank(dn_scales, uint8, kHidden, kInter / 32)) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+
+    std::vector<array> inputs{x, router_w, gu_w, gu_scales, dn_w, dn_scales};
+    Inkling2MoeConfig cfg{};
+    cfg.gu_mode = gu_mode;
+    cfg.dn_mode = dn_mode;
+    cfg.gu_interleaved = gu_interleaved;
+    cfg.route_scale = route_scale;
+    cfg.update_hist = update_hist;
+    cfg.emit_pre_conv = emit_pre_conv;
+    cfg.is_ragged = true;
+    cfg.num_seqs = num_seqs;
+    cfg.packed_hist = packed_hist;
+
+    if (router_bias_h) {
+      const auto& rb = *reinterpret_cast<array*>(router_bias_h);
+      if (rb.dtype() != float32 || rb.size() != static_cast<size_t>(kNumExperts)) {
+        return false;
+      }
+      cfg.has_router_bias = true;
+      inputs.push_back(rb);
+    }
+    if (gu_biases_h) {
+      cfg.has_gu_biases = true;
+      inputs.push_back(*reinterpret_cast<array*>(gu_biases_h));
+    }
+    if (gu_outer_scale_h) {
+      const auto& gos = *reinterpret_cast<array*>(gu_outer_scale_h);
+      if (gos.dtype() != float32 || gos.size() != static_cast<size_t>(kNumExperts)) {
+        return false;
+      }
+      cfg.has_gu_outer_scale = true;
+      inputs.push_back(gos);
+    }
+    if (dn_biases_h) {
+      cfg.has_dn_biases = true;
+      inputs.push_back(*reinterpret_cast<array*>(dn_biases_h));
+    }
+    if (dn_outer_scale_h) {
+      const auto& dos = *reinterpret_cast<array*>(dn_outer_scale_h);
+      if (dos.dtype() != float32 || dos.size() != static_cast<size_t>(kNumExperts)) {
+        return false;
+      }
+      cfg.has_dn_outer_scale = true;
+      inputs.push_back(dos);
+    }
+
+    auto is_bf16_or_f32 = [](Dtype dt) {
+      return dt == bfloat16 || dt == float32;
+    };
+
+    if (post_conv_w_h) {
+      if (!post_conv_hists_h || num_seqs < 1u || num_seqs > 4u ||
+          conv_taps_h != nullptr) {
+        return false;
+      }
+      if (num_seqs > 1u && !cu_seqlens_h) {
+        return false;
+      }
+      const auto& pcw = *reinterpret_cast<array*>(post_conv_w_h);
+      if (!is_bf16_or_f32(pcw.dtype()) ||
+          pcw.size() != static_cast<size_t>(kHidden) * 4u) {
+        return false;
+      }
+      cfg.has_post_conv = true;
+      cfg.emit_hist = (out_hist != nullptr);
+      inputs.push_back(pcw);
+
+      const uint32_t h_count = packed_hist ? 1u : num_seqs;
+      for (uint32_t i = 0; i < h_count; ++i) {
+        if (!post_conv_hists_h[i]) return false;
+        const auto& h = *reinterpret_cast<array*>(post_conv_hists_h[i]);
+        if (!is_bf16_or_f32(h.dtype())) return false;
+        if (packed_hist) {
+          if (h.ndim() != 3 || h.shape(0) != static_cast<int>(num_seqs) ||
+              h.shape(1) != 3 || h.shape(2) != kHidden) {
+            return false;
+          }
+        } else {
+          if (h.ndim() != 2 || h.shape(0) != 3 || h.shape(1) != kHidden) {
+            return false;
+          }
+        }
+        inputs.push_back(h);
+      }
+
+      if (num_seqs > 1u) {
+        const auto& cu = *reinterpret_cast<array*>(cu_seqlens_h);
+        if (cu.ndim() != 1 || cu.dtype() != int32 ||
+            cu.shape(0) != static_cast<int>(num_seqs + 1u)) {
+          return false;
+        }
+        inputs.push_back(cu);
+      }
+
+      if (tree_rows_h) {
+        const auto& tr = *reinterpret_cast<array*>(tree_rows_h);
+        if (tr.ndim() != 2 || tr.dtype() != uint32 ||
+            tr.shape(0) != M || tr.shape(1) != 2) {
+          return false;
+        }
+        cfg.has_tree = true;
+        inputs.push_back(tr);
+      }
+
+      if (residual_h) {
+        const auto& res = *reinterpret_cast<array*>(residual_h);
+        if (!is_bf16_or_f32(res.dtype()) ||
+            res.size() != static_cast<size_t>(M) * kHidden) {
+          return false;
+        }
+        cfg.has_residual = true;
+        inputs.push_back(res);
+      }
+    }
+
+    std::vector<Shape> out_shapes{x.shape()};
+    std::vector<Dtype> out_dtypes{bfloat16};
+    if (cfg.emit_hist) {
+      if (num_seqs > 1u || packed_hist) {
+        out_shapes.push_back(Shape{static_cast<int>(num_seqs), 3, kHidden});
+      } else {
+        out_shapes.push_back(Shape{3, kHidden});
+      }
+      out_dtypes.push_back(bfloat16);
+    }
+    if (cfg.emit_pre_conv) {
+      out_shapes.push_back(Shape{M, kHidden});
+      out_dtypes.push_back(bfloat16);
+    }
+
+    auto stream = default_stream(Device::gpu);
+    auto results = array::make_arrays(
+        std::move(out_shapes), std::move(out_dtypes),
+        std::make_shared<Inkling2MoeCuda>(stream, cfg),
+        std::move(inputs));
+
+    size_t r_idx = 0;
+    *out_y = reinterpret_cast<mlx_array*>(new array(std::move(results[r_idx++])));
+    if (cfg.emit_hist) {
+      *out_hist =
+          reinterpret_cast<mlx_array*>(new array(std::move(results[r_idx++])));
+    }
+    if (cfg.emit_pre_conv) {
+      *out_pre_conv =
+          reinterpret_cast<mlx_array*>(new array(std::move(results[r_idx++])));
+    }
+    return true;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "mlx_inkling2_moe_forward_ragged_cuda: %s\n", e.what());
+    return false;
+  }
+}
+
 #else
 
 extern "C" bool mlx_inkling2_moe_forward_cuda(
@@ -2380,6 +2944,49 @@ extern "C" bool mlx_inkling2_moe_forward_cuda(
   (void)dn_w_h; (void)dn_scales_h; (void)dn_biases_h; (void)dn_outer_scale_h;
   (void)dn_mode; (void)route_scale;
   (void)post_conv_w_h; (void)hist_in_h; (void)residual_h; (void)conv_taps_h;
+  (void)update_hist; (void)emit_pre_conv;
+  if (out_y) *out_y = nullptr;
+  if (out_hist) *out_hist = nullptr;
+  if (out_pre_conv) *out_pre_conv = nullptr;
+  return false;
+}
+
+extern "C" bool mlx_inkling2_moe_forward_ragged_cuda(
+    mlx_array* x_h,
+    mlx_array* router_w_h,
+    mlx_array* router_bias_h,
+    mlx_array* gu_w_h,
+    mlx_array* gu_scales_h,
+    mlx_array* gu_biases_h,
+    mlx_array* gu_outer_scale_h,
+    int gu_mode,
+    bool gu_interleaved,
+    mlx_array* dn_w_h,
+    mlx_array* dn_scales_h,
+    mlx_array* dn_biases_h,
+    mlx_array* dn_outer_scale_h,
+    int dn_mode,
+    float route_scale,
+    mlx_array* post_conv_w_h,
+    mlx_array* const* post_conv_hists_h,
+    uint32_t num_seqs,
+    bool packed_hist,
+    mlx_array* cu_seqlens_h,
+    mlx_array* tree_rows_h,
+    mlx_array* residual_h,
+    mlx_array* conv_taps_h,
+    bool update_hist,
+    bool emit_pre_conv,
+    mlx_array** out_y,
+    mlx_array** out_hist,
+    mlx_array** out_pre_conv) {
+  (void)x_h; (void)router_w_h; (void)router_bias_h;
+  (void)gu_w_h; (void)gu_scales_h; (void)gu_biases_h; (void)gu_outer_scale_h;
+  (void)gu_mode; (void)gu_interleaved;
+  (void)dn_w_h; (void)dn_scales_h; (void)dn_biases_h; (void)dn_outer_scale_h;
+  (void)dn_mode; (void)route_scale;
+  (void)post_conv_w_h; (void)post_conv_hists_h; (void)num_seqs; (void)packed_hist;
+  (void)cu_seqlens_h; (void)tree_rows_h; (void)residual_h; (void)conv_taps_h;
   (void)update_hist; (void)emit_pre_conv;
   if (out_y) *out_y = nullptr;
   if (out_hist) *out_hist = nullptr;

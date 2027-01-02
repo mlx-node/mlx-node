@@ -3144,3 +3144,349 @@ extern "C" __global__ void ink2_lm_head_softcap_argmax_stage2_cuda(
   }
 }
 )cuda"
+R"cuda(
+// ============================================================================
+// 15. ink2_oproj_sconv_k4_ragged_cuda (Single-Kernel Fused o_proj + Static k=4
+//     Ragged/Tree ShortConv + Optional FP32/BF16 Residual + Optional Tape)
+//     Supports BF16 dense (IS_Q8=false) and SymQ8 (IS_Q8=true, U32^0x80 or I8,
+//     F16/BF16/F32 scales), T <= 32, num_seqs in 1..=4, zero proj_out DRAM!
+// Grid: dim3(out_dim / 16, 1, 1), Block: dim3(32, 8, 1) (256 threads)
+// Requires ptx_helpers.cu.inc prepended before this file.
+// ============================================================================
+struct Ink2OProjSconvRaggedParams {
+  u32_t seq_len;
+  u32_t out_dim;
+  u32_t in_dim;
+  u32_t num_seqs;
+  u32_t packed_hist;
+  u32_t res_a_stride;
+  u32_t flags;
+  u32_t hist_f32_mask;
+};
+
+__device__ __forceinline__ float ink_f16_to_f32(u16_t bits) {
+  float out;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(out) : "h"(bits));
+  return out;
+}
+
+__device__ __forceinline__ u32_t ink_s8x2_to_bf16x2(i8_t s0, i8_t s1) {
+  // Every int8 in [-128, 127] is exact in BF16 (low 16 bits of IEEE FP32 are 0).
+  const u32_t b0 = __float_as_uint(static_cast<float>(s0)) >> 16;
+  const u32_t b1 = __float_as_uint(static_cast<float>(s1)) & 0xffff0000u;
+  return b0 | b1;
+}
+
+template <bool IS_Q8, int T_TILES>
+__global__ __launch_bounds__(256, 3) void ink2_oproj_sconv_k4_ragged_cuda(
+    const u16_t* __restrict__ y_in,
+    const void* __restrict__ weight_raw,
+    const u8_t* __restrict__ scales_raw,
+    const u8_t* __restrict__ conv_w_raw,
+    const i32_t* __restrict__ cu_seqlens,
+    const u8_t* __restrict__ res_a_raw,
+    const u8_t* __restrict__ h0,
+    const u8_t* __restrict__ h1,
+    const u8_t* __restrict__ h2,
+    const u8_t* __restrict__ h3,
+    const u32_t* __restrict__ tree_rows,
+    u16_t* __restrict__ out_y,
+    u16_t* __restrict__ out_hist,
+    u16_t* __restrict__ out_tape,
+    Ink2OProjSconvRaggedParams params) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+  const u32_t T = params.seq_len;
+  const u32_t C = params.out_dim;
+  const u32_t K = params.in_dim;
+  const u32_t col0 = blockIdx.x * 16u;
+  if (col0 >= C) {
+    return;
+  }
+
+  const u32_t lane = threadIdx.x;
+  const u32_t warp = threadIdx.y;
+  const u32_t tid = warp * 32u + lane;
+  const u32_t g = lane >> 2;
+  const u32_t t_in_g = lane & 3u;
+
+  struct StageOProj {
+    alignas(16) uint4 w[16][17];
+    alignas(16) u32_t sc[IS_Q8 ? 16 : 1][8];
+  };
+  union SharedOProj {
+    StageOProj pipe[2];
+    float red[8][T_TILES * 8][17];
+  };
+  __shared__ SharedOProj smem;
+  __shared__ u16_t s_proj[32][16];
+  __shared__ float s_hist[4][3][16];
+  __shared__ i32_t s_cu[5];
+
+  const u32_t scales_dt = (params.flags >> 6u) & 3u;
+  const u32_t xor_mask = ((params.flags >> 5u) & 1u) != 0u ? 0u : 0x80808080u;
+  const u32_t num_grps = K >> 5;
+  const u32_t num_k16 = K >> 4;
+  const u32_t k_u4 = IS_Q8 ? (K >> 4) : (K >> 3);
+  const u32_t num_chunks = (k_u4 + 15u) >> 4;
+
+  const uint4* w_u4 = reinterpret_cast<const uint4*>(weight_raw);
+  const u32_t r_ld = tid >> 4;
+  const u32_t c_ld = tid & 15u;
+
+  auto load_chunk = [&](int st, u32_t chunk) {
+    const u32_t gc = chunk * 16u + c_ld;
+    const bool valid_w = (gc < k_u4);
+    ptx_cp_async16_cg_zfill(
+        &smem.pipe[st].w[r_ld][c_ld],
+        w_u4 + static_cast<u64_t>(col0 + r_ld) * k_u4 + (valid_w ? gc : 0u),
+        valid_w);
+    if constexpr (IS_Q8) {
+      if (scales_dt == 0u) {
+        if (tid < 128u) {
+          const u32_t sr = tid >> 3;
+          const u32_t sg = tid & 7u;
+          const u32_t g_idx = chunk * 8u + sg;
+          if (g_idx < num_grps) {
+            ptx_cp_async4_ca(
+                &smem.pipe[st].sc[sr][sg],
+                reinterpret_cast<const u32_t*>(scales_raw) +
+                    static_cast<u64_t>(col0 + sr) * num_grps + g_idx);
+          }
+        }
+      } else if ((num_grps & 7u) == 0u) {
+        if (tid < 16u) {
+          ptx_cp_async16_cg(
+              smem.pipe[st].sc[tid],
+              reinterpret_cast<const uint4*>(scales_raw) +
+                  static_cast<u64_t>(col0 + tid) * (num_grps >> 3) + chunk);
+        }
+      } else if (tid < 128u) {
+        const u32_t sr = tid >> 3;
+        const u32_t sg = tid & 7u;
+        const u32_t g_idx = chunk * 8u + sg;
+        reinterpret_cast<u16_t*>(smem.pipe[st].sc[sr])[sg] = (g_idx < num_grps)
+            ? reinterpret_cast<const u16_t*>(scales_raw)[
+                  static_cast<u64_t>(col0 + sr) * num_grps + g_idx]
+            : 0u;
+      }
+    }
+    ptx_cp_commit();
+  };
+
+  float acc[T_TILES][4];
+#pragma unroll
+  for (int mt = 0; mt < T_TILES; ++mt) {
+    acc[mt][0] = 0.0f;
+    acc[mt][1] = 0.0f;
+    acc[mt][2] = 0.0f;
+    acc[mt][3] = 0.0f;
+  }
+
+  const uint4* x_u4 = reinterpret_cast<const uint4*>(y_in);
+  const uint2* x_u2 = reinterpret_cast<const uint2*>(y_in);
+  const u64_t x_stride_u4 = static_cast<u64_t>(K >> 3);
+  const u64_t x_stride_u2 = static_cast<u64_t>(K >> 2);
+
+  if (num_chunks > 0u) {
+    load_chunk(0, 0u);
+  }
+#pragma unroll 1
+  for (u32_t chunk = 0u; chunk < num_chunks; ++chunk) {
+    const int cur = static_cast<int>(chunk & 1u);
+    const int nxt = cur ^ 1;
+    if (chunk + 1u < num_chunks) {
+      load_chunk(nxt, chunk + 1u);
+      ptx_cp_wait<1>();
+    } else {
+      ptx_cp_wait<0>();
+    }
+    __syncthreads();
+
+    if constexpr (IS_Q8) {
+      const u32_t grp32 = chunk * 8u + warp;
+      if (grp32 < num_grps) {
+        const uint2 w0 = reinterpret_cast<const uint2*>(&smem.pipe[cur].w[g][warp * 2u])[t_in_g];
+        const uint2 w1 = reinterpret_cast<const uint2*>(&smem.pipe[cur].w[g + 8u][warp * 2u])[t_in_g];
+        const u32_t u00 = w0.x ^ xor_mask;
+        const u32_t u01 = w0.y ^ xor_mask;
+        const u32_t u10 = w1.x ^ xor_mask;
+        const u32_t u11 = w1.y ^ xor_mask;
+
+        const u32_t a0_0 = ink_s8x2_to_bf16x2(static_cast<i8_t>(u00), static_cast<i8_t>(u00 >> 8));
+        const u32_t a0_1 = ink_s8x2_to_bf16x2(static_cast<i8_t>(u00 >> 16), static_cast<i8_t>(u00 >> 24));
+        const u32_t a0_2 = ink_s8x2_to_bf16x2(static_cast<i8_t>(u01), static_cast<i8_t>(u01 >> 8));
+        const u32_t a0_3 = ink_s8x2_to_bf16x2(static_cast<i8_t>(u01 >> 16), static_cast<i8_t>(u01 >> 24));
+
+        const u32_t a1_0 = ink_s8x2_to_bf16x2(static_cast<i8_t>(u10), static_cast<i8_t>(u10 >> 8));
+        const u32_t a1_1 = ink_s8x2_to_bf16x2(static_cast<i8_t>(u10 >> 16), static_cast<i8_t>(u10 >> 24));
+        const u32_t a1_2 = ink_s8x2_to_bf16x2(static_cast<i8_t>(u11), static_cast<i8_t>(u11 >> 8));
+        const u32_t a1_3 = ink_s8x2_to_bf16x2(static_cast<i8_t>(u11 >> 16), static_cast<i8_t>(u11 >> 24));
+
+        float sc0, sc1;
+        if (scales_dt == 0u) {
+          sc0 = reinterpret_cast<const float*>(smem.pipe[cur].sc[g])[warp];
+          sc1 = reinterpret_cast<const float*>(smem.pipe[cur].sc[g + 8u])[warp];
+        } else if (scales_dt == 1u) {
+          sc0 = ink_bf16_to_f32(reinterpret_cast<const u16_t*>(smem.pipe[cur].sc[g])[warp]);
+          sc1 = ink_bf16_to_f32(reinterpret_cast<const u16_t*>(smem.pipe[cur].sc[g + 8u])[warp]);
+        } else {
+          sc0 = ink_f16_to_f32(reinterpret_cast<const u16_t*>(smem.pipe[cur].sc[g])[warp]);
+          sc1 = ink_f16_to_f32(reinterpret_cast<const u16_t*>(smem.pipe[cur].sc[g + 8u])[warp]);
+        }
+
+#pragma unroll
+        for (int mt = 0; mt < T_TILES; ++mt) {
+          const u32_t tok = static_cast<u32_t>(mt) * 8u + g;
+          const uint4 xv = (tok < T)
+              ? x_u4[static_cast<u64_t>(tok) * x_stride_u4 + grp32 * 4u + t_in_g]
+              : make_uint4(0u, 0u, 0u, 0u);
+          float d0, d1, d2, d3;
+          ptx_mma_m16n8k16_bf16_z(d0, d1, d2, d3, a0_0, a1_0, a0_1, a1_1, xv.x, xv.y);
+          ptx_mma_m16n8k16_bf16(d0, d1, d2, d3, a0_2, a1_2, a0_3, a1_3, xv.z, xv.w);
+          acc[mt][0] = fmaf(sc0, d0, acc[mt][0]);
+          acc[mt][1] = fmaf(sc0, d1, acc[mt][1]);
+          acc[mt][2] = fmaf(sc1, d2, acc[mt][2]);
+          acc[mt][3] = fmaf(sc1, d3, acc[mt][3]);
+        }
+      }
+    } else {
+      const u32_t k16 = chunk * 8u + warp;
+      if (k16 < num_k16) {
+        const uint2 w0 = reinterpret_cast<const uint2*>(&smem.pipe[cur].w[g][warp * 2u])[t_in_g];
+        const uint2 w1 = reinterpret_cast<const uint2*>(&smem.pipe[cur].w[g + 8u][warp * 2u])[t_in_g];
+#pragma unroll
+        for (int mt = 0; mt < T_TILES; ++mt) {
+          const u32_t tok = static_cast<u32_t>(mt) * 8u + g;
+          const uint2 xv = (tok < T)
+              ? x_u2[static_cast<u64_t>(tok) * x_stride_u2 + k16 * 4u + t_in_g]
+              : make_uint2(0u, 0u);
+          ptx_mma_m16n8k16_bf16(
+              acc[mt][0], acc[mt][1], acc[mt][2], acc[mt][3],
+              w0.x, w1.x, w0.y, w1.y, xv.x, xv.y);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  // Stage warp partials into smem.red and stage cu_seqlens / histories in parallel.
+#pragma unroll
+  for (int mt = 0; mt < T_TILES; ++mt) {
+    const u32_t row_base = static_cast<u32_t>(mt) * 8u;
+    smem.red[warp][row_base + 2u * t_in_g][g] = acc[mt][0];
+    smem.red[warp][row_base + 2u * t_in_g + 1u][g] = acc[mt][1];
+    smem.red[warp][row_base + 2u * t_in_g][g + 8u] = acc[mt][2];
+    smem.red[warp][row_base + 2u * t_in_g + 1u][g + 8u] = acc[mt][3];
+  }
+  if (tid <= params.num_seqs) {
+    s_cu[tid] = (params.num_seqs > 1u && cu_seqlens != nullptr)
+        ? cu_seqlens[tid]
+        : (tid == 0u ? 0 : static_cast<i32_t>(T));
+  }
+  const u32_t lc = tid & 15u;
+  const u32_t w_id = tid >> 4;
+  const u32_t ch = col0 + lc;
+  if (w_id < params.num_seqs * 3u) {
+    const u32_t s = w_id / 3u;
+    const u32_t r = w_id - s * 3u;
+    const u8_t* h_ptr;
+    u64_t h_base;
+    u32_t h_f32;
+    if (params.packed_hist != 0u) {
+      h_ptr = h0;
+      h_base = static_cast<u64_t>(s) * 3ull * static_cast<u64_t>(C);
+      h_f32 = params.hist_f32_mask & 1u;
+    } else {
+      h_ptr = (s == 0u) ? h0 : (s == 1u) ? h1 : (s == 2u) ? h2 : h3;
+      h_base = 0ull;
+      h_f32 = (params.hist_f32_mask >> s) & 1u;
+    }
+    s_hist[s][r][lc] =
+        ink_read_f32(h_ptr, h_base + static_cast<u64_t>(r) * C + ch, h_f32);
+  }
+  __syncthreads();
+
+  // Reduce 8 warps into s_proj[T][16] BF16 (+ optional pre-conv tape write).
+  const bool emit_tape = ((params.flags >> 4u) & 1u) != 0u;
+  for (u32_t tok = w_id; tok < T; tok += 16u) {
+    const float s01 = (smem.red[0][tok][lc] + smem.red[1][tok][lc]) +
+                      (smem.red[2][tok][lc] + smem.red[3][tok][lc]);
+    const float s23 = (smem.red[4][tok][lc] + smem.red[5][tok][lc]) +
+                      (smem.red[6][tok][lc] + smem.red[7][tok][lc]);
+    const u16_t bf = ink_f32_to_bf16(s01 + s23);
+    s_proj[tok][lc] = bf;
+    if (emit_tape) {
+      out_tape[static_cast<u64_t>(tok) * C + ch] = bf;
+    }
+  }
+  __syncthreads();
+
+  // Phase 3: Static k=4 ragged/tree ShortConv + optional residual + history
+  // directly from SMEM (zero proj_out DRAM round-trip!).
+  const u32_t w_f32 = params.flags & 1u;
+  const bool has_res_a = ((params.flags >> 1u) & 1u) != 0u;
+  const u32_t ra_f32 = (params.flags >> 2u) & 1u;
+  const u32_t has_tree = (params.flags >> 3u) & 1u;
+  const u64_t cw_base = static_cast<u64_t>(ch) * 4ull;
+  const float cw3 = ink_read_f32(conv_w_raw, cw_base + 0ull, w_f32);
+  const float cw2 = ink_read_f32(conv_w_raw, cw_base + 1ull, w_f32);
+  const float cw1 = ink_read_f32(conv_w_raw, cw_base + 2ull, w_f32);
+  const float cw0 = ink_read_f32(conv_w_raw, cw_base + 3ull, w_f32);
+
+  for (u32_t tok = w_id; tok < T; tok += 16u) {
+    u32_t seq_idx = 0u;
+    if (params.num_seqs > 1u) {
+      for (u32_t s = 1u; s < params.num_seqs; ++s) {
+        if (static_cast<i32_t>(tok) >= s_cu[s]) {
+          seq_idx = s;
+        }
+      }
+    }
+    const u32_t seq_start = static_cast<u32_t>(s_cu[seq_idx]);
+    const u32_t seq_end = static_cast<u32_t>(s_cu[seq_idx + 1u]);
+    const u32_t local_t = tok - seq_start;
+    const u32_t seq_t_len = seq_end - seq_start;
+
+    const uint4 taps = ink_sconv_tap_indices(local_t, has_tree, tree_rows, tok);
+    auto read_full = [&](u32_t idx) -> float {
+      if (idx < 3u) {
+        return s_hist[seq_idx][idx][lc];
+      }
+      return ink_bf16_to_f32(s_proj[seq_start + (idx - 3u)][lc]);
+    };
+    const float x3 = read_full(taps.x);
+    const float x2 = read_full(taps.y);
+    const float x1 = read_full(taps.z);
+    const float x0 = read_full(taps.w);
+
+    const float conv_acc = ink_sconv_eval_acc(x0, x1, x2, x3, cw0, cw1, cw2, cw3);
+    const float conv_val = ink_round_as<false>(__fmul_rn(conv_acc, 0.44721359549995793f));
+    const u64_t y_idx = static_cast<u64_t>(tok) * C + ch;
+    if (has_res_a) {
+      const float ra = ink_read_f32(
+          res_a_raw, static_cast<u64_t>(tok) * params.res_a_stride + ch, ra_f32);
+      out_y[y_idx] = ink_f32_to_bf16(__fadd_rn(ra, conv_val));
+    } else {
+      out_y[y_idx] = ink_f32_to_bf16(conv_val);
+    }
+
+    if (local_t == seq_t_len - 1u) {
+      const u64_t ho_base = static_cast<u64_t>(seq_idx) * 3ull * static_cast<u64_t>(C);
+      out_hist[ho_base + 0ull * C + ch] = ink_f32_to_bf16(x2);
+      out_hist[ho_base + 1ull * C + ch] = ink_f32_to_bf16(x1);
+      out_hist[ho_base + 2ull * C + ch] = ink_f32_to_bf16(x0);
+    }
+  }
+
+  if (w_id < params.num_seqs * 3u) {
+    const u32_t s = w_id / 3u;
+    if (s_cu[s] == s_cu[s + 1u]) {
+      const u32_t r = w_id - s * 3u;
+      const u64_t ho_base = static_cast<u64_t>(s) * 3ull * static_cast<u64_t>(C);
+      out_hist[ho_base + static_cast<u64_t>(r) * C + ch] =
+          ink_f32_to_bf16(s_hist[s][r][lc]);
+    }
+  }
+#endif
+}
+)cuda"

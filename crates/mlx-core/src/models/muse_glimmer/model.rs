@@ -65,8 +65,8 @@ pub(crate) use scheduler::MuseSchedulerState;
 #[doc(hidden)]
 pub use scheduler::{
     Dflash2PrefillSlicePlan, ForcePrefillPrevBarrierEvalGuard, MuseOwnerState, MusePrefillRun,
-    SeqCaptureBoundaries, compute_dflash2_prefill_slice_plan, contended_metal_subslice_tokens,
-    contended_metal_window_layers, contended_window_known_heavy,
+    SeqCaptureBoundaries, compute_dflash2_prefill_slice_plan, contended_cuda_subslice_tokens,
+    contended_metal_subslice_tokens, contended_metal_window_layers, contended_window_known_heavy,
     force_prefill_prev_barrier_eval_for_test, planned_muse_prefill_breaks,
     planned_muse_prefill_breaks_with_structural, prefill_sub_boundaries_with_extra,
     scaled_contended_window_ms,
@@ -75,10 +75,10 @@ pub use scheduler::{
 #[allow(unused_imports)]
 pub(crate) use scheduler::{
     Dflash2PrefillSlicePlan, MuseOwnerState, MusePrefillRun, SeqCaptureBoundaries,
-    compute_dflash2_prefill_slice_plan, contended_metal_subslice_tokens,
-    contended_metal_window_layers, contended_window_known_heavy, planned_muse_prefill_breaks,
-    planned_muse_prefill_breaks_with_structural, prefill_sub_boundaries_with_extra,
-    scaled_contended_window_ms,
+    compute_dflash2_prefill_slice_plan, contended_cuda_subslice_tokens,
+    contended_metal_subslice_tokens, contended_metal_window_layers, contended_window_known_heavy,
+    planned_muse_prefill_breaks, planned_muse_prefill_breaks_with_structural,
+    prefill_sub_boundaries_with_extra, scaled_contended_window_ms,
 };
 #[cfg(not(feature = "test-hooks"))]
 #[path = "scheduled_dflash.rs"]
@@ -2851,9 +2851,12 @@ impl MuseGlimmerInner {
                     rt.active_scheduled_seqs.len(),
                 )
             });
-        let per_seq_headroom = (crate::models::qwen3_5::verify_tree::MAX_TREE_NODES as u32)
-            .div_ceil(bs.max(1))
-            .saturating_add(2);
+        let max_verify_rows = if crate::accelerator::cuda_ops_available() {
+            32u32
+        } else {
+            crate::models::qwen3_5::verify_tree::MAX_TREE_NODES as u32
+        };
+        let per_seq_headroom = max_verify_rows.div_ceil(bs.max(1)).saturating_add(2);
         let needed_headroom = per_seq_headroom.saturating_mul(active_seqs.max(1) as u32);
         let needs_legacy_cold = !uses_state_disk && !self.cold_anchor_rungs().is_empty();
         let needs_swa_prune = needs_legacy_cold
@@ -3272,6 +3275,29 @@ impl MuseGlimmerInner {
     }
 }
 
+/// Effective Muse-Glimmer uncontended paged-prefill flush cadence:
+/// honors `MLX_PAGED_PREFILL_EVAL_INTERVAL` when explicitly set, defaults to
+/// `13` on CUDA (`52 / 13 = 4` flushes instead of 7), and preserves
+/// `paged_prefill_eval_interval()` (`8`) off CUDA.
+#[inline]
+fn muse_paged_prefill_eval_interval() -> i32 {
+    static ENV_OVERRIDE: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    let explicit = *ENV_OVERRIDE.get_or_init(|| {
+        std::env::var("MLX_PAGED_PREFILL_EVAL_INTERVAL")
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .filter(|&n| n > 0)
+    });
+    if let Some(n) = explicit {
+        return n;
+    }
+    if crate::accelerator::cuda_ops_available() {
+        13
+    } else {
+        crate::array::paged_prefill_eval_interval()
+    }
+}
+
 /// Non-blocking periodic layer flush for paged prefill on Metal and CUDA
 /// (eliminates blocking GPU drains + allocator trims mid-chunk), keeping the
 /// synchronous fallback only off-Metal/off-CUDA.
@@ -3284,7 +3310,7 @@ pub(crate) fn maybe_submit_muse_prefill_layer(
     if layer_idx + 1 >= num_layers {
         return Ok(());
     }
-    let interval = crate::array::paged_prefill_eval_interval();
+    let interval = muse_paged_prefill_eval_interval();
     if interval <= 0 || !(layer_idx + 1).is_multiple_of(interval as usize) {
         return Ok(());
     }

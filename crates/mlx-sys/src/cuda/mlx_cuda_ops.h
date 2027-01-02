@@ -61,5 +61,27 @@ inline array ensure_row_contiguous_aligned(
 CUfunction jit_kernel(
     Device& device, std::string_view source, std::string_view entry);
 
+// Multi-entry NVRTC module bundler backed by `cu::get_jit_module` with
+// `MLX_CUDA_DISK_CACHE` support and zero-lock thread-local dispatch caching.
+// Entries in `entries[0..num_entries)` share a single NVRTC compilation unit;
+// any other `entry` falls back transparently to `jit_kernel`.
+CUfunction jit_bundled_kernel(
+    Device& device,
+    const char* module_prefix,
+    std::string_view source,
+    const char* const* entries,
+    size_t num_entries,
+    std::string_view entry);
+
+template <size_t N>
+inline CUfunction jit_bundled_kernel(
+    Device& device,
+    const char* module_prefix,
+    std::string_view source,
+    const char* const (&entries)[N],
+    std::string_view entry) {
+  return jit_bundled_kernel(device, module_prefix, source, entries, N, entry);
+}
+
 } // namespace mlx::core::cu
 #endif

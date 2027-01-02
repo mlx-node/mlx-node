@@ -8649,6 +8649,11 @@ bool mlx_inkling2_oproj_sconv_k4_ragged(
     mlx_trace_native_error("inkling2_oproj_sconv_k4_ragged", e.what());
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::inkling2_cuda::oproj_sconv_k4_ragged_cuda(
+      y_ptr, weight_ptr, scales_ptr, conv_weight_ptr, cu_seqlens_ptr,
+      res_a_ptr, hists_ptr, num_seqs, packed_hist, tree_rows_ptr,
+      out_y, out_history, out_tape);
 #else
   (void)y_ptr; (void)weight_ptr; (void)scales_ptr; (void)conv_weight_ptr;
   (void)cu_seqlens_ptr; (void)res_a_ptr; (void)hists_ptr; (void)num_seqs;
