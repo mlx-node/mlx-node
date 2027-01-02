@@ -422,6 +422,7 @@ export function renderNsisScript(options) {
     'VIFileVersion "${APP_VERSION_QUAD}"',
     'VIAddVersionKey "ProductName" "${APP_NAME}"',
     'VIAddVersionKey "CompanyName" "${APP_PUBLISHER}"',
+    'VIAddVersionKey "LegalCopyright" "Copyright (c) ${APP_PUBLISHER}"',
     `VIAddVersionKey "FileDescription" "${escapeNsisString(isBuildUninstaller ? `${APP_NAME} Uninstaller` : `${APP_NAME} Setup (${arch})`)}"`,
     'VIAddVersionKey "FileVersion" "${APP_VERSION}"',
     'VIAddVersionKey "ProductVersion" "${APP_VERSION}"',

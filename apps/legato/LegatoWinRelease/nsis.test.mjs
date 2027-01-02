@@ -109,6 +109,7 @@ describe('LegatoWinRelease NSIS helpers', () => {
     assert.match(script, new RegExp(`!define APP_NAME "${APP_NAME}"`));
     assert.match(script, new RegExp(`!define APP_EXE "${APP_EXE}"`));
     assert.match(script, new RegExp(`!define APP_ID "${APP_ID}"`));
+    assert.match(script, /VIAddVersionKey "LegalCopyright" "Copyright \(c\) \$\{APP_PUBLISHER\}"/);
     assert.match(script, new RegExp(`!define UNINSTALL_KEY "${NSIS_UNINSTALL_REG_KEY.replace(/\\/g, '\\\\')}"`));
     assert.match(script, /File "\/oname=\$INSTDIR\\Uninstall\.exe" "C:\\stage\\Uninstall\.exe"/);
     assert.doesNotMatch(script, /Section "Uninstall"/);

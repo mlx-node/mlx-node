@@ -42,6 +42,45 @@ version() {
   echo "$version"
 }
 
+# Strictly ordered numeric CFBundleVersion so prereleases always sort below their
+# corresponding stable release in Sparkle while satisfying Apple's numeric rule:
+#   major * 100_000_000 + minor * 100_000 + patch * 100 + stage
+# where stage is 1..89 for prereleases (alpha < beta < rc) and 99 for stable.
+bundle_version() {
+  local ver=$1 core pre major minor patch stage num
+  core=${ver%%-*}
+  IFS=. read -r major minor patch <<< "$core"
+  (( 10#$minor < 1000 && 10#$patch < 1000 )) \
+    || fail "version '$ver' minor/patch must be < 1000 for numeric CFBundleVersion"
+  if [[ "$ver" != *-* ]]; then
+    stage=99
+  else
+    pre=${ver#*-}
+    num=0
+    if [[ "$pre" =~ ([0-9]+)$ ]]; then
+      num=$((10#${BASH_REMATCH[1]}))
+    fi
+    case "$pre" in
+      alpha | alpha.*)
+        (( num < 29 )) || num=28
+        stage=$((1 + num))
+        ;;
+      beta | beta.*)
+        (( num < 29 )) || num=28
+        stage=$((30 + num))
+        ;;
+      rc | rc.*)
+        (( num < 29 )) || num=28
+        stage=$((60 + num))
+        ;;
+      *)
+        stage=1
+        ;;
+    esac
+  fi
+  echo $(( 10#$major * 100000000 + 10#$minor * 100000 + 10#$patch * 100 + stage ))
+}
+
 notes() {
   local target content
   target=$(version)
@@ -111,7 +150,7 @@ package() { # <app> <folder>
   mkdir -p "$2"
   out=$(cd "$2" && pwd)
   version=$(version)
-  bundle_version=${version%%-*}
+  bundle_version=$(bundle_version "$version")
   tag=${RELEASE_TAG:-legato-v$version}
   image=$out/Legato-$version.dmg
   WORK=$(mktemp -d)
