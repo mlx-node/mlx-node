@@ -32,13 +32,70 @@ fail() {
 
 version() {
   local version
-  version=$(awk '$1 == "##" { print $2; exit }' "$HERE/CHANGELOG.md")
-  [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "CHANGELOG.md begins with the version '$version', and not with one like 1.2.3"
+  if [ -n "${RELEASE_VERSION:-}" ]; then
+    version=$RELEASE_VERSION
+  else
+    version=$(awk '$1 == "##" { print $2; exit }' "$HERE/CHANGELOG.md")
+  fi
+  [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] \
+    || fail "version '$version' is not valid semver (expected e.g. 1.2.3 or 1.2.3-beta.1)"
   echo "$version"
 }
 
+# Strictly ordered numeric CFBundleVersion so prereleases always sort below their
+# corresponding stable release in Sparkle while satisfying Apple's numeric rule:
+#   major * 100_000_000 + minor * 100_000 + patch * 100 + stage
+# where stage is 1..89 for prereleases (alpha < beta < rc) and 99 for stable.
+bundle_version() {
+  local ver=$1 core pre major minor patch stage num
+  core=${ver%%-*}
+  IFS=. read -r major minor patch <<< "$core"
+  (( 10#$minor < 1000 && 10#$patch < 1000 )) \
+    || fail "version '$ver' minor/patch must be < 1000 for numeric CFBundleVersion"
+  if [[ "$ver" != *-* ]]; then
+    stage=99
+  else
+    pre=${ver#*-}
+    num=0
+    if [[ "$pre" =~ ([0-9]+)$ ]]; then
+      num=$((10#${BASH_REMATCH[1]}))
+    fi
+    case "$pre" in
+      alpha | alpha.*)
+        (( num < 29 )) || num=28
+        stage=$((1 + num))
+        ;;
+      beta | beta.*)
+        (( num < 29 )) || num=28
+        stage=$((30 + num))
+        ;;
+      rc | rc.*)
+        (( num < 29 )) || num=28
+        stage=$((60 + num))
+        ;;
+      *)
+        stage=1
+        ;;
+    esac
+  fi
+  echo $(( 10#$major * 100000000 + 10#$minor * 100000 + 10#$patch * 100 + stage ))
+}
+
 notes() {
-  awk '$1 == "##" { sections++; next } sections == 1' "$HERE/CHANGELOG.md" | sed -e '/./,$!d'
+  local target content
+  target=$(version)
+  content=$(awk -v target="$target" '
+    $1 == "##" {
+      if (in_section) exit
+      if ($2 == target) { in_section = 1; next }
+    }
+    in_section { print }
+  ' "$HERE/CHANGELOG.md" | sed -e '/./,$!d')
+  if [ -n "$content" ]; then
+    printf '%s\n' "$content"
+  else
+    printf 'Legato %s\n' "$target"
+  fi
 }
 
 sign() { # <options and code>
@@ -88,11 +145,13 @@ notarize() { # <app or disk image>
 }
 
 package() { # <app> <folder>
-  local out version info app image framework public
+  local out version bundle_version tag info app image framework public
   : "${SIGN_IDENTITY:?}"
   mkdir -p "$2"
   out=$(cd "$2" && pwd)
   version=$(version)
+  bundle_version=$(bundle_version "$version")
+  tag=${RELEASE_TAG:-legato-v$version}
   image=$out/Legato-$version.dmg
   WORK=$(mktemp -d)
   trap 'rm -rf "$WORK"' EXIT
@@ -102,9 +161,9 @@ package() { # <app> <folder>
   info=$app/Contents/Info.plist
   ditto "$1" "$app"
 
-  # Sparkle compares CFBundleVersion, so it is the same number.
+  # CFBundleVersion must be numeric dot-separated for Apple notarization/Info.plist.
   plutil -replace CFBundleShortVersionString -string "$version" "$info"
-  plutil -replace CFBundleVersion -string "$version" "$info"
+  plutil -replace CFBundleVersion -string "$bundle_version" "$info"
   if [ -n "${UPDATE_KEY:-}" ]; then
     public=$(xcrun swift "$HERE/appcast.swift" public-key)
     plutil -replace SUPublicEDKey -string "$public" "$info"
@@ -134,9 +193,11 @@ package() { # <app> <folder>
   fi
 
   # The last step: a ticket changes the disk image, and the feed has the signature of its bytes.
-  if [ -n "${UPDATE_KEY:-}" ]; then
+  # Only stable X.Y.Z builds emit appcast.xml so prerelease tags never collide on CFBundleVersion
+  # or auto-push betas onto the public Sparkle feed.
+  if [ -n "${UPDATE_KEY:-}" ] && [[ "$version" != *-* ]]; then
     notes | xcrun swift "$HERE/appcast.swift" feed "$image" "$info" \
-      "https://github.com/$REPOSITORY/releases/download/legato-v$version/${image##*/}" > "$out/appcast.xml"
+      "https://github.com/$REPOSITORY/releases/download/$tag/${image##*/}" > "$out/appcast.xml"
   fi
   echo "Legato $version: $image"
 }

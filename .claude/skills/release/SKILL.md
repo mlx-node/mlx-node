@@ -1,9 +1,11 @@
 ---
 name: release
-description: Release a new mlx-node / Portato version (npm packages + desktop app + website changelog). Use when the owner asks to cut, ship, publish or tag a release such as "release 0.0.28".
+description: Release a new mlx-node / Portato version (npm packages + desktop app + website changelog) or a Legato desktop release (Mac + Windows x64/ARM64 via Legato tags). Use when the owner asks to cut, ship, publish or tag a release such as "release 0.0.28" or "release legato 0.1.0".
 ---
 
 # Release a new version
+
+> **Releasing Legato (Mac / Windows)?** Jump to [Release Legato (Mac and Windows)](#release-legato-mac-and-windows) below. Never use a `v*` tag for Legato.
 
 One release = ONE commit on `main` whose message is exactly the version (`0.0.28`), plus a signed tag `v0.0.28` on it.
 
@@ -265,3 +267,96 @@ The previous entry is released, so it leaves the app. Move it and its demos to t
    `check-site`, `check-portato-mock`, `check-numbers` and `check-samples`. All must pass: a still must hold no
    inline `opacity: 0`, so a demo mounts a part only while it shows. A demo must hold no home path such as `/Users/…`
    (write `~/…`), and its pictures must be SVG drawn in its source. Put `date: null` back before you commit.
+
+---
+
+## Release Legato (Mac and Windows)
+
+Legato releases are **tag-only** on commits already on `main` — no version-bump commit is required. Pushing a Legato
+version tag starts `.github/workflows/legato-release.yml`:
+
+| Tag pattern | Platforms built & published | Rolling channel updated (stable `X.Y.Z` only) |
+| --- | --- | --- |
+| `legato-v<ver>` | macOS + Windows (`x64` & `ARM64`) | `legato-mac` and `legato-win` |
+| `legato-win-v<ver>` | Windows (`x64` & `ARM64`) only | `legato-win` |
+| `legato-mac-v<ver>` | macOS only | `legato-mac` |
+
+Rules:
+
+- **Never use a `v*` tag.** `v*` starts Portato's `desktop-release.yml`.
+- **Every Legato release stays a GitHub prerelease.** Installed Portato apps and `portato.si/download` read
+  `/releases/latest`, and a prerelease can never replace it.
+- **Prerelease semver tags** (e.g. `legato-v0.2.0-beta.1`) publish only their versioned prerelease and skip the rolling
+  `legato-mac` / `legato-win` channels and Sparkle `appcast.xml`.
+- **iOS TestFlight** is separate: pushing changes under `apps/legato/**` to `main` automatically uploads iOS builds via
+  `.github/workflows/legato.yml`.
+
+### 1. Check before you start
+
+1. `main` Legato CI is green on the commit you are tagging:
+   ```bash
+   gh run list -R mlx-node/mlx-node --branch main --workflow legato.yml -L 3
+   ```
+2. Optional: add a new `## <ver>` top section in `apps/legato/LegatoMacRelease/CHANGELOG.md` in a normal PR and wait
+   for it to merge to `main`. (If omitted, `publish-release.sh` falls back to GitHub `--generate-notes`.)
+3. Confirm the `desktop-release` GitHub Environment allows `legato-v*`, `legato-win-v*`, and `legato-mac-v*` tags and
+   holds the signing secrets (`CSC_LINK`, `CSC_KEY_PASSWORD`, `APPLE_API_KEY_*`, `ES_USERNAME`, `ES_PASSWORD`,
+   `CREDENTIAL_ID`, `ES_TOTP_SECRET`; optional `LEGATO_UPDATE_KEY` for Mac Sparkle auto-updates):
+   ```bash
+   gh api repos/mlx-node/mlx-node/environments/desktop-release/deployment-branch-policies -q '.branch_policies[].name'
+   ```
+4. Optional dry run (builds and signs without Apple notarization or GitHub publishing):
+   ```bash
+   gh workflow run legato-release.yml -R mlx-node/mlx-node --ref main -f dry_run=true
+   ```
+
+### 2. Tag and push
+
+The tagged commit must be reachable from `origin/main` (`plan` rejects off-`main` commits).
+
+```bash
+NEW=0.1.0
+git fetch origin main
+git tag -a "legato-v$NEW" origin/main -m "legato-v$NEW"   # or legato-win-v$NEW / legato-mac-v$NEW
+git push origin "legato-v$NEW"
+```
+
+### 3. Watch and verify
+
+```bash
+gh run list -R mlx-node/mlx-node --workflow legato-release.yml -L 2
+gh run watch <run-id> -R mlx-node/mlx-node --interval 60
+```
+
+Always pass `--interval 60` to avoid hitting the GitHub API rate limit.
+
+**Legato Release is done when:**
+
+- Every enabled platform job (`build-macos` / `package-macos`, `build-windows` / `package-windows` /
+  `smoke-windows-arm64`) and `publish` are green.
+- The versioned release exists as a **prerelease** with all expected assets (`Legato-$NEW.dmg`,
+  `Legato-$NEW-win-x64-setup.exe`, `Legato-$NEW-win-arm64-setup.exe`, `SHA256SUMS.txt`):
+  ```bash
+  gh release view "legato-v$NEW" -R mlx-node/mlx-node --json isPrerelease,assets -q '{isPrerelease, assets: [.assets[].name]}'
+  ```
+- For stable `X.Y.Z` tags, the rolling channels and website redirects serve the new build:
+  ```bash
+  gh release view legato-mac -R mlx-node/mlx-node --json assets -q '.assets[].name'   # Legato.dmg (+ appcast.xml if LEGATO_UPDATE_KEY is set)
+  gh release view legato-win -R mlx-node/mlx-node --json assets -q '.assets[].name'   # Legato-win-x64-setup.exe, Legato-win-arm64-setup.exe, SHA256SUMS.txt
+  curl -sI https://portato.si/download/legato | grep -i ^location:
+  curl -sI 'https://portato.si/download/legato-win?arch=x64' | grep -i ^location:
+  curl -sI 'https://portato.si/download/legato-win?arch=arm64' | grep -i ^location:
+  ```
+
+### 4. When a Legato job fails
+
+- Transient signing, notarization, or GitHub API failure: rerun only the failed jobs (do not move a published tag):
+  ```bash
+  gh run rerun <run-id> --failed -R mlx-node/mlx-node
+  ```
+  If `publish` failed after creating the versioned release, rerunning it verifies the hosted bytes and finishes
+  updating the rolling channels.
+- Real build or packaging defect: fix it in a PR to `main`, then push the next patch tag (e.g. `legato-v0.1.1`). Never
+  overwrite a published tag.
+- Report to the owner: the tag and commit, the `Legato Release` run link, the published assets, and the verified
+  `/download/legato` and `/download/legato-win` redirect status.

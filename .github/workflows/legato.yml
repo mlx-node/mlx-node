@@ -1,9 +1,10 @@
 name: Legato
 
 # Tests and builds the writing app (`apps/legato`): the iPhone app with its
-# keyboard and its two sheets, and the Mac app. On `main`, the `testflight` job
-# then signs the iPhone app and uploads it to App Store Connect. Pull requests
-# read no secret. `legato-mac-release.yml` releases the Mac app.
+# keyboard and its two sheets, the Mac app, and the Windows app. On `main`, the
+# `testflight` job then signs the iPhone app and uploads it to App Store Connect.
+# Pull requests read no secret. `legato-release.yml` releases the Mac and Windows
+# apps on Legato tags (`legato-v*`, `legato-mac-v*`, `legato-win-v*`).
 #
 # The upload works as the one of `ios-testflight.yml`, with the same secrets of
 # the `desktop-release` environment. The head of that file says why the archive
@@ -227,3 +228,92 @@ jobs:
           VERSION=$(plutil -extract ApplicationProperties.CFBundleShortVersionString raw "$INFO")
           BUILD=$(plutil -extract ApplicationProperties.CFBundleVersion raw "$INFO")
           echo "Uploaded Legato $VERSION ($BUILD) from ${GITHUB_SHA:0:9}." >> "$GITHUB_STEP_SUMMARY"
+
+  build-windows:
+    name: Test and build Windows
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            apps/legato/LegatoWin
+            apps/legato/LegatoWinRelease
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+
+      - name: Run LegatoCore & NSIS unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet test apps/legato/LegatoWin/tests/LegatoWinTests/LegatoWinTests.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test apps/legato/LegatoWinRelease/nsis.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Publish self-contained WinUI 3 payloads (x64 & ARM64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($t in @(
+            @{ Arch = 'x64';   Platform = 'x64';   Rid = 'win-x64' },
+            @{ Arch = 'arm64'; Platform = 'ARM64'; Rid = 'win-arm64' }
+          )) {
+            $outDir = Join-Path $env:RUNNER_TEMP "publish-$($t.Arch)"
+            dotnet publish apps/legato/LegatoWin/src/LegatoWin/LegatoWin.csproj `
+              -c Release `
+              "-p:Platform=$($t.Platform)" `
+              -r $t.Rid `
+              -p:SelfContained=true `
+              -p:WindowsAppSDKSelfContained=true `
+              -p:DebugType=None `
+              -p:DebugSymbols=false `
+              -o $outDir
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Package unsigned NSIS installers and smoke-test x64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $makensis = $null
+          foreach ($candidate in @(
+            'C:\Program Files (x86)\NSIS\makensis.exe',
+            'C:\Program Files\NSIS\makensis.exe'
+          )) {
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $makensis = $candidate; break }
+          }
+          if (-not $makensis) {
+            $cmd = Get-Command makensis.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $makensis = $cmd.Source }
+          }
+          if (-not $makensis) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to install NSIS' }
+          }
+
+          $version = '0.1.0'
+          $icon = 'apps/legato/LegatoWin/src/LegatoWin/Assets/AppIcon.ico'
+          $outDir = Join-Path $env:RUNNER_TEMP 'installers'
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+          foreach ($arch in @('x64', 'arm64')) {
+            node apps/legato/LegatoWinRelease/package.mjs installer `
+              --app (Join-Path $env:RUNNER_TEMP "publish-$arch") `
+              --out (Join-Path $outDir "Legato-$version-win-$arch-setup.exe") `
+              --version $version `
+              --arch $arch `
+              --icon $icon
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          & apps/legato/LegatoWinRelease/smoke-test.ps1 `
+            -Installer (Join-Path $outDir "Legato-$version-win-x64-setup.exe") `
+            -Version $version

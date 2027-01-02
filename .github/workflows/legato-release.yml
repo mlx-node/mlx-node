@@ -1,0 +1,823 @@
+name: Legato Release
+
+# Auto-releases Legato for Mac and Legato for Windows (x64 + ARM64) when a
+# Legato version tag is pushed:
+#   - `legato-v<version>`      builds, signs, notarizes/smoke-tests, and publishes both Mac + Windows
+#   - `legato-win-v<version>`  builds, signs, smoke-tests, and publishes Windows (x64 + ARM64) only
+#   - `legato-mac-v<version>`  builds, signs, notarizes, and publishes Mac only
+#
+# Every Legato release stays a GitHub prerelease so GitHub never promotes it to
+# the repository's "Latest" release (which Portato's updater and portato.si/download
+# read). Never use `v*` tags for Legato (those trigger `desktop-release.yml`).
+#
+# Rolling channel prereleases hold stable URLs for Sparkle and portato.si:
+#   - `legato-mac`: Legato.dmg + appcast.xml (when LEGATO_UPDATE_KEY is set)
+#   - `legato-win`: Legato-win-x64-setup.exe, Legato-win-arm64-setup.exe, SHA256SUMS.txt
+#
+# Required secrets in the protected `desktop-release` GitHub Environment
+# (deployment policy must include `legato-v*`, `legato-win-v*`, `legato-mac-v*` tags and `main`):
+#   macOS:
+#     CSC_LINK, CSC_KEY_PASSWORD                                 Developer ID Application .p12
+#     APPLE_API_KEY_P8, APPLE_API_KEY_ID, APPLE_API_ISSUER_ID    App Store Connect Notary API key
+#     LEGATO_UPDATE_KEY (optional until initialized)             Sparkle Ed25519 private key
+#   Windows:
+#     ES_USERNAME, ES_PASSWORD, CREDENTIAL_ID, ES_TOTP_SECRET    SSL.com eSigner (all four, or none)
+
+on:
+  push:
+    tags:
+      - 'legato-v*'
+      - 'legato-win-v*'
+      - 'legato-mac-v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build and sign, but skip Apple notarization and GitHub publishing'
+        type: boolean
+        default: true
+      release_tag:
+        description: 'Existing Legato tag (e.g. legato-v0.1.0, legato-win-v0.1.0, legato-mac-v0.1.0; required to publish)'
+        type: string
+        default: ''
+      platforms:
+        description: 'Dry run only: platforms to build when no platform-specific tag is provided'
+        type: choice
+        default: 'all'
+        options:
+          - all
+          - windows
+          - macos
+      sign_windows:
+        description: 'Dry run only: Authenticode-sign the Windows installers'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  # Serialized across Legato releases to prevent SSL.com TOTP collisions and rolling-channel races.
+  group: legato-release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Resolve release plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      publish: ${{ steps.resolve.outputs.publish }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      version_quad: ${{ steps.resolve.outputs.version_quad }}
+      commit_sha: ${{ steps.resolve.outputs.commit_sha }}
+      run_macos: ${{ steps.resolve.outputs.run_macos }}
+      run_windows: ${{ steps.resolve.outputs.run_windows }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          sparse-checkout: apps/legato/LegatoMacRelease/CHANGELOG.md
+
+      - name: Resolve tag, version, and target platforms
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_PLATFORMS: ${{ inputs.platforms }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            PUBLISH=true
+            TAG="$REF_NAME"
+          else
+            if [ "$INPUT_DRY_RUN" = "false" ]; then
+              PUBLISH=true
+            else
+              PUBLISH=false
+            fi
+            TAG=$(printf '%s' "$INPUT_TAG" | xargs)
+          fi
+
+          if [ "$PUBLISH" = "true" ] && [ -z "$TAG" ]; then
+            echo "::error::release_tag is required when dry_run is false."
+            exit 1
+          fi
+
+          if [ -z "$TAG" ]; then
+            # Dry run without an explicit tag: derive version from CHANGELOG.md.
+            DEFAULT_VER=$(awk '$1 == "##" { print $2; exit }' apps/legato/LegatoMacRelease/CHANGELOG.md)
+            [ -n "$DEFAULT_VER" ] || DEFAULT_VER="0.1.0"
+            case "$INPUT_PLATFORMS" in
+              windows) TAG="legato-win-v$DEFAULT_VER" ;;
+              macos)   TAG="legato-mac-v$DEFAULT_VER" ;;
+              *)       TAG="legato-v$DEFAULT_VER" ;;
+            esac
+            COMMIT_SHA="$GITHUB_SHA"
+          else
+            if [ "$PUBLISH" = "true" ] || git rev-parse -q --verify "refs/tags/$TAG^{commit}" >/dev/null; then
+              COMMIT_SHA=$(git rev-parse --verify "refs/tags/$TAG^{commit}") \
+                || { echo "::error::Tag '$TAG' does not exist in git."; exit 1; }
+            else
+              COMMIT_SHA="$GITHUB_SHA"
+            fi
+          fi
+
+          # Ensure signing and publishing only ever run against commits on protected main.
+          if ! git merge-base --is-ancestor "$COMMIT_SHA" origin/main; then
+            echo "::error::Commit $COMMIT_SHA (for '$TAG') is not reachable from origin/main; refusing to sign or publish."
+            exit 1
+          fi
+
+          SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+          RUN_MACOS=false
+          RUN_WINDOWS=false
+          if [[ "$TAG" =~ ^legato-v(.+)$ ]]; then
+            VERSION="${BASH_REMATCH[1]}"
+            RUN_MACOS=true
+            RUN_WINDOWS=true
+            if [ "$PUBLISH" = "false" ]; then
+              case "$INPUT_PLATFORMS" in
+                windows) RUN_MACOS=false ;;
+                macos)   RUN_WINDOWS=false ;;
+              esac
+            fi
+          elif [[ "$TAG" =~ ^legato-win-v(.+)$ ]]; then
+            VERSION="${BASH_REMATCH[1]}"
+            RUN_WINDOWS=true
+          elif [[ "$TAG" =~ ^legato-mac-v(.+)$ ]]; then
+            VERSION="${BASH_REMATCH[1]}"
+            RUN_MACOS=true
+          else
+            echo "::error::Unsupported Legato tag '$TAG'. Expected legato-v<ver>, legato-win-v<ver>, or legato-mac-v<ver>."
+            exit 1
+          fi
+
+          if ! [[ "$VERSION" =~ $SEMVER_RE ]]; then
+            echo "::error::Tag '$TAG' has invalid semver version '$VERSION'."
+            exit 1
+          fi
+
+          CORE="${VERSION%%-*}"
+          VERSION_QUAD="${CORE}.0"
+
+          if [ "$PUBLISH" = "true" ]; then
+            STATE=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || echo "none")
+            if [ "$STATE" = "false" ]; then
+              echo "::error::Release '$TAG' is already published; push a new version tag instead."
+              exit 1
+            fi
+          fi
+
+          {
+            echo "publish=$PUBLISH"
+            echo "release_tag=$TAG"
+            echo "version=$VERSION"
+            echo "version_quad=$VERSION_QUAD"
+            echo "commit_sha=$COMMIT_SHA"
+            echo "run_macos=$RUN_MACOS"
+            echo "run_windows=$RUN_WINDOWS"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Plan: tag=$TAG version=$VERSION commit=$COMMIT_SHA publish=$PUBLISH macos=$RUN_MACOS windows=$RUN_WINDOWS"
+
+  build-macos:
+    name: Build Legato for Mac
+    needs: plan
+    if: needs.plan.outputs.run_macos == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 30
+    env:
+      # The SDK of macOS 27.3, as in legato.yml.
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.commit_sha }}
+          persist-credentials: false
+
+      - name: Test
+        run: |
+          swift test --package-path apps/legato/LegatoKit
+          swift test --package-path apps/legato/LegatoMacTests
+
+      - name: Build
+        run: |
+          xcodebuild build -quiet \
+            -project apps/legato/Legato.xcodeproj -scheme LegatoMac -configuration Release \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/derived" \
+            CODE_SIGNING_ALLOWED=NO
+          # The artifact store drops file modes and links, and the app needs both.
+          tar -czf "$RUNNER_TEMP/Legato.app.tar.gz" -C "$RUNNER_TEMP/derived/Build/Products/Release" Legato.app
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: legato-mac-unsigned
+          path: ${{ runner.temp }}/Legato.app.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  package-macos:
+    name: Sign and package Legato for Mac
+    needs: [plan, build-macos]
+    if: needs.plan.outputs.run_macos == 'true'
+    runs-on: xcode-27
+    environment: desktop-release
+    # Apple notarization can take up to 45 minutes for each of the two files.
+    timeout-minutes: 120
+    outputs:
+      dmg_sha256: ${{ steps.hash.outputs.sha256 }}
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.commit_sha }}
+          sparse-checkout: apps/legato
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: legato-mac-unsigned
+          path: ${{ runner.temp }}
+
+      - name: Check update key
+        env:
+          UPDATE_KEY: ${{ secrets.LEGATO_UPDATE_KEY }}
+        run: |
+          [ -n "$UPDATE_KEY" ] \
+            || echo "::warning::LEGATO_UPDATE_KEY is not set; appcast.xml and Sparkle auto-updates will be skipped."
+
+      - name: Import Developer ID certificate
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/legato.keychain"
+          echo "KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+          PASSWORD=$(openssl rand -base64 24)
+          CERTIFICATE="$RUNNER_TEMP/certificate.p12"
+          trap 'rm -f "$CERTIFICATE"' EXIT
+          (umask 077 && printf '%s' "$CSC_LINK" | base64 --decode > "$CERTIFICATE")
+
+          security create-keychain -p "$PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$PASSWORD" "$KEYCHAIN"
+          security import "$CERTIFICATE" -k "$KEYCHAIN" -P "$CSC_KEY_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$PASSWORD" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" \
+            | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)
+          [ -n "$IDENTITY" ] || { echo "::error::CSC_LINK has no Developer ID Application certificate"; exit 1; }
+          echo "SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+
+      - name: Sign, notarize, and package DMG
+        env:
+          PUBLISH: ${{ needs.plan.outputs.publish }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+          UPDATE_KEY: ${{ secrets.LEGATO_UPDATE_KEY }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          if [ "$PUBLISH" = "true" ]; then
+            export NOTARY_KEY="$RUNNER_TEMP/notary.p8"
+            trap 'rm -f "$NOTARY_KEY"' EXIT
+            (umask 077 && printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$NOTARY_KEY")
+            grep -q 'BEGIN PRIVATE KEY' "$NOTARY_KEY" \
+              || { echo "::error::APPLE_API_KEY_P8 did not decode to a PEM private key"; exit 1; }
+          else
+            unset NOTARY_KEY NOTARY_KEY_ID NOTARY_ISSUER
+            echo "::notice::Dry run: signing DMG with Developer ID and skipping Apple notarization."
+          fi
+
+          tar -xzf "$RUNNER_TEMP/Legato.app.tar.gz" -C "$RUNNER_TEMP"
+          bash apps/legato/LegatoMacRelease/release.sh package "$RUNNER_TEMP/Legato.app" "$RUNNER_TEMP/release"
+
+      - name: Compute DMG SHA-256
+        id: hash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          DMG="$RUNNER_TEMP/release/Legato-$VERSION.dmg"
+          [ -s "$DMG" ] || { echo "::error::Missing DMG at $DMG"; exit 1; }
+          SHA=$(shasum -a 256 "$DMG" | awk '{ print $1 }')
+          echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
+          echo "Legato-$VERSION.dmg SHA-256: $SHA"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: legato-mac
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Remove ephemeral keychain
+        if: always()
+        run: security delete-keychain "$KEYCHAIN" || true
+
+  build-windows:
+    name: Build Legato for Windows (x64 & ARM64)
+    needs: plan
+    if: needs.plan.outputs.run_windows == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.commit_sha }}
+          sparse-checkout: |
+            apps/legato/LegatoWin
+            apps/legato/LegatoWinRelease
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+
+      - name: Run LegatoCore & NSIS unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet test apps/legato/LegatoWin/tests/LegatoWinTests/LegatoWinTests.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test apps/legato/LegatoWinRelease/nsis.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Publish self-contained WinUI 3 payloads (x64 & ARM64)
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          VERSION_QUAD: ${{ needs.plan.outputs.version_quad }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $targets = @(
+            @{ Arch = 'x64';   Platform = 'x64';   Rid = 'win-x64' },
+            @{ Arch = 'arm64'; Platform = 'ARM64'; Rid = 'win-arm64' }
+          )
+          foreach ($t in $targets) {
+            $outDir = Join-Path $env:RUNNER_TEMP "publish-$($t.Arch)"
+            Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue
+            Write-Host "Publishing LegatoWin ($($t.Rid))..."
+            dotnet publish apps/legato/LegatoWin/src/LegatoWin/LegatoWin.csproj `
+              -c Release `
+              "-p:Platform=$($t.Platform)" `
+              -r $t.Rid `
+              -p:SelfContained=true `
+              -p:WindowsAppSDKSelfContained=true `
+              -p:DebugType=None `
+              -p:DebugSymbols=false `
+              "-p:Version=$env:VERSION" `
+              "-p:AssemblyVersion=$env:VERSION_QUAD" `
+              "-p:FileVersion=$env:VERSION_QUAD" `
+              "-p:InformationalVersion=$env:VERSION" `
+              -o $outDir
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (Test-Path -LiteralPath (Join-Path $outDir 'Legato.exe') -PathType Leaf)) {
+              throw "Publish did not emit Legato.exe for $($t.Rid)"
+            }
+          }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: legato-win-unsigned-x64
+          path: ${{ runner.temp }}/publish-x64/
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: legato-win-unsigned-arm64
+          path: ${{ runner.temp }}/publish-arm64/
+          if-no-files-found: error
+          retention-days: 7
+
+  package-windows:
+    name: Sign and package Legato for Windows
+    needs: [plan, build-windows]
+    if: needs.plan.outputs.run_windows == 'true'
+    runs-on: windows-latest
+    environment: desktop-release
+    timeout-minutes: 45
+    outputs:
+      signed: ${{ steps.signing.outputs.enabled }}
+      x64_sha256: ${{ steps.hashes.outputs.x64_sha256 }}
+      arm64_sha256: ${{ steps.hashes.outputs.arm64_sha256 }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.commit_sha }}
+          sparse-checkout: |
+            apps/legato/LegatoWinRelease
+            apps/legato/LegatoWin/src/LegatoWin/Assets/AppIcon.ico
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: legato-win-unsigned-x64
+          path: ${{ runner.temp }}/app-x64
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: legato-win-unsigned-arm64
+          path: ${{ runner.temp }}/app-arm64
+
+      - name: Locate Windows SDK signtool and NSIS
+        id: winenv
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signtool = $null
+          $kitsBin = 'C:\Program Files (x86)\Windows Kits\10\bin'
+          if (Test-Path -LiteralPath $kitsBin -PathType Container) {
+            foreach ($arch in 'x64', 'arm64') {
+              $candidate = Get-ChildItem -LiteralPath $kitsBin -Directory |
+                Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
+                Sort-Object { [version]$_.Name } -Descending |
+                ForEach-Object { Join-Path $_.FullName "$arch\signtool.exe" } |
+                Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+                Select-Object -First 1
+              if ($candidate) { $signtool = $candidate; break }
+            }
+          }
+          if (-not $signtool) {
+            $cmd = Get-Command signtool.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $signtool = $cmd.Source }
+          }
+          if (-not $signtool) { throw 'Windows SDK signtool.exe was not found' }
+
+          $makensis = $null
+          foreach ($candidate in @(
+            'C:\Program Files (x86)\NSIS\makensis.exe',
+            'C:\Program Files\NSIS\makensis.exe'
+          )) {
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $makensis = $candidate; break }
+          }
+          if (-not $makensis) {
+            $cmd = Get-Command makensis.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $makensis = $cmd.Source }
+          }
+          if (-not $makensis) {
+            Write-Host 'Installing NSIS via Chocolatey...'
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to install NSIS' }
+            foreach ($candidate in @(
+              'C:\Program Files (x86)\NSIS\makensis.exe',
+              'C:\Program Files\NSIS\makensis.exe'
+            )) {
+              if (Test-Path -LiteralPath $candidate -PathType Leaf) { $makensis = $candidate; break }
+            }
+          }
+          if (-not $makensis) { throw 'NSIS compiler makensis.exe was not found' }
+          Write-Host "Found signtool.exe: $signtool"
+          Write-Host "Found makensis.exe: $makensis"
+          "signtool=$signtool" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Check Windows signing secrets
+        id: signing
+        shell: pwsh
+        env:
+          PUBLISH: ${{ needs.plan.outputs.publish }}
+          ES_USERNAME: ${{ secrets.ES_USERNAME }}
+          ES_PASSWORD: ${{ secrets.ES_PASSWORD }}
+          CREDENTIAL_ID: ${{ secrets.CREDENTIAL_ID }}
+          ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET }}
+          SIGN_REQUESTED: ${{ needs.plan.outputs.publish == 'true' || format('{0}', inputs.sign_windows) != 'false' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $secretNames = @('ES_USERNAME', 'ES_PASSWORD', 'CREDENTIAL_ID', 'ES_TOTP_SECRET')
+          $missing = @($secretNames | Where-Object { [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) })
+          if ($env:PUBLISH -eq 'true') {
+            if ($missing.Count -gt 0) {
+              throw "Production Legato Windows release requires all SSL.com eSigner secrets in desktop-release environment; missing: $($missing -join ', ')."
+            }
+            $enabled = 'true'
+          } elseif ($env:SIGN_REQUESTED -ne 'true') {
+            Write-Host '::notice title=Windows signing skipped::sign_windows is off for this dry run.'
+            $enabled = 'false'
+          } elseif ($missing.Count -eq $secretNames.Count) {
+            Write-Host "::warning title=Windows signing skipped::None of $($secretNames -join ', ') are set. Dry-run Windows installers will be unsigned."
+            $enabled = 'false'
+          } elseif ($missing.Count -gt 0) {
+            throw "Partial Windows eSigner secret configuration; missing: $($missing -join ', '). Set all four or remove all."
+          } else {
+            $enabled = 'true'
+          }
+          "enabled=$enabled" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Setup Java 21 for SSL.com CodeSignTool
+        if: steps.signing.outputs.enabled == 'true'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          architecture: x64
+
+      - name: Pass 1 — Build NSIS uninstallers
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $icon = 'apps/legato/LegatoWin/src/LegatoWin/Assets/AppIcon.ico'
+          $uninstDir = Join-Path $env:RUNNER_TEMP 'uninstallers'
+          New-Item -ItemType Directory -Path $uninstDir -Force | Out-Null
+          foreach ($arch in @('x64', 'arm64')) {
+            node apps/legato/LegatoWinRelease/package.mjs uninstaller `
+              --app (Join-Path $env:RUNNER_TEMP "app-$arch") `
+              --out (Join-Path $uninstDir "Uninstall-$arch.exe") `
+              --version $env:VERSION `
+              --arch $arch `
+              --icon $icon
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Pass 1 — Authenticode-sign unsigned PE binaries & uninstallers
+        if: steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          ES_USERNAME: ${{ secrets.ES_USERNAME }}
+          ES_PASSWORD: ${{ secrets.ES_PASSWORD }}
+          CREDENTIAL_ID: ${{ secrets.CREDENTIAL_ID }}
+          ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET }}
+          SIGNTOOL: ${{ steps.winenv.outputs.signtool }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & apps/legato/LegatoWinRelease/sign.ps1 `
+            -Action batch-sign `
+            -AppDirs @((Join-Path $env:RUNNER_TEMP 'app-x64'), (Join-Path $env:RUNNER_TEMP 'app-arm64')) `
+            -Uninstallers @((Join-Path $env:RUNNER_TEMP 'uninstallers\Uninstall-x64.exe'), (Join-Path $env:RUNNER_TEMP 'uninstallers\Uninstall-arm64.exe')) `
+            -SignTool $env:SIGNTOOL `
+            -StateFile (Join-Path $env:RUNNER_TEMP 'esigner\state.json') `
+            -WorkDir (Join-Path $env:RUNNER_TEMP 'esigner')
+
+      - name: Pass 2 — Build NSIS setup installers (x64 & ARM64)
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          SIGNED: ${{ steps.signing.outputs.enabled }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $icon = 'apps/legato/LegatoWin/src/LegatoWin/Assets/AppIcon.ico'
+          $outDir = Join-Path $env:RUNNER_TEMP 'installers'
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+          foreach ($arch in @('x64', 'arm64')) {
+            $argsList = @(
+              'apps/legato/LegatoWinRelease/package.mjs', 'installer',
+              '--app', (Join-Path $env:RUNNER_TEMP "app-$arch"),
+              '--out', (Join-Path $outDir "Legato-$($env:VERSION)-win-$arch-setup.exe"),
+              '--version', $env:VERSION,
+              '--arch', $arch,
+              '--icon', $icon
+            )
+            if ($env:SIGNED -eq 'true') {
+              $argsList += @('--signed-uninstaller', (Join-Path $env:RUNNER_TEMP "uninstallers\Uninstall-$arch.exe"))
+            }
+            node @argsList
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Pass 2 — Authenticode-sign setup installers sequentially
+        if: steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          ES_USERNAME: ${{ secrets.ES_USERNAME }}
+          ES_PASSWORD: ${{ secrets.ES_PASSWORD }}
+          CREDENTIAL_ID: ${{ secrets.CREDENTIAL_ID }}
+          ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET }}
+          SIGNTOOL: ${{ steps.winenv.outputs.signtool }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outDir = Join-Path $env:RUNNER_TEMP 'installers'
+          & apps/legato/LegatoWinRelease/sign.ps1 `
+            -Action sign-installers `
+            -Installers @(
+              (Join-Path $outDir "Legato-$($env:VERSION)-win-x64-setup.exe"),
+              (Join-Path $outDir "Legato-$($env:VERSION)-win-arm64-setup.exe")
+            ) `
+            -SignTool $env:SIGNTOOL `
+            -StateFile (Join-Path $env:RUNNER_TEMP 'esigner\state.json') `
+            -WorkDir (Join-Path $env:RUNNER_TEMP 'esigner')
+
+      - name: Clean up temporary Windows signing files
+        if: always()
+        shell: pwsh
+        run: |
+          Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'esigner') -Recurse -Force -ErrorAction SilentlyContinue
+
+      - name: Compute installer SHA-256 checksums
+        id: hashes
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outDir = Join-Path $env:RUNNER_TEMP 'installers'
+          foreach ($arch in @('x64', 'arm64')) {
+            $path = Join-Path $outDir "Legato-$($env:VERSION)-win-$arch-setup.exe"
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing installer: $path" }
+            $sha = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            "${arch}_sha256=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            Write-Host "Legato-$($env:VERSION)-win-$arch-setup.exe SHA-256: $sha"
+          }
+
+      - name: Smoke-test silent NSIS install and uninstall (x64)
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          SIGNED: ${{ steps.signing.outputs.enabled }}
+          SIGNTOOL: ${{ steps.winenv.outputs.signtool }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP "installers\Legato-$($env:VERSION)-win-x64-setup.exe"
+          $smokeArgs = @{
+            Installer = $installer
+            Version = $env:VERSION
+          }
+          if ($env:SIGNED -eq 'true') {
+            $smokeArgs.ExpectSigned = $true
+            $smokeArgs.SignTool = $env:SIGNTOOL
+          }
+          & apps/legato/LegatoWinRelease/smoke-test.ps1 @smokeArgs
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: legato-win-x64
+          path: ${{ runner.temp }}/installers/Legato-${{ needs.plan.outputs.version }}-win-x64-setup.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: legato-win-arm64
+          path: ${{ runner.temp }}/installers/Legato-${{ needs.plan.outputs.version }}-win-arm64-setup.exe
+          if-no-files-found: error
+          retention-days: 30
+
+  smoke-windows-arm64:
+    name: Smoke-test Legato for Windows (ARM64)
+    needs: [plan, package-windows]
+    if: needs.plan.outputs.run_windows == 'true'
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.commit_sha }}
+          sparse-checkout: apps/legato/LegatoWinRelease
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: legato-win-arm64
+          path: ${{ runner.temp }}/installers
+
+      - name: Smoke-test silent NSIS install and uninstall (ARM64)
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          SIGNED: ${{ needs.package-windows.outputs.signed }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP "installers\Legato-$($env:VERSION)-win-arm64-setup.exe"
+          $smokeArgs = @{
+            Installer = $installer
+            Version = $env:VERSION
+          }
+          if ($env:SIGNED -eq 'true') {
+            $signtool = $null
+            $kitsBin = 'C:\Program Files (x86)\Windows Kits\10\bin'
+            if (Test-Path -LiteralPath $kitsBin -PathType Container) {
+              foreach ($arch in 'arm64', 'x64') {
+                $candidate = Get-ChildItem -LiteralPath $kitsBin -Directory |
+                  Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
+                  Sort-Object { [version]$_.Name } -Descending |
+                  ForEach-Object { Join-Path $_.FullName "$arch\signtool.exe" } |
+                  Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+                  Select-Object -First 1
+                if ($candidate) { $signtool = $candidate; break }
+              }
+            }
+            if (-not $signtool) {
+              $cmd = Get-Command signtool.exe -ErrorAction SilentlyContinue
+              if ($cmd) { $signtool = $cmd.Source }
+            }
+            if (-not $signtool) { throw 'Windows SDK signtool.exe was not found on ARM64 runner' }
+            $smokeArgs.ExpectSigned = $true
+            $smokeArgs.SignTool = $signtool
+          }
+          & apps/legato/LegatoWinRelease/smoke-test.ps1 @smokeArgs
+
+  publish:
+    name: Publish Legato release
+    needs: [plan, package-macos, package-windows, smoke-windows-arm64]
+    if: >-
+      always() &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.publish == 'true' &&
+      (needs.plan.outputs.run_macos != 'true' || needs.package-macos.result == 'success') &&
+      (needs.plan.outputs.run_windows != 'true' || (needs.package-windows.result == 'success' && needs.smoke-windows-arm64.result == 'success'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+      COMMIT: ${{ needs.plan.outputs.commit_sha }}
+      RUN_MACOS: ${{ needs.plan.outputs.run_macos }}
+      RUN_WINDOWS: ${{ needs.plan.outputs.run_windows }}
+      WIN_SIGNED: ${{ needs.package-windows.outputs.signed }}
+      DMG_SHA256: ${{ needs.package-macos.outputs.dmg_sha256 }}
+      X64_SHA256: ${{ needs.package-windows.outputs.x64_sha256 }}
+      ARM64_SHA256: ${{ needs.package-windows.outputs.arm64_sha256 }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.commit_sha }}
+          sparse-checkout: |
+            apps/legato/scripts/publish-release.sh
+            apps/legato/LegatoMacRelease/CHANGELOG.md
+          persist-credentials: false
+
+      - name: Verify remote tag still points to built commit
+        run: |
+          set -euo pipefail
+          REMOTE_OBJ=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG")
+          OBJ_TYPE=$(jq -r '.object.type' <<< "$REMOTE_OBJ")
+          OBJ_SHA=$(jq -r '.object.sha' <<< "$REMOTE_OBJ")
+          if [ "$OBJ_TYPE" = "tag" ]; then
+            TAG_COMMIT=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$OBJ_SHA" --jq '.object.sha')
+          else
+            TAG_COMMIT="$OBJ_SHA"
+          fi
+          if [ "$TAG_COMMIT" != "$COMMIT" ]; then
+            echo "::error::Tag $RELEASE_TAG moved from $COMMIT to $TAG_COMMIT; aborting publication."
+            exit 1
+          fi
+
+      - name: Download macOS artifacts
+        if: needs.plan.outputs.run_macos == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: legato-mac
+          path: ${{ runner.temp }}/mac
+
+      - name: Download Windows x64 artifact
+        if: needs.plan.outputs.run_windows == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: legato-win-x64
+          path: ${{ runner.temp }}/win
+
+      - name: Download Windows ARM64 artifact
+        if: needs.plan.outputs.run_windows == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: legato-win-arm64
+          path: ${{ runner.temp }}/win
+
+      - name: Verify artifact digests and publish
+        run: |
+          set -euo pipefail
+          if [ "$RUN_MACOS" = "true" ]; then
+            DMG="$RUNNER_TEMP/mac/Legato-$RELEASE_VERSION.dmg"
+            ACTUAL=$(sha256sum "$DMG" | awk '{ print $1 }')
+            [ "$ACTUAL" = "$DMG_SHA256" ] || { echo "::error::DMG SHA-256 mismatch: $ACTUAL != $DMG_SHA256"; exit 1; }
+            export MAC_DIR="$RUNNER_TEMP/mac"
+          fi
+          if [ "$RUN_WINDOWS" = "true" ]; then
+            [ "$WIN_SIGNED" = "true" ] || { echo "::error::Refusing to publish unsigned Windows installers."; exit 1; }
+            X64="$RUNNER_TEMP/win/Legato-$RELEASE_VERSION-win-x64-setup.exe"
+            ARM64="$RUNNER_TEMP/win/Legato-$RELEASE_VERSION-win-arm64-setup.exe"
+            ACTUAL_X64=$(sha256sum "$X64" | awk '{ print $1 }')
+            ACTUAL_ARM64=$(sha256sum "$ARM64" | awk '{ print $1 }')
+            [ "$ACTUAL_X64" = "$X64_SHA256" ] || { echo "::error::Windows x64 SHA-256 mismatch: $ACTUAL_X64 != $X64_SHA256"; exit 1; }
+            [ "$ACTUAL_ARM64" = "$ARM64_SHA256" ] || { echo "::error::Windows ARM64 SHA-256 mismatch: $ACTUAL_ARM64 != $ARM64_SHA256"; exit 1; }
+            export WIN_DIR="$RUNNER_TEMP/win"
+          fi
+
+          bash apps/legato/scripts/publish-release.sh | tee "$RUNNER_TEMP/publish.log"
+          tail -1 "$RUNNER_TEMP/publish.log" >> "$GITHUB_STEP_SUMMARY"
