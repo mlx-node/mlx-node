@@ -52,6 +52,23 @@ static const char kInk2PagedOpsCudaSrc[] =
 #include "cuda/inkling2_paged_ops.cu.inc"
     ;
 
+static constexpr const char* kHotInk2PagedEntries[] = {
+    "ink2_paged_kv_path_commit_batch_cuda",
+    "ink2_paged_kv_path_commit_cuda",
+    "ink2_lm_head_softcap_cuda",
+    "ink2_lm_head_softcap_argmax_stage1_cuda",
+    "ink2_lm_head_softcap_argmax_stage2_cuda",
+};
+
+CUfunction ink2_paged_ops_hot_kernel(cu::Device& device, std::string_view entry) {
+  return cu::jit_bundled_kernel(
+      device,
+      "mlx_node_ink2_paged_ops_hot",
+      std::string_view(kInk2PagedOpsCudaSrc, sizeof(kInk2PagedOpsCudaSrc) - 1),
+      kHotInk2PagedEntries,
+      entry);
+}
+
 // ============================================================================
 // Host-side parameter structs matching `inkling2_paged_ops.cu.inc` byte-for-byte
 // ============================================================================
@@ -2636,8 +2653,8 @@ class Inkling2PagedKvPathCommitCuda final : public Primitive {
         0u,
         static_cast<uint64_t>(pool_capacity)};
 
-    CUfunction fn = cu::jit_kernel(
-        encoder.device(), kInk2PagedOpsCudaSrc, "ink2_paged_kv_path_commit_cuda");
+    CUfunction fn = ink2_paged_ops_hot_kernel(
+        encoder.device(), "ink2_paged_kv_path_commit_cuda");
 
     cu::KernelArgs args;
     args.append(outputs[0]);
@@ -2770,10 +2787,8 @@ class Inkling2PagedKvPathCommitBatchCuda final : public Primitive {
     if (src_copied) encoder.add_temporary(src_c);
     if (dst_copied) encoder.add_temporary(dst_c);
 
-    CUfunction fn = cu::jit_kernel(
-        encoder.device(),
-        kInk2PagedOpsCudaSrc,
-        "ink2_paged_kv_path_commit_batch_cuda");
+    CUfunction fn = ink2_paged_ops_hot_kernel(
+        encoder.device(), "ink2_paged_kv_path_commit_batch_cuda");
 
     constexpr size_t kMaxChunkLayers = 64u;
     for (size_t l0 = 0; l0 < num_layers_;) {
@@ -3130,8 +3145,8 @@ class Inkling2LmHeadSoftcapCuda final : public Primitive {
     Ink2LmHeadSoftcapParams params{
         rows, out_cols_, logits_stride, bias_stride, softcap_, 0u, flags, 0u};
 
-    CUfunction fn = cu::jit_kernel(
-        encoder.device(), kInk2PagedOpsCudaSrc, "ink2_lm_head_softcap_cuda");
+    CUfunction fn = ink2_paged_ops_hot_kernel(
+        encoder.device(), "ink2_lm_head_softcap_cuda");
 
     cu::KernelArgs args;
     args.append(logits);
@@ -3227,10 +3242,8 @@ class Inkling2LmHeadSoftcapArgmaxCuda final : public Primitive {
     encoder.set_output_array(partial_vals);
     encoder.set_output_array(partial_idxs);
 
-    CUfunction fn1 = cu::jit_kernel(
-        encoder.device(),
-        kInk2PagedOpsCudaSrc,
-        "ink2_lm_head_softcap_argmax_stage1_cuda");
+    CUfunction fn1 = ink2_paged_ops_hot_kernel(
+        encoder.device(), "ink2_lm_head_softcap_argmax_stage1_cuda");
 
     cu::KernelArgs args1;
     args1.append(logits);
@@ -3250,10 +3263,8 @@ class Inkling2LmHeadSoftcapArgmaxCuda final : public Primitive {
     encoder.set_input_array(partial_idxs);
     encoder.set_output_array(out_ids);
 
-    CUfunction fn2 = cu::jit_kernel(
-        encoder.device(),
-        kInk2PagedOpsCudaSrc,
-        "ink2_lm_head_softcap_argmax_stage2_cuda");
+    CUfunction fn2 = ink2_paged_ops_hot_kernel(
+        encoder.device(), "ink2_lm_head_softcap_argmax_stage2_cuda");
 
     cu::KernelArgs args2;
     args2.append(partial_vals);
@@ -4879,10 +4890,8 @@ mlx_array* lm_head_softcap_argmax_cuda_generic(
 namespace mlx_node::muse_glimmer_cuda {
 
 void precompile_inkling2_path_commit_module(mlx::core::cu::Device& device) {
-  (void)mlx::core::cu::jit_kernel(
-      device,
-      mlx_node::inkling2_cuda::kInk2PagedOpsCudaSrc,
-      "ink2_paged_kv_path_commit_batch_cuda");
+  (void)mlx_node::inkling2_cuda::ink2_paged_ops_hot_kernel(
+      device, "ink2_paged_kv_path_commit_batch_cuda");
 }
 
 }  // namespace mlx_node::muse_glimmer_cuda

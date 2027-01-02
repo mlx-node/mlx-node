@@ -28,6 +28,22 @@ static const char kDraftContextCudaSource[] =
 #include "cuda/draft_context.cu.inc"
     ;
 
+static constexpr const char* kDraftContextEntries[] = {
+    "mlx_node_draft_context_store",
+    "mlx_node_draft_context_load",
+    "mlx_node_draft_context_copy",
+};
+
+CUfunction draft_context_kernel(cu::Device& device, std::string_view entry) {
+  return cu::jit_bundled_kernel(
+      device,
+      "mlx_node_draft_context",
+      std::string_view(
+          kDraftContextCudaSource, sizeof(kDraftContextCudaSource) - 1),
+      kDraftContextEntries,
+      entry);
+}
+
 constexpr uint32_t kGroup = 64;
 constexpr uint32_t kWarps = 8;
 
@@ -117,10 +133,8 @@ class DraftContextStoreCuda final : public Primitive {
     encoder.set_input_array(rows);
     encoder.set_output_array(out[0]);
 
-    auto kernel = cu::jit_kernel(
-        encoder.device(),
-        std::string_view(kDraftContextCudaSource, sizeof(kDraftContextCudaSource) - 1),
-        "mlx_node_draft_context_store");
+    auto kernel = draft_context_kernel(
+        encoder.device(), "mlx_node_draft_context_store");
     cu::KernelArgs args;
     args.append(rows);
     args.append(out[0]);
@@ -170,10 +184,8 @@ class DraftContextLoadCuda final : public Primitive {
     encoder.set_input_array(window);
     encoder.set_output_array(out[0]);
 
-    auto kernel = cu::jit_kernel(
-        encoder.device(),
-        std::string_view(kDraftContextCudaSource, sizeof(kDraftContextCudaSource) - 1),
-        "mlx_node_draft_context_load");
+    auto kernel = draft_context_kernel(
+        encoder.device(), "mlx_node_draft_context_load");
     cu::KernelArgs args;
     args.append(window);
     args.append(out[0]);
@@ -235,10 +247,8 @@ class DraftContextCopyCuda final : public Primitive {
     encoder.set_input_array(source);
     encoder.set_output_array(out[0]);
 
-    auto kernel = cu::jit_kernel(
-        encoder.device(),
-        std::string_view(kDraftContextCudaSource, sizeof(kDraftContextCudaSource) - 1),
-        "mlx_node_draft_context_copy");
+    auto kernel = draft_context_kernel(
+        encoder.device(), "mlx_node_draft_context_copy");
     const uint32_t words = static_cast<uint32_t>(words64);
     cu::KernelArgs args;
     args.append(source);
