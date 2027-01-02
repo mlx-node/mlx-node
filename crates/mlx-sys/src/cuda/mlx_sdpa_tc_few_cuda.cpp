@@ -124,6 +124,13 @@ bool mlx_cuda_copy_device_array_to_host(
       return false;
     }
   }
+  if (cbuf->alloc_event != nullptr) {
+    if (cudaStreamWaitEvent(entry.stream, cbuf->alloc_event, 0) !=
+        cudaSuccess) {
+      cudaGetLastError();
+      return false;
+    }
+  }
   const size_t raw_target =
       std::min(kMaxPinnedBytes, std::max(nbytes, kMinPinnedBytes));
   const size_t target =

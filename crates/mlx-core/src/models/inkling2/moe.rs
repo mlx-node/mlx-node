@@ -531,7 +531,51 @@ impl Inkling2MoE {
         mlp_post_histories: &mut [&mut MxArray],
         cu_seqlens_q: &[usize],
         cu_seqlens_arr: Option<&MxArray>,
-        mut mlp_post_tapes: Option<&mut [&mut Option<super::short_conv::StreamShortConvTape>]>,
+        mlp_post_tapes: Option<&mut [&mut Option<super::short_conv::StreamShortConvTape>]>,
+        tree_rows: Option<&MxArray>,
+    ) -> Result<MxArray> {
+        self.forward_fused_residual_taped_tree_targets(
+            x,
+            residual,
+            mlp_post_histories,
+            cu_seqlens_q,
+            cu_seqlens_arr,
+            mlp_post_tapes.map(super::short_conv::TapeTargets::Eager),
+            tree_rows,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_fused_residual_visit_tapes_tree(
+        &self,
+        x: &MxArray,
+        residual: Option<&MxArray>,
+        mlp_post_histories: &mut [&mut MxArray],
+        cu_seqlens_q: &[usize],
+        cu_seqlens_arr: Option<&MxArray>,
+        mlp_post_tapes: Option<&mut [super::short_conv::LazyTapeSlot<'_>]>,
+        tree_rows: Option<&MxArray>,
+    ) -> Result<MxArray> {
+        self.forward_fused_residual_taped_tree_targets(
+            x,
+            residual,
+            mlp_post_histories,
+            cu_seqlens_q,
+            cu_seqlens_arr,
+            mlp_post_tapes.map(super::short_conv::TapeTargets::Lazy),
+            tree_rows,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_fused_residual_taped_tree_targets(
+        &self,
+        x: &MxArray,
+        residual: Option<&MxArray>,
+        mlp_post_histories: &mut [&mut MxArray],
+        cu_seqlens_q: &[usize],
+        cu_seqlens_arr: Option<&MxArray>,
+        mut mlp_post_tapes: Option<super::short_conv::TapeTargets<'_, '_>>,
         tree_rows: Option<&MxArray>,
     ) -> Result<MxArray> {
         if x.ndim()? != 2 {
@@ -546,13 +590,14 @@ impl Inkling2MoE {
         let inter = self.intermediate_size as i64;
         let act_dtype = x.dtype()?;
 
-        // 0. Fast CUDA SM >= 8.0 Tensor Core MoE (`moe_forward_cuda`): runs router + top-8 +
-        //    grouped `gate_up` + SiTU(4, 25) + grouped `down` + combine in CUDA. For single-
-        //    sequence non-tree calls (`N == 1`, `tree_rows == None`) with matching BF16/F32
-        //    shapes, fuses `ffn_post_conv` + residual + history update (+ optional pre-conv tape)
-        //    directly inside `moe_forward_cuda` (0-ULP identical to `ink2_sconv_k4_ragged_cuda`,
-        //    saving 48 kernel/primitive dispatches and DRAM round-trips per wave); multi-lane
-        //    batches and verify trees keep `post_conv_w: None` and run the ragged/tree epilogue.
+        // 0. Fast CUDA SM >= 8.0 Tensor Core MoE (`moe_forward_cuda` / `moe_forward_ragged_cuda`):
+        //    runs router + top-8 + grouped `gate_up` + SiTU(4, 25) + grouped `down` + combine in
+        //    CUDA. Fuses `ffn_post_conv` + residual + history update (+ optional pre-conv tape):
+        //    - Single-sequence non-tree (`N == 1`, `tree_rows == None`, any `T`): via
+        //      `moe_forward_cuda` (including long prefill chunks).
+        //    - Multi-sequence & tree waves (`T <= 32`, `N in 1..=4`, linear OR `tree_rows.is_some()`):
+        //      via `moe_forward_ragged_cuda`, eliminating 48 `sconv_k4_ragged` launches and 48
+        //      `[T, 2304]` DRAM round-trips per wave!
         if crate::kernels::inkling2::sm80_available()
             && act_dtype == DType::BFloat16
             && (1..=65535).contains(&t)
@@ -573,19 +618,104 @@ impl Inkling2MoE {
                 gu_classified,
                 super::cuda_forward::classify_cuda_moe_proj(&self.down_proj, false)?,
             ) {
-                let fuse_post_conv = mlp_post_histories.len() == 1
-                    && tree_rows.is_none()
-                    && cu_seqlens_q.len() == 2
+                let num_seqs = mlp_post_histories.len();
+                let cu_valid = num_seqs > 0
+                    && cu_seqlens_q.len() == num_seqs + 1
                     && cu_seqlens_q[0] == 0
-                    && cu_seqlens_q[1] == t as usize
+                    && cu_seqlens_q[num_seqs] == t as usize
+                    && cu_seqlens_q.windows(2).all(|w| w[1] > w[0]);
+                let post_conv_shapes_ok = cu_valid
                     && self.post_conv.dtype()? == DType::Float32
                     && self.post_conv.shape()?.as_ref() == [d, 4]
-                    && mlp_post_histories[0].dtype()? == DType::BFloat16
-                    && mlp_post_histories[0].shape()?.as_ref() == [3, d]
+                    && mlp_post_histories.iter().all(|h| {
+                        h.dtype().ok() == Some(DType::BFloat16)
+                            && h.shape().ok().as_deref() == Some(&[3, d])
+                    })
                     && residual.is_none_or(|r| {
                         r.dtype().ok() == Some(DType::BFloat16)
                             && r.shape().ok().as_deref() == Some(&[t, d])
                     });
+                let tree_rows_ok = tree_rows.is_none_or(|tr| {
+                    tr.dtype().ok() == Some(DType::Uint32)
+                        && tr.shape().ok().as_deref() == Some(&[t, 2])
+                });
+
+                let fuse_ragged_or_tree = post_conv_shapes_ok
+                    && tree_rows_ok
+                    && t <= 32
+                    && (1..=4).contains(&num_seqs)
+                    && (num_seqs > 1 || tree_rows.is_some());
+
+                if fuse_ragged_or_tree {
+                    let cu_owned = if num_seqs > 1 {
+                        match cu_seqlens_arr {
+                            Some(arr) => Some(arr.clone()),
+                            None => {
+                                let vals: Vec<i32> =
+                                    cu_seqlens_q.iter().map(|&v| v as i32).collect();
+                                Some(MxArray::from_int32(&vals, &[vals.len() as i64])?)
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let h_refs: Vec<&MxArray> = mlp_post_histories.iter().map(|h| &**h).collect();
+                    let record_tape = mlp_post_tapes.is_some();
+                    if let Some(moe_res) = crate::kernels::inkling2::moe_forward_ragged_cuda(
+                        &crate::kernels::inkling2::MoeForwardRaggedParams {
+                            x,
+                            router_w: &self.router_weight_f32,
+                            router_bias: self.router_bias_f32.as_ref(),
+                            gu_w: gu.get_weight(),
+                            gu_scales: gu.get_scales(),
+                            gu_biases: gu.get_biases(),
+                            gu_outer_scale: gu.outer_scale(),
+                            gu_mode,
+                            gu_interleaved: self.gate_up_interleaved,
+                            dn_w: dn.get_weight(),
+                            dn_scales: dn.get_scales(),
+                            dn_biases: dn.get_biases(),
+                            dn_outer_scale: dn.outer_scale(),
+                            dn_mode,
+                            route_scale: self.route_scale as f32,
+                            post_conv_w: Some(&self.post_conv),
+                            post_conv_hists: &h_refs,
+                            num_seqs: num_seqs as u32,
+                            packed_hist: false,
+                            cu_seqlens: cu_owned.as_ref(),
+                            tree_rows,
+                            residual,
+                            conv_taps: None,
+                            update_hist: true,
+                            emit_pre_conv: record_tape,
+                        },
+                    )? {
+                        if let Some(pre_conv) = moe_res.pre_conv {
+                            super::short_conv::record_ragged_tape_targets(
+                                &pre_conv,
+                                mlp_post_histories,
+                                cu_seqlens_q,
+                                d,
+                                mlp_post_tapes,
+                            )?;
+                        }
+                        if let Some(h) = moe_res.hist {
+                            if num_seqs == 1 {
+                                *mlp_post_histories[0] = h;
+                            } else {
+                                for (seq_idx, hist) in mlp_post_histories.iter_mut().enumerate() {
+                                    let s_i64 = seq_idx as i64;
+                                    **hist = h
+                                        .slice(&[s_i64, 0, 0], &[s_i64 + 1, 3, d])?
+                                        .squeeze(Some(&[0]))?;
+                                }
+                            }
+                        }
+                        return Ok(moe_res.y);
+                    }
+                }
+
+                let fuse_post_conv = post_conv_shapes_ok && num_seqs == 1 && tree_rows.is_none();
                 let record_tape = fuse_post_conv && mlp_post_tapes.is_some();
                 if let Some(moe_res) = crate::kernels::inkling2::moe_forward_cuda(
                     &crate::kernels::inkling2::MoeForwardParams {
@@ -617,21 +747,21 @@ impl Inkling2MoE {
                     },
                 )? {
                     if fuse_post_conv {
-                        if let Some(tapes) = mlp_post_tapes
-                            && let Some(slot) = tapes.first_mut()
-                            && let Some(pre_conv) = moe_res.pre_conv
-                        {
-                            **slot = Some(super::short_conv::StreamShortConvTape {
-                                hist_before: mlp_post_histories[0].clone(),
-                                rows: pre_conv,
-                            });
+                        if let Some(pre_conv) = moe_res.pre_conv {
+                            super::short_conv::record_ragged_tape_targets(
+                                &pre_conv,
+                                mlp_post_histories,
+                                cu_seqlens_q,
+                                d,
+                                mlp_post_tapes,
+                            )?;
                         }
                         if let Some(h) = moe_res.hist {
                             *mlp_post_histories[0] = h;
                         }
                         return Ok(moe_res.y);
                     }
-                    return super::short_conv::fused_short_conv_ragged_residual_taped_tree(
+                    return super::short_conv::fused_short_conv_ragged_residual_taped_tree_targets(
                         &moe_res.y,
                         &self.post_conv,
                         None,
@@ -673,7 +803,7 @@ impl Inkling2MoE {
                 residual,
                 mlp_post_histories,
                 cu_seqlens_q,
-                mlp_post_tapes.as_deref_mut(),
+                &mut mlp_post_tapes,
                 tree_rows,
             )?
         {
@@ -701,7 +831,7 @@ impl Inkling2MoE {
                 residual,
                 mlp_post_histories,
                 cu_seqlens_q,
-                mlp_post_tapes.as_deref_mut(),
+                &mut mlp_post_tapes,
                 tree_rows,
             )?
         {
@@ -884,7 +1014,7 @@ impl Inkling2MoE {
         };
 
         // 5. Post-MoE fused static ShortConv (k = 4) + optional FP32 residual epilogue & rollback tape
-        super::short_conv::fused_short_conv_ragged_residual_taped_tree(
+        super::short_conv::fused_short_conv_ragged_residual_taped_tree_targets(
             &moe_out,
             &self.post_conv,
             None,
@@ -1160,7 +1290,7 @@ impl Inkling2MoE {
         residual: Option<&MxArray>,
         mlp_post_histories: &mut [&mut MxArray],
         cu_seqlens_q: &[usize],
-        mut mlp_post_tapes: Option<&mut [&mut Option<super::short_conv::StreamShortConvTape>]>,
+        mlp_post_tapes: &mut Option<super::short_conv::TapeTargets<'_, '_>>,
         tree_rows: Option<&MxArray>,
     ) -> Result<Option<MxArray>> {
         if x.dtype()? != DType::BFloat16 {
@@ -1248,26 +1378,14 @@ impl Inkling2MoE {
             tree_rows,
         )?;
 
-        if let Some(ref mut tapes) = mlp_post_tapes
-            && let Some(moe_rows) = tape_out
-        {
-            if num_seqs == 1 {
-                *tapes[0] = Some(super::short_conv::StreamShortConvTape {
-                    hist_before: mlp_post_histories[0].clone(),
-                    rows: moe_rows,
-                });
-            } else {
-                let d_i64 = d as i64;
-                for i in 0..num_seqs {
-                    let start = cu_seqlens_q[i] as i64;
-                    let end = cu_seqlens_q[i + 1] as i64;
-                    let rows = moe_rows.slice(&[start, 0], &[end, d_i64])?;
-                    *tapes[i] = Some(super::short_conv::StreamShortConvTape {
-                        hist_before: mlp_post_histories[i].clone(),
-                        rows,
-                    });
-                }
-            }
+        if let Some(moe_rows) = tape_out {
+            super::short_conv::record_ragged_tape_targets(
+                &moe_rows,
+                mlp_post_histories,
+                cu_seqlens_q,
+                d as i64,
+                mlp_post_tapes.take(),
+            )?;
         }
 
         if num_seqs == 1 && !packed_hist {

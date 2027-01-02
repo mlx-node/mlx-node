@@ -493,6 +493,9 @@ __global__ __launch_bounds__(288, 3) void inkling2_moe_router_plan_few(
   __shared__ int s_ids[256];
   __shared__ int s_cnt[128];
   __shared__ int s_start[128];
+  __shared__ unsigned int s_key[128];
+  __shared__ int s_wc[4];
+  __shared__ int s_wu[4];
 
   if (tid < 128) s_cnt[tid] = 0;
 
@@ -570,48 +573,76 @@ __global__ __launch_bounds__(288, 3) void inkling2_moe_router_plan_few(
   }
   __syncthreads();
 
-  // Single-warp prefix scan over all 128 experts (4 per lane -> 0 extra barriers).
-  if (warp == 0) {
-    const int e0 = lane * 4;
-    const int c0 = s_cnt[e0 + 0];
-    const int c1 = s_cnt[e0 + 1];
-    const int c2 = s_cnt[e0 + 2];
-    const int c3 = s_cnt[e0 + 3];
-    const int u0 = (c0 > 0) ? 1 : 0;
-    const int u1 = (c1 > 0) ? 1 : 0;
-    const int u2 = (c2 > 0) ? 1 : 0;
-    const int u3 = (c3 > 0) ? 1 : 0;
-    const int csum = (c0 + c1) + (c2 + c3);
-    const int usum = (u0 + u1) + (u2 + u3);
-    int cp = csum;
-    int up = usum;
+  // 128-element descending-cnt LPT bitonic sort (largest expert bucket first,
+  // ties broken by smallest expert id) so heavy experts launch first and never
+  // create tail stragglers; preserves 0-ULP invariance per expert bucket.
+  if (tid < 128) {
+    s_key[tid] = (static_cast<unsigned int>(s_cnt[tid]) << 8) |
+                 static_cast<unsigned int>(127 - tid);
+  }
+  __syncthreads();
+
+  for (int k = 2; k <= 128; k <<= 1) {
+    for (int j = k >> 1; j > 0; j >>= 1) {
+      if (tid < 128) {
+        const int ixj = tid ^ j;
+        if (ixj > tid) {
+          const bool desc = ((tid & k) == 0);
+          const unsigned int a = s_key[tid];
+          const unsigned int b = s_key[ixj];
+          if ((desc && a < b) || (!desc && a > b)) {
+            s_key[tid] = b;
+            s_key[ixj] = a;
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  // 4-warp prefix scan over sorted 128 experts.
+  int e_ord = 0, c_ord = 0, u_ord = 0;
+  int scan_c = 0, scan_u = 0;
+  if (tid < 128) {
+    const unsigned int key = s_key[tid];
+    e_ord = 127 - static_cast<int>(key & 127u);
+    c_ord = static_cast<int>(key >> 8);
+    u_ord = (c_ord > 0) ? 1 : 0;
+    scan_c = c_ord;
+    scan_u = u_ord;
 #pragma unroll
     for (int off = 1; off < 32; off <<= 1) {
-      const int nc = __shfl_up_sync(0xffffffffu, cp, off);
-      const int nu = __shfl_up_sync(0xffffffffu, up, off);
+      const int nc = __shfl_up_sync(0xffffffffu, scan_c, off);
+      const int nu = __shfl_up_sync(0xffffffffu, scan_u, off);
       if (lane >= off) {
-        cp += nc;
-        up += nu;
+        scan_c += nc;
+        scan_u += nu;
       }
     }
-    int st = cp - csum;
-    int rk = up - usum;
-    auto emit = [&](int ei, int ci, int ui) {
-      s_start[ei] = st;
-      if (ui) {
-        unique_experts[rk] = ei;
-        bucket_offsets[rk] = st;
-      }
-      st += ci;
-      rk += ui;
-    };
-    emit(e0 + 0, c0, u0);
-    emit(e0 + 1, c1, u1);
-    emit(e0 + 2, c2, u2);
-    emit(e0 + 3, c3, u3);
     if (lane == 31) {
-      num_unique[0] = rk;
+      s_wc[warp] = scan_c;
+      s_wu[warp] = scan_u;
+    }
+  }
+  __syncthreads();
+
+  if (tid < 128) {
+    int base_c = 0, base_u = 0;
+    for (int ww = 0; ww < warp; ++ww) {
+      base_c += s_wc[ww];
+      base_u += s_wu[ww];
+    }
+    const int st = base_c + scan_c - c_ord;
+    const int rk = base_u + scan_u - u_ord;
+    s_start[e_ord] = st;
+    if (u_ord) {
+      unique_experts[rk] = e_ord;
       bucket_offsets[rk] = st;
+    }
+    if (tid == 127) {
+      const int tot_u = base_u + scan_u;
+      num_unique[0] = tot_u;
+      bucket_offsets[tot_u] = base_c + scan_c;
     }
   }
   __syncthreads();
@@ -724,12 +755,20 @@ void inkling2_moe_gate_up_situ_few(
         const uint4* uw = w_u4 + u_idx_r * 72;
         const unsigned short* gs = reinterpret_cast<const unsigned short*>(gu_scales) + g_idx * 72;
         const unsigned short* us = reinterpret_cast<const unsigned short*>(gu_scales) + u_idx_r * 72;
+        uint4 gwv = ptx_ld_cs_u4(gw + lane);
+        uint4 uwv = ptx_ld_cs_u4(uw + lane);
+        unsigned short gsp = gs[lane];
+        unsigned short usp = us[lane];
 #pragma unroll 1
         for (int u = lane; u < 72; u += 32) {
-          const uint4 gwv = ptx_ld_cs_u4(gw + u);
-          const uint4 uwv = ptx_ld_cs_u4(uw + u);
-          const unsigned short gsp = gs[u];
-          const unsigned short usp = us[u];
+          uint4 nxt_gwv, nxt_uwv;
+          unsigned short nxt_gsp = 0u, nxt_usp = 0u;
+          if (u + 32 < 72) {
+            nxt_gwv = ptx_ld_cs_u4(gw + u + 32);
+            nxt_uwv = ptx_ld_cs_u4(uw + u + 32);
+            nxt_gsp = gs[u + 32];
+            nxt_usp = us[u + 32];
+          }
 
           float xf0[16], xf1[16];
           i2_bf16_u4_to_f16(smem.x_sh[0][0][u * 2], smem.x_sh[0][1][u * 2], xf0);
@@ -754,14 +793,24 @@ void inkling2_moe_gate_up_situ_few(
           i2_dot_nvfp4_16(uwv.z, uwv.w, xf0, xf1, has_t1, d0, d1);
           u0 = fmaf(ush, d0, u0);
           if (has_t1) u1 = fmaf(ush, d1, u1);
+
+          gwv = nxt_gwv;
+          uwv = nxt_uwv;
+          gsp = nxt_gsp;
+          usp = nxt_usp;
         }
       } else {
         const uint4* gw = w_u4 + g_idx * 144;
         const uint4* uw = w_u4 + u_idx_r * 144;
+        uint4 gwv = ptx_ld_cs_u4(gw + lane);
+        uint4 uwv = ptx_ld_cs_u4(uw + lane);
 #pragma unroll 1
         for (int u = lane; u < 144; u += 32) {
-          const uint4 gwv = ptx_ld_cs_u4(gw + u);
-          const uint4 uwv = ptx_ld_cs_u4(uw + u);
+          uint4 nxt_gwv, nxt_uwv;
+          if (u + 32 < 144) {
+            nxt_gwv = ptx_ld_cs_u4(gw + u + 32);
+            nxt_uwv = ptx_ld_cs_u4(uw + u + 32);
+          }
           float xf0[16], xf1[16];
           const float xs0 = i2_bf16_u4_to_f16(smem.x_sh[0][0][u], smem.x_sh[0][1][u], xf0);
           const float xs1 = has_t1 ? i2_bf16_u4_to_f16(smem.x_sh[1][0][u], smem.x_sh[1][1][u], xf1) : 0.0f;
@@ -769,6 +818,8 @@ void inkling2_moe_gate_up_situ_few(
           float gd0, gd1, ud0, ud1;
           i2_dot_8b_16<MODE>(gwv, xf0, xf1, has_t1, gd0, gd1);
           i2_dot_8b_16<MODE>(uwv, xf0, xf1, has_t1, ud0, ud1);
+          gwv = nxt_gwv;
+          uwv = nxt_uwv;
           if constexpr (MODE == 1) {
             const unsigned short* gs = reinterpret_cast<const unsigned short*>(gu_scales) + g_idx * 72;
             const unsigned short* us = reinterpret_cast<const unsigned short*>(gu_scales) + u_idx_r * 72;
@@ -1260,10 +1311,12 @@ void inkling2_moe_gate_up_situ_nvfp4_few(
     }
   };
 
+  // Cross-pass weight prefetch: issue pass-1 global loads into registers before
+  // pass-0 MMA compute so DRAM latency hides behind pass-0 compute (3 CTAs/SM).
+  fetch_pass(1, v0, v1, v2, v3, sv);
   compute_all_16(p0_lo, p0_hi);
   __syncthreads();
 
-  fetch_pass(1, v0, v1, v2, v3, sv);
   store_pass(v0, v1, v2, v3, sv);
   __syncthreads();
 
@@ -1408,17 +1461,19 @@ void inkling2_moe_gate_up_situ_symq8_few(
   const uint4* w_u4 = reinterpret_cast<const uint4*>(gu_w);
   const uint4* s_u4 = reinterpret_cast<const uint4*>(gu_scales);
 
-  auto load_kh = [&](int pass, int kh) {
+  auto fetch_kh = [&](int pass, int kh, uint4& v0, uint4& v1, uint4& v2, uint4& v3, uint4& sv) {
     const size_t base_r = INTERLEAVED
         ? (exp_base + 2 * row0 + (pass ? 16 : 0))
         : (exp_base + (pass ? I : 0) + row0);
     const uint4* wp = w_u4 + base_r * 144 + kh * 72 + lr * 144 + lc;
-    const uint4 v0 = ptx_ld_cs_u4(wp);
-    const uint4 v1 = ptx_ld_cs_u4(wp + 576);
-    const uint4 v2 = ptx_ld_cs_u4(wp + 1152);
-    const uint4 v3 = ptx_ld_cs_u4(wp + 1728);
-    uint4 sv;
+    v0 = ptx_ld_cs_u4(wp);
+    v1 = ptx_ld_cs_u4(wp + 576);
+    v2 = ptx_ld_cs_u4(wp + 1152);
+    v3 = ptx_ld_cs_u4(wp + 1728);
     if (kh == 0 && tid < 144) sv = ptx_ld_cs_u4(s_u4 + base_r * 9 + tid);
+  };
+  auto store_kh = [&](int kh, const uint4& v0, const uint4& v1, const uint4& v2, const uint4& v3,
+                      const uint4& sv) {
     if constexpr (!INTERLEAVED) {
       smem.buf.w[lr][lc] = v0;
       smem.buf.w[4 + lr][lc] = v1;
@@ -1442,7 +1497,9 @@ void inkling2_moe_gate_up_situ_symq8_few(
     if (c_base > 0) __syncthreads();
   }
   const int c_cnt = ALLOW_HI ? ((cnt - c_base < 16) ? (cnt - c_base) : 16) : cnt;
-  load_kh(0, 0);
+  uint4 v0, v1, v2, v3, sv;
+  fetch_kh(0, 0, v0, v1, v2, v3, sv);
+  store_kh(0, v0, v1, v2, v3, sv);
   __syncthreads();
 
   const int tok_g_lo = s_tok[c_base + g];
@@ -1501,19 +1558,25 @@ void inkling2_moe_gate_up_situ_symq8_few(
   [[maybe_unused]] float p0_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   [[maybe_unused]] float p1_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
+  // Cross-half & cross-pass prefetch: overlap next K-half/pass global loads with MMA compute.
+  fetch_kh(0, 1, v0, v1, v2, v3, sv);
   compute_kh(0, p0_lo, p0_hi);
   __syncthreads();
-  load_kh(0, 1);
-  __syncthreads();
-  compute_kh(1, p0_lo, p0_hi);
+  store_kh(1, v0, v1, v2, v3, sv);
   __syncthreads();
 
-  load_kh(1, 0);
+  fetch_kh(1, 0, v0, v1, v2, v3, sv);
+  compute_kh(1, p0_lo, p0_hi);
   __syncthreads();
+  store_kh(0, v0, v1, v2, v3, sv);
+  __syncthreads();
+
+  fetch_kh(1, 1, v0, v1, v2, v3, sv);
   compute_kh(0, p1_lo, p1_hi);
   __syncthreads();
-  load_kh(1, 1);
+  store_kh(1, v0, v1, v2, v3, sv);
   __syncthreads();
+
   compute_kh(1, p1_lo, p1_hi);
   __syncthreads();
 
@@ -1654,17 +1717,19 @@ void inkling2_moe_gate_up_situ_mxfp8_few(
   const uint4* w_u4 = reinterpret_cast<const uint4*>(gu_w);
   const uint2* s_u2 = reinterpret_cast<const uint2*>(gu_scales);
 
-  auto load_kh = [&](int pass, int kh) {
+  auto fetch_kh = [&](int pass, int kh, uint4& v0, uint4& v1, uint4& v2, uint4& v3, uint2& sv) {
     const size_t base_r = INTERLEAVED
         ? (exp_base + 2 * row0 + (pass ? 16 : 0))
         : (exp_base + (pass ? I : 0) + row0);
     const uint4* wp = w_u4 + base_r * 144 + kh * 72 + lr * 144 + lc;
-    const uint4 v0 = ptx_ld_cs_u4(wp);
-    const uint4 v1 = ptx_ld_cs_u4(wp + 576);
-    const uint4 v2 = ptx_ld_cs_u4(wp + 1152);
-    const uint4 v3 = ptx_ld_cs_u4(wp + 1728);
-    uint2 sv;
+    v0 = ptx_ld_cs_u4(wp);
+    v1 = ptx_ld_cs_u4(wp + 576);
+    v2 = ptx_ld_cs_u4(wp + 1152);
+    v3 = ptx_ld_cs_u4(wp + 1728);
     if (kh == 0 && tid < 144) sv = i2_ld_cs_u2(s_u2 + base_r * 9 + tid);
+  };
+  auto store_kh = [&](int kh, const uint4& v0, const uint4& v1, const uint4& v2, const uint4& v3,
+                      const uint2& sv) {
     if constexpr (!INTERLEAVED) {
       smem.buf.w[lr][lc] = v0;
       smem.buf.w[4 + lr][lc] = v1;
@@ -1688,7 +1753,10 @@ void inkling2_moe_gate_up_situ_mxfp8_few(
     if (c_base > 0) __syncthreads();
   }
   const int c_cnt = ALLOW_HI ? ((cnt - c_base < 16) ? (cnt - c_base) : 16) : cnt;
-  load_kh(0, 0);
+  uint4 v0, v1, v2, v3;
+  uint2 sv;
+  fetch_kh(0, 0, v0, v1, v2, v3, sv);
+  store_kh(0, v0, v1, v2, v3, sv);
   __syncthreads();
 
   const int tok_g_lo = s_tok[c_base + g];
@@ -1745,19 +1813,25 @@ void inkling2_moe_gate_up_situ_mxfp8_few(
   [[maybe_unused]] float p0_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   [[maybe_unused]] float p1_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
+  // Cross-half & cross-pass prefetch: overlap next K-half/pass global loads with MMA compute.
+  fetch_kh(0, 1, v0, v1, v2, v3, sv);
   compute_kh(0, p0_lo, p0_hi);
   __syncthreads();
-  load_kh(0, 1);
-  __syncthreads();
-  compute_kh(1, p0_lo, p0_hi);
+  store_kh(1, v0, v1, v2, v3, sv);
   __syncthreads();
 
-  load_kh(1, 0);
+  fetch_kh(1, 0, v0, v1, v2, v3, sv);
+  compute_kh(1, p0_lo, p0_hi);
   __syncthreads();
+  store_kh(0, v0, v1, v2, v3, sv);
+  __syncthreads();
+
+  fetch_kh(1, 1, v0, v1, v2, v3, sv);
   compute_kh(0, p1_lo, p1_hi);
   __syncthreads();
-  load_kh(1, 1);
+  store_kh(1, v0, v1, v2, v3, sv);
   __syncthreads();
+
   compute_kh(1, p1_lo, p1_hi);
   __syncthreads();
 
@@ -2552,9 +2626,15 @@ void inkling2_moe_down_few(
       if constexpr (MODE == 0) {
         const uint4* wp = w_u4 + r_idx * 36;
         const unsigned short* sp = reinterpret_cast<const unsigned short*>(dn_scales) + r_idx * 36;
-        auto do_u = [&](int u) {
-          const uint4 wv = ptx_ld_cs_u4(wp + u);
-          const unsigned short sc_pair = sp[u];
+        const uint4 wv0 = ptx_ld_cs_u4(wp + lane);
+        const unsigned short sp0 = sp[lane];
+        uint4 wv1;
+        unsigned short sp1 = 0u;
+        if (lane < 4) {
+          wv1 = ptx_ld_cs_u4(wp + 32 + lane);
+          sp1 = sp[32 + lane];
+        }
+        auto eval_u = [&](int u, const uint4& wv, unsigned short sc_pair) {
           const float sl = i2_decode_fp8_e4m3_x16384(sc_pair & 0xFFu);
           const float sh = i2_decode_fp8_e4m3_x16384(sc_pair >> 8);
           float d0, d1;
@@ -2565,17 +2645,20 @@ void inkling2_moe_down_few(
           acc0 = fmaf(sh, d0, acc0);
           if (has_t1) acc1 = fmaf(sh, d1, acc1);
         };
-        do_u(lane);
-        if (lane < 4) do_u(32 + lane);
+        eval_u(lane, wv0, sp0);
+        if (lane < 4) eval_u(32 + lane, wv1, sp1);
       } else {
         const uint4* wp = w_u4 + r_idx * 72;
+        uint4 wv = ptx_ld_cs_u4(wp + lane);
 #pragma unroll 1
         for (int u = lane; u < 72; u += 32) {
-          const uint4 wv = ptx_ld_cs_u4(wp + u);
+          uint4 nxt_wv;
+          if (u + 32 < 72) nxt_wv = ptx_ld_cs_u4(wp + u + 32);
           const float* xp0 = &smem.s_x[0][u * 16];
           const float* xp1 = &smem.s_x[1][u * 16];
           float d0, d1;
           i2_dot_8b_16<MODE>(wv, xp0, xp1, has_t1, d0, d1);
+          wv = nxt_wv;
           const int grp = u >> 1;
           if constexpr (MODE == 1) {
             const float sc = i2_read_f16_or_bf16(
@@ -2975,6 +3058,12 @@ void inkling2_moe_down_nvfp4_few(
 #endif
   };
 
+  // Software-pipeline mid global loads across kg iterations to hide L1/L2 latency.
+  uint2 cur_xv0 = m_lo_p ? m_lo_p[grp_base * 4 + t] : make_uint2(0u, 0u);
+  [[maybe_unused]] uint2 cur_xv1 = make_uint2(0u, 0u);
+  if constexpr (ALLOW_HI) {
+    if (do_hi && m_hi_p) cur_xv1 = m_hi_p[grp_base * 4 + t];
+  }
 #pragma unroll 2
   for (int kg2 = 0; kg2 < 4; ++kg2) {
     const float2 sf00 = i2_fast_e4m3x2_to_f2(s00[kg2]);
@@ -2984,11 +3073,14 @@ void inkling2_moe_down_nvfp4_few(
 #pragma unroll
     for (int sub = 0; sub < 2; ++sub) {
       const int kg = kg2 * 2 + sub;
-      const int grp = grp_base + kg;
-      const uint2 xv0 = m_lo_p ? m_lo_p[grp * 4 + t] : make_uint2(0u, 0u);
-      [[maybe_unused]] uint2 xv1 = make_uint2(0u, 0u);
-      if constexpr (ALLOW_HI) {
-        if (do_hi && m_hi_p) xv1 = m_hi_p[grp * 4 + t];
+      const uint2 xv0 = cur_xv0;
+      [[maybe_unused]] const uint2 xv1 = cur_xv1;
+      if (kg + 1 < 8) {
+        const int ngrp = grp_base + kg + 1;
+        cur_xv0 = m_lo_p ? m_lo_p[ngrp * 4 + t] : make_uint2(0u, 0u);
+        if constexpr (ALLOW_HI) {
+          if (do_hi && m_hi_p) cur_xv1 = m_hi_p[ngrp * 4 + t];
+        }
       }
       {
         unsigned int a0, a1, a2, a3;
@@ -3143,16 +3235,18 @@ void inkling2_moe_down_symq8_few(
   const uint4* w_u4 = reinterpret_cast<const uint4*>(dn_w);
   const uint4* s_u4 = reinterpret_cast<const uint4*>(dn_scales);
 
-  auto load_half = [&](int half) {
+  auto fetch_half = [&](int half, uint4& v0, uint4& v1, uint4& v2, uint4& v3, uint4& sv) {
     const size_t r_off = base_r + (half ? 16 : 0);
     const uint4* wp = w_u4 + r_off * 72;
     const uint4* sp = s_u4 + (r_off * 36) / 8;
-    const uint4 v0 = ptx_ld_cs_u4(wp + tid);
-    const uint4 v1 = ptx_ld_cs_u4(wp + 288 + tid);
-    const uint4 v2 = ptx_ld_cs_u4(wp + 576 + tid);
-    const uint4 v3 = ptx_ld_cs_u4(wp + 864 + tid);
-    uint4 sv;
+    v0 = ptx_ld_cs_u4(wp + tid);
+    v1 = ptx_ld_cs_u4(wp + 288 + tid);
+    v2 = ptx_ld_cs_u4(wp + 576 + tid);
+    v3 = ptx_ld_cs_u4(wp + 864 + tid);
     if (tid < 72) sv = ptx_ld_cs_u4(sp + tid);
+  };
+  auto store_half = [&](const uint4& v0, const uint4& v1, const uint4& v2, const uint4& v3,
+                        const uint4& sv) {
     smem.buf.w[lr][lc] = v0;
     smem.buf.w[4 + lr][lc] = v1;
     smem.buf.w[8 + lr][lc] = v2;
@@ -3166,7 +3260,9 @@ void inkling2_moe_down_symq8_few(
     if (c_base > 0) __syncthreads();
   }
   const int c_cnt = ALLOW_HI ? ((cnt - c_base < 16) ? (cnt - c_base) : 16) : cnt;
-  load_half(0);
+  uint4 v0, v1, v2, v3, sv;
+  fetch_half(0, v0, v1, v2, v3, sv);
+  store_half(v0, v1, v2, v3, sv);
   __syncthreads();
 
   const int pair_g_lo = s_pair[c_base + g];
@@ -3225,10 +3321,11 @@ void inkling2_moe_down_symq8_few(
 
   float t0_lo[4], t1_lo[4];
   [[maybe_unused]] float t0_hi[4], t1_hi[4];
+  fetch_half(1, v0, v1, v2, v3, sv);
   compute_half(t0_lo, t0_hi);
   __syncthreads();
 
-  load_half(1);
+  store_half(v0, v1, v2, v3, sv);
   __syncthreads();
 
   compute_half(t1_lo, t1_hi);
@@ -3339,16 +3436,18 @@ void inkling2_moe_down_mxfp8_few(
   const uint4* w_u4 = reinterpret_cast<const uint4*>(dn_w);
   const uint4* s_u4 = reinterpret_cast<const uint4*>(dn_scales);
 
-  auto load_half = [&](int half) {
+  auto fetch_half = [&](int half, uint4& v0, uint4& v1, uint4& v2, uint4& v3, uint4& sv) {
     const size_t r_off = base_r + (half ? 16 : 0);
     const uint4* wp = w_u4 + r_off * 72;
     const uint4* sp = s_u4 + (r_off * 36) / 16;
-    const uint4 v0 = ptx_ld_cs_u4(wp + tid);
-    const uint4 v1 = ptx_ld_cs_u4(wp + 288 + tid);
-    const uint4 v2 = ptx_ld_cs_u4(wp + 576 + tid);
-    const uint4 v3 = ptx_ld_cs_u4(wp + 864 + tid);
-    uint4 sv;
+    v0 = ptx_ld_cs_u4(wp + tid);
+    v1 = ptx_ld_cs_u4(wp + 288 + tid);
+    v2 = ptx_ld_cs_u4(wp + 576 + tid);
+    v3 = ptx_ld_cs_u4(wp + 864 + tid);
     if (tid < 36) sv = ptx_ld_cs_u4(sp + tid);
+  };
+  auto store_half = [&](const uint4& v0, const uint4& v1, const uint4& v2, const uint4& v3,
+                        const uint4& sv) {
     smem.buf.w[lr][lc] = v0;
     smem.buf.w[4 + lr][lc] = v1;
     smem.buf.w[8 + lr][lc] = v2;
@@ -3362,7 +3461,9 @@ void inkling2_moe_down_mxfp8_few(
     if (c_base > 0) __syncthreads();
   }
   const int c_cnt = ALLOW_HI ? ((cnt - c_base < 16) ? (cnt - c_base) : 16) : cnt;
-  load_half(0);
+  uint4 v0, v1, v2, v3, sv;
+  fetch_half(0, v0, v1, v2, v3, sv);
+  store_half(v0, v1, v2, v3, sv);
   __syncthreads();
 
   const int pair_g_lo = s_pair[c_base + g];
@@ -3421,10 +3522,11 @@ void inkling2_moe_down_mxfp8_few(
 
   float t0_lo[4], t1_lo[4];
   [[maybe_unused]] float t0_hi[4], t1_hi[4];
+  fetch_half(1, v0, v1, v2, v3, sv);
   compute_half(t0_lo, t0_hi);
   __syncthreads();
 
-  load_half(1);
+  store_half(v0, v1, v2, v3, sv);
   __syncthreads();
 
   compute_half(t1_lo, t1_hi);
@@ -3600,6 +3702,187 @@ __global__ __launch_bounds__(128, 4) void inkling2_moe_combine_sconv_res_few(
   if (out_hist != nullptr && w_id < 3) {
     out_hist[static_cast<size_t>(w_id) * D + col] =
         s_full[(update_hist ? M : 0) + w_id][lc];
+  }
+}
+)cuda"
+R"cuda(
+// ---------------------------------------------------------------------------
+// 4C. Ragged + Tree Fused Combine + Static ShortConv(k=4) + Residual + Hist + Tape
+//     Supports M <= 32, num_seqs in 1..=4, packed or per-seq histories, linear
+//     or lane-local tree_rows [M, 2] Uint32 (bit-exact with ink2_sconv_k4_ragged_cuda!).
+//     Grid: dim3(144, 1, 1), Block: 128 (16 cols x 8 workers = 2304 cols exact).
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ unsigned int i2_sconv_path_row(
+    unsigned int ancestors, unsigned int step) {
+  unsigned int mask = ancestors;
+  for (unsigned int i = 0u; i < step; ++i) {
+    mask &= (mask - 1u);
+  }
+  return static_cast<unsigned int>(__ffs(static_cast<int>(mask)) - 1);
+}
+
+__device__ __forceinline__ float i2_read_bf16_or_f32_raw(
+    const unsigned char* ptr, size_t idx, unsigned int is_f32) {
+  if (is_f32 != 0u) {
+    return reinterpret_cast<const float*>(ptr)[idx];
+  }
+  return __bfloat162float(reinterpret_cast<const nv_bfloat16*>(ptr)[idx]);
+}
+
+template <bool HAS_RESIDUAL, bool HAS_TREE, bool EMIT_PRE_CONV, bool PACKED_HIST>
+__global__ __launch_bounds__(128, 4) void inkling2_moe_combine_sconv_res_ragged_few(
+    const nv_bfloat16* __restrict__ down_pairs,
+    const float* __restrict__ gamma,
+    const unsigned char* __restrict__ post_conv_w,
+    const unsigned char* __restrict__ h0,
+    const unsigned char* __restrict__ h1,
+    const unsigned char* __restrict__ h2,
+    const unsigned char* __restrict__ h3,
+    const unsigned char* __restrict__ residual,
+    const int* __restrict__ cu_seqlens,
+    const unsigned int* __restrict__ tree_rows,
+    nv_bfloat16* __restrict__ out_y,
+    nv_bfloat16* __restrict__ out_hist,
+    nv_bfloat16* __restrict__ out_pre_conv,
+    int M,
+    int num_seqs,
+    int update_hist,
+    unsigned int flags) {
+  constexpr int D = 2304;
+  constexpr float kScale = 0.44721359549995793f; // 1 / sqrt(5)
+  const int tid = threadIdx.x;
+  const int lc = tid & 15;
+  const int w_id = tid >> 4; // 0..7
+  const int col = blockIdx.x * 16 + lc;
+
+  __shared__ float s_hist[4][3][16];
+  __shared__ nv_bfloat16 s_moe[32][16];
+  __shared__ float s_gamma[256];
+  __shared__ int s_cu[5];
+
+  if (tid <= num_seqs) {
+    s_cu[tid] = (num_seqs > 1 && cu_seqlens != nullptr)
+        ? cu_seqlens[tid]
+        : (tid == 0 ? 0 : M);
+  }
+  for (int i = tid; i < M * 8; i += 128) {
+    s_gamma[i] = gamma[i];
+  }
+  const unsigned int hist_f32_mask = (flags >> 4u) & 0xFu;
+  for (int idx = w_id; idx < num_seqs * 3; idx += 8) {
+    const int s = idx / 3;
+    const int r = idx - s * 3;
+    const unsigned char* hp;
+    size_t h_base;
+    unsigned int h_f32;
+    if constexpr (PACKED_HIST) {
+      hp = h0;
+      h_base = static_cast<size_t>(s) * 3u * static_cast<size_t>(D);
+      h_f32 = hist_f32_mask & 1u;
+    } else {
+      hp = (s == 0) ? h0 : (s == 1) ? h1 : (s == 2) ? h2 : h3;
+      h_base = 0u;
+      h_f32 = (hist_f32_mask >> s) & 1u;
+    }
+    s_hist[s][r][lc] =
+        i2_read_bf16_or_f32_raw(hp, h_base + static_cast<size_t>(r) * D + col, h_f32);
+  }
+  __syncthreads();
+
+  for (int t = w_id; t < M; t += 8) {
+    const int bp = t * 8;
+    float sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const float dv = __bfloat162float(down_pairs[static_cast<size_t>(bp + k) * D + col]);
+      sum = fmaf(dv, s_gamma[bp + k], sum);
+    }
+    const nv_bfloat16 moe_b = __float2bfloat16_rn(sum);
+    s_moe[t][lc] = moe_b;
+    if constexpr (EMIT_PRE_CONV) {
+      out_pre_conv[static_cast<size_t>(t) * D + col] = moe_b;
+    }
+  }
+  __syncthreads();
+
+  const unsigned int w_f32 = flags & 1u;
+  const size_t w_base = static_cast<size_t>(col) * 4u;
+  const float w3 = i2_read_bf16_or_f32_raw(post_conv_w, w_base + 0u, w_f32);
+  const float w2 = i2_read_bf16_or_f32_raw(post_conv_w, w_base + 1u, w_f32);
+  const float w1 = i2_read_bf16_or_f32_raw(post_conv_w, w_base + 2u, w_f32);
+  const float w0 = i2_read_bf16_or_f32_raw(post_conv_w, w_base + 3u, w_f32);
+  const unsigned int res_f32 = (flags >> 1u) & 1u;
+
+  for (int t = w_id; t < M; t += 8) {
+    int seq_idx = 0;
+    if (num_seqs > 1) {
+      for (int s = 1; s < num_seqs; ++s) {
+        if (t >= s_cu[s]) seq_idx = s;
+      }
+    }
+    const int seq_start = s_cu[seq_idx];
+    const int seq_end = s_cu[seq_idx + 1];
+    const int local_t = t - seq_start;
+    const int seq_t_len = seq_end - seq_start;
+
+    unsigned int idx3, idx2, idx1, idx0;
+    if constexpr (HAS_TREE) {
+      const unsigned int ancestors = tree_rows[static_cast<size_t>(t) * 2u + 0u];
+      const unsigned int word1 = tree_rows[static_cast<size_t>(t) * 2u + 1u];
+      const unsigned int depth = word1 >> 16u;
+      idx3 = (depth >= 3u) ? (3u + i2_sconv_path_row(ancestors, depth - 3u)) : depth;
+      idx2 = (depth >= 2u) ? (3u + i2_sconv_path_row(ancestors, depth - 2u)) : (depth + 1u);
+      idx1 = (depth >= 1u) ? (3u + i2_sconv_path_row(ancestors, depth - 1u)) : (depth + 2u);
+      idx0 = 3u + static_cast<unsigned int>(local_t);
+    } else {
+      idx3 = static_cast<unsigned int>(local_t);
+      idx2 = static_cast<unsigned int>(local_t + 1);
+      idx1 = static_cast<unsigned int>(local_t + 2);
+      idx0 = static_cast<unsigned int>(local_t + 3);
+    }
+
+    auto read_full = [&](unsigned int idx) -> float {
+      if (idx < 3u) {
+        return s_hist[seq_idx][idx][lc];
+      }
+      return __bfloat162float(s_moe[seq_start + static_cast<int>(idx - 3u)][lc]);
+    };
+    const float x3 = read_full(idx3);
+    const float x2 = read_full(idx2);
+    const float x1 = read_full(idx1);
+    const float x0 = read_full(idx0);
+
+    float conv_acc = __fadd_rn(x0, __fmul_rn(w3, x3));
+    conv_acc = __fadd_rn(conv_acc, __fmul_rn(w2, x2));
+    conv_acc = __fadd_rn(conv_acc, __fmul_rn(w1, x1));
+    conv_acc = __fadd_rn(conv_acc, __fmul_rn(w0, x0));
+    const nv_bfloat16 conv_bf = __float2bfloat16_rn(__fmul_rn(conv_acc, kScale));
+    const size_t off = static_cast<size_t>(t) * D + col;
+    if constexpr (HAS_RESIDUAL) {
+      const float rv = i2_read_bf16_or_f32_raw(residual, off, res_f32);
+      out_y[off] = __float2bfloat16_rn(__fadd_rn(rv, __bfloat162float(conv_bf)));
+    } else {
+      out_y[off] = conv_bf;
+    }
+
+    if (out_hist != nullptr && update_hist != 0 && local_t == seq_t_len - 1) {
+      const size_t ho_base = static_cast<size_t>(seq_idx) * 3u * static_cast<size_t>(D);
+      out_hist[ho_base + 0u * D + col] = __float2bfloat16_rn(x2);
+      out_hist[ho_base + 1u * D + col] = __float2bfloat16_rn(x1);
+      out_hist[ho_base + 2u * D + col] = __float2bfloat16_rn(x0);
+    }
+  }
+
+  if (out_hist != nullptr) {
+    for (int idx = w_id; idx < num_seqs * 3; idx += 8) {
+      const int s = idx / 3;
+      const int r = idx - s * 3;
+      if (update_hist == 0 || s_cu[s] == s_cu[s + 1]) {
+        const size_t ho_base = static_cast<size_t>(s) * 3u * static_cast<size_t>(D);
+        out_hist[ho_base + static_cast<size_t>(r) * D + col] =
+            __float2bfloat16_rn(s_hist[s][r][lc]);
+      }
+    }
   }
 }
 )cuda"

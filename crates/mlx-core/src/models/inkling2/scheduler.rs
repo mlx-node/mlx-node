@@ -4952,6 +4952,19 @@ impl HybridSchedulerBackend for Inkling2Inner {
         self.commit_scheduled_dspark(rows)
     }
 
+    fn solo_tree_max_nodes(&self) -> usize {
+        if crate::accelerator::cuda_ops_available()
+            && self.dflash2.is_some()
+            && std::env::var("MLX_INKLING2_CHAIN32")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        {
+            32
+        } else {
+            16
+        }
+    }
+
     fn try_verify_scheduled_solo_tree(
         &mut self,
         req: crate::engine::hybrid_scheduler::ScheduledSoloTreeVerifyRequest<'_>,
@@ -4974,8 +4987,55 @@ impl HybridSchedulerBackend for Inkling2Inner {
         )
     }
 
+    fn commit_scheduled_solo_verify_tree_with_continue(
+        &mut self,
+        seq_id: SeqId,
+        keep_nodes: &[usize],
+        is_contiguous_prefix: bool,
+        emitted_tokens: &[u32],
+        will_continue: bool,
+    ) -> Result<()> {
+        self.commit_scheduled_solo_verify_tree_dflash2_with_continue(
+            seq_id,
+            keep_nodes,
+            is_contiguous_prefix,
+            emitted_tokens,
+            will_continue,
+        )
+    }
+
     fn abort_scheduled_solo_verify_tree(&mut self, seq_id: SeqId) {
         self.abort_scheduled_solo_verify_tree_dflash2(seq_id);
+    }
+
+    fn try_verify_scheduled_multi_lane_tree(
+        &mut self,
+        lanes: &mut [crate::engine::hybrid_scheduler::ScheduledMultiLaneTreeLaneRequest<'_>],
+    ) -> Result<Option<Vec<Result<crate::engine::hybrid_scheduler::ScheduledSoloTreeVerifyResult>>>>
+    {
+        if !crate::accelerator::cuda_ops_available() || self.dflash2.is_none() {
+            return Ok(None);
+        }
+        self.try_verify_scheduled_multi_lane_tree_dflash2(lanes)
+    }
+
+    fn commit_scheduled_multi_lane_verify_tree(
+        &mut self,
+        commits: &[crate::engine::hybrid_scheduler::ScheduledMultiLaneTreeCommit<'_>],
+    ) -> Result<Vec<Result<()>>> {
+        self.commit_scheduled_multi_lane_verify_tree_dflash2(commits)
+    }
+
+    fn commit_scheduled_multi_lane_verify_tree_with_continue(
+        &mut self,
+        commits: &[crate::engine::hybrid_scheduler::ScheduledMultiLaneTreeCommit<'_>],
+        will_continue: &[bool],
+    ) -> Result<Vec<Result<()>>> {
+        self.commit_scheduled_multi_lane_verify_tree_dflash2_with_continue(commits, will_continue)
+    }
+
+    fn abort_scheduled_multi_lane_verify_tree(&mut self, seq_ids: &[SeqId]) {
+        self.abort_scheduled_multi_lane_verify_tree_dflash2(seq_ids);
     }
 
     fn release_scheduled_speculation(&mut self, seq_id: SeqId) {

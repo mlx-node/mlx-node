@@ -350,11 +350,19 @@ mod unit_tests {
                     rng: &mut rng,
                 })
                 .expect("precondition miss must not error");
-            assert!(out.is_none(), "{label} must return Ok(None)");
+            if label == "greedy" && mlx_core::accelerator::cuda_ops_available() {
+                assert!(
+                    out.is_some(),
+                    "CUDA scheduled solo verify tree supports unpenalized greedy"
+                );
+                inner.abort_scheduled_solo_verify_tree_dflash2(seq);
+            } else {
+                assert!(out.is_none(), "{label} must return Ok(None)");
+            }
             assert_eq!(
                 rng.random::<u64>(),
                 expected_next,
-                "{label} precondition miss must not consume RNG"
+                "{label} must not consume RNG"
             );
         }
 
@@ -417,7 +425,12 @@ mod unit_tests {
         );
         assert_eq!(res1.tree.accepted_nodes[0], 0);
         assert!(!res1.tree.emitted_tokens.contains(&126));
-        assert_eq!(inner.scheduled_dspark.solo_tree_verifies, 1);
+        let expected_verifies = if mlx_core::accelerator::cuda_ops_available() {
+            2
+        } else {
+            1
+        };
+        assert_eq!(inner.scheduled_dspark.solo_tree_verifies, expected_verifies);
         assert!(
             inner
                 .scheduled_dspark

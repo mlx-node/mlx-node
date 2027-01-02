@@ -7825,6 +7825,42 @@ unsafe extern "C" {
         out_pre_conv: *mut *mut mlx_array,
     ) -> bool;
 
+    /// Inkling-2-Mini ragged + tree fused MoE (`M <= 32`, `num_seqs in 1..=4`):
+    /// identical to `mlx_inkling2_moe_forward_cuda` except `post_conv_hists`
+    /// (`num_seqs` `[3, 2304]` handles when `!packed_hist`, or 1 `[num_seqs, 3, 2304]`
+    /// handle when `packed_hist`), `cu_seqlens`, and optional `tree_rows` (`[M, 2]` Uint32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_inkling2_moe_forward_ragged_cuda(
+        x: *mut mlx_array,
+        router_w: *mut mlx_array,
+        router_bias: *mut mlx_array,
+        gu_w: *mut mlx_array,
+        gu_scales: *mut mlx_array,
+        gu_biases: *mut mlx_array,
+        gu_outer_scale: *mut mlx_array,
+        gu_mode: i32,
+        gu_interleaved: bool,
+        dn_w: *mut mlx_array,
+        dn_scales: *mut mlx_array,
+        dn_biases: *mut mlx_array,
+        dn_outer_scale: *mut mlx_array,
+        dn_mode: i32,
+        route_scale: f32,
+        post_conv_w: *mut mlx_array,
+        post_conv_hists: *const *mut mlx_array,
+        num_seqs: u32,
+        packed_hist: bool,
+        cu_seqlens: *mut mlx_array,
+        tree_rows: *mut mlx_array,
+        residual: *mut mlx_array,
+        conv_taps: *mut mlx_array,
+        update_hist: bool,
+        emit_pre_conv: bool,
+        out_y: *mut *mut mlx_array,
+        out_hist: *mut *mut mlx_array,
+        out_pre_conv: *mut *mut mlx_array,
+    ) -> bool;
+
     /// High-occupancy small-N BF16 projection (`N in 1..=128`, `M in 1..=16`, `K % 8 == 0`,
     /// `K >= 8`): 1 CTA per output row with cache-streaming 128-bit weight loads and exact FP32
     /// accumulation (`sink_proj [24, 2304]`, Global `{k,v}_conv_proj [32, 2304]`).

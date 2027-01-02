@@ -26,6 +26,88 @@ static const char inkling2_sdpa_prefill_source[] =
 #include "cuda/inkling2_sdpa_prefill.cu.inc"
     ;
 
+inline CUfunction sdpa_few_kernel(
+    cu::Device& device, bool is_int8, std::string_view entry) {
+  static const std::vector<const char*> kBf16Entries = {
+      "mlx_inkling2_sdpa_few_split<1,false,false,false>",
+      "mlx_inkling2_sdpa_few_split<1,false,false,true>",
+      "mlx_inkling2_sdpa_few_split<1,true,false,false>",
+      "mlx_inkling2_sdpa_few_split<1,true,false,true>",
+      "mlx_inkling2_sdpa_few_split<2,false,false,false>",
+      "mlx_inkling2_sdpa_few_split<2,false,false,true>",
+      "mlx_inkling2_sdpa_few_split<2,true,false,false>",
+      "mlx_inkling2_sdpa_few_split<2,true,false,true>",
+      "mlx_inkling2_sdpa_few_split<3,false,false,false>",
+      "mlx_inkling2_sdpa_few_split<3,false,false,true>",
+      "mlx_inkling2_sdpa_few_split<3,true,false,false>",
+      "mlx_inkling2_sdpa_few_split<3,true,false,true>",
+      "mlx_inkling2_sdpa_few_split<4,false,false,false>",
+      "mlx_inkling2_sdpa_few_split<4,false,false,true>",
+      "mlx_inkling2_sdpa_few_split<4,true,false,false>",
+      "mlx_inkling2_sdpa_few_split<4,true,false,true>",
+      "mlx_inkling2_sdpa_few_reduce<false>",
+      "mlx_inkling2_sdpa_few_reduce<true>",
+  };
+  static const std::vector<const char*> kI8Entries = {
+      "mlx_inkling2_sdpa_few_split<1,false,true,false>",
+      "mlx_inkling2_sdpa_few_split<1,false,true,true>",
+      "mlx_inkling2_sdpa_few_split<1,true,true,false>",
+      "mlx_inkling2_sdpa_few_split<1,true,true,true>",
+      "mlx_inkling2_sdpa_few_split<2,false,true,false>",
+      "mlx_inkling2_sdpa_few_split<2,false,true,true>",
+      "mlx_inkling2_sdpa_few_split<2,true,true,false>",
+      "mlx_inkling2_sdpa_few_split<2,true,true,true>",
+      "mlx_inkling2_sdpa_few_split<3,false,true,false>",
+      "mlx_inkling2_sdpa_few_split<3,false,true,true>",
+      "mlx_inkling2_sdpa_few_split<3,true,true,false>",
+      "mlx_inkling2_sdpa_few_split<3,true,true,true>",
+      "mlx_inkling2_sdpa_few_split<4,false,true,false>",
+      "mlx_inkling2_sdpa_few_split<4,false,true,true>",
+      "mlx_inkling2_sdpa_few_split<4,true,true,false>",
+      "mlx_inkling2_sdpa_few_split<4,true,true,true>",
+      "mlx_inkling2_sdpa_few_reduce<false>",
+      "mlx_inkling2_sdpa_few_reduce<true>",
+  };
+  return ink2_jit_bundled_kernel(
+      device,
+      is_int8 ? "sdpa_few_i8" : "sdpa_few_bf16",
+      std::string_view(
+          inkling2_sdpa_few_source, sizeof(inkling2_sdpa_few_source) - 1),
+      is_int8 ? kI8Entries : kBf16Entries,
+      entry);
+}
+
+inline CUfunction sdpa_prefill_kernel(
+    cu::Device& device, bool is_int8, std::string_view entry) {
+  static const std::vector<const char*> kBf16Entries = {
+      "mlx_inkling2_sdpa_prefill_gqa3<false,false,false>",
+      "mlx_inkling2_sdpa_prefill_gqa3<false,false,true>",
+      "mlx_inkling2_sdpa_prefill_gqa3<true,false,false>",
+      "mlx_inkling2_sdpa_prefill_gqa3<true,false,true>",
+      "mlx_inkling2_sdpa_prefill<false,false,false>",
+      "mlx_inkling2_sdpa_prefill<false,false,true>",
+      "mlx_inkling2_sdpa_prefill<true,false,false>",
+      "mlx_inkling2_sdpa_prefill<true,false,true>",
+  };
+  static const std::vector<const char*> kI8Entries = {
+      "mlx_inkling2_sdpa_prefill_gqa3<false,true,false>",
+      "mlx_inkling2_sdpa_prefill_gqa3<false,true,true>",
+      "mlx_inkling2_sdpa_prefill_gqa3<true,true,false>",
+      "mlx_inkling2_sdpa_prefill_gqa3<true,true,true>",
+      "mlx_inkling2_sdpa_prefill<false,true,false>",
+      "mlx_inkling2_sdpa_prefill<false,true,true>",
+      "mlx_inkling2_sdpa_prefill<true,true,false>",
+      "mlx_inkling2_sdpa_prefill<true,true,true>",
+  };
+  return ink2_jit_bundled_kernel(
+      device,
+      is_int8 ? "sdpa_prefill_i8" : "sdpa_prefill_bf16",
+      std::string_view(
+          inkling2_sdpa_prefill_source, sizeof(inkling2_sdpa_prefill_source) - 1),
+      is_int8 ? kI8Entries : kBf16Entries,
+      entry);
+}
+
 constexpr float kInvSqrt128 = 0.08838834764831845f;
 constexpr float kScaleLog2 = kInvSqrt128 * kLog2E;
 
@@ -444,9 +526,9 @@ class Inkling2SdpaFewCuda final : public UnaryPrimitive {
               "mlx_inkling2_sdpa_few_split<4,true,true,true>"}},
         },
     };
-    auto split_kernel = cu::jit_kernel(
+    auto split_kernel = sdpa_few_kernel(
         encoder.device(),
-        inkling2_sdpa_few_source,
+        is_int8_,
         kFewSplitEntries[num_warps - 1][is_local_ ? 1 : 0][is_int8_ ? 1 : 0]
                         [is_tree_ ? 1 : 0]);
     cu::KernelArgs sargs;
@@ -510,9 +592,9 @@ class Inkling2SdpaFewCuda final : public UnaryPrimitive {
         "mlx_inkling2_sdpa_few_reduce<false>",
         "mlx_inkling2_sdpa_few_reduce<true>",
     };
-    auto reduce_kernel = cu::jit_kernel(
+    auto reduce_kernel = sdpa_few_kernel(
         encoder.device(),
-        inkling2_sdpa_few_source,
+        is_int8_,
         kFewReduceEntries[sink_is_f32_ ? 1 : 0]);
     cu::KernelArgs rargs;
     rargs.append(partial_o);
@@ -709,10 +791,7 @@ class Inkling2SdpaPrefillCuda final : public UnaryPrimitive {
                              [sink_is_f32_ ? 1 : 0]
         : kPrefillEntries[is_local_ ? 1 : 0][is_int8_ ? 1 : 0]
                          [sink_is_f32_ ? 1 : 0];
-    auto kernel = cu::jit_kernel(
-        encoder.device(),
-        inkling2_sdpa_prefill_source,
-        entry);
+    auto kernel = sdpa_prefill_kernel(encoder.device(), is_int8_, entry);
     cu::KernelArgs args;
     args.append(q);
     args.append(r);

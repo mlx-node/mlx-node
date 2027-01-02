@@ -57,24 +57,23 @@ use super::attn_res::{ATTN_RES_EPS, apply_sublayer_rms_norm};
 use super::config::Inkling2Config;
 use super::dflash2::Inkling2DraftContext;
 use super::dspark::Inkling2DsparkContext;
+#[cfg(target_os = "macos")]
+use super::kernels::inkling2_oproj_sconv_k4_ragged_attn_res_tree;
 use super::kernels::{
     Inkling2KvDtype, inkling2_block_attn_res, inkling2_lm_head_softcap,
-    inkling2_lm_head_softcap_argmax, inkling2_paged_attention_ex_tree_validated,
-    inkling2_paged_prefill_attention_ex_tree_validated, inkling2_paged_prefill_mpp_supported,
-    inkling2_qr_clip, inkling2_qr_clip_sconv_k4_kv_prep_paged_tree,
-};
-#[cfg(target_os = "macos")]
-use super::kernels::{
-    inkling2_oproj_sconv_k4_ragged_attn_res_tree, inkling2_oproj_sconv_k4_ragged_tree,
+    inkling2_lm_head_softcap_argmax, inkling2_oproj_sconv_k4_ragged_tree,
+    inkling2_paged_attention_ex_tree_validated, inkling2_paged_prefill_attention_ex_tree_validated,
+    inkling2_paged_prefill_mpp_supported, inkling2_qr_clip,
+    inkling2_qr_clip_sconv_k4_kv_prep_paged_tree,
 };
 use super::kv_cache::{
     Inkling2KVCacheCoordinator, Inkling2PagedConfig, default_inkling2_paged_prefill_max_chunk,
 };
 use super::model::{AttnInputNorm, Inkling2Inner, Inkling2PhysicalLayer, overwrite_image_pad_rows};
 use super::short_conv::{
-    Inkling2ShortConvState, Inkling2ShortConvTape, StreamShortConvTape, VisitShortConvState,
-    VisitShortConvTape, fused_short_conv_kv_prep_taped_tree,
-    fused_short_conv_ragged_residual_taped_tree,
+    Inkling2ShortConvState, Inkling2ShortConvTape, LazyTapeSlot, StreamShortConvTape, TapeTargets,
+    VisitShortConvState, VisitShortConvTape, fused_short_conv_kv_prep_taped_tree_targets,
+    fused_short_conv_ragged_residual_taped_tree_targets,
 };
 use super::state_disk::{
     BoundaryDraftWindow, CaptureOptions, Inkling2StateStore, PackedDraftWindow,
@@ -1491,14 +1490,18 @@ fn build_group_attention_meta_for_mode(
         }
         if need_per_seq_1d {
             validate_host_block_table(&seq_bt, pool_num_blocks, "inkling2_bt_1d")?;
-            let bt_1d = from_i32_cuda_pooled_guard(&seq_bt, &[nb as i64], "inkling2_bt_1d")?;
+            let bt_1d = from_i32_cuda_pooled_guard(&seq_bt, &[nb as i64], true, "inkling2_bt_1d")?;
             if let Some(specs) = fallback_lane_specs {
                 if let Some((first_pos, q_len)) = specs.get(s_idx).copied().flatten() {
                     // Build directly as a host-available leaf array (`Status::available`) rather
                     // than a lazy `reshape` view (`Status::evaluated`) so CUDA `read_metadata_host`
                     // takes the zero-sync host `memcpy` path.
-                    let bt_lane =
-                        from_i32_cuda_pooled_guard(&seq_bt, &[1, nb as i64], "inkling2_bt_lane")?;
+                    let bt_lane = from_i32_cuda_pooled_guard(
+                        &seq_bt,
+                        &[1, nb as i64],
+                        true,
+                        "inkling2_bt_lane",
+                    )?;
                     let sl_lane = MxArray::from_int32(&[(first_pos + q_len) as i32], &[1])?;
                     let cu_lane = MxArray::from_int32(&[0, q_len as i32], &[2])?;
                     per_seq_fallback_meta.push(Some((bt_lane, sl_lane, cu_lane)));
@@ -1517,6 +1520,7 @@ fn build_group_attention_meta_for_mode(
     let block_table_2d = from_i32_cuda_pooled_guard(
         &bt_flat,
         &[num_seqs as i64, max_blocks as i64],
+        true,
         "inkling2_bt_2d",
     )?;
     let block_table_1d = if need_block_table_1d && num_seqs == 1 {
@@ -1526,6 +1530,7 @@ fn build_group_attention_meta_for_mode(
         Some(from_i32_cuda_pooled_guard(
             &bt_flat,
             &[max_blocks as i64],
+            true,
             "inkling2_bt_1d_single",
         )?)
     } else {
@@ -1564,16 +1569,36 @@ fn validate_host_block_table(data: &[i32], num_blocks: u32, ctx: &'static str) -
     Ok(())
 }
 
-/// Upload an `i32` host slice into an [`MxArray`], routing payloads `>= 16 KiB`
-/// on CUDA through the persistent pinned staging ring (`sync_after_copy = true`)
-/// so MLX's 16 KiB `move_to_device_memory` `encoder.synchronize()` cliff never
-/// stalls the compute stream on long-context block tables or 4096-row chunks.
 #[inline]
-fn from_i32_cuda_pooled_guard(data: &[i32], shape: &[i64], ctx: &'static str) -> Result<MxArray> {
+fn ink2_verify_bt_d2h_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("MLX_INKLING2_VERIFY_BT")
+            .ok()
+            .is_some_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
+/// Upload an `i32` host slice into an [`MxArray`], routing payloads `>= 16 KiB`
+/// on CUDA through the persistent pinned staging ring so MLX's 16 KiB
+/// `move_to_device_memory` `encoder.synchronize()` cliff never stalls the compute
+/// stream on long-context block tables or 4096-row chunks.
+///
+/// When `block_table_validated` is `true` (and debug `MLX_INKLING2_VERIFY_BT` is off),
+/// passes `sync_after_copy = false` so the default CUDA compute stream orders the H2D
+/// copy purely on-GPU via `cudaStreamWaitEvent` with zero CPU `cudaEventSynchronize`!
+#[inline]
+fn from_i32_cuda_pooled_guard(
+    data: &[i32],
+    shape: &[i64],
+    block_table_validated: bool,
+    ctx: &'static str,
+) -> Result<MxArray> {
     let nbytes = std::mem::size_of_val(data);
     if crate::accelerator::active_backend() == crate::accelerator::ActiveBackend::CudaGpu
         && nbytes >= 16_384
     {
+        let sync_after_copy = !block_table_validated || ink2_verify_bt_d2h_enabled();
         let handle = unsafe {
             mlx_sys::mlx_array_from_host_bytes_cuda_pooled(
                 data.as_ptr().cast(),
@@ -1581,7 +1606,7 @@ fn from_i32_cuda_pooled_guard(data: &[i32], shape: &[i64], ctx: &'static str) ->
                 shape.as_ptr(),
                 shape.len(),
                 DType::Int32 as i32,
-                true,
+                sync_after_copy,
             )
         };
         if !handle.is_null() {
@@ -1601,19 +1626,24 @@ enum SubmitSchedule {
 }
 
 #[inline]
-fn resolve_paged_submit_schedule(env_val: Option<&str>, _is_cuda: bool) -> SubmitSchedule {
+fn resolve_paged_submit_schedule(env_val: Option<&str>, is_cuda: bool) -> SubmitSchedule {
     match env_val {
         Some("none" | "0") => SubmitSchedule::None,
         Some("16_32") => SubmitSchedule::Mid16_32,
         Some("2_16_32") => SubmitSchedule::Early2_16_32,
         Some("exp" | "2_6_14_30") => SubmitSchedule::Exp2_6_14_30,
         Some("legacy") => SubmitSchedule::Legacy,
-        // Wake the idle GPU (Metal and CUDA) after just 2 visits (`visit_idx == 1, 15, 31`:
-        // max 3 flushes/wave so MLX never hits `MAX_ACTIVE_TASKS = 10` stalls while overlapping
-        // early GPU execution with CPU graph construction across the remaining 46 visits).
-        // Live matched-context CUDA traces confirm `Early2_16_32` is -6 to -12.9 ms/cyc faster
-        // on c=4 and solo tree_verify while preserving `MLX_INKLING2_SUBMIT_MODE` overrides.
-        _ => SubmitSchedule::Early2_16_32,
+        // On CUDA, keep the entire 48-visit verify/decode wave in one single MLX submission
+        // (`SubmitSchedule::None`) to eliminate 3 mid-dispatch `async_eval` graph splits &
+        // `MAX_ACTIVE_TASKS` CPU stalls inside `mtp_verify_dispatch`, while preserving Metal's
+        // `Early2_16_32` default and explicit `MLX_INKLING2_SUBMIT_MODE` overrides.
+        _ => {
+            if is_cuda {
+                SubmitSchedule::None
+            } else {
+                SubmitSchedule::Early2_16_32
+            }
+        }
     }
 }
 
@@ -3703,8 +3733,12 @@ impl Inkling2Inner {
 
         let build_res: Result<Inkling2PrefillRun> = (|| {
             let ids_i32: Vec<i32> = chunk.iter().map(|&id| id as i32).collect();
-            let ids_arr =
-                from_i32_cuda_pooled_guard(&ids_i32, &[rows as i64], "inkling2_prefill_ids")?;
+            let ids_arr = from_i32_cuda_pooled_guard(
+                &ids_i32,
+                &[rows as i64],
+                false,
+                "inkling2_prefill_ids",
+            )?;
             let partial = if act_dtype == DType::BFloat16
                 && let Some(fused) = super::cuda_forward::try_embed_rmsnorm_cuda(
                     &self.embed_tokens,
@@ -5467,6 +5501,13 @@ impl Inkling2Inner {
         let mut cu_seqlens_q = Vec::with_capacity(ragged_rows.len() + 1);
         cu_seqlens_q.push(0usize);
 
+        let total_rows = token_ids.len();
+        if tree.is_some() && (ragged_rows.len() > 4 || total_rows > 32) {
+            return Err(Error::from_reason(format!(
+                "Inkling2Model::paged_verify_ragged_taped: tree wave exceeds limits (lanes={} max 4, total_rows={total_rows} max 32)",
+                ragged_rows.len()
+            )));
+        }
         let mut seen = HashSet::with_capacity(ragged_rows.len());
         for row in ragged_rows {
             if !seen.insert(row.seq_id) {
@@ -5524,11 +5565,12 @@ impl Inkling2Inner {
         // while `MLX_INKLING2_SWA_MPP_VERIFY=1` (`ForceLowCtx`) still honors explicit per-lane override.
         //
         // On CUDA SM80+, `Inkling2PagedAttentionCuda` runs a batched multi-lane Tensor Core
-        // FlashAttention-2 kernel (`ink2_paged_prefill_tc_cuda<..., IS_VARLEN=true>`) that shares
-        // K/V DRAM reads across all query rows x GQA-3 heads for every lane in ONE launch (zero
-        // per-lane slices, zero concats, zero per-lane workspaces, 48 fewer Global launches for
-        // L=4). Route non-tree `N >= 2` waves whose lanes all have `query_len >= 4` onto that
-        // batched varlen TC path (still honoring explicit `MLX_INKLING2_SWA_MPP_VERIFY=1`).
+        // FlashAttention-2 kernel (`ink2_paged_prefill_tc_cuda<..., IS_VARLEN=true, HAS_TREE>`)
+        // that shares K/V DRAM reads across all query rows x GQA-3 heads for every lane in ONE
+        // launch (zero per-lane slices, zero concats, zero per-lane workspaces, 48 fewer Global
+        // launches for L=4) for BOTH linear multi-lane waves (`N >= 2`, `query_len >= 4`), solo
+        // Chain-32 (`N == 1`, `query_len in 17..=32`, `tree.is_none()`), and multi-lane VerifyTree
+        // waves (`N in 2..=4`, `total_rows <= 32`, per-lane `query_len <= 16`, `tree.is_some()`).
         //
         // On Metal (and mixed-span waves), eligibility on Global layers is decided PER LANE
         // (`any` here triggers per-lane dispatch) so pairing a long-context lane with a
@@ -5542,9 +5584,22 @@ impl Inkling2Inner {
                 .paged
                 .as_ref()
                 .is_some_and(|rt| rt.coordinator.block_size() == 32)
-            && ragged_rows.len() >= 2
-            && tree.is_none()
-            && ragged_rows.iter().all(|r| r.query_len >= 4);
+            && match tree {
+                None => {
+                    (ragged_rows.len() >= 2 && ragged_rows.iter().all(|r| r.query_len >= 4))
+                        || (ragged_rows.len() == 1
+                            && ragged_rows[0].query_len > prefill_plan::INKLING2_VERIFY_ROWS
+                            && ragged_rows[0].query_len <= 32)
+                }
+                Some(_) => {
+                    ragged_rows.len() >= 2
+                        && ragged_rows.len() <= 4
+                        && total_rows <= 32
+                        && ragged_rows
+                            .iter()
+                            .all(|r| r.query_len <= prefill_plan::INKLING2_VERIFY_ROWS)
+                }
+            };
         let use_mpp_verify = !cuda_batched_varlen_tc
             && ragged_rows
                 .iter()
@@ -5796,7 +5851,8 @@ impl Inkling2Inner {
         let ids_arr = match token_ids {
             WaveTokenIds::Host(slice) => {
                 let ids_i32: Vec<i32> = slice.iter().map(|&id| id as i32).collect();
-                ids_owned = from_i32_cuda_pooled_guard(&ids_i32, &[t as i64], "inkling2_wave_ids")?;
+                ids_owned =
+                    from_i32_cuda_pooled_guard(&ids_i32, &[t as i64], false, "inkling2_wave_ids")?;
                 &ids_owned
             }
             WaveTokenIds::Device { ids, .. } => ids,
@@ -6166,6 +6222,7 @@ impl Inkling2Inner {
                                         v,
                                         attn_post,
                                         mlp_post,
+                                        ..
                                     } = visit_tape;
                                     let k_mid = detach_mid_conv_stream(k, cap_off, "k")?;
                                     let v_mid = detach_mid_conv_stream(v, cap_off, "v")?;
@@ -6811,8 +6868,8 @@ fn forward_physical_layer_paged(
             let mut hists = [&mut new_mp];
             match visit_tapes {
                 Some(ts) => {
-                    let mut tapes_arr = [&mut ts[0].mlp_post];
-                    layer.moe.forward_fused_residual_taped_tree(
+                    let mut tapes_arr = [ts[0].mlp_post_lazy_slot()];
+                    layer.moe.forward_fused_residual_visit_tapes_tree(
                         &x_mlp,
                         Some(&ffn_inp),
                         &mut hists,
@@ -6822,7 +6879,7 @@ fn forward_physical_layer_paged(
                         tree_rows,
                     )?
                 }
-                None => layer.moe.forward_fused_residual_taped_tree(
+                None => layer.moe.forward_fused_residual_visit_tapes_tree(
                     &x_mlp,
                     Some(&ffn_inp),
                     &mut hists,
@@ -6852,9 +6909,9 @@ fn forward_physical_layer_paged(
             .collect();
         let next_partial = {
             let mut mlp_post_hists: Vec<&mut MxArray> = new_mps.iter_mut().collect();
-            let mut mlp_post_tapes_vec: Option<Vec<&mut Option<StreamShortConvTape>>> =
-                visit_tapes.map(|ts| ts.iter_mut().map(|vt| &mut vt.mlp_post).collect());
-            layer.moe.forward_fused_residual_taped_tree(
+            let mut mlp_post_tapes_vec: Option<Vec<LazyTapeSlot<'_>>> =
+                visit_tapes.map(|ts| ts.iter_mut().map(|vt| vt.mlp_post_lazy_slot()).collect());
+            layer.moe.forward_fused_residual_visit_tapes_tree(
                 &x_mlp,
                 Some(&ffn_inp),
                 &mut mlp_post_hists,
@@ -7375,27 +7432,15 @@ fn forward_attention_paged(
             let kv_dim = (attn.num_kv_heads * attn.head_dim) as i64;
             if let Some(ts) = visit_tapes.as_deref_mut() {
                 if num_seqs == 1 {
-                    ts[0].k = Some(StreamShortConvTape {
-                        hist_before: visit_convs_in[0].k.clone(),
-                        rows: k_raw.clone(),
-                    });
-                    ts[0].v = Some(StreamShortConvTape {
-                        hist_before: visit_convs_in[0].v.clone(),
-                        rows: v_raw.clone(),
-                    });
+                    ts[0].set_k_full(visit_convs_in[0].k.clone(), k_raw.clone());
+                    ts[0].set_v_full(visit_convs_in[0].v.clone(), v_raw.clone());
                 } else {
                     for (seq_idx, (vc, vt)) in visit_convs_in.iter().zip(ts.iter_mut()).enumerate()
                     {
                         let start = cu_seqlens_q[seq_idx] as i64;
                         let end = cu_seqlens_q[seq_idx + 1] as i64;
-                        vt.k = Some(StreamShortConvTape {
-                            hist_before: vc.k.clone(),
-                            rows: k_raw.slice(&[start, 0], &[end, kv_dim])?,
-                        });
-                        vt.v = Some(StreamShortConvTape {
-                            hist_before: vc.v.clone(),
-                            rows: v_raw.slice(&[start, 0], &[end, kv_dim])?,
-                        });
+                        vt.set_k_lazy(vc.k.clone(), k_raw.clone(), start, end);
+                        vt.set_v_lazy(vc.v.clone(), v_raw.clone(), start, end);
                     }
                 }
             }
@@ -7563,10 +7608,10 @@ fn forward_attention_paged(
                 let mut vh = [&mut new_v];
                 match visit_tapes.as_deref_mut() {
                     Some(ts) => {
-                        let vt0 = &mut ts[0];
-                        let mut kt = [&mut vt0.k];
-                        let mut vt = [&mut vt0.v];
-                        fused_short_conv_kv_prep_taped_tree(
+                        let (ks, vs) = ts[0].kv_lazy_slots();
+                        let mut kt = [ks];
+                        let mut vt = [vs];
+                        fused_short_conv_kv_prep_taped_tree_targets(
                             &k_raw,
                             &v_raw,
                             &attn.k_conv,
@@ -7577,8 +7622,8 @@ fn forward_attention_paged(
                             &mut vh,
                             cu_seqlens_q,
                             cu_arr,
-                            Some(&mut kt),
-                            Some(&mut vt),
+                            Some(TapeTargets::Lazy(&mut kt)),
+                            Some(TapeTargets::Lazy(&mut vt)),
                             attn.num_kv_heads,
                             attn.head_dim,
                             attn.qk_l2_clip_threshold as f32,
@@ -7586,7 +7631,7 @@ fn forward_attention_paged(
                             tree_rows,
                         )?
                     }
-                    None => fused_short_conv_kv_prep_taped_tree(
+                    None => fused_short_conv_kv_prep_taped_tree_targets(
                         &k_raw,
                         &v_raw,
                         &attn.k_conv,
@@ -7617,15 +7662,14 @@ fn forward_attention_paged(
                 let mut vh: Vec<&mut MxArray> = new_vs.iter_mut().collect();
                 match visit_tapes.as_deref_mut() {
                     Some(ts) => {
-                        let mut kt: Vec<&mut Option<StreamShortConvTape>> =
-                            Vec::with_capacity(ts.len());
-                        let mut vt: Vec<&mut Option<StreamShortConvTape>> =
-                            Vec::with_capacity(ts.len());
+                        let mut kt: Vec<LazyTapeSlot<'_>> = Vec::with_capacity(ts.len());
+                        let mut vt: Vec<LazyTapeSlot<'_>> = Vec::with_capacity(ts.len());
                         for t_slot in ts.iter_mut() {
-                            kt.push(&mut t_slot.k);
-                            vt.push(&mut t_slot.v);
+                            let (ks, vs) = t_slot.kv_lazy_slots();
+                            kt.push(ks);
+                            vt.push(vs);
                         }
-                        fused_short_conv_kv_prep_taped_tree(
+                        fused_short_conv_kv_prep_taped_tree_targets(
                             &k_raw,
                             &v_raw,
                             &attn.k_conv,
@@ -7636,8 +7680,8 @@ fn forward_attention_paged(
                             &mut vh,
                             cu_seqlens_q,
                             cu_arr,
-                            Some(&mut kt),
-                            Some(&mut vt),
+                            Some(TapeTargets::Lazy(&mut kt)),
+                            Some(TapeTargets::Lazy(&mut vt)),
                             attn.num_kv_heads,
                             attn.head_dim,
                             attn.qk_l2_clip_threshold as f32,
@@ -7645,7 +7689,7 @@ fn forward_attention_paged(
                             tree_rows,
                         )?
                     }
-                    None => fused_short_conv_kv_prep_taped_tree(
+                    None => fused_short_conv_kv_prep_taped_tree_targets(
                         &k_raw,
                         &v_raw,
                         &attn.k_conv,
@@ -7764,10 +7808,108 @@ fn forward_attention_paged(
     };
 
     // 9. Fused `o_proj` (Sym-Q8_0 or BF16) + static `attn_post_conv` (+ optional FP32 residual
-    //    + Q=1 MLP Block AttnRes [+ optional FFN RMSNorm] + optional rollback tape) in 1 MLX
-    //    primitive directly on 3D `y_3d`!
+    //    + Q=1 MLP Block AttnRes [+ optional FFN RMSNorm] on Metal + optional rollback tape) in
+    //    1 MLX primitive directly on 3D `y_3d`!
+    //    On CUDA SM80+ (`T <= 32`, `num_seqs in 1..=4`, `q_dim == 3072`, `post_conv[0] == 2304`,
+    //    linear & tree), dispatches `inkling2_oproj_sconv_k4_ragged_tree` (`mlp_attn_res = None`)
+    //    with clean fallback if native returns false, saving 48 launches & 48 `[T, 2304]` DRAM
+    //    round-trips per wave!
     #[cfg(not(target_os = "macos"))]
     let _ = mlp_attn_res;
+    {
+        use crate::models::quantized_linear::LinearProj;
+        let all_non_empty = num_seqs > 0
+            && cu_seqlens_q.len() == num_seqs + 1
+            && (0..num_seqs).all(|s| cu_seqlens_q[s + 1] > cu_seqlens_q[s]);
+        if crate::kernels::inkling2::sm80_available()
+            && !crate::accelerator::host_has_metal()
+            && all_non_empty
+            && (1..=4).contains(&num_seqs)
+            && (1..=32).contains(&t_i64)
+            && q_dim == 3072
+            && y_3d.dtype()? == DType::BFloat16
+            && attn.post_conv.dtype()? == DType::Float32
+            && attn.post_conv.shape()?.as_ref() == [2304, 4]
+            && visit_convs_in.iter().all(|vc| {
+                vc.attn_post.dtype().ok() == Some(DType::BFloat16)
+                    && vc.attn_post.shape().ok().as_deref() == Some(&[3, 2304])
+            })
+            && residual.is_none_or(|r| {
+                r.dtype().ok() == Some(DType::BFloat16)
+                    && r.shape().ok().as_deref() == Some(&[t_i64, 2304])
+            })
+        {
+            let oproj_w_sc: Option<(&MxArray, Option<&MxArray>)> = match &attn.o_proj {
+                LinearProj::Quantized(ql) if ql.is_symmetric_q8() && ql.get_biases().is_none() => {
+                    Some((ql.get_weight(), Some(ql.get_scales())))
+                }
+                LinearProj::Standard(lin) if lin.bias_ref().is_none() => {
+                    let w = lin.weight_ref();
+                    if w.dtype()? == DType::BFloat16 && w.shape()?.as_ref() == [2304, 3072] {
+                        Some((w, None))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some((w_o, sc_o)) = oproj_w_sc {
+                let emit_tape = visit_tapes.is_some();
+                let h_refs: Vec<&MxArray> = visit_convs_in.iter().map(|vc| &vc.attn_post).collect();
+                let cu_opt = if num_seqs > 1 { cu_arr } else { None };
+                if let Ok((out_y, hist_out, tape_out)) = inkling2_oproj_sconv_k4_ragged_tree(
+                    &y_3d,
+                    w_o,
+                    sc_o,
+                    &attn.post_conv,
+                    cu_opt,
+                    residual,
+                    &h_refs,
+                    num_seqs,
+                    false,
+                    tree_rows,
+                    emit_tape,
+                ) {
+                    if num_seqs == 1 {
+                        if let (Some(ts), Some(rows)) = (visit_tapes.as_deref_mut(), tape_out) {
+                            ts[0].set_attn_post_full(visit_convs_in[0].attn_post.clone(), rows);
+                        }
+                        let (new_k, new_v) = next_kv_single.take().ok_or_else(|| {
+                            Error::from_reason(
+                                "forward_attention_paged: missing single-seq kv state",
+                            )
+                        })?;
+                        return Ok((out_y, None, NextAttnConvs::Single(new_k, new_v, hist_out)));
+                    } else {
+                        let d_out = 2304i64;
+                        let mut combined = Vec::with_capacity(num_seqs);
+                        for (seq_idx, (new_k, new_v)) in next_kv_multi.into_iter().enumerate() {
+                            let s_i64 = seq_idx as i64;
+                            let new_ap = hist_out
+                                .slice(&[s_i64, 0, 0], &[s_i64 + 1, 3, d_out])?
+                                .squeeze(Some(&[0]))?;
+                            combined.push((new_k, new_v, new_ap));
+                        }
+                        if let (Some(ts), Some(rows_all)) = (visit_tapes.as_deref_mut(), tape_out) {
+                            for (seq_idx, (vc, vt)) in
+                                visit_convs_in.iter().zip(ts.iter_mut()).enumerate()
+                            {
+                                let start = cu_seqlens_q[seq_idx] as i64;
+                                let end = cu_seqlens_q[seq_idx + 1] as i64;
+                                vt.set_attn_post_lazy(
+                                    vc.attn_post.clone(),
+                                    rows_all.clone(),
+                                    start,
+                                    end,
+                                );
+                            }
+                        }
+                        return Ok((out_y, None, NextAttnConvs::Multi(combined)));
+                    }
+                }
+            }
+        }
+    }
     #[cfg(target_os = "macos")]
     {
         use crate::models::quantized_linear::LinearProj;
@@ -7856,10 +7998,7 @@ fn forward_attention_paged(
                         (y, h, None, tape)
                     };
                     if let (Some(ts), Some(hb), Some(rows)) = (visit_tapes, hist_before, tape_out) {
-                        ts[0].attn_post = Some(StreamShortConvTape {
-                            hist_before: hb,
-                            rows,
-                        });
+                        ts[0].set_attn_post_full(hb, rows);
                     }
                     let (new_k, new_v) = next_kv_single.take().ok_or_else(|| {
                         Error::from_reason("forward_attention_paged: missing single-seq kv state")
@@ -7983,10 +8122,7 @@ fn forward_attention_paged(
                         {
                             let start = cu_seqlens_q[seq_idx] as i64;
                             let end = cu_seqlens_q[seq_idx + 1] as i64;
-                            vt.attn_post = Some(StreamShortConvTape {
-                                hist_before: hb,
-                                rows: rows_all.slice(&[start, 0], &[end, d_out])?,
-                            });
+                            vt.set_attn_post_lazy(hb, rows_all.clone(), start, end);
                         }
                     }
                     return Ok((out_y, ar_out_opt, NextAttnConvs::Multi(combined)));
@@ -8005,8 +8141,8 @@ fn forward_attention_paged(
             let mut hists = [&mut new_ap];
             match visit_tapes {
                 Some(ts) => {
-                    let mut tapes_arr = [&mut ts[0].attn_post];
-                    fused_short_conv_ragged_residual_taped_tree(
+                    let mut tapes_arr = [ts[0].attn_post_lazy_slot()];
+                    fused_short_conv_ragged_residual_taped_tree_targets(
                         &proj_out,
                         &attn.post_conv,
                         None,
@@ -8015,11 +8151,11 @@ fn forward_attention_paged(
                         &mut hists,
                         cu_seqlens_q,
                         cu_arr,
-                        Some(&mut tapes_arr),
+                        Some(TapeTargets::Lazy(&mut tapes_arr)),
                         tree_rows,
                     )?
                 }
-                None => fused_short_conv_ragged_residual_taped_tree(
+                None => fused_short_conv_ragged_residual_taped_tree_targets(
                     &proj_out,
                     &attn.post_conv,
                     None,
@@ -8044,9 +8180,9 @@ fn forward_attention_paged(
             .collect();
         let out_y = {
             let mut post_hists: Vec<&mut MxArray> = new_aps.iter_mut().collect();
-            let mut post_tapes_vec: Option<Vec<&mut Option<StreamShortConvTape>>> =
-                visit_tapes.map(|ts| ts.iter_mut().map(|vt| &mut vt.attn_post).collect());
-            fused_short_conv_ragged_residual_taped_tree(
+            let mut post_tapes_vec: Option<Vec<LazyTapeSlot<'_>>> =
+                visit_tapes.map(|ts| ts.iter_mut().map(|vt| vt.attn_post_lazy_slot()).collect());
+            fused_short_conv_ragged_residual_taped_tree_targets(
                 &proj_out,
                 &attn.post_conv,
                 None,
@@ -8055,7 +8191,7 @@ fn forward_attention_paged(
                 &mut post_hists,
                 cu_seqlens_q,
                 cu_arr,
-                post_tapes_vec.as_deref_mut(),
+                post_tapes_vec.as_deref_mut().map(TapeTargets::Lazy),
                 tree_rows,
             )?
         };
@@ -10166,10 +10302,10 @@ mod batch1_cuda_tests {
     };
 
     #[test]
-    fn submit_schedule_defaults_to_early2_16_32_on_cuda_and_honors_overrides() {
+    fn submit_schedule_defaults_to_none_on_cuda_and_honors_overrides() {
         assert_eq!(
             resolve_paged_submit_schedule(None, true),
-            SubmitSchedule::Early2_16_32
+            SubmitSchedule::None
         );
         assert_eq!(
             resolve_paged_submit_schedule(None, false),
@@ -10252,8 +10388,8 @@ mod batch1_cuda_tests {
         // into a device-resident CUDA buffer (`cbuf->device >= 0`).
         let mut oob_bt = vec![0i32; 4096];
         oob_bt[0] = 99;
-        let bt_2d_oob =
-            from_i32_cuda_pooled_guard(&oob_bt, &[1, 4096], "test_oob_2d").expect("bt_2d_oob");
+        let bt_2d_oob = from_i32_cuda_pooled_guard(&oob_bt, &[1, 4096], false, "test_oob_2d")
+            .expect("bt_2d_oob");
         let (attn_2d, _lse_2d) = inkling2_paged_attention(
             &q1,
             &k_pool,
@@ -10281,7 +10417,7 @@ mod batch1_cuda_tests {
         );
 
         let bt_1d_oob =
-            from_i32_cuda_pooled_guard(&oob_bt, &[4096], "test_oob_1d").expect("bt_1d_oob");
+            from_i32_cuda_pooled_guard(&oob_bt, &[4096], false, "test_oob_1d").expect("bt_1d_oob");
         let (attn_1d, _lse_1d, _ws_1d) = inkling2_paged_prefill_attention(
             &q4,
             &k_pool,
@@ -10315,8 +10451,8 @@ mod batch1_cuda_tests {
         valid_bt[0] = 1;
         validate_host_block_table(&valid_bt, num_blocks as u32, "test_valid_2d")
             .expect("host validation passes");
-        let bt_2d_ok =
-            from_i32_cuda_pooled_guard(&valid_bt, &[1, 4096], "test_valid_2d").expect("bt_2d_ok");
+        let bt_2d_ok = from_i32_cuda_pooled_guard(&valid_bt, &[1, 4096], true, "test_valid_2d")
+            .expect("bt_2d_ok");
         let (attn_ok, _lse_ok) = inkling2_paged_attention_ex_tree_validated(
             &q1,
             &k_pool,
@@ -10346,6 +10482,465 @@ mod batch1_cuda_tests {
         .expect("build validated 2d attention");
         MxArray::eval_arrays_with_context(&[&attn_ok], "test_valid_2d")
             .expect("validated device-resident block_table must succeed");
+    }
+
+    #[test]
+    fn paged_prefill_attention_cuda_accepts_nonzero_offset_tree_rows_slice() {
+        use crate::models::inkling2::kernels::{
+            inkling2_paged_attention_ex_tree, inkling2_paged_prefill_attention_ex_tree,
+        };
+        if !(crate::accelerator::cuda_ops_available() && !crate::accelerator::host_has_metal()) {
+            return;
+        }
+        let num_blocks = 8i64;
+        let block_size = 32i64;
+        let num_kv_heads = 2i64;
+        let num_q_heads = 6i64; // group = 3 -> hits fast Inkling2PagedPrefillAttentionCuda
+        let head_dim = 128i64;
+        let rows = 4i64;
+        let committed_tokens = 12i32;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        let q_vals: Vec<f32> = (0..(rows * num_q_heads * head_dim) as usize)
+            .map(|i| (((i * 17) % 29) as f32 - 14.0) * 0.03)
+            .collect();
+        let q = MxArray::from_float32(&q_vals, &[rows, num_q_heads, head_dim])
+            .expect("q")
+            .astype(DType::BFloat16)
+            .expect("q bf16");
+        let k_vals: Vec<i8> = (0..(num_blocks * num_kv_heads * block_size * head_dim) as usize)
+            .map(|i| (((i * 13) % 101) as i32 - 50) as i8)
+            .collect();
+        let v_vals: Vec<i8> = (0..(num_blocks * num_kv_heads * head_dim * block_size) as usize)
+            .map(|i| (((i * 7) % 101) as i32 - 50) as i8)
+            .collect();
+        let k_pool = MxArray::from_int8(&k_vals, &[num_blocks, num_kv_heads, block_size, head_dim])
+            .expect("k_pool");
+        let v_pool = MxArray::from_int8(&v_vals, &[num_blocks, num_kv_heads, head_dim, block_size])
+            .expect("v_pool");
+        let scale_vals = vec![0.02f32; (num_blocks * num_kv_heads * block_size) as usize];
+        let k_scale = MxArray::from_float32(&scale_vals, &[num_blocks, num_kv_heads, block_size])
+            .expect("k_scale");
+        let v_scale = MxArray::from_float32(&scale_vals, &[num_blocks, num_kv_heads, block_size])
+            .expect("v_scale");
+        let block_table = MxArray::from_int32(&[0, 1], &[2]).expect("block_table");
+        let ws_len = rows * num_q_heads * (head_dim + 2);
+        let ws_ref = MxArray::zeros(&[ws_len], Some(DType::Float32)).expect("ws_ref");
+        let ws_slice = MxArray::zeros(&[ws_len], Some(DType::Float32)).expect("ws_slice");
+
+        // 4-node branching tree: root 0, child 1 of 0, child 2 of 0, child 3 of 1.
+        // Packed as [ancestors_mask, parent | (depth << 16)].
+        let packed_target: [u32; 8] = [
+            0b0001,
+            u32::from(u16::MAX),
+            0b0011,
+            1 << 16,
+            0b0101,
+            1 << 16,
+            0b1011,
+            1 | (2 << 16),
+        ];
+        // Prepend 3 dummy rows so slicing [3..7, :] yields a row-contiguous view
+        // with non-zero byte offset (3 * 2 * 4 = 24 bytes).
+        let mut packed_with_prefix = vec![0xDEAD_BEEFu32; 6];
+        packed_with_prefix.extend_from_slice(&packed_target);
+        let full_tree = MxArray::from_uint32(&packed_with_prefix, &[7, 2]).expect("full_tree");
+        MxArray::eval_arrays_with_context(&[&full_tree], "eval_full_tree").expect("eval full_tree");
+
+        let tree_zero_offset =
+            MxArray::from_uint32(&packed_target, &[rows, 2]).expect("tree_zero_offset");
+        let tree_nonzero_slice = full_tree
+            .slice(&[3, 0], &[3 + rows, 2])
+            .expect("tree_nonzero_slice");
+
+        let (out_ref, _, _) = inkling2_paged_prefill_attention_ex_tree(
+            &q,
+            &k_pool,
+            &v_pool,
+            &k_scale,
+            &v_scale,
+            &block_table,
+            &ws_ref,
+            None,
+            None,
+            None,
+            false,
+            committed_tokens,
+            1,
+            32,
+            block_size as i32,
+            num_q_heads as i32,
+            num_kv_heads as i32,
+            head_dim as i32,
+            0,
+            0,
+            Inkling2KvDtype::Int8,
+            false,
+            scale,
+            Some(&tree_zero_offset),
+            Some(num_blocks as i32),
+        )
+        .expect("prefill zero-offset tree_rows");
+
+        let (out_sliced, _, _) = inkling2_paged_prefill_attention_ex_tree(
+            &q,
+            &k_pool,
+            &v_pool,
+            &k_scale,
+            &v_scale,
+            &block_table,
+            &ws_slice,
+            None,
+            None,
+            None,
+            false,
+            committed_tokens,
+            1,
+            32,
+            block_size as i32,
+            num_q_heads as i32,
+            num_kv_heads as i32,
+            head_dim as i32,
+            0,
+            0,
+            Inkling2KvDtype::Int8,
+            false,
+            scale,
+            Some(&tree_nonzero_slice),
+            Some(num_blocks as i32),
+        )
+        .expect("prefill non-zero-offset tree_rows slice");
+
+        MxArray::eval_arrays_with_context(&[&out_ref, &out_sliced], "eval_tree_rows_offset_test")
+            .expect("eval both prefill outputs");
+        let ref_f32 = out_ref
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap();
+        let slc_f32 = out_sliced
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap();
+        assert_eq!(ref_f32.as_ref(), slc_f32.as_ref());
+
+        // Helper: exact CPU FP32 reference for paged INT8 tree attention with
+        // on-the-fly relative bias `r_for_rel @ rel_bias_w^T` and optional SWA.
+        let cpu_tree_ref = |q_f32: &[f32],
+                            r_f32: &[f32],
+                            w_f32: &[f32],
+                            tree_packed: &[u32],
+                            bt: &[i32],
+                            seq_committed: usize,
+                            seq_rows: usize,
+                            sliding_window: usize,
+                            rel_extent: usize|
+         -> Vec<f32> {
+            let hq = num_q_heads as usize;
+            let hkv = num_kv_heads as usize;
+            let bs = block_size as usize;
+            let d = head_dim as usize;
+            let total_k = seq_committed + seq_rows;
+            let mut out = vec![0.0f32; seq_rows * hq * d];
+            for row in 0..seq_rows {
+                let anc = tree_packed[row * 2];
+                let depth = (tree_packed[row * 2 + 1] >> 16) as usize;
+                let q_pos = seq_committed + depth;
+                for qh in 0..hq {
+                    let kvh = qh / 3;
+                    let q_off = (row * hq + qh) * d;
+                    let r_off = (row * hq + qh) * 16;
+                    let mut logits = Vec::with_capacity(total_k);
+                    let mut vis_keys = Vec::with_capacity(total_k);
+                    let mut max_l = f32::NEG_INFINITY;
+                    for k_idx in 0..total_k {
+                        let visible = if k_idx < seq_committed {
+                            true
+                        } else {
+                            let rel = k_idx - seq_committed;
+                            rel < 32 && ((anc >> rel) & 1) != 0
+                        };
+                        if !visible {
+                            continue;
+                        }
+                        let dist = if k_idx < seq_committed {
+                            q_pos - k_idx
+                        } else {
+                            let rel = k_idx - seq_committed;
+                            let mask = (1u32 << rel) - 1;
+                            depth - (anc & mask).count_ones() as usize
+                        };
+                        if sliding_window > 0 && dist >= sliding_window {
+                            continue;
+                        }
+                        let blk = bt[k_idx / bs] as usize;
+                        let off = k_idx % bs;
+                        let k_base = ((blk * hkv + kvh) * bs + off) * d;
+                        let k_sc = scale_vals[(blk * hkv + kvh) * bs + off];
+                        let mut dot = 0.0f32;
+                        for dim in 0..d {
+                            dot += q_f32[q_off + dim] * (k_vals[k_base + dim] as f32 * k_sc);
+                        }
+                        let mut score = dot * scale;
+                        if dist < rel_extent {
+                            let mut rb = 0.0f32;
+                            for j in 0..16 {
+                                rb += r_f32[r_off + j] * w_f32[dist * 16 + j];
+                            }
+                            score += rb;
+                        }
+                        if score > max_l {
+                            max_l = score;
+                        }
+                        logits.push(score);
+                        vis_keys.push(k_idx);
+                    }
+                    let mut denom = 0.0f32;
+                    let mut acc = vec![0.0f32; d];
+                    for (&l, &k_idx) in logits.iter().zip(vis_keys.iter()) {
+                        let p = (l - max_l).exp();
+                        denom += p;
+                        let blk = bt[k_idx / bs] as usize;
+                        let off = k_idx % bs;
+                        let v_sc = scale_vals[(blk * hkv + kvh) * bs + off];
+                        for (dim, slot) in acc.iter_mut().enumerate() {
+                            let v_idx = ((blk * hkv + kvh) * d + dim) * bs + off;
+                            *slot += p * (v_vals[v_idx] as f32 * v_sc);
+                        }
+                    }
+                    for dim in 0..d {
+                        out[q_off + dim] = if denom > 0.0 { acc[dim] / denom } else { 0.0 };
+                    }
+                }
+            }
+            out
+        };
+
+        // Part 2: Non-chain branching tree with committed history > 128 tokens and
+        // `HAS_REL_W = true`, exercising BOTH `!tile_has_tree` TC `sW_rel` MMA tiles
+        // and `tile_has_tree` scalar tiles across Global (swa=0) and Local SWA (swa=96).
+        let long_rows = 8i64;
+        let long_committed = 136i32;
+        let rel_extent = 160i32;
+        let q_long_vals: Vec<f32> = (0..(long_rows * num_q_heads * head_dim) as usize)
+            .map(|i| (((i * 23) % 31) as f32 - 15.0) * 0.025)
+            .collect();
+        let q_long = MxArray::from_float32(&q_long_vals, &[long_rows, num_q_heads, head_dim])
+            .expect("q_long")
+            .astype(DType::BFloat16)
+            .expect("q_long bf16");
+        let q_long_f32 = q_long
+            .astype(DType::Float32)
+            .expect("q_long f32")
+            .to_float32()
+            .expect("q_long host");
+        let r_long_vals: Vec<f32> = (0..(long_rows * num_q_heads * 16) as usize)
+            .map(|i| (((i * 11) % 23) as f32 - 11.0) * 0.04)
+            .collect();
+        let w_rel_vals: Vec<f32> = (0..(rel_extent as usize * 16))
+            .map(|i| (((i * 19) % 29) as f32 - 14.0) * 0.03)
+            .collect();
+        let r_long =
+            MxArray::from_float32(&r_long_vals, &[long_rows, num_q_heads, 16]).expect("r_long");
+        let w_rel = MxArray::from_float32(&w_rel_vals, &[rel_extent as i64, 16]).expect("w_rel");
+        // 8-node multi-branch tree: chain 0->1->2->3->7 plus branches 0->4->5 and 1->6.
+        let packed_long: [u32; 16] = [
+            0b0000_0001,
+            u32::from(u16::MAX),
+            0b0000_0011,
+            1 << 16,
+            0b0000_0111,
+            1 | (2 << 16),
+            0b0000_1111,
+            2 | (3 << 16),
+            0b0001_0001,
+            1 << 16,
+            0b0011_0001,
+            4 | (2 << 16),
+            0b0100_0011,
+            1 | (2 << 16),
+            0b1000_1111,
+            3 | (4 << 16),
+        ];
+        let tree_long = MxArray::from_uint32(&packed_long, &[long_rows, 2]).expect("tree_long");
+        let bt_long_host = [0i32, 1, 2, 3, 4];
+        let bt_long = MxArray::from_int32(&bt_long_host, &[5]).expect("bt_long");
+        let ws_long_len = long_rows * num_q_heads * (head_dim + 2);
+        for swa in [0i32, 96i32] {
+            let ws_long = MxArray::zeros(&[ws_long_len], Some(DType::Float32)).expect("ws_long");
+            let (out_long, _, _) = inkling2_paged_prefill_attention_ex_tree(
+                &q_long,
+                &k_pool,
+                &v_pool,
+                &k_scale,
+                &v_scale,
+                &bt_long,
+                &ws_long,
+                Some(&r_long),
+                Some(&w_rel),
+                None,
+                false,
+                long_committed,
+                1,
+                32,
+                block_size as i32,
+                num_q_heads as i32,
+                num_kv_heads as i32,
+                head_dim as i32,
+                swa,
+                rel_extent,
+                Inkling2KvDtype::Int8,
+                false,
+                scale,
+                Some(&tree_long),
+                Some(num_blocks as i32),
+            )
+            .expect("prefill long branching tree");
+            MxArray::eval_arrays_with_context(&[&out_long], "eval_long_branching_tree")
+                .expect("eval long branching tree");
+            let got = out_long
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap();
+            let expected = cpu_tree_ref(
+                q_long_f32.as_ref(),
+                &r_long_vals,
+                &w_rel_vals,
+                &packed_long,
+                &bt_long_host,
+                long_committed as usize,
+                long_rows as usize,
+                swa as usize,
+                rel_extent as usize,
+            );
+            let max_err = got
+                .as_ref()
+                .iter()
+                .zip(expected.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < 2e-2,
+                "long branching tree (swa={swa}) max_err={max_err} exceeded 2e-2"
+            );
+        }
+
+        // Part 3: 2-lane varlen wave with `spans = [4, 2]` (committed = [136, 72])
+        // verifying Fix 2 (`!tile_has_tree` TC `sW_rel` MMA) + Fix 3 (single varlen
+        // TC launch handling `span < 4` peer without `mixed_batch` double launch).
+        let varlen_rows = 6i64;
+        let q_vl_vals: Vec<f32> = (0..(varlen_rows * num_q_heads * head_dim) as usize)
+            .map(|i| (((i * 29) % 37) as f32 - 18.0) * 0.025)
+            .collect();
+        let q_vl = MxArray::from_float32(&q_vl_vals, &[varlen_rows, num_q_heads, head_dim])
+            .expect("q_vl")
+            .astype(DType::BFloat16)
+            .expect("q_vl bf16");
+        let q_vl_f32 = q_vl
+            .astype(DType::Float32)
+            .expect("q_vl f32")
+            .to_float32()
+            .expect("q_vl host");
+        let r_vl_vals: Vec<f32> = (0..(varlen_rows * num_q_heads * 16) as usize)
+            .map(|i| (((i * 13) % 21) as f32 - 10.0) * 0.04)
+            .collect();
+        let r_vl =
+            MxArray::from_float32(&r_vl_vals, &[varlen_rows, num_q_heads, 16]).expect("r_vl");
+        // Lane 0: 4-node branching tree; Lane 1: 2-node tree (span = 2 < 4).
+        let packed_vl: [u32; 12] = [
+            0b0001,
+            u32::from(u16::MAX),
+            0b0011,
+            1 << 16,
+            0b0101,
+            1 << 16,
+            0b1011,
+            1 | (2 << 16),
+            0b0001,
+            u32::from(u16::MAX),
+            0b0011,
+            1 << 16,
+        ];
+        let tree_vl = MxArray::from_uint32(&packed_vl, &[varlen_rows, 2]).expect("tree_vl");
+        let bt_lane0 = [0i32, 1, 2, 3, 4];
+        let bt_lane1 = [5i32, 6, 7, 0, 0];
+        let mut bt_vl_flat = Vec::with_capacity(10);
+        bt_vl_flat.extend_from_slice(&bt_lane0);
+        bt_vl_flat.extend_from_slice(&bt_lane1);
+        let bt_vl = MxArray::from_int32(&bt_vl_flat, &[2, 5]).expect("bt_vl");
+        let seq_lens_vl = MxArray::from_int32(&[140, 74], &[2]).expect("seq_lens_vl");
+        let cu_vl = MxArray::from_int32(&[0, 4, 6], &[3]).expect("cu_vl");
+
+        for swa in [0i32, 64i32] {
+            let (out_vl, _) = inkling2_paged_attention_ex_tree(
+                &q_vl,
+                &k_pool,
+                &v_pool,
+                &bt_vl,
+                &seq_lens_vl,
+                &cu_vl,
+                &k_scale,
+                &v_scale,
+                Some(&r_vl),
+                Some(&w_rel),
+                None,
+                false,
+                scale,
+                swa,
+                rel_extent,
+                block_size as i32,
+                num_q_heads as i32,
+                num_kv_heads as i32,
+                head_dim as i32,
+                Inkling2KvDtype::Int8,
+                None,
+                Some(&tree_vl),
+                Some(num_blocks as i32),
+            )
+            .expect("varlen [4, 2] tree attention");
+            MxArray::eval_arrays_with_context(&[&out_vl], "eval_varlen_4_2_tree")
+                .expect("eval varlen [4, 2] tree");
+            let got_vl = out_vl.astype(DType::Float32).unwrap().to_float32().unwrap();
+            let row_elems = (num_q_heads * head_dim) as usize;
+            let r_row_elems = (num_q_heads * 16) as usize;
+            let exp0 = cpu_tree_ref(
+                &q_vl_f32.as_ref()[0..4 * row_elems],
+                &r_vl_vals[0..4 * r_row_elems],
+                &w_rel_vals,
+                &packed_vl[0..8],
+                &bt_lane0,
+                136,
+                4,
+                swa as usize,
+                rel_extent as usize,
+            );
+            let exp1 = cpu_tree_ref(
+                &q_vl_f32.as_ref()[4 * row_elems..6 * row_elems],
+                &r_vl_vals[4 * r_row_elems..6 * r_row_elems],
+                &w_rel_vals,
+                &packed_vl[8..12],
+                &bt_lane1,
+                72,
+                2,
+                swa as usize,
+                rel_extent as usize,
+            );
+            let mut expected_vl = Vec::with_capacity(exp0.len() + exp1.len());
+            expected_vl.extend_from_slice(&exp0);
+            expected_vl.extend_from_slice(&exp1);
+            let max_err = got_vl
+                .as_ref()
+                .iter()
+                .zip(expected_vl.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < 2e-2,
+                "varlen [4, 2] tree wave (swa={swa}) max_err={max_err} exceeded 2e-2"
+            );
+        }
     }
 
     #[test]

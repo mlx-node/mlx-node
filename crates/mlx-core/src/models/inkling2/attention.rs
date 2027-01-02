@@ -301,8 +301,8 @@ pub fn forward_linear_proj_fast_ex(
                 let w = lin.weight_ref();
                 if w.dtype()? == DType::BFloat16 {
                     let n = w.shape_at(0)?;
-                    let small_decode = m <= 16 && (1..=128).contains(&n) && k % 8 == 0;
-                    let prefill_dense = m >= 17 && n >= 1;
+                    let small_decode = m <= 32 && (1..=128).contains(&n) && k % 8 == 0;
+                    let prefill_dense = m >= 33 && n >= 1;
                     if (small_decode || prefill_dense)
                         && let Some(out) = crate::kernels::inkling2::small_bf16_proj_cuda(x, w)?
                     {

@@ -14,7 +14,7 @@
 #include <windows.h>
 #endif
 
-#include "mlx_common.h"
+#include "cuda/inkling2/common.h"
 
 #ifdef MLX_NODE_CUDA_ENABLED
 
@@ -218,6 +218,67 @@ static const char kInk2PagedAttnCudaSrc[] =
 #include "cuda/ptx_helpers.cu.inc"
 #include "cuda/inkling2_paged_attn.cu.inc"
     ;
+
+const char* ink2_tc_entry_name(
+    bool is_int8,
+    bool is_local,
+    bool use_rel_w,
+    bool gate_sink,
+    bool want_lse,
+    bool is_varlen);
+
+const char* ink2_stage1_entry_name(bool is_int8, bool is_v2, bool has_tree);
+
+const std::vector<const char*>& paged_attn_bundle_entries(
+    cu::Device& device, bool is_int8) {
+  auto build = [](bool i8, bool sm80) {
+    std::vector<const char*> entries;
+    entries.reserve(22);
+    if (sm80) {
+      for (int is_varlen = 0; is_varlen < 2; ++is_varlen) {
+        for (int is_local = 0; is_local < 2; ++is_local) {
+          for (int use_rel_w = 0; use_rel_w < 2; ++use_rel_w) {
+            for (int gate_sink = 0; gate_sink < 2; ++gate_sink) {
+              entries.push_back(ink2_tc_entry_name(
+                  i8,
+                  is_local != 0,
+                  use_rel_w != 0,
+                  gate_sink != 0,
+                  /*want_lse=*/false,
+                  is_varlen != 0));
+            }
+          }
+        }
+      }
+    }
+    entries.push_back("ink2_paged_prefill_reduce_cuda");
+    entries.push_back(ink2_stage1_entry_name(i8, /*is_v2=*/false, /*has_tree=*/false));
+    entries.push_back(ink2_stage1_entry_name(i8, /*is_v2=*/false, /*has_tree=*/true));
+    entries.push_back(ink2_stage1_entry_name(i8, /*is_v2=*/true, /*has_tree=*/false));
+    entries.push_back(ink2_stage1_entry_name(i8, /*is_v2=*/true, /*has_tree=*/true));
+    entries.push_back("ink2_paged_attention_v2_reduce_cuda");
+    return entries;
+  };
+  static const std::vector<const char*> kI8Sm80 = build(true, true);
+  static const std::vector<const char*> kI8Base = build(true, false);
+  static const std::vector<const char*> kBf16Sm80 = build(false, true);
+  static const std::vector<const char*> kBf16Base = build(false, false);
+  const bool sm80 = device.compute_capability_major() >= 8;
+  if (is_int8) {
+    return sm80 ? kI8Sm80 : kI8Base;
+  }
+  return sm80 ? kBf16Sm80 : kBf16Base;
+}
+
+inline CUfunction paged_attn_kernel(
+    cu::Device& device, bool is_int8, std::string_view entry) {
+  return mlx_node::inkling2_cuda::ink2_jit_bundled_kernel(
+      device,
+      is_int8 ? "paged_attn_i8" : "paged_attn_bf16",
+      std::string_view(kInk2PagedAttnCudaSrc, sizeof(kInk2PagedAttnCudaSrc) - 1),
+      paged_attn_bundle_entries(device, is_int8),
+      entry);
+}
 
 constexpr int kInk2PartitionSize = 512;
 constexpr int kInk2AttnThreads = 256;
@@ -1139,7 +1200,7 @@ void validate_inkling2_tree_rows(
   if (tree_rows == nullptr) {
     return;
   }
-  require_row_contiguous_zero_offset(*tree_rows, op_name, "tree_rows");
+  require_row_contiguous_head_offset(*tree_rows, op_name, "tree_rows");
   if (tree_rows->ndim() != 2 || tree_rows->dtype() != uint32 ||
       tree_rows->shape(0) != rows || tree_rows->shape(1) != 2) {
     ink2_reject(op_name, "tree_rows must be uint32 [rows, 2]");
@@ -1425,10 +1486,10 @@ class Inkling2PagedAttentionCuda final : public Primitive {
         (score_scales == nullptr);
     constexpr int32_t kTcMinQSpan = 4;
 
-    int32_t tc_active_seqs = 0;
-    int32_t tc_max_q_span = 0;
-    int32_t tc_max_active_blks = 0;
-    int32_t scalar_active_seqs = 0;
+    int32_t all_active_seqs = 0;
+    int32_t all_max_q_span = 0;
+    int32_t all_max_active_blks = 0;
+    int32_t tc_span_seqs = 0;
     int32_t scalar_max_active_len = 0;
     for (int i = 0; i < num_seqs; ++i) {
       const int32_t span =
@@ -1441,10 +1502,13 @@ class Inkling2PagedAttentionCuda final : public Primitive {
       if (span == 0) {
         continue;
       }
-      if (tc_geometry_ok && span >= kTcMinQSpan) {
-        ++tc_active_seqs;
-        if (span > tc_max_q_span) {
-          tc_max_q_span = span;
+      ++all_active_seqs;
+      if (span > all_max_q_span) {
+        all_max_q_span = span;
+      }
+      if (tc_geometry_ok) {
+        if (span >= kTcMinQSpan) {
+          ++tc_span_seqs;
         }
         const int32_t seq_committed = s - span;
         const int32_t first_blk =
@@ -1453,21 +1517,19 @@ class Inkling2PagedAttentionCuda final : public Primitive {
                 : 0;
         const int32_t last_blk = (s + block_size_ - 1) / block_size_;
         const int32_t active_blks = std::max(0, last_blk - first_blk);
-        if (active_blks > tc_max_active_blks) {
-          tc_max_active_blks = active_blks;
+        if (active_blks > all_max_active_blks) {
+          all_max_active_blks = active_blks;
         }
-      } else {
-        ++scalar_active_seqs;
-        int32_t active = s;
-        if (sliding_window_ > 0) {
-          const int64_t swa_cap = has_tree_
-              ? (static_cast<int64_t>(sliding_window_) + std::max(0, span - 1))
-              : static_cast<int64_t>(sliding_window_);
-          active = static_cast<int32_t>(std::min<int64_t>(s, swa_cap));
-        }
-        if (active > scalar_max_active_len) {
-          scalar_max_active_len = active;
-        }
+      }
+      int32_t active = s;
+      if (sliding_window_ > 0) {
+        const int64_t swa_cap = has_tree_
+            ? (static_cast<int64_t>(sliding_window_) + std::max(0, span - 1))
+            : static_cast<int64_t>(sliding_window_);
+        active = static_cast<int32_t>(std::min<int64_t>(s, swa_cap));
+      }
+      if (active > scalar_max_active_len) {
+        scalar_max_active_len = active;
       }
     }
     if (max_context_len <= 0) {
@@ -1495,12 +1557,23 @@ class Inkling2PagedAttentionCuda final : public Primitive {
         rel_mode,
         (rel_bias != nullptr && rel_bias->dtype() == float32) ? 1u : 0u};
 
-    const bool run_tc = (tc_active_seqs > 0);
-    const bool run_scalar = (scalar_active_seqs > 0);
-    const bool mixed_batch = run_tc && run_scalar;
-    const int32_t tc_min_q_span = mixed_batch ? kTcMinQSpan : 1;
-    const int32_t scalar_max_q_span =
-        mixed_batch ? (kTcMinQSpan - 1) : std::numeric_limits<int32_t>::max();
+    // Route all active lanes in the wave into a single varlen TC launch
+    // whenever any lane already qualifies (`span >= kTcMinQSpan`) or on
+    // long-context multi-lane tree waves (`active_ctx >= 4096`), eliminating
+    // `mixed_batch` double launches (TC + scalar V2) and V2 workspace storms.
+    // `ink2_paged_prefill_tc_cuda<..., IS_VARLEN=true>` handles `span >= 1`
+    // cleanly with `min_q_span = 1`.
+    const bool run_tc = tc_geometry_ok && (all_active_seqs > 0) &&
+        ((tc_span_seqs > 0) ||
+         (has_tree_ && all_active_seqs > 1 &&
+          static_cast<int64_t>(all_max_active_blks) * block_size_ >= 4096));
+    const bool run_scalar = !run_tc && (all_active_seqs > 0);
+    const bool mixed_batch = false;
+    const int32_t tc_active_seqs = run_tc ? all_active_seqs : 0;
+    const int32_t tc_max_q_span = run_tc ? all_max_q_span : 0;
+    const int32_t tc_max_active_blks = run_tc ? all_max_active_blks : 0;
+    const int32_t tc_min_q_span = 1;
+    const int32_t scalar_max_q_span = std::numeric_limits<int32_t>::max();
 
     mlx_node::inkling2_cuda::record_kv_pool_read(
         encoder, k_pool, v_pool,
@@ -1602,7 +1675,7 @@ class Inkling2PagedAttentionCuda final : public Primitive {
       }
 
       auto tc_kernel =
-          cu::jit_kernel(encoder.device(), kInk2PagedAttnCudaSrc, tc_entry);
+          paged_attn_kernel(encoder.device(), is_int8_ktm, tc_entry);
       cu::KernelArgs tc_args;
       tc_args.append(q);
       tc_args.append(k_pool);
@@ -1654,9 +1727,8 @@ class Inkling2PagedAttentionCuda final : public Primitive {
         encoder.set_output_array(outputs[0]);
         if (lse_out != nullptr) encoder.set_output_array(*lse_out);
 
-        auto reduce_kernel = cu::jit_kernel(
-            encoder.device(), kInk2PagedAttnCudaSrc,
-            "ink2_paged_prefill_reduce_cuda");
+        auto reduce_kernel = paged_attn_kernel(
+            encoder.device(), is_int8_ktm, "ink2_paged_prefill_reduce_cuda");
         cu::KernelArgs reduce_args;
         reduce_args.append(*tc_ws);
         reduce_args.append(outputs[0]);
@@ -1706,8 +1778,8 @@ class Inkling2PagedAttentionCuda final : public Primitive {
       encoder.set_output_array(outputs[0]);
       if (lse_out != nullptr) encoder.set_output_array(*lse_out);
 
-      auto kernel = cu::jit_kernel(
-          encoder.device(), kInk2PagedAttnCudaSrc,
+      auto kernel = paged_attn_kernel(
+          encoder.device(), is_int8_ktm,
           ink2_stage1_entry_name(is_int8_ktm, /*is_v2=*/false, has_tree_));
       cu::KernelArgs args;
       args.append<CUdeviceptr>(0);
@@ -1818,12 +1890,11 @@ class Inkling2PagedAttentionCuda final : public Primitive {
     stage1_extra.has_gate_sink = 0u;
     stage1_extra.write_lse = 0u;
 
-    auto stage1_kernel = cu::jit_kernel(
-        encoder.device(), kInk2PagedAttnCudaSrc,
+    auto stage1_kernel = paged_attn_kernel(
+        encoder.device(), is_int8_ktm,
         ink2_stage1_entry_name(is_int8_ktm, /*is_v2=*/true, has_tree_));
-    auto stage2_kernel = cu::jit_kernel(
-        encoder.device(), kInk2PagedAttnCudaSrc,
-        "ink2_paged_attention_v2_reduce_cuda");
+    auto stage2_kernel = paged_attn_kernel(
+        encoder.device(), is_int8_ktm, "ink2_paged_attention_v2_reduce_cuda");
 
     const int64_t q_row_bytes = static_cast<int64_t>(num_q_heads_) *
         static_cast<int64_t>(head_size_) * static_cast<int64_t>(q.itemsize());
@@ -2222,7 +2293,7 @@ class Inkling2PagedPrefillAttentionCuda final : public Primitive {
       const int num_q_blocks = (total_pairs + 127) / 128;
 
       auto tc_kernel =
-          cu::jit_kernel(encoder.device(), kInk2PagedAttnCudaSrc, tc_entry);
+          paged_attn_kernel(encoder.device(), is_int8_ktm, tc_entry);
       cu::KernelArgs tc_args;
       tc_args.append(q_staged);
       tc_args.append(k_pool);
@@ -2304,7 +2375,7 @@ class Inkling2PagedPrefillAttentionCuda final : public Primitive {
       encoder.set_output_array(out_ws);
 
       auto split_kernel =
-          cu::jit_kernel(encoder.device(), kInk2PagedAttnCudaSrc, split_entry);
+          paged_attn_kernel(encoder.device(), is_int8_ktm, split_entry);
       cu::KernelArgs split_args;
       split_args.append(q_staged);
       split_args.append(k_pool);
@@ -2354,9 +2425,8 @@ class Inkling2PagedPrefillAttentionCuda final : public Primitive {
       encoder.set_output_array(out_attn);
       if (lse_out != nullptr) encoder.set_output_array(*lse_out);
 
-      auto reduce_kernel = cu::jit_kernel(
-          encoder.device(), kInk2PagedAttnCudaSrc,
-          "ink2_paged_prefill_reduce_cuda");
+      auto reduce_kernel = paged_attn_kernel(
+          encoder.device(), is_int8_ktm, "ink2_paged_prefill_reduce_cuda");
       cu::KernelArgs reduce_args;
       reduce_args.append(out_ws);
       reduce_args.append(out_attn);
@@ -2481,7 +2551,7 @@ std::vector<array> inkling2_paged_attention_cuda_impl(
       : std::nullopt;
   std::optional<array> tree_prep;
   if (tree_rows) {
-    tree_prep = (tree_rows->flags().row_contiguous && tree_rows->offset() == 0)
+    tree_prep = tree_rows->flags().row_contiguous
         ? *tree_rows
         : contiguous(*tree_rows, false, s);
   }
@@ -2609,7 +2679,7 @@ std::vector<array> inkling2_paged_prefill_attention_cuda_impl(
       : std::nullopt;
   std::optional<array> tree_prep;
   if (tree_rows) {
-    tree_prep = (tree_rows->flags().row_contiguous && tree_rows->offset() == 0)
+    tree_prep = tree_rows->flags().row_contiguous
         ? *tree_rows
         : contiguous(*tree_rows, false, s);
   }
@@ -2729,9 +2799,8 @@ bool inkling2_paged_attention_forward_cuda_entry(
     std::optional<array> tree_rows;
     if (tree_rows_ptr != nullptr) {
       const auto& tr_raw = *reinterpret_cast<array*>(tree_rows_ptr);
-      tree_rows = (tr_raw.flags().row_contiguous && tr_raw.offset() == 0)
-          ? tr_raw
-          : contiguous(tr_raw, false, s);
+      tree_rows =
+          tr_raw.flags().row_contiguous ? tr_raw : contiguous(tr_raw, false, s);
     }
     const auto& block_table = *reinterpret_cast<array*>(block_table_ptr);
     const auto& seq_lens = *reinterpret_cast<array*>(seq_lens_ptr);
@@ -2854,9 +2923,8 @@ bool inkling2_paged_prefill_attention_forward_cuda_entry(
     std::optional<array> tree_rows;
     if (tree_rows_ptr != nullptr) {
       const auto& tr_raw = *reinterpret_cast<array*>(tree_rows_ptr);
-      tree_rows = (tr_raw.flags().row_contiguous && tr_raw.offset() == 0)
-          ? tr_raw
-          : contiguous(tr_raw, false, s);
+      tree_rows =
+          tr_raw.flags().row_contiguous ? tr_raw : contiguous(tr_raw, false, s);
     }
     const auto& block_table = *reinterpret_cast<array*>(block_table_ptr);
     // Promote any already-completed prior-eval block_table to Status::available
@@ -3115,40 +3183,12 @@ void mlx_inkling2_cuda_precompile_long_ctx(bool use_int8_kv) {
     auto& dev = cu::device(Device::gpu);
     dev.make_current();
 
-    std::vector<const char*> entries;
-    entries.reserve(12);
-    if (dev.compute_capability_major() >= 8) {
-      for (int is_varlen = 0; is_varlen < 2; ++is_varlen) {
-        for (int is_local = 0; is_local < 2; ++is_local) {
-          for (int use_rel_w = 0; use_rel_w < 2; ++use_rel_w) {
-            entries.push_back(ink2_tc_entry_name(
-                use_int8_kv,
-                is_local != 0,
-                use_rel_w != 0,
-                /*gate_sink=*/false,
-                /*want_lse=*/false,
-                is_varlen != 0));
-          }
-        }
-      }
-    }
-    entries.push_back("ink2_paged_prefill_reduce_cuda");
-    entries.push_back(
-        ink2_stage1_entry_name(use_int8_kv, /*is_v2=*/true, /*has_tree=*/false));
-    entries.push_back(
-        ink2_stage1_entry_name(use_int8_kv, /*is_v2=*/true, /*has_tree=*/true));
-    entries.push_back("ink2_paged_attention_v2_reduce_cuda");
-
-    for (const char* entry : entries) {
-      try {
-        (void)cu::jit_kernel(dev, kInk2PagedAttnCudaSrc, entry);
-      } catch (const std::exception& e) {
-        mlx_trace_native_error("inkling2_cuda_precompile_long_ctx", e.what());
-      } catch (...) {
-        mlx_trace_native_error(
-            "inkling2_cuda_precompile_long_ctx", "unknown exception");
-      }
-    }
+    mlx_node::inkling2_cuda::ink2_jit_warm_bundle(
+        dev,
+        use_int8_kv ? "paged_attn_i8" : "paged_attn_bf16",
+        std::string_view(
+            kInk2PagedAttnCudaSrc, sizeof(kInk2PagedAttnCudaSrc) - 1),
+        paged_attn_bundle_entries(dev, use_int8_kv));
   } catch (const std::exception& e) {
     mlx_trace_native_error("inkling2_cuda_precompile_long_ctx", e.what());
   } catch (...) {

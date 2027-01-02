@@ -211,4 +211,180 @@ mod tests {
             (KvFormat::Bf16, Inkling2CudaKvFormat::Bf16)
         );
     }
+
+    #[test]
+    fn inkling2_zero_copy_cuda_vmm_initial_blocks_scaling_and_alignment() {
+        const GIB: u64 = 1u64 << 30;
+        // Exact Inkling-2-Mini Global INT8 KTM bytes per block: 8 layers * 67,584 B = 540,672 B.
+        const GLOBAL_BPB: u64 = 8 * 67_584;
+        // Exact Inkling-2-Mini SWA INT8 KTM bytes per block: 40 layers * 67,584 B = 2,703,360 B.
+        const SWA_BPB: u64 = 40 * 67_584;
+
+        // 1. Global initial_blocks scaling on zero-copy CUDA VMM:
+        //    >=16 GiB -> 4 GiB, >=8 GiB -> 2 GiB, >=4 GiB -> 1 GiB, <4 GiB -> runway,
+        //    capped at dynamic_budget / 4 and max_blocks, aligned down to 256-block multiples.
+        let b_high = clamp_global_initial_blocks_for_zero_copy_cuda_vmm(
+            256,
+            64,
+            65_536,
+            GLOBAL_BPB,
+            48 * GIB,
+            true,
+        );
+        assert_eq!(b_high % 256, 0, "must align down to 256-block multiple");
+        assert_eq!(b_high, ((4 * GIB / GLOBAL_BPB) as u32) & !255u32);
+
+        let b_mid = clamp_global_initial_blocks_for_zero_copy_cuda_vmm(
+            256,
+            64,
+            65_536,
+            GLOBAL_BPB,
+            10 * GIB,
+            true,
+        );
+        assert_eq!(b_mid % 256, 0);
+        assert_eq!(b_mid, ((2 * GIB / GLOBAL_BPB) as u32) & !255u32);
+
+        let b_low = clamp_global_initial_blocks_for_zero_copy_cuda_vmm(
+            256,
+            64,
+            65_536,
+            GLOBAL_BPB,
+            6 * GIB,
+            true,
+        );
+        assert_eq!(b_low % 256, 0);
+        assert_eq!(b_low, ((GIB / GLOBAL_BPB) as u32) & !255u32);
+
+        // dynamic_budget / 4 cap applies when 4 GiB target exceeds budget/4 (e.g. 16 GiB -> 4 GiB;
+        // 8 GiB -> 2 GiB; 4 GiB -> 1 GiB). Tight <4 GiB stays at runway_blocks.
+        assert_eq!(
+            clamp_global_initial_blocks_for_zero_copy_cuda_vmm(
+                2048,
+                128,
+                65_536,
+                GLOBAL_BPB,
+                3 * GIB,
+                true,
+            ),
+            128
+        );
+
+        // Capped strictly at global_max_blocks even when headroom is huge.
+        assert_eq!(
+            clamp_global_initial_blocks_for_zero_copy_cuda_vmm(
+                2048,
+                64,
+                512,
+                GLOBAL_BPB,
+                48 * GIB,
+                true,
+            ),
+            512
+        );
+
+        // Non-VMM / Metal preserves `initial_blocks.max(runway_blocks).min(max_blocks)`.
+        assert_eq!(
+            clamp_global_initial_blocks_for_zero_copy_cuda_vmm(
+                1024,
+                64,
+                65_536,
+                GLOBAL_BPB,
+                48 * GIB,
+                false,
+            ),
+            1024
+        );
+        assert_eq!(
+            clamp_global_initial_blocks_for_zero_copy_cuda_vmm(
+                32,
+                128,
+                65_536,
+                GLOBAL_BPB,
+                48 * GIB,
+                false,
+            ),
+            128
+        );
+
+        // 2. SWA initial_blocks: pre-size to swa_max_blocks on VMM with >=4 GiB headroom,
+        //    stay at compact runway otherwise.
+        assert_eq!(
+            clamp_swa_initial_blocks_for_zero_copy_cuda_vmm(165, 273, 4 * GIB, true),
+            273
+        );
+        assert_eq!(
+            clamp_swa_initial_blocks_for_zero_copy_cuda_vmm(165, 273, 3 * GIB, true),
+            165
+        );
+        assert_eq!(
+            clamp_swa_initial_blocks_for_zero_copy_cuda_vmm(165, 273, 48 * GIB, false),
+            165
+        );
+        assert_eq!(
+            clamp_swa_initial_blocks_for_zero_copy_cuda_vmm(0, 0, 48 * GIB, true),
+            0
+        );
+
+        // 3. Extent growth alignment: 64-block multiple for SWA / generic, 256-block for Global.
+        let swa_ext = extent_growth_blocks(SWA_BPB);
+        assert_eq!(swa_ext % 64, 0, "swa_ext={swa_ext} must be 64-aligned");
+        assert_eq!(swa_ext, 64);
+
+        let global_ext = extent_growth_blocks_aligned(GLOBAL_BPB, 256);
+        assert_eq!(
+            global_ext % 256,
+            0,
+            "global_ext={global_ext} must be 256-aligned"
+        );
+        assert_eq!(global_ext, 256);
+
+        // 4. End-to-end `evaluate_inkling2_plan` populates aligned extents & valid initial_blocks.
+        let cfg = Inkling2Config::from_json_str(
+            r#"{
+                "model_type": "inkling2",
+                "hidden_size": 2304,
+                "num_hidden_layers": 24,
+                "num_attention_heads": 24,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "max_position_embeddings": 1048576,
+                "sliding_window": 1024,
+                "sliding_window_pattern": [
+                    true,true,true,true,true,false,
+                    true,true,true,true,true,false,
+                    true,true,true,true,true,false,
+                    true,true,true,true,true,false
+                ],
+                "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3}
+            }"#,
+            true,
+        )
+        .expect("mini config");
+        let live = LiveMemory {
+            working_set_bytes: 96u64 << 30,
+            active_bytes: 18u64 << 30,
+            registered_pool_bytes: 0,
+        };
+        let plan = evaluate_inkling2_plan(
+            "Inkling2",
+            &cfg,
+            KvFormat::Int8,
+            live,
+            None,
+            None,
+            4,
+            CacheDisk::Off,
+            None,
+        )
+        .expect("plan on 96 GiB");
+        assert!(plan.global_initial_blocks >= plan.global_runway_blocks);
+        assert!(plan.global_initial_blocks <= plan.global_max_blocks);
+        assert!(plan.swa_initial_blocks >= plan.swa_runway_blocks);
+        assert!(plan.swa_initial_blocks <= plan.swa_max_blocks);
+        assert_eq!(plan.global_extent_blocks % 256, 0);
+        if plan.swa_max_blocks >= 64 {
+            assert_eq!(plan.swa_extent_blocks % 64, 0);
+        }
+    }
 }
