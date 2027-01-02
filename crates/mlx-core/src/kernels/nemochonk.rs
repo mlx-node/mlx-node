@@ -344,6 +344,20 @@ pub struct GdpDeferredVerifyOutputs {
     pub conv_state_tape: MxArray,
 }
 
+/// Outputs of [`gdp_verify_deferred_lanes`]: 4-output compact deferred tape with
+/// zero `conv_state_tape` (trailing conv window is reconstructed on commit from
+/// `conv_states_in` + already-computed `qkv_gate [B, K, C_all]`).
+pub struct GdpDeferredVerifyLanesOutputs {
+    /// `[B, K, H * d_v]` BF16.
+    pub out: MxArray,
+    /// `[B, K, H, n_H, 128]` F32.
+    pub k_hat_tape: MxArray,
+    /// `[B, K, H, n_H, 64]` F32.
+    pub v_tape: MxArray,
+    /// `[B, K, H, 1 + n_H]` F32 (`[..., 0] = exp(g)`, `[..., 1+m] = beta_m`).
+    pub g_beta_tape: MxArray,
+}
+
 /// Outputs of [`gdp_replay_commit_lanes`]: standalone compact per-lane states.
 pub struct GdpReplayCommitLanesOutputs {
     /// `B` standalone `[3, C_conv]` BF16 arrays.
@@ -450,7 +464,7 @@ pub fn gdp_verify_deferred_lanes(
     num_householder: u32,
     decay_lower_bound: f32,
     norm_eps: f32,
-) -> Result<GdpDeferredVerifyOutputs> {
+) -> Result<GdpDeferredVerifyLanesOutputs> {
     if qkv_gate.ndim()? != 3 {
         return Err(Error::from_reason(
             "nemochonk::gdp_verify_deferred_lanes: expected 3D qkv_gate [B, K, C_all]",
@@ -501,7 +515,6 @@ pub fn gdp_verify_deferred_lanes(
         let mut out_kt = std::ptr::null_mut();
         let mut out_vt = std::ptr::null_mut();
         let mut out_gbt = std::ptr::null_mut();
-        let mut out_ct = std::ptr::null_mut();
         let ok = unsafe {
             sys::mlx_nemochonk_gdp_verify_deferred_lanes(
                 qkv_gate.as_raw_ptr(),
@@ -520,17 +533,10 @@ pub fn gdp_verify_deferred_lanes(
                 &mut out_kt,
                 &mut out_vt,
                 &mut out_gbt,
-                &mut out_ct,
             )
         };
-        if ok
-            && !out_y.is_null()
-            && !out_kt.is_null()
-            && !out_vt.is_null()
-            && !out_gbt.is_null()
-            && !out_ct.is_null()
-        {
-            return Ok(GdpDeferredVerifyOutputs {
+        if ok && !out_y.is_null() && !out_kt.is_null() && !out_vt.is_null() && !out_gbt.is_null() {
+            return Ok(GdpDeferredVerifyLanesOutputs {
                 out: MxArray::from_handle(out_y, "nemochonk::gdp_verify_deferred_lanes:out")?,
                 k_hat_tape: MxArray::from_handle(
                     out_kt,
@@ -541,11 +547,21 @@ pub fn gdp_verify_deferred_lanes(
                     out_gbt,
                     "nemochonk::gdp_verify_deferred_lanes:g_beta",
                 )?,
-                conv_state_tape: MxArray::from_handle(
-                    out_ct,
-                    "nemochonk::gdp_verify_deferred_lanes:conv",
-                )?,
             });
+        }
+        unsafe {
+            if !out_y.is_null() {
+                sys::mlx_array_delete(out_y);
+            }
+            if !out_kt.is_null() {
+                sys::mlx_array_delete(out_kt);
+            }
+            if !out_vt.is_null() {
+                sys::mlx_array_delete(out_vt);
+            }
+            if !out_gbt.is_null() {
+                sys::mlx_array_delete(out_gbt);
+            }
         }
     }
 
@@ -576,7 +592,7 @@ pub fn gdp_verify_deferred_lanes(
         }
         None => MxArray::zeros(&[b_i64, h, 64, 128], Some(DType::Float32))?,
     };
-    gdp_verify_deferred_fallback(
+    let res = gdp_verify_deferred_fallback(
         qkv_gate,
         decay_beta,
         conv_w,
@@ -588,7 +604,13 @@ pub fn gdp_verify_deferred_lanes(
         num_householder,
         decay_lower_bound,
         norm_eps,
-    )
+    )?;
+    Ok(GdpDeferredVerifyLanesOutputs {
+        out: res.out,
+        k_hat_tape: res.k_hat_tape,
+        v_tape: res.v_tape,
+        g_beta_tape: res.g_beta_tape,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -842,9 +864,10 @@ pub fn gdp_replay_commit_lane(
 /// Zero-copy batched multi-lane deferred GDP replay commit (`B >= 1`).
 ///
 /// Replays `0..keep_steps[b]` for every lane and writes standalone compact per-lane
-/// `conv_states_out[b] [3, C_conv]` BF16 and `rec_states_out[b] [H, 64, 128]` F32 in a
-/// single Metal dispatch for `B <= 4` (chunked in groups of 4 for `B > 4`), eliminating
-/// per-lane commit dispatches and `conv_state` slice/deep_copy ops.
+/// `conv_states_out[b] [3, C_conv]` BF16 (reconstructed directly from `conv_states_in[b]`
+/// and `qkv_gate[b, 0..keep, 0..C_conv]`) and `rec_states_out[b] [H, 64, 128]` F32 in a
+/// single GPU dispatch for `B <= 4` (chunked in groups of 4 for `B > 4`), eliminating
+/// `conv_state_tape` writes during verify and per-lane commit dispatches.
 #[allow(clippy::too_many_arguments)]
 pub fn gdp_replay_commit_lanes(
     rec_states_in: &[&MxArray],
@@ -852,7 +875,7 @@ pub fn gdp_replay_commit_lanes(
     k_hat_tape: &MxArray,
     v_tape: &MxArray,
     g_beta_tape: &MxArray,
-    conv_state_tape: &MxArray,
+    qkv_gate: &MxArray,
     keep_steps: &[u32],
 ) -> Result<GdpReplayCommitLanesOutputs> {
     let b = rec_states_in.len();
@@ -862,6 +885,12 @@ pub fn gdp_replay_commit_lanes(
             rec_states_in.len(),
             conv_states_in.len(),
             keep_steps.len()
+        )));
+    }
+    if qkv_gate.ndim()? != 3 || qkv_gate.shape_at(0)? as usize != b {
+        return Err(Error::from_reason(format!(
+            "nemochonk::gdp_replay_commit_lanes: expected 3D qkv_gate [B={b}, K, C_all], got shape {:?}",
+            qkv_gate.shape()?.as_ref()
         )));
     }
     if native_gpu_active() {
@@ -878,7 +907,7 @@ pub fn gdp_replay_commit_lanes(
                 k_hat_tape.as_raw_ptr(),
                 v_tape.as_raw_ptr(),
                 g_beta_tape.as_raw_ptr(),
-                conv_state_tape.as_raw_ptr(),
+                qkv_gate.as_raw_ptr(),
                 keep_steps.as_ptr(),
                 b,
                 out_conv_ptrs.as_mut_ptr(),
@@ -906,6 +935,13 @@ pub fn gdp_replay_commit_lanes(
                 rec_states_out,
             });
         }
+        unsafe {
+            for p in out_conv_ptrs.into_iter().chain(out_rec_ptrs) {
+                if !p.is_null() {
+                    sys::mlx_array_delete(p);
+                }
+            }
+        }
     }
 
     let rec_stacked = if b == 1 {
@@ -918,8 +954,7 @@ pub fn gdp_replay_commit_lanes(
         let refs: Vec<&MxArray> = expanded.iter().collect();
         MxArray::concatenate_many(refs, Some(0))?
     };
-    let cs = conv_state_tape.shape()?;
-    let k_max = cs[1] as u32;
+    let k_max = k_hat_tape.shape_at(1)? as u32;
     let mut conv_states_out = Vec::with_capacity(b);
     let mut rec_states_out = Vec::with_capacity(b);
     for (lane, &keep_raw) in keep_steps.iter().enumerate() {
@@ -932,17 +967,31 @@ pub fn gdp_replay_commit_lanes(
             lane as u32,
             keep,
         )?);
+        let c_conv = conv_states_in[lane].shape_at(1)?;
+        let conv_dt = conv_states_in[lane].dtype()?;
         if keep == 0 {
             conv_states_out.push(conv_states_in[lane].deep_copy()?);
+        } else if keep < 3 {
+            let li = lane as i64;
+            let k_i64 = i64::from(keep);
+            let old_tail = conv_states_in[lane].slice(&[k_i64, 0], &[3, c_conv])?;
+            let mut new_head = qkv_gate
+                .slice(&[li, 0, 0], &[li + 1, k_i64, c_conv])?
+                .squeeze(Some(&[0]))?;
+            if new_head.dtype()? != conv_dt {
+                new_head = new_head.astype(conv_dt)?;
+            }
+            conv_states_out.push(MxArray::concatenate(&old_tail, &new_head, 0)?);
         } else {
             let li = lane as i64;
-            let si = i64::from(keep - 1);
-            conv_states_out.push(
-                conv_state_tape
-                    .slice(&[li, si, 0, 0], &[li + 1, si + 1, cs[2], cs[3]])?
-                    .squeeze(Some(&[0, 1]))?
-                    .deep_copy()?,
-            );
+            let k_i64 = i64::from(keep);
+            let mut win = qkv_gate
+                .slice(&[li, k_i64 - 3, 0], &[li + 1, k_i64, c_conv])?
+                .squeeze(Some(&[0]))?;
+            if win.dtype()? != conv_dt {
+                win = win.astype(conv_dt)?;
+            }
+            conv_states_out.push(win.deep_copy()?);
         }
     }
     Ok(GdpReplayCommitLanesOutputs {
@@ -4320,6 +4369,300 @@ pub fn dsa_flat_overlay_mqa(
     }
     MxArray::from_float32(&out, &[q_count as i64, h_q as i64, 256])?.astype(DType::BFloat16)
 }
+
+/// Batched multi-lane CUDA flat+overlay Lightning Indexer top-k (`1 <= B <= 8`, `D = 128`):
+/// scores all `B` lanes across `k_base[b][0..base_lens[b]] U {ov_k_steps[s][b] : s in 0..ov_len}`
+/// with zero `concatenate` launches and returns `[B, topk]` Int32 (`-1` padded for dense lanes).
+///
+/// Returns `Ok(None)` cleanly off CUDA or if the native CUDA kernel rejects the call
+/// so callers fall back to the per-lane flat+overlay path.
+#[allow(clippy::too_many_arguments)]
+pub fn dsa_flat_overlay_indexer_topk_lanes_cuda(
+    q_idx: &MxArray,
+    weights: &MxArray,
+    k_base: &[&MxArray],
+    ks_base: Option<&[&MxArray]>,
+    ov_k_steps: &[&MxArray],
+    ov_ks_steps: Option<&[&MxArray]>,
+    base_lens: &[i32],
+    topk: i32,
+    is_fp8: bool,
+) -> Result<Option<MxArray>> {
+    if !crate::accelerator::cuda_ops_available() || !cuda_kernels_available() {
+        return Ok(None);
+    }
+    let num_lanes = k_base.len();
+    if num_lanes == 0 || num_lanes > 8 || base_lens.len() != num_lanes || topk < 1 {
+        return Ok(None);
+    }
+    let b_i64 = num_lanes as i64;
+    if q_idx.ndim()? != 3
+        || q_idx.dtype()? != DType::BFloat16
+        || q_idx.shape_at(0)? != b_i64
+        || q_idx.shape_at(1)? < 1
+        || q_idx.shape_at(2)? != 128
+    {
+        return Ok(None);
+    }
+    let h_idx = q_idx.shape_at(1)?;
+    let w_dt = weights.dtype()?;
+    if weights.ndim()? != 2
+        || (w_dt != DType::BFloat16 && w_dt != DType::Float32)
+        || weights.shape_at(0)? != b_i64
+        || weights.shape_at(1)? != h_idx
+    {
+        return Ok(None);
+    }
+    let expected_k_dt = if is_fp8 {
+        DType::Uint8
+    } else {
+        DType::BFloat16
+    };
+    for (&kb, &bl) in k_base.iter().zip(base_lens.iter()) {
+        if bl < 0
+            || kb.ndim()? != 2
+            || kb.dtype()? != expected_k_dt
+            || kb.shape_at(0)? < i64::from(bl)
+            || kb.shape_at(1)? != 128
+        {
+            return Ok(None);
+        }
+    }
+    let ov_len = ov_k_steps.len();
+    for step_k in ov_k_steps {
+        if step_k.ndim()? != 2
+            || step_k.dtype()? != expected_k_dt
+            || step_k.shape_at(0)? != b_i64
+            || step_k.shape_at(1)? != 128
+        {
+            return Ok(None);
+        }
+    }
+    if is_fp8 {
+        let Some(ksb) = ks_base else {
+            return Ok(None);
+        };
+        if ksb.len() != num_lanes {
+            return Ok(None);
+        }
+        for (&ks, &bl) in ksb.iter().zip(base_lens.iter()) {
+            if ks.dtype()? != DType::Uint8 {
+                return Ok(None);
+            }
+            let valid = match ks.ndim()? {
+                1 => ks.shape_at(0)? >= i64::from(bl),
+                2 => ks.shape_at(0)? >= i64::from(bl) && ks.shape_at(1)? == 1,
+                _ => false,
+            };
+            if !valid {
+                return Ok(None);
+            }
+        }
+        if ov_len > 0 {
+            let Some(ov_ks) = ov_ks_steps else {
+                return Ok(None);
+            };
+            if ov_ks.len() != ov_len {
+                return Ok(None);
+            }
+            for step_ks in ov_ks {
+                if step_ks.dtype()? != DType::Uint8 {
+                    return Ok(None);
+                }
+                let valid = match step_ks.ndim()? {
+                    1 => step_ks.shape_at(0)? == b_i64,
+                    2 => step_ks.shape_at(0)? == b_i64 && step_ks.shape_at(1)? == 1,
+                    _ => false,
+                };
+                if !valid {
+                    return Ok(None);
+                }
+            }
+        }
+    } else if ks_base.is_some() || ov_ks_steps.is_some() {
+        return Ok(None);
+    }
+
+    let k_base_ptrs: Vec<*mut sys::mlx_array> = k_base.iter().map(|a| a.as_raw_ptr()).collect();
+    let ks_base_ptrs: Vec<*mut sys::mlx_array> = ks_base
+        .map(|s| s.iter().map(|a| a.as_raw_ptr()).collect())
+        .unwrap_or_default();
+    let ov_k_ptrs: Vec<*mut sys::mlx_array> = ov_k_steps.iter().map(|a| a.as_raw_ptr()).collect();
+    let ov_ks_ptrs: Vec<*mut sys::mlx_array> = ov_ks_steps
+        .map(|s| s.iter().map(|a| a.as_raw_ptr()).collect())
+        .unwrap_or_default();
+
+    let mut out_ptr = std::ptr::null_mut();
+    let ok = unsafe {
+        sys::mlx_nemochonk_dsa_flat_overlay_indexer_topk_lanes_cuda(
+            q_idx.as_raw_ptr(),
+            weights.as_raw_ptr(),
+            k_base_ptrs.as_ptr(),
+            if is_fp8 {
+                ks_base_ptrs.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+            if ov_len > 0 {
+                ov_k_ptrs.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+            if is_fp8 && ov_len > 0 {
+                ov_ks_ptrs.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+            base_lens.as_ptr(),
+            ov_len as i32,
+            num_lanes as i32,
+            topk,
+            is_fp8,
+            &mut out_ptr,
+        )
+    };
+    if ok && !out_ptr.is_null() {
+        return Ok(Some(MxArray::from_handle(
+            out_ptr,
+            "nemochonk::dsa_flat_overlay_indexer_topk_lanes_cuda",
+        )?));
+    }
+    if !out_ptr.is_null() {
+        unsafe {
+            sys::mlx_array_delete(out_ptr);
+        }
+    }
+    Ok(None)
+}
+
+/// Batched multi-lane CUDA flat+overlay MQA (`1 <= B <= 8`, `D = 256`, BF16):
+/// attends all `B` lanes across `k_base[b][0..base_lens[b]] U {ov_k_steps[s][b] : s in 0..ov_len}`
+/// (dense when `topk_indices` is `None` or `base_lens[b] + ov_len <= topk`, sparse over
+/// `topk_indices[b, 0..topk]` otherwise) with zero `concatenate` launches.
+///
+/// Returns `Ok(Some([B, H_q, 256] BF16))`, or `Ok(None)` cleanly off CUDA / if native FFI
+/// returns `false`.
+#[allow(clippy::too_many_arguments)]
+pub fn dsa_flat_overlay_mqa_lanes_cuda(
+    q: &MxArray,
+    k_base: &[&MxArray],
+    v_base: &[&MxArray],
+    ov_k_steps: &[&MxArray],
+    ov_v_steps: &[&MxArray],
+    topk_indices: Option<&MxArray>,
+    base_lens: &[i32],
+    topk: i32,
+    scale: f32,
+) -> Result<Option<MxArray>> {
+    if !crate::accelerator::cuda_ops_available() || !cuda_kernels_available() {
+        return Ok(None);
+    }
+    let num_lanes = k_base.len();
+    if num_lanes == 0
+        || num_lanes > 8
+        || v_base.len() != num_lanes
+        || base_lens.len() != num_lanes
+        || ov_k_steps.len() != ov_v_steps.len()
+        || !scale.is_finite()
+    {
+        return Ok(None);
+    }
+    let b_i64 = num_lanes as i64;
+    if q.ndim()? != 3
+        || q.dtype()? != DType::BFloat16
+        || q.shape_at(0)? != b_i64
+        || q.shape_at(1)? < 1
+        || q.shape_at(2)? != 256
+    {
+        return Ok(None);
+    }
+    for ((&kb, &vb), &bl) in k_base.iter().zip(v_base.iter()).zip(base_lens.iter()) {
+        if bl < 0
+            || kb.ndim()? != 2
+            || vb.ndim()? != 2
+            || kb.dtype()? != DType::BFloat16
+            || vb.dtype()? != DType::BFloat16
+            || kb.shape_at(0)? < i64::from(bl)
+            || vb.shape_at(0)? < i64::from(bl)
+            || kb.shape_at(1)? != 256
+            || vb.shape_at(1)? != 256
+        {
+            return Ok(None);
+        }
+    }
+    let ov_len = ov_k_steps.len();
+    for (&sk, &sv) in ov_k_steps.iter().zip(ov_v_steps.iter()) {
+        if sk.ndim()? != 2
+            || sv.ndim()? != 2
+            || sk.dtype()? != DType::BFloat16
+            || sv.dtype()? != DType::BFloat16
+            || sk.shape_at(0)? != b_i64
+            || sv.shape_at(0)? != b_i64
+            || sk.shape_at(1)? != 256
+            || sv.shape_at(1)? != 256
+        {
+            return Ok(None);
+        }
+    }
+    if let Some(tk) = topk_indices {
+        if topk < 1
+            || tk.ndim()? != 2
+            || tk.dtype()? != DType::Int32
+            || tk.shape_at(0)? != b_i64
+            || tk.shape_at(1)? != i64::from(topk)
+        {
+            return Ok(None);
+        }
+    } else if topk < 0 {
+        return Ok(None);
+    }
+
+    let k_base_ptrs: Vec<*mut sys::mlx_array> = k_base.iter().map(|a| a.as_raw_ptr()).collect();
+    let v_base_ptrs: Vec<*mut sys::mlx_array> = v_base.iter().map(|a| a.as_raw_ptr()).collect();
+    let ov_k_ptrs: Vec<*mut sys::mlx_array> = ov_k_steps.iter().map(|a| a.as_raw_ptr()).collect();
+    let ov_v_ptrs: Vec<*mut sys::mlx_array> = ov_v_steps.iter().map(|a| a.as_raw_ptr()).collect();
+
+    let mut out_ptr = std::ptr::null_mut();
+    let ok = unsafe {
+        sys::mlx_nemochonk_dsa_flat_overlay_mqa_lanes_cuda(
+            q.as_raw_ptr(),
+            k_base_ptrs.as_ptr(),
+            v_base_ptrs.as_ptr(),
+            if ov_len > 0 {
+                ov_k_ptrs.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+            if ov_len > 0 {
+                ov_v_ptrs.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+            topk_indices.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+            base_lens.as_ptr(),
+            ov_len as i32,
+            num_lanes as i32,
+            topk,
+            scale,
+            &mut out_ptr,
+        )
+    };
+    if ok && !out_ptr.is_null() {
+        return Ok(Some(MxArray::from_handle(
+            out_ptr,
+            "nemochonk::dsa_flat_overlay_mqa_lanes_cuda",
+        )?));
+    }
+    if !out_ptr.is_null() {
+        unsafe {
+            sys::mlx_array_delete(out_ptr);
+        }
+    }
+    Ok(None)
+}
+
+pub use self::dsa_flat_overlay_indexer_topk_lanes_cuda as nemochonk_dsa_flat_overlay_indexer_topk_lanes_cuda;
+pub use self::dsa_flat_overlay_mqa_lanes_cuda as nemochonk_dsa_flat_overlay_mqa_lanes_cuda;
 
 // ============================================================================
 // 4. MoE: ClampedReLU2, Router, MXFP4 MoE Decode

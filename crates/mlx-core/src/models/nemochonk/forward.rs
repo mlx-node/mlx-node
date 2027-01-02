@@ -2158,7 +2158,7 @@ pub(crate) fn forward_decode_paged_batched_device_cached(
                             k_hat_tape: res.k_hat_tape,
                             v_tape: res.v_tape,
                             g_beta_tape: res.g_beta_tape,
-                            conv_state_tape: res.conv_state_tape,
+                            qkv_gate,
                         });
                         let out_2d = res.out.reshape(&[q_i64, gdp_out_dim])?;
                         nc_kernels::bf16_linear(&out_2d, &gdp.wo, 0.0)?

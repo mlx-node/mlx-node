@@ -1385,13 +1385,11 @@ class NemochonkGdpVerifyDeferredLanes final : public mlx::core::fast::Custom {
     const int K = inputs[0].shape(1);
     const int H = static_cast<int>(H_);
     const int n_H = static_cast<int>(n_H_);
-    const int C_conv = static_cast<int>(H_ * (128u + n_H_ * 128u + n_H_ * 64u));
     return {
         Shape{B, K, H * 64},
         Shape{B, K, H, n_H, 128},
         Shape{B, K, H, n_H, 64},
         Shape{B, K, H, 1 + n_H},
-        Shape{B, K, 3, C_conv},
     };
   }
 
@@ -1474,8 +1472,7 @@ class NemochonkGdpVerifyDeferredLanes final : public mlx::core::fast::Custom {
       enc.set_output_array(outputs[1], 22);
       enc.set_output_array(outputs[2], 23);
       enc.set_output_array(outputs[3], 24);
-      enc.set_output_array(outputs[4], 25);
-      enc.set_bytes(lane_params, 26);
+      enc.set_bytes(lane_params, 25);
       enc.dispatch_threadgroups(MTL::Size(H_ * 4u, L, 1), MTL::Size(128, 1, 1));
     }
 
@@ -1648,7 +1645,7 @@ class NemochonkGdpReplayCommitLanes final : public mlx::core::fast::Custom {
     auto& d = mlx::core::metal::device(s.device);
     auto& enc = mlx::core::metal::get_command_encoder(s);
 
-    // inputs: [k_hat_tape, v_tape, g_beta_tape, conv_state_tape,
+    // inputs: [k_hat_tape, v_tape, g_beta_tape, qkv_gate,
     //          conv_in_0..B-1, rec_in_0..B-1]
     // outputs: [conv_out_0..B-1, rec_out_0..B-1]
     std::vector<array> scratch;
@@ -1658,6 +1655,7 @@ class NemochonkGdpReplayCommitLanes final : public mlx::core::fast::Custom {
       o.set_data(mlx::core::allocator::malloc(o.nbytes()));
     }
 
+    const uint32_t C_all = static_cast<uint32_t>(bound[3].shape(2));
     const uint32_t dummy = 0u;
     auto* pipe = get_nc_pipe(d, NcKernel::GdpReplayCommitLanes).pipe;
     for (uint32_t b0 = 0u; b0 < B_; b0 += 4u) {
@@ -1667,7 +1665,7 @@ class NemochonkGdpReplayCommitLanes final : public mlx::core::fast::Custom {
         keep4[li] = keep_steps_[b0 + li];
       }
       const NemochonkGdpParams lane_params{
-          L, K_, H_, n_H_, 128u, 64u, C_conv_, 0u, K_, b0,
+          L, K_, H_, n_H_, 128u, 64u, C_conv_, C_all, K_, b0,
           0.0f, 0.0f, 0u, 0u, 0u, 0u};
 
       enc.set_compute_pipeline_state(pipe);
@@ -7189,16 +7187,14 @@ extern "C" bool mlx_nemochonk_gdp_verify_deferred_lanes(
     mlx_array** out_y,
     mlx_array** out_k_hat_tape,
     mlx_array** out_v_tape,
-    mlx_array** out_g_beta_tape,
-    mlx_array** out_conv_tape) {
-  if (!out_y || !out_k_hat_tape || !out_v_tape || !out_g_beta_tape || !out_conv_tape || b == 0u) {
+    mlx_array** out_g_beta_tape) {
+  if (!out_y || !out_k_hat_tape || !out_v_tape || !out_g_beta_tape || b == 0u) {
     return false;
   }
   *out_y = nullptr;
   *out_k_hat_tape = nullptr;
   *out_v_tape = nullptr;
   *out_g_beta_tape = nullptr;
-  *out_conv_tape = nullptr;
 #ifdef MLX_NODE_METAL_ENABLED
   try {
     if (!metal_gpu_active() || !qkv_gate || !decay_beta || !conv_w || !a_log ||
@@ -7291,25 +7287,21 @@ extern "C" bool mlx_nemochonk_gdp_verify_deferred_lanes(
         {Shape{B, K, H * 64},
          Shape{B, K, H, n_H, 128},
          Shape{B, K, H, n_H, 64},
-         Shape{B, K, H, 1 + n_H},
-         Shape{B, K, 3, C_conv}},
+         Shape{B, K, H, 1 + n_H}},
         {mlx::core::bfloat16,
          mlx::core::float32,
          mlx::core::float32,
-         mlx::core::float32,
-         mlx::core::bfloat16},
+         mlx::core::float32},
         prim, std::move(in));
 
     auto oy = std::make_unique<array>(std::move(res[0]));
     auto okt = std::make_unique<array>(std::move(res[1]));
     auto ovt = std::make_unique<array>(std::move(res[2]));
     auto ogbt = std::make_unique<array>(std::move(res[3]));
-    auto oct = std::make_unique<array>(std::move(res[4]));
     *out_y = reinterpret_cast<mlx_array*>(oy.release());
     *out_k_hat_tape = reinterpret_cast<mlx_array*>(okt.release());
     *out_v_tape = reinterpret_cast<mlx_array*>(ovt.release());
     *out_g_beta_tape = reinterpret_cast<mlx_array*>(ogbt.release());
-    *out_conv_tape = reinterpret_cast<mlx_array*>(oct.release());
     return true;
   } catch (const std::exception& e) {
     std::cerr << "mlx_nemochonk_gdp_verify_deferred_lanes: " << e.what() << std::endl;
@@ -7321,7 +7313,7 @@ extern "C" bool mlx_nemochonk_gdp_verify_deferred_lanes(
   return mlx_node::nemochonk_cuda::gdp_verify_deferred_lanes(
       qkv_gate, decay_beta, conv_w, a_log, dt_bias, o_norm_w, conv_states_in,
       rec_states_in, b, num_householder, decay_lower_bound, norm_eps, out_y,
-      out_k_hat_tape, out_v_tape, out_g_beta_tape, out_conv_tape);
+      out_k_hat_tape, out_v_tape, out_g_beta_tape);
 #else
   (void)qkv_gate; (void)decay_beta; (void)conv_w; (void)a_log; (void)dt_bias;
   (void)o_norm_w; (void)conv_states_in; (void)rec_states_in; (void)b;
@@ -7336,7 +7328,7 @@ extern "C" bool mlx_nemochonk_gdp_replay_commit_lanes(
     mlx_array* k_hat_tape,
     mlx_array* v_tape,
     mlx_array* g_beta_tape,
-    mlx_array* conv_state_tape,
+    mlx_array* qkv_gate,
     const uint32_t* keep_steps,
     size_t b,
     mlx_array** out_conv_states,
@@ -7349,19 +7341,19 @@ extern "C" bool mlx_nemochonk_gdp_replay_commit_lanes(
 #ifdef MLX_NODE_METAL_ENABLED
   try {
     if (!metal_gpu_active() || !rec_states_in || !conv_states_in || !k_hat_tape ||
-        !v_tape || !g_beta_tape || !conv_state_tape || !keep_steps ||
+        !v_tape || !g_beta_tape || !qkv_gate || !keep_steps ||
         b > static_cast<size_t>(INT32_MAX)) {
       return false;
     }
     const auto& kt = *reinterpret_cast<array*>(k_hat_tape);
     const auto& vt = *reinterpret_cast<array*>(v_tape);
     const auto& gbt = *reinterpret_cast<array*>(g_beta_tape);
-    const auto& ct = *reinterpret_cast<array*>(conv_state_tape);
+    const auto& qkv = *reinterpret_cast<array*>(qkv_gate);
 
     if (kt.ndim() != 5 || kt.dtype() != mlx::core::float32 ||
         vt.ndim() != 5 || vt.dtype() != mlx::core::float32 ||
         gbt.ndim() != 4 || gbt.dtype() != mlx::core::float32 ||
-        ct.ndim() != 4 || ct.dtype() != mlx::core::bfloat16) {
+        qkv.ndim() != 3 || qkv.dtype() != mlx::core::bfloat16) {
       return false;
     }
 
@@ -7377,8 +7369,7 @@ extern "C" bool mlx_nemochonk_gdp_replay_commit_lanes(
         vt.shape(3) != n_H || vt.shape(4) != 64 ||
         gbt.shape(0) != B || gbt.shape(1) != K || gbt.shape(2) != H ||
         gbt.shape(3) != 1 + n_H ||
-        ct.shape(0) != B || ct.shape(1) != K || ct.shape(2) != 3 ||
-        ct.shape(3) != C_conv) {
+        qkv.shape(0) != B || qkv.shape(1) != K || qkv.shape(2) < C_conv) {
       return false;
     }
 
@@ -7387,7 +7378,7 @@ extern "C" bool mlx_nemochonk_gdp_replay_commit_lanes(
     in.push_back(kt);
     in.push_back(vt);
     in.push_back(gbt);
-    in.push_back(ct);
+    in.push_back(qkv);
 
     for (size_t i = 0u; i < b; ++i) {
       if (!conv_states_in[i]) return false;
@@ -7457,10 +7448,10 @@ extern "C" bool mlx_nemochonk_gdp_replay_commit_lanes(
 #elif defined(MLX_NODE_CUDA_ENABLED)
   return mlx_node::nemochonk_cuda::gdp_replay_commit_lanes(
       rec_states_in, conv_states_in, k_hat_tape, v_tape, g_beta_tape,
-      conv_state_tape, keep_steps, b, out_conv_states, out_rec_states);
+      qkv_gate, keep_steps, b, out_conv_states, out_rec_states);
 #else
   (void)rec_states_in; (void)conv_states_in; (void)k_hat_tape; (void)v_tape;
-  (void)g_beta_tape; (void)conv_state_tape; (void)keep_steps; (void)b;
+  (void)g_beta_tape; (void)qkv_gate; (void)keep_steps; (void)b;
   return false;
 #endif
 }

@@ -376,8 +376,10 @@ pub struct NemoChonkGdpDeferredLayerTape {
     pub v_tape: MxArray,
     /// Per-step decay + Householder betas: `[B, K, H, 1 + n_H]` Float32.
     pub g_beta_tape: MxArray,
-    /// Per-step trailing conv1d window: `[B, K, 3, C_conv]` BFloat16.
-    pub conv_state_tape: MxArray,
+    /// Per-step projected QKV+gate inputs: `[B, K, C_all]` BFloat16 (replaces redundant
+    /// `[B, K, 3, C_conv]` conv-state tape; trailing 3-step conv window is reconstructed
+    /// directly from `conv_states_in` + `qkv_gate[:, 0..keep, 0..C_conv]` on commit).
+    pub qkv_gate: MxArray,
 }
 
 /// Deferred-fold GDP tape captured during batched multi-step speculative verification
@@ -454,12 +456,21 @@ impl NemoChonkGdpDeferredTape {
                     layer_tape.conv_states_in.len()
                 )));
             }
-            let cs = layer_tape.conv_state_tape.shape()?;
-            let k_max = cs[1] as usize;
-            if cs[0] as usize != b_dim {
+            let ks = layer_tape.k_hat_tape.shape()?;
+            if ks.len() < 2 || ks[0] as usize != b_dim {
                 return Err(Error::from_reason(format!(
-                    "NemoChonkGdpDeferredTape::commit_lanes_batch: layer {l} tape B={} != B={b_dim}",
-                    cs[0]
+                    "NemoChonkGdpDeferredTape::commit_lanes_batch: layer {l} k_hat_tape shape {:?} \
+                     does not match [B={b_dim}, K, ...]",
+                    ks.as_ref()
+                )));
+            }
+            let k_max = ks[1] as usize;
+            let qs = layer_tape.qkv_gate.shape()?;
+            if qs.len() != 3 || qs[0] as usize != b_dim || qs[1] as usize != k_max {
+                return Err(Error::from_reason(format!(
+                    "NemoChonkGdpDeferredTape::commit_lanes_batch: layer {l} qkv_gate shape {:?} \
+                     does not match [B={b_dim}, K={k_max}, C_all]",
+                    qs.as_ref()
                 )));
             }
             for &(lane, keep_steps, _) in requests {
@@ -497,21 +508,21 @@ impl NemoChonkGdpDeferredTape {
                         &layer_tape.k_hat_tape,
                         &layer_tape.v_tape,
                         &layer_tape.g_beta_tape,
-                        &layer_tape.conv_state_tape,
+                        &layer_tape.qkv_gate,
                         &[keep_u32],
                     )?
                 } else {
                     let kt_1 = layer_tape.k_hat_tape.slice_axis(0, li, li + 1)?;
                     let vt_1 = layer_tape.v_tape.slice_axis(0, li, li + 1)?;
                     let gbt_1 = layer_tape.g_beta_tape.slice_axis(0, li, li + 1)?;
-                    let ct_1 = layer_tape.conv_state_tape.slice_axis(0, li, li + 1)?;
+                    let qkv_1 = layer_tape.qkv_gate.slice_axis(0, li, li + 1)?;
                     nc_kernels::gdp_replay_commit_lanes(
                         &[&layer_tape.rec_states_in[lane]],
                         &[&layer_tape.conv_states_in[lane]],
                         &kt_1,
                         &vt_1,
                         &gbt_1,
-                        &ct_1,
+                        &qkv_1,
                         &[keep_u32],
                     )?
                 };
@@ -546,7 +557,7 @@ impl NemoChonkGdpDeferredTape {
                     &layer_tape.k_hat_tape,
                     &layer_tape.v_tape,
                     &layer_tape.g_beta_tape,
-                    &layer_tape.conv_state_tape,
+                    &layer_tape.qkv_gate,
                     &keep_all,
                 )?;
                 let mut rec_slots: Vec<Option<MxArray>> =
@@ -1502,5 +1513,129 @@ mod tests {
         cache.append(&k64, &v64, None).expect("reserved append");
         assert_eq!(cache.len(), 64);
         assert_eq!(cache.capacity(), 5120);
+    }
+
+    #[test]
+    fn gdp_deferred_tape_commit_reconstructs_conv_window_from_qkv_gate() {
+        use super::{NemoChonkGdpDeferredLayerTape, NemoChonkGdpDeferredTape};
+
+        let b = 4usize;
+        let k = 4usize;
+        let h = 2usize;
+        let n_h = 2usize;
+        let c_conv = h * (128 + n_h * 128 + n_h * 64);
+        let c_all = c_conv + h * 64;
+
+        // Distinct per-lane, per-row patterns so any indexing/slicing error is immediately visible.
+        let mut rec_states_in = Vec::with_capacity(b);
+        let mut conv_states_in = Vec::with_capacity(b);
+        let mut conv_in_vals = Vec::with_capacity(b);
+        for lane in 0..b {
+            rec_states_in
+                .push(MxArray::zeros(&[h as i64, 64, 128], Some(DType::Float32)).expect("rec_in"));
+            let mut vals = vec![0.0f32; 3 * c_conv];
+            for r in 0..3 {
+                let tag = ((lane + 1) * 16 + r + 1) as f32;
+                for c in 0..c_conv {
+                    vals[r * c_conv + c] = tag;
+                }
+            }
+            conv_states_in.push(
+                MxArray::from_float32(&vals, &[3, c_conv as i64])
+                    .expect("conv_in f32")
+                    .astype(DType::BFloat16)
+                    .expect("conv_in bf16"),
+            );
+            conv_in_vals.push(vals);
+        }
+
+        let mut qkv_vals = vec![0.0f32; b * k * c_all];
+        for lane in 0..b {
+            for step in 0..k {
+                let tag = ((lane + 1) * 16 + 8 + step) as f32;
+                for c in 0..c_conv {
+                    qkv_vals[(lane * k + step) * c_all + c] = tag;
+                }
+            }
+        }
+        let qkv_gate = MxArray::from_float32(&qkv_vals, &[b as i64, k as i64, c_all as i64])
+            .expect("qkv f32")
+            .astype(DType::BFloat16)
+            .expect("qkv bf16");
+        let k_hat_tape = MxArray::zeros(
+            &[b as i64, k as i64, h as i64, n_h as i64, 128],
+            Some(DType::Float32),
+        )
+        .expect("k_hat");
+        let v_tape = MxArray::zeros(
+            &[b as i64, k as i64, h as i64, n_h as i64, 64],
+            Some(DType::Float32),
+        )
+        .expect("v_tape");
+        let g_beta_tape = MxArray::ones(
+            &[b as i64, k as i64, h as i64, (1 + n_h) as i64],
+            Some(DType::Float32),
+        )
+        .expect("g_beta");
+
+        let tape = NemoChonkGdpDeferredTape {
+            layers: vec![NemoChonkGdpDeferredLayerTape {
+                rec_states_in,
+                conv_states_in,
+                k_hat_tape,
+                v_tape,
+                g_beta_tape,
+                qkv_gate,
+            }],
+        };
+
+        let expected_row_tags = |lane: usize, keep: usize| -> [f32; 3] {
+            let base = (lane + 1) * 16;
+            match keep {
+                0 => [(base + 1) as f32, (base + 2) as f32, (base + 3) as f32],
+                1 => [(base + 2) as f32, (base + 3) as f32, (base + 8) as f32],
+                2 => [(base + 3) as f32, (base + 8) as f32, (base + 9) as f32],
+                3 => [(base + 8) as f32, (base + 9) as f32, (base + 10) as f32],
+                4 => [(base + 9) as f32, (base + 10) as f32, (base + 11) as f32],
+                _ => unreachable!(),
+            }
+        };
+
+        // Multi-lane batch commit covering keep = 0, 1, 2, 4.
+        let batch_reqs = [(0usize, 0usize, 10), (1, 1, 11), (2, 2, 12), (3, 4, 14)];
+        let committed = tape.commit_lanes_batch(&batch_reqs).expect("batch commit");
+        for (req_i, &(lane, keep, _)) in batch_reqs.iter().enumerate() {
+            let got = committed[req_i].layers[0]
+                .conv_state
+                .astype(DType::Float32)
+                .expect("f32")
+                .to_float32_vec()
+                .expect("vec");
+            let want_tags = expected_row_tags(lane, keep);
+            for (r, &wt) in want_tags.iter().enumerate() {
+                assert_eq!(got[r * c_conv], wt, "batch lane={lane} keep={keep} row={r}");
+                assert_eq!(
+                    got[(r + 1) * c_conv - 1],
+                    wt,
+                    "batch lane={lane} keep={keep} row={r} tail"
+                );
+            }
+        }
+
+        // Single-lane extraction from B > 1 (`requests.len() == 1 && b_dim > 1`) for keep = 3.
+        let solo = tape
+            .commit_lanes_batch(&[(2, 3, 13)])
+            .expect("solo commit from B=4");
+        let got_solo = solo[0].layers[0]
+            .conv_state
+            .astype(DType::Float32)
+            .expect("f32")
+            .to_float32_vec()
+            .expect("vec");
+        let want_solo = expected_row_tags(2, 3);
+        for (r, &wt) in want_solo.iter().enumerate() {
+            assert_eq!(got_solo[r * c_conv], wt, "solo lane=2 keep=3 row={r}");
+        }
+        let _ = conv_in_vals;
     }
 }

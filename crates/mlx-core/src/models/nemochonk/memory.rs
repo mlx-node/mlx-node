@@ -897,6 +897,12 @@ impl NemoChonkInner {
                     } else {
                         0
                     })
+                    .saturating_add(lane.lookup_index.heap_bytes())
+                    .saturating_add(
+                        lane.decoded_text_mirror
+                            .as_ref()
+                            .map_or(0, |(_, s)| s.capacity() as u64),
+                    )
             })
             .fold(0u64, u64::saturating_add);
         let candidate_bytes =

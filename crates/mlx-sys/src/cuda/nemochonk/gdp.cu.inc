@@ -1230,7 +1230,6 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_gdp_verify_deferred_
     float* __restrict__ k_hat_tape,
     float* __restrict__ v_tape,
     float* __restrict__ g_beta_tape,
-    nv_bfloat16* __restrict__ conv_state_tape,
     unsigned int L,
     unsigned int b0,
     unsigned int K,
@@ -1302,7 +1301,6 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_gdp_verify_deferred_
 
   for (unsigned int t = 0u; t < K; ++t) {
     const size_t step_bth = (static_cast<size_t>(global_b) * K + t) * H + h;
-    const size_t ct_step_base = (static_cast<size_t>(global_b) * K + t) * 3u * C_conv;
 
     for (unsigned int vec = warp; vec < qk_vecs; vec += 4u) {
       const size_t c0 = (vec == 0u)
@@ -1313,12 +1311,6 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_gdp_verify_deferred_
       const uint2 x2 = load_tap4(static_cast<int>(t) - 1, c0);
       const uint2 x3 = load_tap4(static_cast<int>(t), c0);
       const float4 act = conv4_silu_bf16x4(x0, x1, x2, x3, conv_w_raw, c0, cw_is_f32);
-      if (v_split == 0u) {
-        *reinterpret_cast<uint2*>(conv_state_tape + ct_step_base + c0) = x1;
-        *reinterpret_cast<uint2*>(conv_state_tape + ct_step_base + C_conv + c0) = x2;
-        *reinterpret_cast<uint2*>(
-            conv_state_tape + ct_step_base + 2u * static_cast<size_t>(C_conv) + c0) = x3;
-      }
       const float sum_sq = warp_sum(dot4(act, act));
       if (vec == 0u) {
         const float inv = (1.0f / sqrtf(sum_sq + 1e-6f)) * kInvSqrtDk;
@@ -1348,10 +1340,6 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_gdp_verify_deferred_
         *reinterpret_cast<float4*>(&sh.v[m * 16u + lane * 4u]) = act;
         const size_t v_dst = (step_bth * n_H + m) * kDv + v_base + lane * 4u;
         *reinterpret_cast<float4*>(v_tape + v_dst) = act;
-        *reinterpret_cast<uint2*>(conv_state_tape + ct_step_base + c0) = x1;
-        *reinterpret_cast<uint2*>(conv_state_tape + ct_step_base + C_conv + c0) = x2;
-        *reinterpret_cast<uint2*>(
-            conv_state_tape + ct_step_base + 2u * static_cast<size_t>(C_conv) + c0) = x3;
       }
     }
     __syncthreads();
@@ -1427,7 +1415,6 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_verify_deferred_
     float* __restrict__ k_hat_tape,
     float* __restrict__ v_tape,
     float* __restrict__ g_beta_tape,
-    nv_bfloat16* __restrict__ conv_state_tape,
     unsigned int L,
     unsigned int b0,
     unsigned int K,
@@ -1501,7 +1488,6 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_verify_deferred_
 
   for (unsigned int t = 0u; t < K; ++t) {
     const size_t step_bth = (static_cast<size_t>(global_b) * K + t) * H + h;
-    const size_t ct_step_base = (static_cast<size_t>(global_b) * K + t) * 3u * C_conv;
 
     for (unsigned int vec = warp; vec < total_vecs; vec += 8u) {
       if (vec <= n_H) {
@@ -1513,10 +1499,6 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_verify_deferred_
         const uint2 x2 = load_tap4(static_cast<int>(t) - 1, c0);
         const uint2 x3 = load_tap4(static_cast<int>(t), c0);
         const float4 act = conv4_silu_bf16x4(x0, x1, x2, x3, conv_w_raw, c0, cw_is_f32);
-        *reinterpret_cast<uint2*>(conv_state_tape + ct_step_base + c0) = x1;
-        *reinterpret_cast<uint2*>(conv_state_tape + ct_step_base + C_conv + c0) = x2;
-        *reinterpret_cast<uint2*>(
-            conv_state_tape + ct_step_base + 2u * static_cast<size_t>(C_conv) + c0) = x3;
         const float sum_sq = warp_sum(dot4(act, act));
         if (vec == 0u) {
           const float inv = (1.0f / sqrtf(sum_sq + 1e-6f)) * kInvSqrtDk;
@@ -1542,10 +1524,6 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_verify_deferred_
         *reinterpret_cast<float4*>(&sh.v[m * kDv + lane * 4u]) = act;
         const size_t v_dst = (step_bth * n_H + m) * kDv + lane * 4u;
         *reinterpret_cast<float4*>(v_tape + v_dst) = act;
-        *reinterpret_cast<uint2*>(conv_state_tape + ct_step_base + c0) = x1;
-        *reinterpret_cast<uint2*>(conv_state_tape + ct_step_base + C_conv + c0) = x2;
-        *reinterpret_cast<uint2*>(
-            conv_state_tape + ct_step_base + 2u * static_cast<size_t>(C_conv) + c0) = x3;
       }
     }
     __syncthreads();
@@ -1715,7 +1693,7 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_gdp_replay_commit_la
     const float* __restrict__ k_hat_tape,
     const float* __restrict__ v_tape,
     const float* __restrict__ g_beta_tape,
-    const nv_bfloat16* __restrict__ conv_state_tape,
+    const nv_bfloat16* __restrict__ qkv_gate,
     PtrArray8 conv_in_ptrs,
     PtrArray8 rec_in_ptrs,
     PtrArray8 conv_out_ptrs,
@@ -1726,7 +1704,8 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_gdp_replay_commit_la
     unsigned int K,
     unsigned int H,
     unsigned int n_H,
-    unsigned int C_conv) {
+    unsigned int C_conv,
+    unsigned int C_all) {
   using namespace nc_gdp;
   const unsigned int h = blockIdx.x >> 2u;
   const unsigned int v_split = blockIdx.x & 3u;
@@ -1749,20 +1728,58 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_gdp_replay_commit_la
   const unsigned int warp = tid >> 5u;
   const unsigned int v_row0 = v_split * 16u + warp * 4u;
 
-  // Part 1: Coalesced uint4 copy of conv_state_out [3, C_conv] BF16 across all H*4 CTAs.
-  // In-place aliasing safe: keep == 0 skips self-copy; keep > 0 reads only conv_state_tape.
-  const uint4* conv_src_u4 = reinterpret_cast<const uint4*>(
-      (keep == 0u)
-          ? conv_state_in
-          : (conv_state_tape +
-             (static_cast<size_t>(global_b) * K + (keep - 1u)) * 3u * C_conv));
-  uint4* conv_dst_u4 = reinterpret_cast<uint4*>(conv_state_out);
-  if (conv_dst_u4 != conv_src_u4) {
-    const size_t total_conv_u4 = (3u * static_cast<size_t>(C_conv)) >> 3u;
+  // Part 1: Race-free column-owned register load-before-store rebuild of conv_state_out [3, C_conv] BF16.
+  // In-place aliasing safe even when conv_state_out == conv_state_in and keep in {1, 2}:
+  // each thread owns disjoint column `col`, loads all 3 rows (step_pos = keep - 3 + {0, 1, 2})
+  // into registers FIRST, and ONLY THEN stores rows 0..2 to conv_state_out.
+  if (keep > 0u || conv_state_out != conv_state_in) {
+    const int keep_i = static_cast<int>(keep);
+    const int s0 = keep_i - 3;
+    const int s1 = keep_i - 2;
+    const int s2 = keep_i - 1;
+    const size_t qkv_b_base = static_cast<size_t>(global_b) * K * C_all;
+    const nv_bfloat16* row_src0 = (s0 < 0)
+        ? (conv_state_in + static_cast<size_t>(s0 + 3) * C_conv)
+        : (qkv_gate + qkv_b_base + static_cast<size_t>(s0) * C_all);
+    const nv_bfloat16* row_src1 = (s1 < 0)
+        ? (conv_state_in + static_cast<size_t>(s1 + 3) * C_conv)
+        : (qkv_gate + qkv_b_base + static_cast<size_t>(s1) * C_all);
+    const nv_bfloat16* row_src2 = (s2 < 0)
+        ? (conv_state_in + static_cast<size_t>(s2 + 3) * C_conv)
+        : (qkv_gate + qkv_b_base + static_cast<size_t>(s2) * C_all);
+
     const size_t conv_stride = static_cast<size_t>(H * 4u) * 128u;
-    for (size_t idx = static_cast<size_t>(blockIdx.x) * 128u + tid;
-         idx < total_conv_u4; idx += conv_stride) {
-      conv_dst_u4[idx] = conv_src_u4[idx];
+    if (((C_conv & 7u) == 0u) && ((C_all & 7u) == 0u)) {
+      const size_t cols_u4 = static_cast<size_t>(C_conv) >> 3u;
+      const uint4* src0_u4 = reinterpret_cast<const uint4*>(row_src0);
+      const uint4* src1_u4 = reinterpret_cast<const uint4*>(row_src1);
+      const uint4* src2_u4 = reinterpret_cast<const uint4*>(row_src2);
+      uint4* dst0_u4 = reinterpret_cast<uint4*>(conv_state_out);
+      uint4* dst1_u4 = reinterpret_cast<uint4*>(conv_state_out + C_conv);
+      uint4* dst2_u4 = reinterpret_cast<uint4*>(conv_state_out + 2u * static_cast<size_t>(C_conv));
+      for (size_t col = static_cast<size_t>(blockIdx.x) * 128u + tid;
+           col < cols_u4; col += conv_stride) {
+        const uint4 r0 = src0_u4[col];
+        const uint4 r1 = src1_u4[col];
+        const uint4 r2 = src2_u4[col];
+        dst0_u4[col] = r0;
+        dst1_u4[col] = r1;
+        dst2_u4[col] = r2;
+      }
+    } else {
+      const size_t cols = static_cast<size_t>(C_conv);
+      nv_bfloat16* dst0 = conv_state_out;
+      nv_bfloat16* dst1 = conv_state_out + C_conv;
+      nv_bfloat16* dst2 = conv_state_out + 2u * static_cast<size_t>(C_conv);
+      for (size_t col = static_cast<size_t>(blockIdx.x) * 128u + tid;
+           col < cols; col += conv_stride) {
+        const nv_bfloat16 r0 = row_src0[col];
+        const nv_bfloat16 r1 = row_src1[col];
+        const nv_bfloat16 r2 = row_src2[col];
+        dst0[col] = r0;
+        dst1[col] = r1;
+        dst2[col] = r2;
+      }
     }
   }
 

@@ -193,6 +193,16 @@ CUfunction dsa_kernel(cu::Device& device, std::string_view entry) {
           "nc_dsa_paged_mqa_prefill_dense_tc_cuda<0>",
           "nc_dsa_paged_mqa_prefill_dense_tc_cuda<1>",
           "nc_dsa_paged_mqa_prefill_dense_tc_cuda<2>",
+          // 14-16. Multi-Lane Flat+Overlay DSA Indexer & MQA (MTP Draft)
+          "nc_dsa_flat_overlay_indexer_score_lanes_cuda<false, false>",
+          "nc_dsa_flat_overlay_indexer_score_lanes_cuda<false, true>",
+          "nc_dsa_flat_overlay_indexer_score_lanes_cuda<true, false>",
+          "nc_dsa_flat_overlay_indexer_score_lanes_cuda<true, true>",
+          "nc_dsa_indexer_select_radix11_lanes_cuda",
+          "nc_dsa_indexer_select_radix11_part_lanes_cuda",
+          "nc_dsa_indexer_select_radix11_merge_lanes_cuda",
+          "nc_dsa_flat_overlay_mqa_lanes_splitk_cuda<false>",
+          "nc_dsa_flat_overlay_mqa_lanes_splitk_cuda<true>",
       };
 
       const std::string_view src(
@@ -602,8 +612,9 @@ inline uint32_t choose_mqa_k_splits(
 inline uint32_t choose_tc_mqa_k_splits(
     uint32_t Q, uint32_t h_tiles, uint32_t work_keys, int sm_count) {
   const uint32_t base_blocks = Q * h_tiles;
-  if (Q >= 32u || work_keys < 128u ||
-      base_blocks >= std::max<uint32_t>(48u, static_cast<uint32_t>(sm_count))) {
+  const uint32_t target_blocks =
+      std::max<uint32_t>(48u, static_cast<uint32_t>(sm_count));
+  if (Q >= 64u || work_keys < 128u || base_blocks >= target_blocks) {
     return 1u;
   }
   uint32_t want = 1u;
@@ -618,7 +629,9 @@ inline uint32_t choose_tc_mqa_k_splits(
   } else if (base_blocks <= 16u) {
     want = 4u;
   } else {
-    want = 2u;
+    const uint32_t min_splits =
+        (target_blocks + base_blocks - 1u) / base_blocks;
+    want = std::max<uint32_t>(2u, std::min<uint32_t>(4u, min_splits));
   }
   const uint32_t max_by_keys = std::max<uint32_t>(1u, (work_keys + 63u) / 64u);
   return std::min(want, max_by_keys);
@@ -3709,6 +3722,663 @@ class NemochonkDsaPagedMqaPrefillLseCuda final : public Primitive {
   uint32_t max_seq_len_hint_;
 };
 
+struct DsaPtrArray8 {
+  uint64_t p[8];
+};
+struct DsaU32Array8 {
+  uint32_t v[8];
+};
+static_assert(sizeof(DsaPtrArray8) == 64 && alignof(DsaPtrArray8) == 8);
+static_assert(sizeof(DsaU32Array8) == 32 && alignof(DsaU32Array8) == 4);
+
+inline uint64_t dsa_dev_ptr_u64(const array& a) {
+  return static_cast<uint64_t>(
+      reinterpret_cast<uintptr_t>(mlx::core::gpu_ptr<void>(a)));
+}
+
+// ============================================================================
+// 5b. Multi-Lane Flat Base + Overlay Indexer Top-K Primitive (MTP Draft)
+// ============================================================================
+class NemochonkDsaFlatOverlayIndexerTopkLanesCuda final
+    : public UnaryPrimitive {
+ public:
+  NemochonkDsaFlatOverlayIndexerTopkLanesCuda(
+      Stream stream,
+      uint32_t B,
+      uint32_t ov_len,
+      uint32_t topk,
+      bool is_fp8,
+      std::vector<uint32_t> base_lens)
+      : UnaryPrimitive(stream),
+        B_(B),
+        ov_len_(ov_len),
+        topk_(topk),
+        is_fp8_(is_fp8),
+        base_lens_(std::move(base_lens)) {}
+
+  DEFINE_NAME(NemochonkDsaFlatOverlayIndexerTopkLanesCuda)
+
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs =
+        dynamic_cast<const NemochonkDsaFlatOverlayIndexerTopkLanesCuda*>(&other);
+    return rhs && B_ == rhs->B_ && ov_len_ == rhs->ov_len_ &&
+        topk_ == rhs->topk_ && is_fp8_ == rhs->is_fp8_ &&
+        base_lens_ == rhs->base_lens_;
+  }
+
+  std::vector<Shape> output_shapes(const std::vector<array>&) override {
+    return {Shape{static_cast<int>(B_), static_cast<int>(topk_)}};
+  }
+
+  void eval_cpu(const std::vector<array>&, array&) override {
+    throw std::runtime_error(
+        "NemochonkDsaFlatOverlayIndexerTopkLanesCuda requires CUDA");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, array& out) override {
+    auto& encoder = cu::get_command_encoder(stream());
+
+    // inputs layout:
+    //   [0]: q_idx [B, H_idx, 128] BF16
+    //   [1]: weights [B, H_idx] BF16/F32
+    //   [..]: k_base[li] for each li with base_lens_[li] > 0
+    //   [..]: ks_base[li] for each li with base_lens_[li] > 0 (only if is_fp8_)
+    //   [..]: ov_k_steps[0..ov_len_]
+    //   [..]: ov_ks_steps[0..ov_len_] (only if is_fp8_)
+    const bool w_f32 = (inputs[1].dtype() == float32);
+    array q_b = cu::ensure_row_contiguous_aligned<16>(inputs[0], stream(), encoder);
+    array w_b = w_f32
+        ? cu::ensure_row_contiguous_aligned<4>(inputs[1], stream(), encoder)
+        : cu::ensure_row_contiguous_aligned<2>(inputs[1], stream(), encoder);
+
+    size_t idx = 2u;
+    std::vector<std::optional<array>> kb_ins(B_);
+    std::vector<std::optional<array>> ksb_ins(B_);
+    for (uint32_t i = 0u; i < B_; ++i) {
+      if (base_lens_[i] > 0u) {
+        kb_ins[i].emplace(
+            cu::ensure_row_contiguous_aligned<16>(inputs[idx++], stream(), encoder));
+      }
+    }
+    if (is_fp8_) {
+      for (uint32_t i = 0u; i < B_; ++i) {
+        if (base_lens_[i] > 0u) {
+          ksb_ins[i].emplace(
+              cu::ensure_row_contiguous_aligned<1>(inputs[idx++], stream(), encoder));
+        }
+      }
+    }
+    std::vector<array> ovk_ins;
+    std::vector<array> ovks_ins;
+    ovk_ins.reserve(ov_len_);
+    for (uint32_t s = 0u; s < ov_len_; ++s) {
+      ovk_ins.push_back(
+          cu::ensure_row_contiguous_aligned<16>(inputs[idx++], stream(), encoder));
+    }
+    if (is_fp8_) {
+      ovks_ins.reserve(ov_len_);
+      for (uint32_t s = 0u; s < ov_len_; ++s) {
+        ovks_ins.push_back(
+            cu::ensure_row_contiguous_aligned<1>(inputs[idx++], stream(), encoder));
+      }
+    }
+
+    out.set_data(cu::malloc_async(out.nbytes(), encoder));
+
+    const uint32_t H_idx = static_cast<uint32_t>(q_b.shape(1));
+    const float idx_scale =
+        1.0f / std::sqrt(static_cast<float>(128u * H_idx));
+    const uint32_t fp8_round_q = is_fp8_ ? 1u : 0u;
+
+    uint32_t max_sparse_keys = 0u;
+    for (uint32_t i = 0u; i < B_; ++i) {
+      const uint32_t tot = base_lens_[i] + ov_len_;
+      if (tot > topk_) {
+        max_sparse_keys = std::max(max_sparse_keys, tot);
+      }
+    }
+
+    const int cuda_dev = encoder.device().cuda_device();
+    const int sm_count = device_sm_count(cuda_dev);
+    const uint32_t sm_u = static_cast<uint32_t>(std::max(1, sm_count));
+    constexpr uint32_t kNcPass1RegCacheElemsHost = 20u;
+
+    struct Stage2Plan {
+      bool active = false;
+      uint32_t num_parts = 1u;
+      uint32_t tg_part = 256u;
+      uint32_t tg_merge = 256u;
+    };
+    auto plan_2stage = [&](uint32_t n_lanes,
+                           uint32_t chunk_max_keys) -> Stage2Plan {
+      Stage2Plan pl;
+      if (chunk_max_keys == 0u || topk_ == 0u || topk_ > 8192u ||
+          chunk_max_keys <= std::max<uint32_t>(16384u, 2u * topk_)) {
+        return pl;
+      }
+      const uint32_t max_p_filter = chunk_max_keys / (2u * topk_);
+      const uint32_t max_p_cache = std::max<uint32_t>(
+          2u, (kNcPass1RegCacheElemsHost * 1024u) / topk_);
+      const uint32_t max_p = std::min<uint32_t>(
+          32u,
+          std::min<uint32_t>(
+              65536u / topk_, std::min(max_p_filter, max_p_cache)));
+      const uint32_t cache_p = (chunk_max_keys + 16383u) / 16384u;
+      uint32_t want_p = std::max<uint32_t>(2u, cache_p);
+      if (n_lanes < sm_u) {
+        const uint32_t occ_p = (sm_u + n_lanes - 1u) / n_lanes;
+        want_p = std::max(want_p, occ_p);
+      }
+      const uint32_t num_parts = std::min(max_p, want_p);
+      constexpr uint64_t kMaxCandElems = 4ull << 20; // 32 MiB cap across ids+scores
+      if (num_parts < 2u ||
+          static_cast<uint64_t>(n_lanes) * static_cast<uint64_t>(num_parts) *
+                  static_cast<uint64_t>(topk_) >
+              kMaxCandElems) {
+        return pl;
+      }
+      const uint32_t max_chunk = (chunk_max_keys + num_parts - 1u) / num_parts;
+      const uint32_t total_cands = num_parts * topk_;
+      pl.active = true;
+      pl.num_parts = num_parts;
+      pl.tg_part =
+          (max_chunk <= 4096u) ? 256u : ((max_chunk <= 8192u) ? 512u : 1024u);
+      pl.tg_merge =
+          (total_cands <= 4096u) ? 256u : ((total_cands <= 8192u) ? 512u : 1024u);
+      return pl;
+    };
+
+    size_t max_cand_elems = 0u;
+    if (max_sparse_keys > 0u) {
+      for (uint32_t b0 = 0u; b0 < B_; b0 += 8u) {
+        const uint32_t L = std::min<uint32_t>(8u, B_ - b0);
+        uint32_t chunk_max_sparse = 0u;
+        for (uint32_t li = 0u; li < L; ++li) {
+          const uint32_t tot = base_lens_[b0 + li] + ov_len_;
+          if (tot > topk_) {
+            chunk_max_sparse = std::max(chunk_max_sparse, tot);
+          }
+        }
+        const auto pl = plan_2stage(L, chunk_max_sparse);
+        if (pl.active) {
+          max_cand_elems = std::max<size_t>(
+              max_cand_elems,
+              static_cast<size_t>(L) * static_cast<size_t>(pl.num_parts) *
+                  static_cast<size_t>(topk_));
+        }
+      }
+    }
+
+    const uint32_t score_stride = (max_sparse_keys > 0u)
+        ? std::max<uint32_t>(32u, round_up_32(max_sparse_keys))
+        : 0u;
+    std::optional<array> scores_ws;
+    std::optional<array> cand_ids_ws;
+    std::optional<array> cand_scores_ws;
+    if (max_sparse_keys > 0u) {
+      const size_t need_scores =
+          static_cast<size_t>(B_) * static_cast<size_t>(score_stride);
+      auto& ws = get_dsa_workspace(cuda_dev, stream().index);
+      uint64_t my_gen = 0;
+      size_t alloc_bytes = 0;
+      {
+        std::lock_guard<std::mutex> lk(ws.mu);
+        my_gen = ++ws.use_gen;
+        ws.ensure_locked(need_scores, max_cand_elems, 0u, 0u, encoder);
+        scores_ws.emplace(*ws.scores);
+        if (max_cand_elems > 0u) {
+          cand_ids_ws.emplace(*ws.cand_ids);
+          cand_scores_ws.emplace(*ws.cand_scores);
+        }
+        alloc_bytes = ws.allocated_bytes_locked();
+      }
+      encoder.add_temporary(*scores_ws);
+      if (cand_ids_ws) {
+        encoder.add_temporary(*cand_ids_ws);
+        encoder.add_temporary(*cand_scores_ws);
+      }
+      schedule_dsa_idle_release(ws, my_gen, alloc_bytes, encoder);
+
+      static constexpr const char* kScoreEntries[2][2] = {
+          {"nc_dsa_flat_overlay_indexer_score_lanes_cuda<false, false>",
+           "nc_dsa_flat_overlay_indexer_score_lanes_cuda<false, true>"},
+          {"nc_dsa_flat_overlay_indexer_score_lanes_cuda<true, false>",
+           "nc_dsa_flat_overlay_indexer_score_lanes_cuda<true, true>"},
+      };
+      auto fn_score = dsa_kernel(
+          encoder.device(), kScoreEntries[w_f32 ? 1 : 0][is_fp8_ ? 1 : 0]);
+      ensure_smem_carveout(fn_score, 0);
+
+      DsaPtrArray8 ov_k_ptrs{};
+      DsaPtrArray8 ov_ks_ptrs{};
+      for (uint32_t s = 0u; s < ov_len_; ++s) {
+        ov_k_ptrs.p[s] = dsa_dev_ptr_u64(ovk_ins[s]);
+        if (is_fp8_) {
+          ov_ks_ptrs.p[s] = dsa_dev_ptr_u64(ovks_ins[s]);
+        }
+      }
+
+      for (uint32_t b0 = 0u; b0 < B_; b0 += 8u) {
+        const uint32_t L = std::min<uint32_t>(8u, B_ - b0);
+        uint32_t chunk_max_sparse = 0u;
+        DsaPtrArray8 k_base_ptrs{};
+        DsaPtrArray8 ks_base_ptrs{};
+        DsaU32Array8 base_lens_chunk{};
+
+        for (uint32_t li = 0u; li < L; ++li) {
+          const uint32_t lane = b0 + li;
+          const uint32_t bl = base_lens_[lane];
+          base_lens_chunk.v[li] = bl;
+          if (bl + ov_len_ > topk_) {
+            chunk_max_sparse = std::max(chunk_max_sparse, bl + ov_len_);
+          }
+          if (bl > 0u) {
+            k_base_ptrs.p[li] = dsa_dev_ptr_u64(*kb_ins[lane]);
+            if (is_fp8_) {
+              ks_base_ptrs.p[li] = dsa_dev_ptr_u64(*ksb_ins[lane]);
+            }
+          }
+        }
+        if (chunk_max_sparse == 0u) {
+          continue;
+        }
+
+        encoder.set_input_array(q_b);
+        encoder.set_input_array(w_b);
+        for (uint32_t li = 0u; li < L; ++li) {
+          const uint32_t lane = b0 + li;
+          if (base_lens_[lane] > 0u) {
+            encoder.set_input_array(*kb_ins[lane]);
+            if (is_fp8_) {
+              encoder.set_input_array(*ksb_ins[lane]);
+            }
+          }
+        }
+        for (uint32_t s = 0u; s < ov_len_; ++s) {
+          encoder.set_input_array(ovk_ins[s]);
+          if (is_fp8_) {
+            encoder.set_input_array(ovks_ins[s]);
+          }
+        }
+        encoder.set_output_array(*scores_ws);
+
+        cu::KernelArgs args;
+        args.append(q_b);
+        args.append(w_b);
+        args.append_ptr(&k_base_ptrs);
+        args.append_ptr(&ks_base_ptrs);
+        args.append_ptr(&ov_k_ptrs);
+        args.append_ptr(&ov_ks_ptrs);
+        args.append_ptr(&base_lens_chunk);
+        args.append(*scores_ws);
+        args.append<uint32_t>(L);
+        args.append<uint32_t>(b0);
+        args.append<uint32_t>(ov_len_);
+        args.append<uint32_t>(H_idx);
+        args.append<uint32_t>(topk_);
+        args.append<uint32_t>(score_stride);
+        args.append<float>(idx_scale);
+        args.append<uint32_t>(fp8_round_q);
+        const uint32_t grid_x = (chunk_max_sparse + 31u) / 32u;
+        encoder.add_kernel_node_raw(
+            fn_score, dim3(grid_x, L, 1), dim3(256, 1, 1), {}, 0, args.args());
+      }
+    }
+
+    auto fn_select = dsa_kernel(
+        encoder.device(), "nc_dsa_indexer_select_radix11_lanes_cuda");
+    ensure_smem_carveout(fn_select, 100);
+    CUfunction fn_part = nullptr;
+    CUfunction fn_merge = nullptr;
+    if (max_cand_elems > 0u) {
+      fn_part = dsa_kernel(
+          encoder.device(), "nc_dsa_indexer_select_radix11_part_lanes_cuda");
+      fn_merge = dsa_kernel(
+          encoder.device(), "nc_dsa_indexer_select_radix11_merge_lanes_cuda");
+      ensure_smem_carveout(fn_part, 100);
+      ensure_smem_carveout(fn_merge, 100);
+    }
+
+    for (uint32_t b0 = 0u; b0 < B_; b0 += 8u) {
+      const uint32_t L = std::min<uint32_t>(8u, B_ - b0);
+      uint32_t chunk_max_sparse = 0u;
+      DsaU32Array8 total_lens_chunk{};
+      for (uint32_t li = 0u; li < L; ++li) {
+        const uint32_t tot = base_lens_[b0 + li] + ov_len_;
+        total_lens_chunk.v[li] = tot;
+        if (tot > topk_) {
+          chunk_max_sparse = std::max(chunk_max_sparse, tot);
+        }
+      }
+
+      const auto pl = plan_2stage(L, chunk_max_sparse);
+      if (pl.active) {
+        encoder.set_input_array(*scores_ws);
+        encoder.set_output_array(*cand_ids_ws);
+        encoder.set_output_array(*cand_scores_ws);
+
+        cu::KernelArgs pargs;
+        pargs.append(*scores_ws);
+        pargs.append(*cand_ids_ws);
+        pargs.append(*cand_scores_ws);
+        pargs.append_ptr(&total_lens_chunk);
+        pargs.append<uint32_t>(L);
+        pargs.append<uint32_t>(b0);
+        pargs.append<uint32_t>(topk_);
+        pargs.append<uint32_t>(chunk_max_sparse);
+        pargs.append<uint32_t>(score_stride);
+        pargs.append<uint32_t>(pl.num_parts);
+        encoder.add_kernel_node_raw(
+            fn_part, dim3(L, pl.num_parts, 1), dim3(pl.tg_part, 1, 1), {}, 0,
+            pargs.args());
+
+        encoder.set_input_array(*cand_ids_ws);
+        encoder.set_input_array(*cand_scores_ws);
+        encoder.set_output_array(out);
+        // WAR barriers on all reusable workspace buffers consumed in this chunk.
+        encoder.set_output_array(*scores_ws);
+        encoder.set_output_array(*cand_ids_ws);
+        encoder.set_output_array(*cand_scores_ws);
+
+        cu::KernelArgs margs;
+        margs.append(*cand_ids_ws);
+        margs.append(*cand_scores_ws);
+        margs.append(out);
+        margs.append_ptr(&total_lens_chunk);
+        margs.append<uint32_t>(L);
+        margs.append<uint32_t>(b0);
+        margs.append<uint32_t>(topk_);
+        margs.append<uint32_t>(pl.num_parts);
+        encoder.add_kernel_node_raw(
+            fn_merge, dim3(L, 1, 1), dim3(pl.tg_merge, 1, 1), {}, 0,
+            margs.args());
+      } else {
+        const uint32_t tg_select = (chunk_max_sparse <= 4096u)
+            ? 256u
+            : ((chunk_max_sparse <= 8192u) ? 512u : 1024u);
+        if (scores_ws) {
+          encoder.set_input_array(*scores_ws);
+          // WAR barrier on reusable workspace buffer before any subsequent op writes it.
+          encoder.set_output_array(*scores_ws);
+        }
+        if (cand_ids_ws) {
+          encoder.set_output_array(*cand_ids_ws);
+          encoder.set_output_array(*cand_scores_ws);
+        }
+        encoder.set_output_array(out);
+
+        cu::KernelArgs args;
+        if (scores_ws) {
+          args.append(*scores_ws);
+        } else {
+          args.append<CUdeviceptr>(0);
+        }
+        args.append(out);
+        args.append_ptr(&total_lens_chunk);
+        args.append<uint32_t>(L);
+        args.append<uint32_t>(b0);
+        args.append<uint32_t>(topk_);
+        args.append<uint32_t>(score_stride);
+        encoder.add_kernel_node_raw(
+            fn_select, dim3(L, 1, 1), dim3(tg_select, 1, 1), {}, 0, args.args());
+      }
+    }
+  }
+
+ private:
+  uint32_t B_;
+  uint32_t ov_len_;
+  uint32_t topk_;
+  bool is_fp8_;
+  std::vector<uint32_t> base_lens_;
+};
+
+// ============================================================================
+// 5c. Multi-Lane Flat Base + Overlay Split-K MQA Primitive (MTP Draft)
+// ============================================================================
+class NemochonkDsaFlatOverlayMqaLanesCuda final : public UnaryPrimitive {
+ public:
+  NemochonkDsaFlatOverlayMqaLanesCuda(
+      Stream stream,
+      uint32_t B,
+      uint32_t ov_len,
+      uint32_t topk,
+      float sm_scale,
+      bool has_topk,
+      std::vector<uint32_t> base_lens)
+      : UnaryPrimitive(stream),
+        B_(B),
+        ov_len_(ov_len),
+        topk_(topk),
+        sm_scale_(sm_scale),
+        has_topk_(has_topk),
+        base_lens_(std::move(base_lens)) {}
+
+  DEFINE_NAME(NemochonkDsaFlatOverlayMqaLanesCuda)
+
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs =
+        dynamic_cast<const NemochonkDsaFlatOverlayMqaLanesCuda*>(&other);
+    return rhs && B_ == rhs->B_ && ov_len_ == rhs->ov_len_ &&
+        topk_ == rhs->topk_ && sm_scale_ == rhs->sm_scale_ &&
+        has_topk_ == rhs->has_topk_ && base_lens_ == rhs->base_lens_;
+  }
+
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    return {inputs[0].shape()};
+  }
+
+  void eval_cpu(const std::vector<array>&, array&) override {
+    throw std::runtime_error(
+        "NemochonkDsaFlatOverlayMqaLanesCuda requires CUDA");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, array& out) override {
+    auto& encoder = cu::get_command_encoder(stream());
+
+    // inputs layout:
+    //   [0]: q [B, H_q, 256] BF16
+    //   [..]: (k_base[li], v_base[li]) for each li with base_lens_[li] > 0
+    //   [..]: (ov_k_steps[s], ov_v_steps[s]) for s = 0..ov_len_-1
+    //   [last]: topk_indices [B, topk] Int32 (if has_topk_)
+    const uint32_t H_q_in = static_cast<uint32_t>(inputs[0].shape(1));
+    uint64_t q_row_stride = static_cast<uint64_t>(H_q_in) * 256ull;
+    array q_b = prepare_row_strided<16>(
+        inputs[0], static_cast<size_t>(H_q_in) * 256u, q_row_stride,
+        stream(), encoder);
+
+    size_t idx = 1u;
+    std::vector<std::optional<array>> kb_ins(B_);
+    std::vector<std::optional<array>> vb_ins(B_);
+    for (uint32_t i = 0u; i < B_; ++i) {
+      if (base_lens_[i] > 0u) {
+        kb_ins[i].emplace(
+            cu::ensure_row_contiguous_aligned<16>(inputs[idx++], stream(), encoder));
+        vb_ins[i].emplace(
+            cu::ensure_row_contiguous_aligned<16>(inputs[idx++], stream(), encoder));
+      }
+    }
+    std::vector<array> ovk_ins;
+    std::vector<array> ovv_ins;
+    ovk_ins.reserve(ov_len_);
+    ovv_ins.reserve(ov_len_);
+    for (uint32_t s = 0u; s < ov_len_; ++s) {
+      ovk_ins.push_back(
+          cu::ensure_row_contiguous_aligned<16>(inputs[idx++], stream(), encoder));
+      ovv_ins.push_back(
+          cu::ensure_row_contiguous_aligned<16>(inputs[idx++], stream(), encoder));
+    }
+    std::optional<array> tk_b;
+    if (has_topk_) {
+      tk_b.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[idx++], stream(), encoder));
+    }
+
+    out.set_data(cu::malloc_async(out.nbytes(), encoder));
+
+    const uint32_t H_q = static_cast<uint32_t>(q_b.shape(1));
+    const uint32_t head_groups = (H_q + 1u) / 2u;
+
+    uint32_t max_work_keys = 0u;
+    bool any_sparse_lane = false;
+    for (uint32_t i = 0u; i < B_; ++i) {
+      const uint32_t tot = base_lens_[i] + ov_len_;
+      if (has_topk_ && tot > topk_) {
+        any_sparse_lane = true;
+        max_work_keys = std::max(max_work_keys, topk_);
+      } else {
+        max_work_keys = std::max(max_work_keys, tot);
+      }
+    }
+    const bool use_sparse_kernel = has_topk_ && any_sparse_lane;
+
+    const int cuda_dev = encoder.device().cuda_device();
+    const int sm_count = device_sm_count(cuda_dev);
+    const uint32_t k_splits =
+        choose_mqa_k_splits(B_, head_groups, max_work_keys, sm_count);
+
+    auto fn_s1 = dsa_kernel(
+        encoder.device(),
+        use_sparse_kernel
+            ? "nc_dsa_flat_overlay_mqa_lanes_splitk_cuda<true>"
+            : "nc_dsa_flat_overlay_mqa_lanes_splitk_cuda<false>");
+    ensure_smem_carveout(fn_s1, 0);
+
+    DsaPtrArray8 ov_k_ptrs{};
+    DsaPtrArray8 ov_v_ptrs{};
+    for (uint32_t s = 0u; s < ov_len_; ++s) {
+      ov_k_ptrs.p[s] = dsa_dev_ptr_u64(ovk_ins[s]);
+      ov_v_ptrs.p[s] = dsa_dev_ptr_u64(ovv_ins[s]);
+    }
+
+    std::optional<array> po_ws;
+    std::optional<array> pm_ws;
+    std::optional<array> pl_ws;
+    if (k_splits > 1u) {
+      const size_t need_part = static_cast<size_t>(B_) *
+          static_cast<size_t>(H_q) * static_cast<size_t>(k_splits);
+      auto& ws = get_dsa_workspace(cuda_dev, stream().index);
+      uint64_t my_gen = 0;
+      size_t alloc_bytes = 0;
+      {
+        std::lock_guard<std::mutex> lk(ws.mu);
+        my_gen = ++ws.use_gen;
+        ws.ensure_locked(0u, 0u, 0u, need_part, encoder);
+        po_ws.emplace(*ws.partial_o);
+        pm_ws.emplace(*ws.partial_m);
+        pl_ws.emplace(*ws.partial_l);
+        alloc_bytes = ws.allocated_bytes_locked();
+      }
+      encoder.add_temporary(*po_ws);
+      encoder.add_temporary(*pm_ws);
+      encoder.add_temporary(*pl_ws);
+      schedule_dsa_idle_release(ws, my_gen, alloc_bytes, encoder);
+    }
+
+    for (uint32_t b0 = 0u; b0 < B_; b0 += 8u) {
+      const uint32_t L = std::min<uint32_t>(8u, B_ - b0);
+      DsaPtrArray8 k_base_ptrs{};
+      DsaPtrArray8 v_base_ptrs{};
+      DsaU32Array8 base_lens_chunk{};
+
+      encoder.set_input_array(q_b);
+      for (uint32_t li = 0u; li < L; ++li) {
+        const uint32_t lane = b0 + li;
+        const uint32_t bl = base_lens_[lane];
+        base_lens_chunk.v[li] = bl;
+        if (bl > 0u) {
+          encoder.set_input_array(*kb_ins[lane]);
+          encoder.set_input_array(*vb_ins[lane]);
+          k_base_ptrs.p[li] = dsa_dev_ptr_u64(*kb_ins[lane]);
+          v_base_ptrs.p[li] = dsa_dev_ptr_u64(*vb_ins[lane]);
+        }
+      }
+      for (uint32_t s = 0u; s < ov_len_; ++s) {
+        encoder.set_input_array(ovk_ins[s]);
+        encoder.set_input_array(ovv_ins[s]);
+      }
+      if (use_sparse_kernel) {
+        encoder.set_input_array(*tk_b);
+      }
+      if (k_splits == 1u) {
+        encoder.set_output_array(out);
+      } else {
+        encoder.set_output_array(*po_ws);
+        encoder.set_output_array(*pm_ws);
+        encoder.set_output_array(*pl_ws);
+      }
+
+      cu::KernelArgs args;
+      args.append(q_b);
+      args.append_ptr(&k_base_ptrs);
+      args.append_ptr(&v_base_ptrs);
+      args.append_ptr(&ov_k_ptrs);
+      args.append_ptr(&ov_v_ptrs);
+      if (use_sparse_kernel) {
+        args.append(*tk_b);
+      } else {
+        args.append<CUdeviceptr>(0);
+      }
+      args.append_ptr(&base_lens_chunk);
+      if (k_splits == 1u) {
+        args.append(out);
+        args.append<CUdeviceptr>(0);
+        args.append<CUdeviceptr>(0);
+        args.append<CUdeviceptr>(0);
+      } else {
+        args.append<CUdeviceptr>(0);
+        args.append(*po_ws);
+        args.append(*pm_ws);
+        args.append(*pl_ws);
+      }
+      args.append<uint32_t>(L);
+      args.append<uint32_t>(b0);
+      args.append<uint32_t>(H_q);
+      args.append<uint32_t>(head_groups);
+      args.append<uint32_t>(ov_len_);
+      args.append<uint32_t>(topk_);
+      args.append<uint32_t>(k_splits);
+      args.append<float>(sm_scale_);
+      args.append<uint64_t>(q_row_stride);
+      encoder.add_kernel_node_raw(
+          fn_s1, dim3(L, head_groups, k_splits), dim3(256, 1, 1), {}, 0,
+          args.args());
+    }
+
+    if (k_splits > 1u) {
+      auto fn_red = dsa_kernel(encoder.device(), "nc_dsa_mqa_reduce_cuda");
+      ensure_smem_carveout(fn_red, 0);
+      encoder.set_input_array(*po_ws);
+      encoder.set_input_array(*pm_ws);
+      encoder.set_input_array(*pl_ws);
+      encoder.set_output_array(out);
+      // WAR barriers on reusable split-K workspace buffers.
+      encoder.set_output_array(*po_ws);
+      encoder.set_output_array(*pm_ws);
+      encoder.set_output_array(*pl_ws);
+
+      cu::KernelArgs rargs;
+      rargs.append(*po_ws);
+      rargs.append(*pm_ws);
+      rargs.append(*pl_ws);
+      rargs.append(out);
+      rargs.append<uint32_t>(B_);
+      rargs.append<uint32_t>(H_q);
+      rargs.append<uint32_t>(k_splits);
+      encoder.add_kernel_node_raw(
+          fn_red, dim3(B_, H_q, 1), dim3(256, 1, 1), {}, 0, rargs.args());
+    }
+  }
+
+ private:
+  uint32_t B_;
+  uint32_t ov_len_;
+  uint32_t topk_;
+  float sm_scale_;
+  bool has_topk_;
+  std::vector<uint32_t> base_lens_;
+};
+
 // ============================================================================
 // 5. Flat Base + Overlay Split-K MQA Primitive (MTP Drafting, Dense & Sparse)
 // ============================================================================
@@ -5026,6 +5696,263 @@ extern "C" bool mlx_nemochonk_dsa_paged_mqa_prefill_sparse_lse_cuda(
   }
 }
 
+extern "C" bool mlx_nemochonk_dsa_flat_overlay_indexer_topk_lanes_cuda(
+    mlx_array* q_idx,
+    mlx_array* weights,
+    mlx_array* const* k_base_ptrs,
+    mlx_array* const* ks_base_ptrs,
+    mlx_array* const* ov_k_steps,
+    mlx_array* const* ov_ks_steps,
+    const int32_t* base_lens,
+    int32_t ov_len,
+    int32_t num_lanes,
+    int32_t topk,
+    bool is_fp8,
+    mlx_array** out_indices) {
+  if (out_indices) *out_indices = nullptr;
+  try {
+    using namespace mlx::core;
+    using namespace mlx_node::nemochonk_cuda;
+    if (!cuda_gpu_active() || !q_idx || !weights || !base_lens || !out_indices ||
+        num_lanes < 1 || ov_len < 0 || ov_len > 8 || topk < 1) {
+      return false;
+    }
+    const auto& qi_a = *reinterpret_cast<array*>(q_idx);
+    const auto& w_a = *reinterpret_cast<array*>(weights);
+    if (qi_a.ndim() != 3 || qi_a.dtype() != bfloat16 ||
+        qi_a.shape(0) != num_lanes || qi_a.shape(1) < 1 ||
+        qi_a.shape(2) != 128 || w_a.ndim() != 2 ||
+        !is_bf16_or_f32(w_a.dtype()) || w_a.shape(0) != num_lanes ||
+        w_a.shape(1) != qi_a.shape(1)) {
+      return false;
+    }
+
+    const Dtype k_dt = is_fp8 ? uint8 : bfloat16;
+    const uint32_t B = static_cast<uint32_t>(num_lanes);
+    const uint32_t ov_u = static_cast<uint32_t>(ov_len);
+
+    std::vector<uint32_t> blens(B);
+    uint32_t num_nonempty_base = 0u;
+    for (uint32_t i = 0u; i < B; ++i) {
+      if (base_lens[i] < 0) {
+        return false;
+      }
+      blens[i] = static_cast<uint32_t>(base_lens[i]);
+      if (blens[i] > 0u) {
+        ++num_nonempty_base;
+      }
+    }
+    if (num_nonempty_base > 0u && !k_base_ptrs) {
+      return false;
+    }
+    if (is_fp8 && num_nonempty_base > 0u && !ks_base_ptrs) {
+      return false;
+    }
+    if (ov_u > 0u && !ov_k_steps) {
+      return false;
+    }
+    if (is_fp8 && ov_u > 0u && !ov_ks_steps) {
+      return false;
+    }
+
+    std::vector<array> prim_inputs;
+    prim_inputs.reserve(
+        2u + num_nonempty_base * (is_fp8 ? 2u : 1u) + ov_u * (is_fp8 ? 2u : 1u));
+    prim_inputs.push_back(qi_a);
+    prim_inputs.push_back(w_a);
+
+    for (uint32_t i = 0u; i < B; ++i) {
+      if (blens[i] == 0u) continue;
+      if (!k_base_ptrs[i]) return false;
+      const auto& kb = *reinterpret_cast<array*>(k_base_ptrs[i]);
+      const bool valid_kb =
+          (kb.ndim() == 2 && kb.shape(0) >= base_lens[i] && kb.shape(1) == 128) ||
+          (kb.ndim() == 3 && kb.shape(0) == 1 && kb.shape(1) >= base_lens[i] &&
+           kb.shape(2) == 128);
+      if (kb.dtype() != k_dt || !valid_kb) {
+        return false;
+      }
+      prim_inputs.push_back(kb);
+    }
+    if (is_fp8) {
+      for (uint32_t i = 0u; i < B; ++i) {
+        if (blens[i] == 0u) continue;
+        if (!ks_base_ptrs[i]) return false;
+        const auto& ksb = *reinterpret_cast<array*>(ks_base_ptrs[i]);
+        const bool valid_ksb =
+            (ksb.ndim() == 1 && ksb.shape(0) >= base_lens[i]) ||
+            (ksb.ndim() == 2 && ksb.shape(0) >= base_lens[i] &&
+             ksb.shape(1) == 1) ||
+            (ksb.ndim() == 2 && ksb.shape(0) == 1 &&
+             ksb.shape(1) >= base_lens[i]) ||
+            (ksb.ndim() == 3 && ksb.shape(0) == 1 &&
+             ksb.shape(1) >= base_lens[i] && ksb.shape(2) == 1);
+        if (ksb.dtype() != uint8 || !valid_ksb) {
+          return false;
+        }
+        prim_inputs.push_back(ksb);
+      }
+    }
+    for (uint32_t s = 0u; s < ov_u; ++s) {
+      if (!ov_k_steps[s]) return false;
+      const auto& ovk = *reinterpret_cast<array*>(ov_k_steps[s]);
+      const bool valid_ovk =
+          (ovk.ndim() == 2 && ovk.shape(0) == num_lanes && ovk.shape(1) == 128) ||
+          (ovk.ndim() == 3 && ovk.shape(0) == num_lanes && ovk.shape(1) == 1 &&
+           ovk.shape(2) == 128);
+      if (ovk.dtype() != k_dt || !valid_ovk) {
+        return false;
+      }
+      prim_inputs.push_back(ovk);
+    }
+    if (is_fp8) {
+      for (uint32_t s = 0u; s < ov_u; ++s) {
+        if (!ov_ks_steps[s]) return false;
+        const auto& ovks = *reinterpret_cast<array*>(ov_ks_steps[s]);
+        const bool valid_ovks =
+            (ovks.ndim() == 1 && ovks.shape(0) == num_lanes) ||
+            (ovks.ndim() == 2 && ovks.shape(0) == num_lanes &&
+             ovks.shape(1) == 1) ||
+            (ovks.ndim() == 3 && ovks.shape(0) == num_lanes &&
+             ovks.shape(1) == 1 && ovks.shape(2) == 1);
+        if (ovks.dtype() != uint8 || !valid_ovks) {
+          return false;
+        }
+        prim_inputs.push_back(ovks);
+      }
+    }
+
+    auto stream = default_stream(Device::gpu);
+    auto prim = std::make_shared<NemochonkDsaFlatOverlayIndexerTopkLanesCuda>(
+        stream, B, ov_u, static_cast<uint32_t>(topk), is_fp8, std::move(blens));
+    auto res = array::make_arrays(
+        {Shape{num_lanes, topk}}, {int32}, prim, std::move(prim_inputs));
+    *out_indices = reinterpret_cast<mlx_array*>(new array(std::move(res[0])));
+    return true;
+  } catch (const std::exception& e) {
+    std::cerr << "mlx_nemochonk_dsa_flat_overlay_indexer_topk_lanes_cuda: "
+              << e.what() << std::endl;
+    return false;
+  } catch (...) {
+    return false;
+  }
+}
+
+extern "C" bool mlx_nemochonk_dsa_flat_overlay_mqa_lanes_cuda(
+    mlx_array* q,
+    mlx_array* const* k_base_ptrs,
+    mlx_array* const* v_base_ptrs,
+    mlx_array* const* ov_k_steps,
+    mlx_array* const* ov_v_steps,
+    mlx_array* topk_indices,
+    const int32_t* base_lens,
+    int32_t ov_len,
+    int32_t num_lanes,
+    int32_t topk,
+    float scale,
+    mlx_array** out) {
+  if (out) *out = nullptr;
+  try {
+    using namespace mlx::core;
+    using namespace mlx_node::nemochonk_cuda;
+    if (!cuda_gpu_active() || !q || !base_lens || !out || num_lanes < 1 ||
+        ov_len < 0 || ov_len > 8 || topk < 0 || !std::isfinite(scale)) {
+      return false;
+    }
+    const auto& q_a = *reinterpret_cast<array*>(q);
+    if (q_a.ndim() != 3 || q_a.dtype() != bfloat16 ||
+        q_a.shape(0) != num_lanes || q_a.shape(1) < 1 || q_a.shape(2) != 256) {
+      return false;
+    }
+
+    const uint32_t B = static_cast<uint32_t>(num_lanes);
+    const uint32_t ov_u = static_cast<uint32_t>(ov_len);
+    const bool has_topk = (topk_indices != nullptr);
+    if (has_topk && topk < 1) {
+      return false;
+    }
+
+    std::vector<uint32_t> blens(B);
+    uint32_t num_nonempty_base = 0u;
+    for (uint32_t i = 0u; i < B; ++i) {
+      if (base_lens[i] < 0) {
+        return false;
+      }
+      blens[i] = static_cast<uint32_t>(base_lens[i]);
+      if (blens[i] > 0u) {
+        ++num_nonempty_base;
+      }
+    }
+    if (num_nonempty_base > 0u && (!k_base_ptrs || !v_base_ptrs)) {
+      return false;
+    }
+    if (ov_u > 0u && (!ov_k_steps || !ov_v_steps)) {
+      return false;
+    }
+
+    std::vector<array> prim_inputs;
+    prim_inputs.reserve(1u + num_nonempty_base * 2u + ov_u * 2u + (has_topk ? 1u : 0u));
+    prim_inputs.push_back(q_a);
+
+    for (uint32_t i = 0u; i < B; ++i) {
+      if (blens[i] == 0u) continue;
+      if (!k_base_ptrs[i] || !v_base_ptrs[i]) return false;
+      const auto& kb = *reinterpret_cast<array*>(k_base_ptrs[i]);
+      const auto& vb = *reinterpret_cast<array*>(v_base_ptrs[i]);
+      if (kb.ndim() != 2 || kb.dtype() != bfloat16 ||
+          kb.shape(0) < base_lens[i] || kb.shape(1) != 256 ||
+          vb.ndim() != 2 || vb.dtype() != bfloat16 ||
+          vb.shape(0) < base_lens[i] || vb.shape(1) != 256) {
+        return false;
+      }
+      prim_inputs.push_back(kb);
+      prim_inputs.push_back(vb);
+    }
+    for (uint32_t s = 0u; s < ov_u; ++s) {
+      if (!ov_k_steps[s] || !ov_v_steps[s]) return false;
+      const auto& ovk = *reinterpret_cast<array*>(ov_k_steps[s]);
+      const auto& ovv = *reinterpret_cast<array*>(ov_v_steps[s]);
+      const bool valid_ovk =
+          (ovk.ndim() == 2 && ovk.shape(0) == num_lanes && ovk.shape(1) == 256) ||
+          (ovk.ndim() == 3 && ovk.shape(0) == num_lanes && ovk.shape(1) == 1 &&
+           ovk.shape(2) == 256);
+      const bool valid_ovv =
+          (ovv.ndim() == 2 && ovv.shape(0) == num_lanes && ovv.shape(1) == 256) ||
+          (ovv.ndim() == 3 && ovv.shape(0) == num_lanes && ovv.shape(1) == 1 &&
+           ovv.shape(2) == 256);
+      if (ovk.dtype() != bfloat16 || !valid_ovk || ovv.dtype() != bfloat16 ||
+          !valid_ovv) {
+        return false;
+      }
+      prim_inputs.push_back(ovk);
+      prim_inputs.push_back(ovv);
+    }
+    if (has_topk) {
+      const auto& tk_a = *reinterpret_cast<array*>(topk_indices);
+      if (tk_a.ndim() != 2 || tk_a.dtype() != int32 ||
+          tk_a.shape(0) != num_lanes || tk_a.shape(1) != topk) {
+        return false;
+      }
+      prim_inputs.push_back(tk_a);
+    }
+
+    auto stream = default_stream(Device::gpu);
+    auto prim = std::make_shared<NemochonkDsaFlatOverlayMqaLanesCuda>(
+        stream, B, ov_u, static_cast<uint32_t>(topk), scale, has_topk,
+        std::move(blens));
+    auto res = array::make_arrays(
+        {q_a.shape()}, {bfloat16}, prim, std::move(prim_inputs));
+    *out = reinterpret_cast<mlx_array*>(new array(std::move(res[0])));
+    return true;
+  } catch (const std::exception& e) {
+    std::cerr << "mlx_nemochonk_dsa_flat_overlay_mqa_lanes_cuda: " << e.what()
+              << std::endl;
+    return false;
+  } catch (...) {
+    return false;
+  }
+}
+
 #else
 
 extern "C" bool mlx_nemochonk_dsa_kv_index_store_decoupled_cuda(
@@ -5121,6 +6048,46 @@ extern "C" bool mlx_nemochonk_dsa_paged_mqa_prefill_sparse_lse_cuda(
   (void)q; (void)key_cache; (void)value_cache; (void)k_scales; (void)v_scales;
   (void)block_tables; (void)q_seq_ids; (void)q_positions; (void)topk_indices;
   (void)sm_scale; (void)kv_fmt; (void)max_seq_len_hint;
+  return false;
+}
+
+extern "C" bool mlx_nemochonk_dsa_flat_overlay_indexer_topk_lanes_cuda(
+    mlx_array* q_idx,
+    mlx_array* weights,
+    mlx_array* const* k_base_ptrs,
+    mlx_array* const* ks_base_ptrs,
+    mlx_array* const* ov_k_steps,
+    mlx_array* const* ov_ks_steps,
+    const int32_t* base_lens,
+    int32_t ov_len,
+    int32_t num_lanes,
+    int32_t topk,
+    bool is_fp8,
+    mlx_array** out_indices) {
+  if (out_indices) *out_indices = nullptr;
+  (void)q_idx; (void)weights; (void)k_base_ptrs; (void)ks_base_ptrs;
+  (void)ov_k_steps; (void)ov_ks_steps; (void)base_lens; (void)ov_len;
+  (void)num_lanes; (void)topk; (void)is_fp8;
+  return false;
+}
+
+extern "C" bool mlx_nemochonk_dsa_flat_overlay_mqa_lanes_cuda(
+    mlx_array* q,
+    mlx_array* const* k_base_ptrs,
+    mlx_array* const* v_base_ptrs,
+    mlx_array* const* ov_k_steps,
+    mlx_array* const* ov_v_steps,
+    mlx_array* topk_indices,
+    const int32_t* base_lens,
+    int32_t ov_len,
+    int32_t num_lanes,
+    int32_t topk,
+    float scale,
+    mlx_array** out) {
+  if (out) *out = nullptr;
+  (void)q; (void)k_base_ptrs; (void)v_base_ptrs; (void)ov_k_steps;
+  (void)ov_v_steps; (void)topk_indices; (void)base_lens; (void)ov_len;
+  (void)num_lanes; (void)topk; (void)scale;
   return false;
 }
 

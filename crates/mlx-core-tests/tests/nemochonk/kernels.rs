@@ -8974,14 +8974,6 @@ fn wave2_gdp_verify_deferred_lanes_parity() {
                 0.0,
                 "gdp_verify_deferred_lanes g_beta_tape mismatch ({tag})"
             );
-            assert_eq!(
-                max_abs_err(
-                    &eval_f32(&got.conv_state_tape),
-                    &eval_f32(&ref_res.conv_state_tape)
-                ),
-                0.0,
-                "gdp_verify_deferred_lanes conv_state_tape mismatch ({tag})"
-            );
         }
     }
 }
@@ -9032,6 +9024,14 @@ fn wave2_gdp_replay_commit_lanes_parity() {
         let conv_refs: Vec<&MxArray> = conv_lanes.iter().collect();
         let rec_refs: Vec<&MxArray> = rec_lanes.iter().collect();
 
+        let conv_stacked = {
+            let exp: Vec<MxArray> = conv_lanes
+                .iter()
+                .map(|a| a.expand_dims(0).unwrap())
+                .collect();
+            let refs: Vec<&MxArray> = exp.iter().collect();
+            MxArray::concatenate_many(refs, Some(0)).unwrap()
+        };
         let rec_stacked = {
             let exp: Vec<MxArray> = rec_lanes
                 .iter()
@@ -9040,6 +9040,21 @@ fn wave2_gdp_replay_commit_lanes_parity() {
             let refs: Vec<&MxArray> = exp.iter().collect();
             MxArray::concatenate_many(refs, Some(0)).unwrap()
         };
+
+        let ref_verify = gdp_verify_deferred(
+            &qkv,
+            &db,
+            &conv_w,
+            &a_log,
+            &dt_bias,
+            &o_norm_w,
+            &conv_stacked,
+            &rec_stacked,
+            n_h as u32,
+            -20.0,
+            1e-5,
+        )
+        .unwrap();
 
         let verify = gdp_verify_deferred_lanes(
             &qkv,
@@ -9062,7 +9077,7 @@ fn wave2_gdp_replay_commit_lanes_parity() {
             &verify.k_hat_tape,
             &verify.v_tape,
             &verify.g_beta_tape,
-            &verify.conv_state_tape,
+            &qkv,
             keeps,
         )
         .unwrap();
@@ -9070,7 +9085,7 @@ fn wave2_gdp_replay_commit_lanes_parity() {
         assert_eq!(committed.conv_states_out.len(), b_dim);
         assert_eq!(committed.rec_states_out.len(), b_dim);
 
-        let cs = verify.conv_state_tape.shape().unwrap();
+        let cs = ref_verify.conv_state_tape.shape().unwrap();
         for (lane, &keep) in keeps.iter().enumerate() {
             let ref_rec = gdp_replay_commit_lane(
                 &rec_stacked,
@@ -9086,7 +9101,7 @@ fn wave2_gdp_replay_commit_lanes_parity() {
             } else {
                 let li = lane as i64;
                 let si = i64::from(keep - 1);
-                verify
+                ref_verify
                     .conv_state_tape
                     .slice(&[li, si, 0, 0], &[li + 1, si + 1, cs[2], cs[3]])
                     .unwrap()
@@ -9357,7 +9372,7 @@ fn bench_wave2_optimizations_m5_max() {
                 &res.k_hat_tape,
                 &res.v_tape,
                 &res.g_beta_tape,
-                &res.conv_state_tape,
+                &qkv,
                 &keeps,
             )
             .unwrap();
