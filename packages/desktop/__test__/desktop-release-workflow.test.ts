@@ -185,8 +185,92 @@ describe('desktop-release.yml', () => {
     }
     const uses = WORKFLOW.split('\n').filter((line) => names.some((name) => line.includes(`secrets.${name}`)));
     expect(uses).toHaveLength(names.length);
-    for (const job of ['windows', 'macos', 'linux', 'linux-smoke', 'publish', 'winget']) {
+    for (const job of ['windows', 'macos', 'linux', 'linux-smoke', 'publish', 'winget', 'r2']) {
       expect(jobBlock(job)).not.toContain('PARTNER_CENTER_');
     }
+  });
+
+  it('mirrors macOS DMG and Linux .deb installers to R2 only after a stable GitHub Release', () => {
+    const r2 = jobBlock('r2');
+    expect(needsOf('r2')).toEqual(['macos', 'linux', 'publish']);
+    expect(r2).toContain('runs-on: ubuntu-latest');
+    expect(r2).toContain('environment: desktop-release');
+    expect(r2).not.toMatch(/^\s+concurrency:/m);
+    expect(r2).toContain("github.repository == 'mlx-node/mlx-node'");
+    expect(r2).toContain('github.event.repository.fork == false');
+    expect(r2).toContain("needs.publish.outputs.published == 'true'");
+    expect(r2).toContain('inputs.dry_run != true');
+    expect(r2).toContain("!contains(needs.publish.outputs.version, '-')");
+    expect(r2).toContain("!contains(needs.publish.outputs.version, '+')");
+
+    expect(stepBlock(r2, 'Download the macOS DMG artifact')).toContain('name: mlx-node-desktop-dmg');
+    expect(stepBlock(r2, 'Download the Linux ARM64 artifact')).toContain('name: mlx-node-desktop-linux-arm64');
+
+    const verify = stepBlock(r2, 'Verify installer names and digests');
+    expect(verify).toContain('Portato-${VERSION}-arm64.dmg');
+    expect(verify).toContain('Portato-${VERSION}-linux-arm64.deb');
+    expect(verify).toContain('sha256sum');
+    expect(verify).toContain('stat -c%s');
+
+    const upload = stepBlock(r2, 'Upload installers and latest pointer to R2');
+    expect(upload).toContain('R2_BUCKET: mlx-agent-releases');
+    expect(upload).toContain('R2_PREFIX: portato');
+    expect(upload).toContain('application/x-apple-diskimage');
+    expect(upload).toContain('application/vnd.debian.binary-package');
+    expect(upload).toContain('aws s3api head-object');
+    expect(upload).toContain('--query ContentLength');
+    expect(upload).toContain('aws s3api get-object');
+    expect(upload).toContain('aws s3api put-object');
+    expect(upload).toContain('--if-match "$EXISTING_ETAG"');
+    expect(upload).toContain("--if-none-match '*'");
+    expect(upload).toContain('PreconditionFailed');
+
+    const verifySizeCall = upload.indexOf('verify_remote_size "$DEB_KEY" "$DEB_SIZE"');
+    const latestUpload = upload.indexOf('aws s3api put-object');
+    expect(verifySizeCall).toBeGreaterThan(-1);
+    expect(latestUpload).toBeGreaterThan(verifySizeCall);
+
+    for (const forbidden of [
+      'win32-arm64',
+      '.msix',
+      'latest-mac.yml',
+      'latest-linux-arm64.yml',
+      '.blockmap',
+      'darwin-arm64.zip',
+      'mlx-node-desktop-windows',
+      'mlx-node-desktop-update',
+    ]) {
+      expect(r2).not.toContain(forbidden);
+    }
+  });
+
+  it('hands R2 secrets only to the R2 upload step', () => {
+    const bindings = [
+      ['AWS_ACCESS_KEY_ID', 'R2_ACCESS_KEY_ID'],
+      ['AWS_SECRET_ACCESS_KEY', 'R2_SECRET_ACCESS_KEY'],
+      ['R2_ENDPOINT', 'R2_ENDPOINT'],
+    ] as const;
+    const names = bindings.map(([, secret]) => secret);
+    const r2 = jobBlock('r2');
+    const upload = stepBlock(r2, 'Upload installers and latest pointer to R2');
+    for (const [envVar, secret] of bindings) {
+      expect(upload).toContain(`${envVar}: \${{ secrets.${secret} }}`);
+    }
+    const uses = WORKFLOW.split('\n').filter((line) => names.some((name) => line.includes(`secrets.${name}`)));
+    expect(uses).toHaveLength(names.length);
+    for (const step of [
+      'Download the macOS DMG artifact',
+      'Download the Linux ARM64 artifact',
+      'Verify installer names and digests',
+    ]) {
+      const block = stepBlock(r2, step);
+      for (const name of names) expect(block).not.toContain(name);
+    }
+    for (const job of ['windows', 'macos', 'linux', 'linux-smoke', 'publish', 'winget', 'ms-store']) {
+      const block = jobBlock(job);
+      for (const name of names) expect(block).not.toContain(name);
+    }
+    const ci = readFileSync(join(import.meta.dirname, '..', '..', '..', '.github', 'workflows', 'ci.yml'), 'utf8');
+    for (const name of names) expect(ci).not.toContain(name);
   });
 });

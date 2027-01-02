@@ -11,7 +11,9 @@ name: Desktop Release
 # GITHUB_TOKEN and, in `linux`'s package step, the two Gmail client secrets and the Cloudflare client id. `publish` (`ubuntu-latest`) waits for all four, downloads and
 # verifies all seven assets, publishes the GitHub Release, and bumps the
 # Homebrew cask; `winget` submits the WinGet update; `ms-store` uploads the
-# unsigned ARM64 MSIX to Partner Center for the live Store app.
+# unsigned ARM64 MSIX to Partner Center for the live Store app; `r2` mirrors the
+# macOS `.dmg` and Linux ARM64 `.deb` installers (and updates `portato/latest`)
+# to Cloudflare R2.
 #
 # `dry_run` builds, packages and signs but does NOT notarize or publish. That path
 # needs only CSC_LINK + CSC_KEY_PASSWORD, so the pipeline is exercisable before the
@@ -29,6 +31,11 @@ name: Desktop Release
 # Optional:
 #   HOMEBREW_TAP_TOKEN           PAT with contents:write on the tap repo
 #   WINGET_TOKEN                 PAT with public_repo scope for winget-pkgs PRs
+#   R2_ACCESS_KEY_ID             Cloudflare R2 S3 access key ID     } `r2` only: mirrors the
+#   R2_SECRET_ACCESS_KEY         Cloudflare R2 S3 secret access key } macOS .dmg and Linux .deb
+#   R2_ENDPOINT                  Cloudflare R2 S3 API endpoint URL  } installers to R2.
+#                                All three, or none: without them the R2 mirror is skipped
+#                                with a warning.
 #   ES_USERNAME                  SSL.com account user name    } Windows Authenticode
 #   ES_PASSWORD                  SSL.com account password     } signing via pinned
 #   CREDENTIAL_ID                eSigner credential ID        } SSL.com CodeSignTool
@@ -2764,3 +2771,321 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "msstore publish failed with exit code $LASTEXITCODE"
           }
+
+  r2:
+    name: Mirror macOS and Linux installers to R2
+    # Mirrors the published stable macOS .dmg and Linux ARM64 .deb installers to
+    # Cloudflare R2 (https://dl.portato.si/portato/<tag>/...) and monotonically
+    # updates `portato/latest`. Same trigger as `ms-store`: a published stable
+    # GitHub Release on mlx-node/mlx-node, never pull requests, forks, dry runs,
+    # or prereleases. No job-level concurrency group: GitHub Actions caps
+    # pending runs per group at 1 even with `cancel-in-progress: false`, which
+    # could drop a pending newer release; versioned keys are tag-scoped and
+    # `portato/latest` uses atomic conditional writes.
+    needs: [macos, linux, publish]
+    runs-on: ubuntu-latest
+    environment: desktop-release
+    if: always() && github.repository == 'mlx-node/mlx-node' && github.event.repository.fork == false && needs.publish.outputs.published == 'true' && inputs.dry_run != true && !contains(needs.publish.outputs.version, '-') && !contains(needs.publish.outputs.version, '+')
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 30
+    steps:
+      - name: Download the macOS DMG artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: mlx-node-desktop-dmg
+          path: ${{ runner.temp }}/r2/dmg
+
+      - name: Download the Linux ARM64 artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: mlx-node-desktop-linux-arm64
+          path: ${{ runner.temp }}/r2/linux
+
+      - name: Verify installer names and digests
+        id: verify
+        env:
+          VERSION: ${{ needs.publish.outputs.version }}
+          RELEASE_TAG: ${{ needs.publish.outputs.release_tag }}
+          DMG_NAME: ${{ needs.macos.outputs.dmg_name }}
+          DMG_SHA256: ${{ needs.macos.outputs.dmg_sha256 }}
+          DEB_NAME: ${{ needs.linux.outputs.linux_deb_name }}
+          DEB_SHA256: ${{ needs.linux.outputs.deb_sha256 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$VERSION" ] || [ -z "$RELEASE_TAG" ] || [ -z "$DMG_NAME" ] || [ -z "$DMG_SHA256" ] || [ -z "$DEB_NAME" ] || [ -z "$DEB_SHA256" ]; then
+            echo "::error::Missing release outputs required to mirror installers to R2 (version, release_tag, dmg_name, dmg_sha256, linux_deb_name, or deb_sha256)."
+            exit 1
+          fi
+          if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Refusing to mirror non-stable version to R2: $VERSION"
+            exit 1
+          fi
+          if [ "$RELEASE_TAG" != "v${VERSION}" ]; then
+            echo "::error::Release tag ($RELEASE_TAG) does not match v${VERSION}"
+            exit 1
+          fi
+          EXPECTED_DMG_NAME="Portato-${VERSION}-arm64.dmg"
+          EXPECTED_DEB_NAME="Portato-${VERSION}-linux-arm64.deb"
+          if [ "$DMG_NAME" != "$EXPECTED_DMG_NAME" ]; then
+            echo "::error::macOS DMG name mismatch: got $DMG_NAME, expected $EXPECTED_DMG_NAME"
+            exit 1
+          fi
+          if [ "$DEB_NAME" != "$EXPECTED_DEB_NAME" ]; then
+            echo "::error::Linux .deb name mismatch: got $DEB_NAME, expected $EXPECTED_DEB_NAME"
+            exit 1
+          fi
+
+          DMG="$RUNNER_TEMP/r2/dmg/$DMG_NAME"
+          DEB="$RUNNER_TEMP/r2/linux/$DEB_NAME"
+
+          verify_file() {
+            local label="$1"
+            local path="$2"
+            local expected="$3"
+            if [[ ! "$expected" =~ ^[0-9a-fA-F]{64}$ ]]; then
+              echo "::error::Expected SHA-256 for $label is not a valid 64-character hex digest: $expected"
+              exit 1
+            fi
+            if [ ! -f "$path" ] || [ ! -s "$path" ]; then
+              echo "::error::Missing or empty $label artifact: $path"
+              exit 1
+            fi
+            local expected_lower actual_lower
+            expected_lower="${expected,,}"
+            actual_lower="$(sha256sum "$path" | cut -d' ' -f1 | tr '[:upper:]' '[:lower:]')"
+            if [ "$actual_lower" != "$expected_lower" ]; then
+              echo "::error::SHA-256 mismatch for $label ($path): expected $expected_lower, got $actual_lower"
+              exit 1
+            fi
+            echo "Verified $label: $path ($actual_lower)"
+          }
+
+          verify_file "macOS DMG" "$DMG" "$DMG_SHA256"
+          verify_file "Linux .deb" "$DEB" "$DEB_SHA256"
+
+          DMG_SIZE="$(stat -c%s "$DMG")"
+          DEB_SIZE="$(stat -c%s "$DEB")"
+          if [[ ! "$DMG_SIZE" =~ ^[1-9][0-9]*$ ]] || [[ ! "$DEB_SIZE" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid installer byte sizes: dmg=$DMG_SIZE deb=$DEB_SIZE"
+            exit 1
+          fi
+
+          {
+            echo "dmg=$DMG"
+            echo "deb=$DEB"
+            echo "dmg_size=$DMG_SIZE"
+            echo "deb_size=$DEB_SIZE"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload installers and latest pointer to R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          R2_BUCKET: mlx-agent-releases
+          R2_PREFIX: portato
+          RELEASE_TAG: ${{ needs.publish.outputs.release_tag }}
+          DMG: ${{ steps.verify.outputs.dmg }}
+          DMG_NAME: ${{ needs.macos.outputs.dmg_name }}
+          DMG_SIZE: ${{ steps.verify.outputs.dmg_size }}
+          DEB: ${{ steps.verify.outputs.deb }}
+          DEB_NAME: ${{ needs.linux.outputs.linux_deb_name }}
+          DEB_SIZE: ${{ steps.verify.outputs.deb_size }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [ -n "${AWS_ACCESS_KEY_ID:-}" ] || missing+=("R2_ACCESS_KEY_ID")
+          [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] || missing+=("R2_SECRET_ACCESS_KEY")
+          [ -n "${R2_ENDPOINT:-}" ] || missing+=("R2_ENDPOINT")
+          if [ "${#missing[@]}" -eq 3 ]; then
+            echo "::warning title=R2 mirror skipped::None of R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_ENDPOINT are set; skipping R2 mirror."
+            exit 0
+          fi
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Partial R2 secret configuration; missing: ${missing[*]}. Set all three secrets or remove all of them."
+            exit 1
+          fi
+          if [[ "$R2_ENDPOINT" != https://* ]]; then
+            echo "::error::R2_ENDPOINT must start with https://"
+            exit 1
+          fi
+
+          DMG_KEY="${R2_PREFIX}/${RELEASE_TAG}/${DMG_NAME}"
+          DEB_KEY="${R2_PREFIX}/${RELEASE_TAG}/${DEB_NAME}"
+          LATEST_KEY="${R2_PREFIX}/latest"
+
+          aws s3 cp "$DMG" "s3://${R2_BUCKET}/${DMG_KEY}" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --content-type application/x-apple-diskimage \
+            --content-disposition "attachment; filename=\"${DMG_NAME}\"" \
+            --cache-control 'public, max-age=31536000, immutable' \
+            --no-progress
+
+          aws s3 cp "$DEB" "s3://${R2_BUCKET}/${DEB_KEY}" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --content-type application/vnd.debian.binary-package \
+            --content-disposition "attachment; filename=\"${DEB_NAME}\"" \
+            --cache-control 'public, max-age=31536000, immutable' \
+            --no-progress
+
+          verify_remote_size() {
+            local key="$1"
+            local expected_size="$2"
+            local remote_size
+            remote_size="$(aws s3api head-object \
+              --bucket "$R2_BUCKET" \
+              --key "$key" \
+              --endpoint-url "$R2_ENDPOINT" \
+              --query ContentLength \
+              --output text)"
+            if [ "$remote_size" != "$expected_size" ]; then
+              echo "::error::Remote object size mismatch for s3://${R2_BUCKET}/${key}: expected ${expected_size}, got ${remote_size}"
+              exit 1
+            fi
+            echo "Verified s3://${R2_BUCKET}/${key} (${remote_size} bytes)"
+          }
+
+          verify_remote_size "$DMG_KEY" "$DMG_SIZE"
+          verify_remote_size "$DEB_KEY" "$DEB_SIZE"
+
+          LATEST_FILE="$RUNNER_TEMP/r2/latest"
+          EXISTING_LATEST="$RUNNER_TEMP/r2/latest-existing"
+          VERIFY_LATEST="$RUNNER_TEMP/r2/latest-verify"
+          GET_OUT="$RUNNER_TEMP/r2/latest-get.json"
+          GET_ERR="$RUNNER_TEMP/r2/latest-get.err"
+          PUT_ERR="$RUNNER_TEMP/r2/latest-put.err"
+          printf '%s' "$RELEASE_TAG" > "$LATEST_FILE"
+
+          latest_done=false
+          for attempt in 1 2 3 4 5; do
+            rm -f "$EXISTING_LATEST" "$GET_OUT" "$GET_ERR" "$PUT_ERR"
+            set +e
+            aws s3api get-object \
+              --bucket "$R2_BUCKET" \
+              --key "$LATEST_KEY" \
+              --endpoint-url "$R2_ENDPOINT" \
+              "$EXISTING_LATEST" >"$GET_OUT" 2>"$GET_ERR"
+            get_exit=$?
+            set -e
+
+            put_args=()
+            if [ "$get_exit" -eq 0 ]; then
+              EXISTING_ETAG="$(jq -r '.ETag // empty' "$GET_OUT")"
+              if [ -z "$EXISTING_ETAG" ]; then
+                echo "::error::Failed to read ETag for existing s3://${R2_BUCKET}/${LATEST_KEY}"
+                exit 1
+              fi
+              COMPARE_OUT="$(EXISTING_FILE="$EXISTING_LATEST" RELEASE_TAG="$RELEASE_TAG" python3 -c '
+          import os, re, sys
+          pattern = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+          with open(os.environ["EXISTING_FILE"], "rb") as fh:
+              existing_raw = fh.read().decode("utf-8")
+          existing_trimmed = existing_raw.strip()
+          release_raw = os.environ["RELEASE_TAG"]
+          m_rel = pattern.match(release_raw)
+          if not m_rel:
+              sys.stderr.write(f"Invalid RELEASE_TAG: {release_raw!r}\n")
+              sys.exit(2)
+          m_cur = pattern.match(existing_trimmed)
+          if not m_cur:
+              sys.stderr.write(f"Existing latest pointer has unexpected format: {existing_raw!r}\n")
+              sys.exit(2)
+          cur_ver = tuple(int(x) for x in m_cur.groups())
+          rel_ver = tuple(int(x) for x in m_rel.groups())
+          if cur_ver > rel_ver:
+              print(f"newer {existing_trimmed}")
+          elif cur_ver == rel_ver and existing_raw == release_raw:
+              print(f"same {existing_trimmed}")
+          else:
+              print(f"update {existing_trimmed}")
+          ')"
+              COMPARE_STATUS="${COMPARE_OUT%% *}"
+              EXISTING_TAG="${COMPARE_OUT#* }"
+              if [ "$COMPARE_STATUS" = "newer" ]; then
+                echo "::notice::Keeping ${LATEST_KEY} at ${EXISTING_TAG} because it is newer than ${RELEASE_TAG}"
+                latest_done=true
+                break
+              elif [ "$COMPARE_STATUS" = "same" ]; then
+                echo "::notice::${LATEST_KEY} is already at ${RELEASE_TAG}"
+                latest_done=true
+                break
+              fi
+              put_args=(--if-match "$EXISTING_ETAG")
+            elif grep -Eiq 'NoSuchKey|404|Not Found' "$GET_ERR"; then
+              put_args=(--if-none-match '*')
+            else
+              cat "$GET_ERR" >&2
+              echo "::error::Failed to read existing s3://${R2_BUCKET}/${LATEST_KEY}"
+              exit 1
+            fi
+
+            set +e
+            aws s3api put-object \
+              --bucket "$R2_BUCKET" \
+              --key "$LATEST_KEY" \
+              --body "$LATEST_FILE" \
+              --content-type text/plain \
+              --cache-control 'no-cache' \
+              "${put_args[@]}" \
+              --endpoint-url "$R2_ENDPOINT" >/dev/null 2>"$PUT_ERR"
+            put_exit=$?
+            set -e
+
+            if [ "$put_exit" -eq 0 ]; then
+              rm -f "$VERIFY_LATEST"
+              aws s3api get-object \
+                --bucket "$R2_BUCKET" \
+                --key "$LATEST_KEY" \
+                --endpoint-url "$R2_ENDPOINT" \
+                "$VERIFY_LATEST" >/dev/null
+              VERIFY_OUT="$(VERIFY_FILE="$VERIFY_LATEST" RELEASE_TAG="$RELEASE_TAG" python3 -c '
+          import os, re, sys
+          pattern = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+          with open(os.environ["VERIFY_FILE"], "rb") as fh:
+              actual_raw = fh.read().decode("utf-8")
+          release_raw = os.environ["RELEASE_TAG"]
+          m_rel = pattern.match(release_raw)
+          m_act = pattern.match(actual_raw)
+          if not m_rel or not m_act:
+              sys.stderr.write(f"Verified latest pointer has unexpected content: {actual_raw!r} (expected {release_raw!r})\n")
+              sys.exit(1)
+          act_ver = tuple(int(x) for x in m_act.groups())
+          rel_ver = tuple(int(x) for x in m_rel.groups())
+          if actual_raw == release_raw:
+              print(f"exact {actual_raw}")
+          elif act_ver > rel_ver:
+              print(f"newer {actual_raw}")
+          else:
+              sys.stderr.write(f"Verified latest pointer regressed to {actual_raw!r} (expected {release_raw!r})\n")
+              sys.exit(1)
+          ')"
+              VERIFY_STATUS="${VERIFY_OUT%% *}"
+              VERIFY_TAG="${VERIFY_OUT#* }"
+              if [ "$VERIFY_STATUS" = "newer" ]; then
+                echo "::notice::Verified s3://${R2_BUCKET}/${LATEST_KEY} already advanced to ${VERIFY_TAG} (newer than ${RELEASE_TAG})"
+              else
+                echo "Updated s3://${R2_BUCKET}/${LATEST_KEY} -> ${VERIFY_TAG}"
+              fi
+              latest_done=true
+              break
+            elif grep -Eiq 'PreconditionFailed|412|ConditionalRequestConflict|409' "$PUT_ERR"; then
+              echo "::notice::Concurrent update detected on ${LATEST_KEY} (attempt ${attempt}/5); retrying"
+              if [ "$attempt" -lt 5 ]; then
+                sleep "$attempt"
+              fi
+            else
+              cat "$PUT_ERR" >&2
+              echo "::error::Failed to update s3://${R2_BUCKET}/${LATEST_KEY}"
+              exit 1
+            fi
+          done
+
+          if [ "$latest_done" != true ]; then
+            echo "::error::Failed to atomically update s3://${R2_BUCKET}/${LATEST_KEY} after 5 attempts due to concurrent modifications"
+            exit 1
+          fi
