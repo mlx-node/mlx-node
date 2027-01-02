@@ -78,3 +78,28 @@ export function assetFor(names: readonly string[], os: Os): string | null {
   const suffix = ASSET_SUFFIX[os];
   return names.find((name) => name.startsWith('Portato-') && name.endsWith(suffix)) ?? null;
 }
+
+export type WinArch = 'x64' | 'arm64';
+
+export interface PickWinArchInput {
+  /** The `?arch=` query value. */
+  arch?: string | null;
+  archHint?: string | null;
+  bitnessHint?: string | null;
+  userAgent?: string | null;
+}
+
+/** Pick x64 or arm64 for Windows downloads. Explicit `?arch=` wins; defaults to x64 when unspecified. */
+export function pickWinArch(input: PickWinArchInput): WinArch {
+  const forced = (input.arch ?? '').trim().toLowerCase();
+  if (forced === 'arm64' || forced === 'x64') return forced;
+  const arch = unquote(input.archHint).toLowerCase();
+  if (arch === 'arm') {
+    const bits = unquote(input.bitnessHint);
+    if (bits === '' || bits === '64') return 'arm64';
+  }
+  if (arch === 'x86') return 'x64';
+  const ua = (input.userAgent ?? '').toLowerCase();
+  if (ua.includes('arm64') || ua.includes('aarch64')) return 'arm64';
+  return 'x64';
+}

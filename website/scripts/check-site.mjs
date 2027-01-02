@@ -57,7 +57,7 @@ const { routes } = await import('../src/data/routes.ts');
 const { ogImagePath, routeForOgImage } = await import('../src/og/paths.ts');
 const { navHrefs } = await import('../src/data/nav.ts');
 const { packages } = await import('../src/data/packages.ts');
-const { DOWNLOAD, LEGATO_DOWNLOAD, RELEASE, RELEASES } = await import('../src/data/links.ts');
+const { DOWNLOAD, LEGATO_DOWNLOAD, LEGATO_WIN_DOWNLOAD, RELEASE, RELEASES } = await import('../src/data/links.ts');
 const familyData = await import('../src/data/models.ts');
 
 const raw = process.env.SITE_URL ?? 'https://portato.si';
@@ -724,7 +724,7 @@ function anchorsOf(rel) {
 
 /** Void registers each route file on the Worker's Hono app as `app.get("<pattern>", …)`. */
 const WORKER = join(SITE, 'dist', 'ssr', 'index.js');
-const DOWNLOADS = [DOWNLOAD, LEGATO_DOWNLOAD];
+const DOWNLOADS = [DOWNLOAD, LEGATO_DOWNLOAD, LEGATO_WIN_DOWNLOAD];
 const worker = existsSync(WORKER) ? readFileSync(WORKER, 'utf8') : '';
 
 function checkHref(where, href, label) {
@@ -733,8 +733,9 @@ function checkHref(where, href, label) {
     if (id && !idsOf(where).has(id)) fail(where, 'J6', `anchor ${href} ("${label}") has no element`);
     return;
   }
-  if (DOWNLOADS.includes(href)) {
-    if (!worker.includes(`.get("${href}",`))
+  const baseHref = href.split('?')[0];
+  if (DOWNLOADS.includes(baseHref)) {
+    if (!worker.includes(`.get("${baseHref}",`))
       fail(where, 'J6', `${href} ("${label}") has no route in dist/ssr/index.js`);
     return;
   }
